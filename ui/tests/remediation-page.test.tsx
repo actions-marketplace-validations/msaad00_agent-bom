@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,6 +8,7 @@ const { apiMock, navigationState } = vi.hoisted(() => ({
   apiMock: {
     listJobs: vi.fn(),
     getRemediation: vi.fn(),
+    getCurrentRemediation: vi.fn(),
     listTickets: vi.fn(),
     listRiskCampaigns: vi.fn(),
     listRiskCampaignVerificationQueue: vi.fn(),
@@ -53,9 +54,21 @@ function remediationItem(pkg: string, severity: string) {
 }
 
 describe("RemediationPage", () => {
+  it("opens the selected finding workflow directly and retains historical scan context", async () => {
+    navigationState.query = "finding=finding-7&scan=scan-7&view=verification";
+    apiMock.getRemediation.mockResolvedValue([]);
+    render(<RemediationPage />);
+    expect(await screen.findByRole("heading", { name: "Finding remediation and verification" })).toBeVisible();
+    await waitFor(() => expect(apiMock.listRiskCampaigns).toHaveBeenCalledWith({ findingId: "finding-7" }));
+    expect(screen.getByText("Campaign workflow and verification").closest("details")).toHaveAttribute("open");
+    expect(screen.getByText(/Verification uses current findings/)).toHaveTextContent("scan-7");
+  });
   beforeEach(() => {
     navigationState.query = "";
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    apiMock.getCurrentRemediation.mockImplementation(async () => ({
+      remediation_plan: await apiMock.getRemediation(), truncated: false, warnings: [],
+    }));
     apiMock.listJobs.mockResolvedValue({
       jobs: [{ job_id: "job-1", status: "done", created_at: "2026-08-12T00:00:00Z" }],
     });
@@ -91,6 +104,82 @@ describe("RemediationPage", () => {
     });
   });
 
+  it("renders usable package actions while ticket enrichment is pending", async () => {
+    apiMock.getRemediation.mockResolvedValue([remediationItem("ready-package", "high")]);
+    apiMock.listTickets.mockImplementation(() => new Promise(() => {}));
+    render(<RemediationPage />);
+    expect(await screen.findByText("ready-package")).toBeInTheDocument();
+    expect(screen.queryByText("Loading remediation plan...")).not.toBeInTheDocument();
+  });
+
+  it("labels plan credentials as impact-filtered exposure, not the credentials servers hold", async () => {
+    navigationState.query = "scan=scan-credentials";
+    apiMock.getRemediation.mockResolvedValue([remediationItem("pyyaml", "critical")]);
+    apiMock.listTickets.mockResolvedValue({ tickets: [] });
+    render(<RemediationPage />);
+    const cell = (await screen.findAllByText("0 credentials exposed by impact"))[0]!;
+    expect(cell.closest("[title]")?.getAttribute("title")).toMatch(/advisory's impact.*exploit story counts every credential the hosting servers hold/);
+  });
+
+  it("counts the credentials the hosting servers hold apart from exposure by impact", async () => {
+    navigationState.query = "scan=scan-held";
+    apiMock.getRemediation.mockResolvedValue([
+      { ...remediationItem("held-pkg", "high"), server_credentials: ["DATABASE_URL", "STRIPE_KEY"], server_credential_count: 2 },
+      { ...remediationItem("unrecorded-pkg", "high"), server_credential_count: null },
+    ]);
+    apiMock.listTickets.mockResolvedValue({ tickets: [] });
+    render(<RemediationPage />);
+    const [cell] = await screen.findAllByText("2 credentials on server");
+    expect(cell!.closest("[title]")?.getAttribute("title")).toMatch(/hosting servers hold.*not filtered by this advisory's impact/);
+    expect(screen.getAllByText("0 credentials exposed by impact").length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryAllByText(/credentials? on server/)).toHaveLength(screen.getAllByText("2 credentials on server").length);
+  });
+
+  it("shows retained current findings when the newest scan has no remediation", async () => {
+    apiMock.getRemediation.mockResolvedValue([]);
+    apiMock.getCurrentRemediation.mockResolvedValue({ remediation_plan: [remediationItem("retained-pkg", "critical")], truncated: false, warnings: [] });
+    render(<RemediationPage />);
+    expect(await screen.findByText("retained-pkg")).toBeInTheDocument();
+    expect(apiMock.listJobs).not.toHaveBeenCalled();
+  });
+
+  it("discloses bounded plans without implying an empty estate is clean", async () => {
+    apiMock.getCurrentRemediation.mockResolvedValue({ remediation_plan: [], truncated: true, warnings: ["Evidence unavailable"] });
+    render(<RemediationPage />);
+    expect(await screen.findByText("No package remediation actions in this view")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("limited set of current findings");
+    expect(screen.getByRole("status")).toHaveTextContent("Evidence unavailable");
+    expect(screen.queryByText("Run a scan to see remediation recommendations")).not.toBeInTheDocument();
+  });
+
+  it("reports taxonomy mappings without claiming controls are cleared", async () => {
+    const item = remediationItem("openssl", "critical");
+    apiMock.getRemediation.mockResolvedValue([{ ...item, atlas_tags: ["AML.T0010"] }]);
+    render(<RemediationPage />);
+    expect(await screen.findByText("Top 1 package maps to 2 risk taxonomy entries across 2 taxonomies")).toBeInTheDocument();
+    expect(screen.queryByText(/clear.*controls/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the mapping summary aligned with the filtered package set", async () => {
+    apiMock.getRemediation.mockResolvedValue([
+      remediationItem("critical-pkg", "critical"),
+      ...Array.from({ length: 5 }, (_, i) => remediationItem(`high${i}`, "high")),
+    ]);
+    render(<RemediationPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Critical (1)" }));
+    expect(screen.getByText("Top 1 package maps to 1 risk taxonomy entry across 1 taxonomy")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Low (0)" }));
+    expect(screen.queryByText(/risk taxonomy entr/)).not.toBeInTheDocument();
+  });
+
+  it("keeps ticket actions reachable while the wide table scrolls", async () => {
+    apiMock.getRemediation.mockResolvedValue([remediationItem("pkg", "high")]);
+    render(<RemediationPage />);
+    const ticket = await screen.findByRole("button", {name: "Ticket"});
+    expect(ticket.closest("td")).toHaveClass("sticky", "right-0");
+    expect(ticket).toHaveClass("min-h-11");
+  });
+
   it("surfaces a top-of-page page-position caption for the package plan", async () => {
     const items = Array.from({ length: 30 }, (_, i) => remediationItem(`pkg${i}`, i < 5 ? "critical" : "high"));
     apiMock.getRemediation.mockResolvedValue(items);
@@ -99,10 +188,30 @@ describe("RemediationPage", () => {
 
     // 30 matching, 25 on the first page, 25 per page.
     await waitFor(() => {
-      expect(screen.getByText(/30 matching packages/i)).toBeInTheDocument();
+      expect(screen.getByText(/30 matching package upgrades/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/25 on this page/i)).toBeInTheDocument();
     expect(screen.getByText(/25 per page/i)).toBeInTheDocument();
+  });
+
+  it("loads remediation for an explicit scan handoff instead of the latest job", async () => {
+    navigationState.query = "scan=scan-from-results";
+    apiMock.getRemediation.mockResolvedValue([remediationItem("openssl", "critical")]);
+
+    render(<RemediationPage />);
+
+    await waitFor(() => expect(apiMock.getRemediation).toHaveBeenCalledWith("scan-from-results"));
+    expect(apiMock.listJobs).not.toHaveBeenCalled();
+    expect(apiMock.getCurrentRemediation).not.toHaveBeenCalled();
+  });
+
+  it("counts upgrade actions, not packages, with thousands separators", async () => {
+    // Each plan item is one package version to upgrade; the generator-shaped estate has thousands.
+    apiMock.getRemediation.mockResolvedValue(Array.from({ length: 4722 }, (_, i) => remediationItem(`pkg${i}`, "high")));
+    render(<RemediationPage />);
+    expect(await screen.findByText(/^4,722 package upgrades prioritized by reach/)).toBeInTheDocument();
+    expect(screen.getByText(/4,722 matching package upgrades/)).toBeInTheDocument();
+    expect(screen.queryByText(/4722/)).not.toBeInTheDocument();
   });
 
   it("singularizes the caption for a single matching package", async () => {
@@ -111,7 +220,7 @@ describe("RemediationPage", () => {
     render(<RemediationPage />);
 
     await waitFor(() => {
-      expect(screen.getByText(/1 matching package(?!s)/i)).toBeInTheDocument();
+      expect(screen.getByText(/1 matching package upgrade(?!s)/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/1 on this page/i)).toBeInTheDocument();
   });

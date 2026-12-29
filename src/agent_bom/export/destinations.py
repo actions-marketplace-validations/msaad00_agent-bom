@@ -38,16 +38,28 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from tempfile import NamedTemporaryFile, SpooledTemporaryFile
-from typing import Any, Protocol, runtime_checkable
+from tempfile import NamedTemporaryFile
+from typing import Any
 
 from agent_bom.cloud.connection_broker import connect_snowflake_keypair
+from agent_bom.export.destination_contract import ExportDestination as ExportDestination
+from agent_bom.export.destination_contract import ExportDestinationError as ExportDestinationError
+from agent_bom.export.destination_contract import ExportPublicationIndeterminateError as ExportPublicationIndeterminateError
+from agent_bom.export.destination_contract import ExportResult as ExportResult
+from agent_bom.export.object_destinations import _SPOOL_MAX_BYTES as _SPOOL_MAX_BYTES
+from agent_bom.export.object_destinations import AzureBlobObjectStoreDestination as AzureBlobObjectStoreDestination
+from agent_bom.export.object_destinations import GcsObjectStoreDestination as GcsObjectStoreDestination
+from agent_bom.export.object_destinations import S3ObjectStoreDestination as S3ObjectStoreDestination
+from agent_bom.export.object_destinations import _object_key as _object_key
+from agent_bom.export.object_destinations import _stream_gzip_ndjson as _stream_gzip_ndjson
+
+__all__ = ["AzureBlobObjectStoreDestination", "ExportDestination", "ExportDestinationError",
+    "ExportPublicationIndeterminateError", "ExportResult", "GcsObjectStoreDestination", "S3ObjectStoreDestination",
+    "_SPOOL_MAX_BYTES", "_object_key", "_stream_gzip_ndjson", "DEFERRED_EXPORT_KINDS", "SUPPORTED_EXPORT_KINDS"]  # fmt: skip
 
 logger = logging.getLogger(__name__)
 
-# Kinds with a shipped adapter. Object stores: s3 / azure-blob / gcs. Warehouses:
-# clickhouse / snowflake / bigquery / databricks.
+# Kinds with a shipped adapter. Object stores: s3 / azure-blob / gcs. Warehouses: clickhouse / snowflake / bigquery / databricks.
 SUPPORTED_EXPORT_KINDS: tuple[str, ...] = (
     "s3",
     "azure-blob",
@@ -60,11 +72,8 @@ SUPPORTED_EXPORT_KINDS: tuple[str, ...] = (
 # No follow-up adapters remain queued behind the ExportDestination contract.
 DEFERRED_EXPORT_KINDS: tuple[str, ...] = ()
 
-# Rows spill to disk past this many bytes so upload RAM stays flat regardless of
-# how many findings a tenant has.
-_SPOOL_MAX_BYTES = 8 * 1024 * 1024
-# ClickHouse insert batch size: rows are flushed every N so we never hold the
-# full feed in memory.
+
+# ClickHouse insert batch size: rows are flushed every N so we never hold the full feed in memory.
 _CH_BATCH_ROWS = 500
 _RUNS_SUFFIX = "_runs"
 _STAGED_SUFFIX = "_staged"
@@ -92,9 +101,8 @@ def _clickhouse_literal(value: str) -> str:
     )
 
 
-# String columns of the ``findings_feed`` landing table, shared by every
-# warehouse adapter (ClickHouse + Snowflake) so the feed shape is identical
-# across destinations. Mapping stays tolerant of missing keys.
+# String columns of the ``findings_feed`` landing table, shared by every warehouse adapter (ClickHouse + Snowflake) so the feed shape is
+# identical across destinations. Mapping stays tolerant of missing keys.
 _FEED_STRING_FIELDS = (
     "canonical_id",
     "severity",
@@ -110,35 +118,6 @@ _FEED_STRING_FIELDS = (
 )
 
 
-class ExportDestinationError(RuntimeError):
-    """Raised when a destination cannot be built or written to."""
-
-
-class ExportPublicationIndeterminateError(ExportDestinationError):
-    """Publication may still complete; callers must not classify it as failed."""
-
-
-@dataclass(frozen=True)
-class ExportResult:
-    """Outcome of a single findings export run."""
-
-    kind: str
-    destination_uri: str
-    row_count: int
-    byte_count: int | None = None
-
-
-@runtime_checkable
-class ExportDestination(Protocol):
-    """Contract every export destination adapter implements."""
-
-    kind: str
-
-    def write_findings(self, rows: Iterable[dict[str, Any]], *, tenant_id: str, run_id: str) -> ExportResult:
-        """Stream ``rows`` to the destination and return the run outcome."""
-        ...
-
-
 def _finding_id(row: dict[str, Any]) -> str:
     """Best-effort stable identifier for a finding row."""
     for key in ("finding_id", "canonical_id", "id", "canonical_finding_id"):
@@ -152,14 +131,15 @@ def _feed_row(finding: dict[str, Any], *, tenant_id: str, run_id: str) -> dict[s
     """Normalize a finding into the shared ``findings_feed`` row shape.
 
     Every warehouse adapter lands the same columns so the feed is identical
-    across destinations; ``tenant_id`` / ``run_id`` scope each row.
+    across destinations; ``tenant_id`` / ``run_id`` scope each row. Missing
+    scores remain null: unavailable enrichment is not a measured zero.
     """
     row: dict[str, Any] = {
         "tenant_id": tenant_id,
         "run_id": run_id,
         "finding_id": _finding_id(finding),
-        "cvss_score": float(finding.get("cvss_score") or 0.0),
-        "epss_score": float(finding.get("epss_score") or 0.0),
+        "cvss_score": float(finding["cvss_score"]) if finding.get("cvss_score") is not None else None,
+        "epss_score": float(finding["epss_score"]) if finding.get("epss_score") is not None else None,
     }
     for field in _FEED_STRING_FIELDS:
         row[field] = str(finding.get(field, "") or "")
@@ -175,174 +155,6 @@ def _warehouse_feed_row(finding: dict[str, Any], *, tenant_id: str, run_id: str,
     feed = _feed_row(finding, tenant_id=tenant_id, run_id=run_id)
     feed["exported_at"] = exported_at
     return feed
-
-
-def _object_key(prefix: str, tenant_id: str, run_id: str) -> str:
-    """Tenant/run-partitioned object key for an object-store export."""
-    safe_tenant = (tenant_id or "default").replace("/", "_").replace("\\", "_")
-    clean_prefix = prefix.strip("/")
-    name = f"{run_id}.ndjson.gz"
-    if clean_prefix:
-        return f"{clean_prefix}/tenant={safe_tenant}/{name}"
-    return f"tenant={safe_tenant}/{name}"
-
-
-class S3ObjectStoreDestination:
-    """Stream a gzip NDJSON findings snapshot to an S3 object store.
-
-    Uses the ambient boto3 credential chain (IRSA / instance role / brokered
-    short-lived creds) — no static access key is held in the trust path. The
-    connect-once *connection* stores the non-secret bucket/prefix/region config;
-    ``client_factory`` is injectable for tests.
-    """
-
-    kind = "s3"
-
-    def __init__(
-        self,
-        bucket: str,
-        *,
-        prefix: str = "findings-feed",
-        region: str | None = None,
-        client_factory: Callable[[], Any] | None = None,
-    ) -> None:
-        if not bucket:
-            raise ExportDestinationError("S3 export destination requires a bucket")
-        self._bucket = bucket
-        self._prefix = prefix
-        self._region = region
-        self._client_factory = client_factory or self._default_client_factory
-
-    def _default_client_factory(self) -> Any:
-        try:
-            import boto3
-        except ImportError as exc:  # pragma: no cover - optional extra
-            raise ExportDestinationError("S3 export requires boto3; install with: pip install 'agent-bom[aws]'") from exc
-        kwargs: dict[str, str] = {}
-        if self._region:
-            kwargs["region_name"] = self._region
-        return boto3.client("s3", **kwargs)
-
-    def write_findings(self, rows: Iterable[dict[str, Any]], *, tenant_id: str, run_id: str) -> ExportResult:
-        key = _object_key(self._prefix, tenant_id, run_id)
-        row_count = 0
-        # SpooledTemporaryFile keeps small exports in RAM but spills to disk past
-        # the threshold, so a huge tenant never inflates process memory.
-        with SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as spool:
-            with gzip.GzipFile(fileobj=spool, mode="wb") as gz:
-                for row in rows:
-                    line = json.dumps(row, separators=(",", ":"), ensure_ascii=True, default=str)
-                    gz.write(line.encode("utf-8"))
-                    gz.write(b"\n")
-                    row_count += 1
-            byte_count = spool.tell()
-            spool.seek(0)
-            client = self._client_factory()
-            client.upload_fileobj(
-                spool,
-                self._bucket,
-                key,
-                ExtraArgs={"ContentType": "application/gzip", "ServerSideEncryption": "AES256"},
-            )
-        uri = f"s3://{self._bucket}/{key}"
-        logger.info("Exported %d findings to %s", row_count, uri)
-        return ExportResult(kind=self.kind, destination_uri=uri, row_count=row_count, byte_count=byte_count)
-
-
-def _stream_gzip_ndjson(rows: Iterable[dict[str, Any]], spool: Any) -> int:
-    """Write ``rows`` as gzip NDJSON into ``spool`` and return the row count.
-
-    Shared by every object-store adapter so the on-disk snapshot shape is
-    byte-identical across s3 / azure-blob / gcs. Streaming: at most one row is
-    materialized at a time, so RAM stays flat regardless of tenant size.
-    """
-    row_count = 0
-    with gzip.GzipFile(fileobj=spool, mode="wb") as gz:
-        for row in rows:
-            line = json.dumps(row, separators=(",", ":"), ensure_ascii=True, default=str)
-            gz.write(line.encode("utf-8"))
-            gz.write(b"\n")
-            row_count += 1
-    return row_count
-
-
-class AzureBlobObjectStoreDestination:
-    """Stream a gzip NDJSON findings snapshot to an Azure Blob container.
-
-    Mirrors :class:`S3ObjectStoreDestination`: rows stream through a gzip writer
-    backed by a spooled temp file (RAM-bounded, spills to disk past a threshold),
-    then the blob is uploaded with ``overwrite=True``. The client is built once
-    from the connect-once connection (a stored, encrypted Azure Storage
-    connection string, or ambient managed identity against ``account_url``) — no
-    per-run credential. ``client_factory`` is injectable for tests.
-    """
-
-    kind = "azure-blob"
-
-    def __init__(
-        self,
-        container: str,
-        *,
-        prefix: str = "findings-feed",
-        client_factory: Callable[[], Any],
-    ) -> None:
-        if not container:
-            raise ExportDestinationError("Azure Blob export destination requires a container")
-        self._container = container
-        self._prefix = prefix
-        self._client_factory = client_factory
-
-    def write_findings(self, rows: Iterable[dict[str, Any]], *, tenant_id: str, run_id: str) -> ExportResult:
-        key = _object_key(self._prefix, tenant_id, run_id)
-        with SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as spool:
-            row_count = _stream_gzip_ndjson(rows, spool)
-            byte_count = spool.tell()
-            spool.seek(0)
-            service = self._client_factory()
-            blob = service.get_blob_client(container=self._container, blob=key)
-            blob.upload_blob(spool, overwrite=True)
-        uri = f"azure-blob://{self._container}/{key}"
-        logger.info("Exported %d findings to %s", row_count, uri)
-        return ExportResult(kind=self.kind, destination_uri=uri, row_count=row_count, byte_count=byte_count)
-
-
-class GcsObjectStoreDestination:
-    """Stream a gzip NDJSON findings snapshot to a Google Cloud Storage bucket.
-
-    Mirrors :class:`S3ObjectStoreDestination`. The client is built once from the
-    connect-once connection (a stored service-account key JSON, or ambient
-    Application Default Credentials) — no per-run credential. The blob is uploaded
-    from the spooled file object (streamed, not buffered). ``client_factory`` is
-    injectable for tests.
-    """
-
-    kind = "gcs"
-
-    def __init__(
-        self,
-        bucket: str,
-        *,
-        prefix: str = "findings-feed",
-        client_factory: Callable[[], Any],
-    ) -> None:
-        if not bucket:
-            raise ExportDestinationError("GCS export destination requires a bucket")
-        self._bucket = bucket
-        self._prefix = prefix
-        self._client_factory = client_factory
-
-    def write_findings(self, rows: Iterable[dict[str, Any]], *, tenant_id: str, run_id: str) -> ExportResult:
-        key = _object_key(self._prefix, tenant_id, run_id)
-        with SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as spool:
-            row_count = _stream_gzip_ndjson(rows, spool)
-            byte_count = spool.tell()
-            spool.seek(0)
-            client = self._client_factory()
-            blob = client.bucket(self._bucket).blob(key)
-            blob.upload_from_file(spool, content_type="application/gzip", rewind=True)
-        uri = f"gs://{self._bucket}/{key}"
-        logger.info("Exported %d findings to %s", row_count, uri)
-        return ExportResult(kind=self.kind, destination_uri=uri, row_count=row_count, byte_count=byte_count)
 
 
 class ClickHouseWarehouseDestination:
@@ -392,13 +204,19 @@ class ClickHouseWarehouseDestination:
         self._client.execute(
             f"CREATE TABLE IF NOT EXISTS {staged_table} ("
             "tenant_id String, run_id String, publication_attempt_id String, exported_at DateTime DEFAULT now(), "
-            "finding_id String, canonical_id String, severity LowCardinality(String), cvss_score Float32, "
-            "epss_score Float32, package_name String, package_version String, ecosystem LowCardinality(String), "
+            "finding_id String, canonical_id String, severity LowCardinality(String), cvss_score Nullable(Float32), "
+            "epss_score Nullable(Float32), package_name String, package_version String, ecosystem LowCardinality(String), "
             "cve_id String, source LowCardinality(String), status LowCardinality(String), effective_reach String, "
             "first_seen String, last_seen String"
             ") ENGINE = MergeTree() ORDER BY (tenant_id, run_id, publication_attempt_id, finding_id) "
             "PARTITION BY toYYYYMM(exported_at)"
         )
+        if self._ensure_schema:
+            # CREATE IF NOT EXISTS does not upgrade pre-existing staging tables.
+            # Fail before staging/publication if nullable scores cannot be stored.
+            self._client.execute(
+                f"ALTER TABLE {staged_table} MODIFY COLUMN cvss_score Nullable(Float32), MODIFY COLUMN epss_score Nullable(Float32)"
+            )
         cleanup_attempt = (
             f"ALTER TABLE {staged_table} DELETE WHERE tenant_id = '{escaped_tenant}' "
             f"AND run_id = '{escaped_run}' AND publication_attempt_id = '{escaped_attempt}' SETTINGS mutations_sync = 1"
@@ -418,10 +236,9 @@ class ClickHouseWarehouseDestination:
                 self._client.insert_json(staged_table, batch)
                 row_count += len(batch)
         except Exception:
-            # No publication was attempted: this is a definitive staging
-            # failure. Cleanup is best-effort and must not mask the load error.
+            # No publication was attempted: this is a definitive staging failure. Cleanup is best-effort and must not mask the load error.
             try:
-                self._client.execute(cleanup_attempt)
+                self._client.execute(cleanup_attempt)  # nosec B608 - validated table; tenant/run/attempt escaped by _clickhouse_literal
             except Exception:
                 logger.warning("ClickHouse failed-attempt cleanup deferred")
             raise
@@ -438,13 +255,11 @@ class ClickHouseWarehouseDestination:
                 ],
             )
         except Exception:
-            # A publication timeout is ambiguous: the INSERT can still finish
-            # after this process observes no marker. Never delete its immutable
-            # staging rows. A present exact marker is safely reconciled; absent
-            # or unavailable status preserves staging and the primary error.
+            # A publication timeout is ambiguous: the INSERT can still finish after this process observes no marker. Never delete its
+            # immutable staging rows. A present exact marker is safely reconciled; absent or unavailable status preserves staging and the
+            # primary error.
             try:
-                # Table names are constructor-validated; all values are escaped
-                # with the ClickHouse literal encoder above.
+                # Table names are constructor-validated; all values are escaped with the ClickHouse literal encoder above.
                 committed = self._client.execute(
                     f"SELECT count() FROM {runs_table} WHERE tenant_id = '{escaped_tenant}' "  # nosec B608
                     f"AND run_id = '{escaped_run}' AND publication_attempt_id = '{escaped_attempt}' FORMAT TabSeparated"
@@ -533,8 +348,7 @@ class SnowflakeWarehouseDestination:
         try:
             check_cursor = check_conn.cursor()
             try:
-                # The table identifier is quoted from a validated constructor
-                # value; predicates remain connector-bound parameters.
+                # The table identifier is quoted from a validated constructor value; predicates remain connector-bound parameters.
                 check_cursor.execute(
                     f"SELECT 1 FROM {_sf_ident(self._table + _RUNS_SUFFIX)} WHERE "  # nosec B608
                     '"tenant_id" = %s AND "run_id" = %s AND "publication_attempt_id" = %s LIMIT 1',
@@ -564,8 +378,7 @@ class SnowflakeWarehouseDestination:
                 if self._ensure_schema:
                     cursor.execute(self._create_table_sql())
                     cursor.execute(self._create_runs_table_sql())
-                # Stream rows to a gzip NDJSON file: bounded RAM, spills to disk,
-                # so a huge tenant never inflates process memory.
+                # Stream rows to a gzip NDJSON file: bounded RAM, spills to disk, so a huge tenant never inflates process memory.
                 with NamedTemporaryFile(suffix=".ndjson.gz", delete=False) as handle:
                     tmp_path = handle.name
                 row_count = 0
@@ -576,28 +389,26 @@ class SnowflakeWarehouseDestination:
                         gz.write(json.dumps(feed, separators=(",", ":"), ensure_ascii=True, default=str))
                         gz.write("\n")
                         row_count += 1
-                # PUT the pre-gzipped file to the table stage (no re-compression),
-                # then start the replacement transaction. Snowflake connections
-                # default to autocommit, so BEGIN/COMMIT are explicit SQL rather
-                # than relying on the connector's no-op commit() method.
-                cursor.execute(f"PUT 'file://{tmp_path}' {stage_ref} AUTO_COMPRESS=FALSE SOURCE_COMPRESSION=GZIP OVERWRITE=TRUE")
+                # PUT the pre-gzipped file to the table stage (no re-compression), then start the replacement transaction.
+                # Snowflake connections autocommit, so BEGIN/COMMIT are explicit SQL, not the connector's no-op commit().
+                cursor.execute(  # nosec B608 - OS temp-file path; stage ref: quoted validated table + hex ids
+                    f"PUT 'file://{tmp_path}' {stage_ref} AUTO_COMPRESS=FALSE SOURCE_COMPRESSION=GZIP OVERWRITE=TRUE"
+                )
                 cursor.execute("BEGIN")
                 transaction_started = True
-                # table_ref is quoted from the validated table name; tenant_id
-                # is passed separately through the connector parameter API.
+                # table_ref is quoted from the validated table name; tenant_id is passed separately through the connector parameter API.
                 cursor.execute(
                     f"DELETE FROM {table_ref} WHERE {_sf_ident('tenant_id')} = %s",  # nosec B608
                     (tenant_id,),
                 )
                 if row_count:
                     cursor.execute(
-                        f"COPY INTO {table_ref} FROM {stage_ref} "
+                        f"COPY INTO {table_ref} FROM {stage_ref} "  # nosec B608 - _sf_ident-quoted validated table; stage ref of hex ids
                         "FILE_FORMAT = (TYPE = JSON) "
                         "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE "
                         "PURGE = TRUE"
                     )
-                # The table/column identifiers are fixed or validated and
-                # quoted; all publication values use bound parameters.
+                # The table/column identifiers are fixed or validated and quoted; all publication values use bound parameters.
                 cursor.execute(
                     f"INSERT INTO {_sf_ident(self._table + _RUNS_SUFFIX)} "  # nosec B608
                     '("tenant_id", "run_id", "publication_attempt_id", "row_count", "committed_at") '
@@ -608,8 +419,7 @@ class SnowflakeWarehouseDestination:
                     cursor.execute("COMMIT")
                     transaction_started = False
                 except Exception:
-                    # The marker and replacement commit atomically. A fresh
-                    # session can therefore reconcile a lost COMMIT response.
+                    # The marker and replacement commit atomically. A fresh session can therefore reconcile a lost COMMIT response.
                     try:
                         committed = self._manifest_exists(tenant_id=tenant_id, run_id=run_id, attempt_id=attempt_id)
                     except Exception:
@@ -621,7 +431,7 @@ class SnowflakeWarehouseDestination:
                         raise ExportPublicationIndeterminateError("Snowflake COMMIT status is indeterminate") from None
                 if row_count == 0:
                     try:
-                        cursor.execute(f"REMOVE {stage_ref}")
+                        cursor.execute(f"REMOVE {stage_ref}")  # nosec B608 - stage ref: _sf_ident-quoted validated table + hex ids
                     except Exception:
                         logger.warning("Snowflake empty-attempt stage cleanup deferred")
             except Exception:
@@ -631,7 +441,7 @@ class SnowflakeWarehouseDestination:
                     except Exception:
                         logger.warning("Snowflake rollback status is indeterminate")
                 try:
-                    cursor.execute(f"REMOVE {stage_ref}")
+                    cursor.execute(f"REMOVE {stage_ref}")  # nosec B608 - stage ref: _sf_ident-quoted validated table + hex ids
                 except Exception:
                     logger.warning("Snowflake stage cleanup deferred")
                 raise
@@ -714,8 +524,7 @@ class BigQueryWarehouseDestination:
     def _manifest_exists(self, runs_ref: str, *, tenant_id: str, run_id: str, attempt_id: str) -> bool:
         if not self._table_exists(runs_ref):
             return False
-        # runs_ref is assembled exclusively from validated project/dataset/table
-        # identifiers; query values are supplied by named parameters.
+        # runs_ref is assembled exclusively from validated project/dataset/table identifiers; query values are supplied by named parameters.
         rows = self._scope_query(
             f"SELECT 1 FROM `{runs_ref}` WHERE tenant_id = @tenant_id AND run_id = @run_id "  # nosec B608
             "AND publication_attempt_id = @attempt_id LIMIT 1",
@@ -754,8 +563,7 @@ class BigQueryWarehouseDestination:
                 run_id=run_id,
                 attempt_id=attempt_id,
             )
-        # staged_ref is assembled exclusively from validated identifiers; the
-        # row scope is passed through named BigQuery parameters.
+        # staged_ref is assembled exclusively from validated identifiers; the row scope is passed through named BigQuery parameters.
         cleanup_sql = (
             f"DELETE FROM `{staged_ref}` WHERE tenant_id = @tenant_id AND run_id = @run_id AND publication_attempt_id = @attempt_id"  # nosec B608
         )
@@ -775,8 +583,7 @@ class BigQueryWarehouseDestination:
                 self._load(staged_ref, batch)
                 row_count += len(batch)
             publication_started = True
-            # runs_ref is validated identifier composition; row_count is a
-            # locally accumulated integer and all external values are bound.
+            # runs_ref is validated identifier composition; row_count is a locally accumulated integer and all external values are bound.
             self._scope_query(
                 f"INSERT INTO `{runs_ref}` (tenant_id, run_id, publication_attempt_id, row_count, "  # nosec B608
                 "commit_version, committed_at) VALUES "
@@ -796,8 +603,7 @@ class BigQueryWarehouseDestination:
                         )
                 except Exception:
                     logger.warning("BigQuery publication status is indeterminate")
-                # The manifest load may still be running. Preserve staging so a
-                # late commit can only publish a complete immutable attempt.
+                # The manifest load may still be running. Preserve staging so a late commit can only publish a complete immutable attempt.
                 raise ExportPublicationIndeterminateError("BigQuery publication status is indeterminate") from None
             try:
                 if self._table_exists(staged_ref):
@@ -824,7 +630,7 @@ class DatabricksWarehouseDestination:
     """Stage findings in Delta and publish a complete attempt pointer.
 
     Mirrors :class:`SnowflakeWarehouseDestination`: a DBAPI connection is opened
-    once from the connect-once connection (``databricks-sql-connector``,
+    once from the connect-once connection (Statement Execution API,
     key/OAuth token from the stored secret — no per-run credential). Rows land
     in an attempt-scoped Delta staging table through bounded, parameterized
     ``executemany`` calls. One atomic manifest INSERT publishes the complete
@@ -881,7 +687,7 @@ class DatabricksWarehouseDestination:
     @staticmethod
     def _row_tuple(feed: dict[str, Any], attempt_id: str) -> tuple[Any, ...]:
         strings = tuple(str(feed.get(c, "") or "") for c in _SF_STRING_COLUMNS)
-        floats = tuple(float(feed.get(c) or 0.0) for c in _SF_FLOAT_COLUMNS)
+        floats = tuple(feed.get(c) for c in _SF_FLOAT_COLUMNS)
         return strings + (attempt_id,) + floats
 
     def write_findings(self, rows: Iterable[dict[str, Any]], *, tenant_id: str, run_id: str) -> ExportResult:
@@ -911,8 +717,7 @@ class DatabricksWarehouseDestination:
                     cursor.executemany(insert_sql, batch)
                     row_count += len(batch)
                 publication_started = True
-                # Fully qualified table/column identifiers are backtick-quoted;
-                # publication values are connector-bound parameters.
+                # Fully qualified table/column identifiers are backtick-quoted; publication values are connector-bound parameters.
                 cursor.execute(
                     f"INSERT INTO {self._full_table(_RUNS_SUFFIX)} ("  # nosec B608
                     f"{_dbx_ident('tenant_id')}, {_dbx_ident('run_id')}, {_dbx_ident(_ATTEMPT_COLUMN)}, "
@@ -923,8 +728,7 @@ class DatabricksWarehouseDestination:
             except Exception:
                 if publication_started:
                     try:
-                        # Identifiers are quoted by _dbx_ident/_full_table and
-                        # the lookup scope is connector-bound.
+                        # Identifiers are quoted by _dbx_ident/_full_table and the lookup scope is connector-bound.
                         cursor.execute(
                             f"SELECT 1 FROM {self._full_table(_RUNS_SUFFIX)} WHERE {_dbx_ident('tenant_id')} = ? "  # nosec B608
                             f"AND {_dbx_ident('run_id')} = ? AND {_dbx_ident(_ATTEMPT_COLUMN)} = ? LIMIT 1",
@@ -941,8 +745,7 @@ class DatabricksWarehouseDestination:
                     # Preserve staging: the manifest INSERT can still complete.
                     raise ExportPublicationIndeterminateError("Databricks publication status is indeterminate") from None
                 try:
-                    # Identifiers are quoted by _dbx_ident/_full_table and the
-                    # failed-attempt scope is connector-bound.
+                    # Identifiers are quoted by _dbx_ident/_full_table and the failed-attempt scope is connector-bound.
                     cursor.execute(
                         f"DELETE FROM {self._full_table(_STAGED_SUFFIX)} WHERE {_dbx_ident('tenant_id')} = ? "  # nosec B608
                         f"AND {_dbx_ident('run_id')} = ? AND {_dbx_ident(_ATTEMPT_COLUMN)} = ?",
@@ -961,9 +764,8 @@ class DatabricksWarehouseDestination:
 
 
 # ── Default SDK client factories ─────────────────────────────────────────────
-# Each lazily imports its vendor SDK so the base package stays slim; the import
-# only fires when a real export runs. Module-level (not nested in
-# build_destination) so tests can monkeypatch the SDK boundary without a network.
+# Each lazily imports its vendor SDK so the base package stays slim; the import only fires when a real export runs. Module-level (not nested
+# in build_destination) so tests can monkeypatch the SDK boundary without a network.
 def _default_azure_blob_service(secret: str | None, account_url: str) -> Any:
     try:
         from azure.storage.blob import BlobServiceClient
@@ -1025,17 +827,12 @@ def _default_bigquery_scope_job_config(tenant_id: str, run_id: str, attempt_id: 
 
 
 def _default_databricks_connection(config: dict[str, Any], secret: str | None) -> Any:
-    try:
-        from databricks import sql as databricks_sql
-    except ImportError as exc:  # pragma: no cover - optional extra
-        raise ExportDestinationError(
-            "Databricks export requires databricks-sql-connector; install with: pip install 'agent-bom[databricks]'"
-        ) from exc
-    return databricks_sql.connect(
-        server_hostname=config["server_hostname"],
+    from agent_bom.export.databricks_statement import DatabricksStatementConnection
+
+    return DatabricksStatementConnection(
+        host=config["server_hostname"],
         http_path=config["http_path"],
-        access_token=secret or "",
-        autocommit=True,
+        token=secret or "",
     )
 
 
@@ -1156,8 +953,7 @@ def build_destination(kind: str, config: dict[str, Any], secret: str | None = No
         conn_config = {"server_hostname": server_hostname, "http_path": http_path}
 
         def _dbx_factory() -> Any:
-            # Connect-once: the DBAPI connection is opened from the stored,
-            # decrypted access token; no per-run credential is passed.
+            # Connect-once: the DBAPI connection is opened from the stored, decrypted access token; no per-run credential is passed.
             return _default_databricks_connection(conn_config, secret.strip())
 
         return DatabricksWarehouseDestination(_dbx_factory, catalog=catalog, schema=schema, table=table)

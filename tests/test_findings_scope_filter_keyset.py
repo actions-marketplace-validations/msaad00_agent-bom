@@ -25,6 +25,7 @@ from agent_bom.api.compliance_hub_store import (
 from agent_bom.api.finding_cursor import cursor_from_current_row
 from agent_bom.api.server import app, set_job_store
 from agent_bom.api.store import InMemoryJobStore
+from tests._clock_helpers import recent
 from tests.auth_helpers import disable_trusted_proxy_env, enable_trusted_proxy_env, proxy_headers
 
 _AUTH = proxy_headers(tenant="default")
@@ -73,7 +74,7 @@ def _seed_sqlite_bulk(findings: list[dict]) -> SQLiteComplianceHubStore:
     store.upsert_current_batch(
         "default",
         findings,
-        observed_at="2026-07-18T00:00:00Z",
+        observed_at=recent("2026-07-18T00:00:00Z"),
         batch_id="batch-scope-keyset",
         source="test",
     )
@@ -253,7 +254,7 @@ def test_sqlite_list_current_page_scope_no_dup_no_drop() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         store = SQLiteComplianceHubStore(f"{tmp}/unit.db")
         store.add(tenant, findings)
-        store.upsert_current_batch(tenant, findings, observed_at="2026-07-18T00:00:00Z", batch_id="b", source="test")
+        store.upsert_current_batch(tenant, findings, observed_at=recent("2026-07-18T00:00:00Z"), batch_id="b", source="test")
 
         seen: list[str] = []
         cursor = None
@@ -282,7 +283,7 @@ def test_collect_scope_filtered_page_helper_no_dup_no_drop() -> None:
         {
             "canonical_id": f"c{idx:03d}",
             "effective_reach_score": float(40 - idx),  # strictly descending -> deterministic
-            "last_seen": "2026-07-18T00:00:00Z",
+            "last_seen": recent("2026-07-18T00:00:00Z"),
             "match": idx % 2 == 0,
             "payload": {"id": f"r{idx:03d}", "match": idx % 2 == 0},
         }
@@ -345,7 +346,7 @@ def test_collect_scope_filtered_page_stops_at_scan_budget_with_resume_cursor() -
         {
             "canonical_id": f"c{idx:03d}",
             "effective_reach_score": float(100 - idx),
-            "last_seen": "2026-07-18T00:00:00Z",
+            "last_seen": recent("2026-07-18T00:00:00Z"),
             "payload": {"id": f"r{idx:03d}"},
         }
         for idx in range(20)
@@ -406,6 +407,9 @@ class _FakePGConn:
         self.master = master  # list of current-row dicts, keyset order
         self.select_calls: list[tuple[str, tuple]] = []
 
+    def rollback(self):
+        pass
+
     def execute(self, sql, params=None):
         flat = " ".join(sql.split())
         if "information_schema.columns" in flat:
@@ -446,7 +450,7 @@ class _FakePGConn:
 def test_postgres_list_current_page_scoped_no_dup_no_drop(monkeypatch) -> None:
     from contextlib import contextmanager
 
-    import agent_bom.api.postgres_compliance_hub as pgmod
+    import agent_bom.api.storage.sql as pgmod
     from agent_bom.api.postgres_compliance_hub import PostgresComplianceHubStore
 
     # 500 rows, only every 20th is aws -> sparse matches force a multi-batch
@@ -457,8 +461,8 @@ def test_postgres_list_current_page_scoped_no_dup_no_drop(monkeypatch) -> None:
         master.append(
             {
                 "canonical_id": f"c{idx:04d}",
-                "first_seen": "2026-07-18T00:00:00Z",
-                "last_seen": "2026-07-18T00:00:00Z",
+                "first_seen": recent("2026-07-18T00:00:00Z"),
+                "last_seen": recent("2026-07-18T00:00:00Z"),
                 "status": "open",
                 "severity": "high",
                 "severity_rank": 4,
@@ -466,7 +470,7 @@ def test_postgres_list_current_page_scoped_no_dup_no_drop(monkeypatch) -> None:
                 # strictly descending -> deterministic keyset order
                 "effective_reach_score": float(500 - idx),
                 "scan_count": 1,
-                "updated_at": "2026-07-18T00:00:00Z",
+                "updated_at": recent("2026-07-18T00:00:00Z"),
                 "payload": {"id": f"pg-{idx:04d}", "provider": provider, "security_domain": "cspm"},
             }
         )
@@ -474,7 +478,8 @@ def test_postgres_list_current_page_scoped_no_dup_no_drop(monkeypatch) -> None:
     conn = _FakePGConn(master)
 
     @contextmanager
-    def fake_tenant_connection(_pool):
+    def fake_tenant_connection(_pool, *, repeatable_read=False):
+        assert repeatable_read
         yield conn
 
     monkeypatch.setattr(pgmod, "_tenant_connection", fake_tenant_connection)
@@ -546,7 +551,7 @@ def _seed_memory_bulk(findings: list[dict]) -> InMemoryComplianceHubStore:
     store.upsert_current_batch(
         "default",
         findings,
-        observed_at="2026-07-18T00:00:00Z",
+        observed_at=recent("2026-07-18T00:00:00Z"),
         batch_id="batch-scope-budget",
         source="test",
     )
@@ -658,3 +663,60 @@ def test_findings_envelope_omits_scope_completeness_without_a_scope_filter() -> 
     resp = client.get("/v1/findings?limit=5&include_facets=false", headers=_AUTH)
     assert resp.status_code == 200, resp.text
     assert "scope_completeness" not in resp.json()
+
+
+def test_slow_first_batch_keeps_a_continuation_even_when_the_first_row_misses(monkeypatch) -> None:
+    """Expiration during hydration must not turn a sparse page into end-of-list."""
+    from types import SimpleNamespace
+
+    from agent_bom.api.storage import finding_current_reads, hub_filters
+
+    findings = _no_match_findings(12)
+    findings[-1]["provider"] = "aws"
+    _seed_sqlite_bulk(findings)
+    now = 0.0
+    fetch = finding_current_reads.fetch_page
+    calls = 0
+
+    def delayed(*args, **kwargs):
+        nonlocal now, calls
+        calls += 1
+        batch = fetch(*args, **kwargs)
+        if calls == 1:
+            now += 10.0
+        return batch
+
+    monkeypatch.setattr(hub_filters, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(finding_current_reads, "fetch_page", delayed)
+    client = TestClient(app)
+    query = "/v1/findings?provider=aws&limit=3&include_facets=false"
+    page = client.get(query, headers=_AUTH).json()
+    assert page["findings"] == []
+    assert page["scope_completeness"]["reason"] == "deadline"
+    assert page["next_cursor"]
+    assert page["scope_completeness"]["scanned_rows"] == 1
+    resumed = client.get(query + "&cursor=" + page["next_cursor"], headers=_AUTH)
+    assert resumed.status_code == 200
+    assert [item["id"] for item in resumed.json()["findings"]] == [findings[-1]["id"]]
+    assert not resumed.json().get("next_cursor")
+
+
+def test_expired_deadline_never_starts_a_new_scope_read() -> None:
+    from agent_bom.api.storage.hub_filters import collect_scope_filtered_page
+
+    def forbidden(*args):
+        raise AssertionError("an expired budget must not trigger storage reads")
+
+    metadata: dict[str, object] = {}
+    assert collect_scope_filtered_page(
+        forbidden,
+        predicate=lambda _: True,
+        page_limit=5,
+        start_cursor=None,
+        sort="effective_reach",
+        batch_size=10,
+        deadline_monotonic=0,
+        metadata=metadata,
+    ) == ([], None)
+    assert metadata["reason"] == "deadline"
+    assert metadata["scanned_rows"] == 0

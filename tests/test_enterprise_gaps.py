@@ -251,23 +251,29 @@ class TestExceptionStore:
             vuln_id="CVE-2025-0001",
             package_name="requests",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
             expires_at=(datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
         )
         assert exc.matches("CVE-2025-0001", "requests") is True
         assert exc.matches("CVE-2025-0002", "requests") is False
         assert exc.matches("CVE-2025-0001", "flask") is False
 
-    def test_exception_wildcard_vuln(self):
+    def test_exception_wildcard_vuln_never_activates(self):
         from agent_bom.api.exception_store import ExceptionStatus, VulnException
 
         exc = VulnException(
             vuln_id="*",
             package_name="requests",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
             expires_at=(datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
         )
-        assert exc.matches("CVE-2025-0001", "requests") is True
-        assert exc.matches("CVE-9999-9999", "requests") is True
+        assert exc.matches("CVE-2025-0001", "requests") is False
+        assert exc.matches("CVE-9999-9999", "requests") is False
         assert exc.matches("CVE-2025-0001", "flask") is False
 
     def test_exception_expired(self):
@@ -277,6 +283,9 @@ class TestExceptionStore:
             vuln_id="CVE-2025-0001",
             package_name="requests",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
             expires_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
         )
         assert exc.is_expired() is True
@@ -297,11 +306,40 @@ class TestExceptionStore:
 
         store = InMemoryExceptionStore()
         exc = VulnException(vuln_id="CVE-1", package_name="pkg", reason="test")
-        store.put(exc)
-        assert store.get(exc.exception_id) is not None
-        assert len(store.list_all()) == 1
-        store.delete(exc.exception_id)
-        assert store.get(exc.exception_id) is None
+        store.put(exc, tenant_id=exc.tenant_id)
+        assert store.get(exc.exception_id, tenant_id=exc.tenant_id) is not None
+        assert len(store.list_all(tenant_id=exc.tenant_id)) == 1
+        store.delete(exc.exception_id, tenant_id=exc.tenant_id)
+        assert store.get(exc.exception_id, tenant_id=exc.tenant_id) is None
+
+    def test_exception_store_rejects_cross_tenant_id_takeover_and_returns_copies(self, tmp_path):
+        import pytest
+
+        from agent_bom.api.exception_store import InMemoryExceptionStore, SQLiteExceptionStore, VulnException
+
+        for store in (InMemoryExceptionStore(), SQLiteExceptionStore(str(tmp_path / "tenant-exceptions.db"))):
+            owner_record = VulnException(exception_id="shared", vuln_id="CVE-1", package_name="pkg", tenant_id="tenant-a")
+            store.put(owner_record, tenant_id="tenant-a")
+            with pytest.raises(ValueError, match="different tenant"):
+                store.put(
+                    VulnException(exception_id="shared", vuln_id="CVE-2", package_name="pkg", tenant_id="tenant-b"),
+                    tenant_id="tenant-b",
+                )
+            assert store.get("shared", tenant_id="tenant-b") is None
+            loaded = store.get("shared", tenant_id="tenant-a")
+            assert loaded is not None
+            loaded.reason = "caller mutation"
+            assert store.get("shared", tenant_id="tenant-a").reason == ""
+
+    def test_exception_store_rejects_mismatched_authorized_tenant(self):
+        import pytest
+
+        from agent_bom.api.exception_store import InMemoryExceptionStore, VulnException
+
+        store = InMemoryExceptionStore()
+        exc = VulnException(vuln_id="CVE-1", package_name="pkg", tenant_id="tenant-a")
+        with pytest.raises(ValueError, match="does not match"):
+            store.put(exc, tenant_id="tenant-b")
 
     def test_inmemory_store_find_matching(self):
         from agent_bom.api.exception_store import ExceptionStatus, InMemoryExceptionStore, VulnException
@@ -311,10 +349,13 @@ class TestExceptionStore:
             vuln_id="CVE-1",
             package_name="pkg",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
             expires_at=(datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
         )
-        store.put(exc)
-        found = store.find_matching("CVE-1", "pkg")
+        store.put(exc, tenant_id=exc.tenant_id)
+        found = store.find_matching("CVE-1", "pkg", tenant_id=exc.tenant_id)
         assert found is not None
         assert found.exception_id == exc.exception_id
 
@@ -324,8 +365,8 @@ class TestExceptionStore:
         db = str(tmp_path / "exc.db")
         store = SQLiteExceptionStore(db)
         exc = VulnException(vuln_id="CVE-1", package_name="pkg", reason="test")
-        store.put(exc)
-        loaded = store.get(exc.exception_id)
+        store.put(exc, tenant_id=exc.tenant_id)
+        loaded = store.get(exc.exception_id, tenant_id=exc.tenant_id)
         assert loaded is not None
         assert loaded.vuln_id == "CVE-1"
 
@@ -345,8 +386,13 @@ class TestExceptionStore:
 class TestBaselineComparison:
     """Test scan-to-scan diff and trend analysis."""
 
-    def _make_report(self, vulns: list[dict]) -> dict:
-        return {"blast_radius": vulns}
+    def _make_report(self, vulns: list[dict], *, day: int = 1) -> dict:
+        return {
+            "blast_radius": vulns,
+            "generated_at": f"2026-12-{day:02d}T00:00:00Z",
+            "scan_run": {"outcome": "complete"},
+            "project_inventory": {"repository_context": {"scope_id": "test-project"}},
+        }
 
     def _make_vuln(self, vuln_id: str, pkg: str, severity: str = "high") -> dict:
         return {
@@ -369,7 +415,7 @@ class TestBaselineComparison:
         from agent_bom.baseline import compare_reports
 
         prev = self._make_report([self._make_vuln("CVE-1", "pkg-a"), self._make_vuln("CVE-2", "pkg-b")])
-        curr = self._make_report([self._make_vuln("CVE-1", "pkg-a")])
+        curr = self._make_report([self._make_vuln("CVE-1", "pkg-a")], day=2)
         diff = compare_reports(prev, curr)
         assert diff.resolved_count == 1
         assert diff.resolved_vulns[0]["vulnerability_id"] == "CVE-2"
@@ -398,7 +444,7 @@ class TestBaselineComparison:
         from agent_bom.baseline import compare_reports
 
         prev = self._make_report([self._make_vuln("CVE-1", "a"), self._make_vuln("CVE-2", "b")])
-        curr = self._make_report([self._make_vuln("CVE-1", "a")])
+        curr = self._make_report([self._make_vuln("CVE-1", "a")], day=2)
         diff = compare_reports(prev, curr)
         assert diff.improving is True
         assert diff.net_change == -1
@@ -414,7 +460,7 @@ class TestBaselineComparison:
         from agent_bom.baseline import compare_reports
 
         prev = self._make_report([self._make_vuln("CVE-1", "a")])
-        curr = self._make_report([])
+        curr = self._make_report([], day=2)
         diff = compare_reports(prev, curr)
         d = diff.to_dict()
         assert d["resolved_count"] == 1

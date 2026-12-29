@@ -124,7 +124,7 @@ def test_scan_report_helper_findings_match_contract_schema() -> None:
     payload = to_json(report)
     jsonschema.validate(payload, _load(CONTRACTS / "scan-report.schema.json"))
 
-    helper_sources = {"PROMPT_SCAN", "BROWSER_EXTENSION_SCAN"}
+    helper_sources = {"PROMPT_SCAN", "BROWSER_EXT"}
     helper_findings = [finding for finding in payload["findings"] if finding.get("source") in helper_sources]
     assert {finding["source"] for finding in helper_findings} == helper_sources
     assert all(finding["schema_version"] == "1" for finding in helper_findings)
@@ -161,3 +161,72 @@ def test_scan_report_contract_accepts_agent_type_without_legacy_type() -> None:
     payload["agents"][0].pop("type")
 
     jsonschema.validate(payload, _load(CONTRACTS / "scan-report.schema.json"))
+
+
+def test_demo_scan_report_matches_contract_schema(tmp_path) -> None:
+    """A real report with blast-radius rows and coverage warnings validates.
+
+    The serializer test above builds an empty report, so ``blast_radius``
+    (schema ``"2"`` since 0.111.0) and scan-wide ``coverage_warnings`` rows
+    (``kind`` instead of ``ecosystem``/``reason``/``detail``) never reached
+    the contract. The bundled demo exercises both.
+    """
+    from click.testing import CliRunner
+
+    from agent_bom.cli import main
+
+    out = tmp_path / "demo.json"
+    runner = CliRunner()
+    result = runner.invoke(main, ["scan", "--demo", "--offline", "-f", "json", "-o", str(out), "--quiet", "--report-format", "v2"])
+    assert out.exists(), result.output
+    from agent_bom.output.report_packing import expand_report
+
+    packed = _load(out)
+    jsonschema.validate(packed, _load(CONTRACTS_V2 / "scan-report.schema.json"))
+    report = expand_report(packed)
+    assert report["blast_radius"], "demo report should carry blast-radius rows"
+    assert all(row["schema_version"] == "2" for row in report["blast_radius"])
+    jsonschema.validate(report, _load(CONTRACTS / "scan-report.schema.json"))
+    schema = _load(CONTRACTS / "scan-report.schema.json")
+    scan_wide = {
+        "release": "remote:osv",
+        "kind": "remote_lookup_error",
+        "ecosystems": ["npm", "pypi"],
+        "package_count": 3,
+        "reasons": ["unavailable"],
+    }
+    jsonschema.validate({**report, "coverage_warnings": [scan_wide]}, schema)
+
+
+CONTRACTS_V2 = ROOT / "contracts" / "v2"
+
+
+def test_v2_contract_schemas_and_examples_are_valid() -> None:
+    schemas = sorted(CONTRACTS_V2.glob("*.schema.json"))
+    assert [path.name for path in schemas] == ["scan-report.schema.json"]
+    for schema_path in schemas:
+        schema = _load(schema_path)
+        jsonschema.Draft202012Validator.check_schema(schema)
+        assert schema["$id"].endswith(f"/v2/{schema_path.name}")
+        jsonschema.validate(_load(CONTRACTS_V2 / "examples" / schema_path.name.replace(".schema.json", ".minimal.json")), schema)
+
+
+def test_packed_scan_report_matches_v2_contract_and_not_v1() -> None:
+    """A realistic packed report (controls, shared packages, assets, blast radius) validates against v2 only."""
+    from agent_bom.output.report_packing import TRANSFORMS, pack_report
+    from tests.test_report_packing import _report
+
+    legacy = json.loads(json.dumps(to_json(_report())))
+    packed = pack_report(legacy)
+
+    assert set(packed["packing"]["transforms"]) == set(TRANSFORMS)
+    jsonschema.validate(packed, _load(CONTRACTS_V2 / "scan-report.schema.json"))
+    jsonschema.validate(legacy, _load(CONTRACTS / "scan-report.schema.json"))
+    try:
+        jsonschema.validate(packed, _load(CONTRACTS / "scan-report.schema.json"))
+    except jsonschema.ValidationError:
+        pass
+    else:
+        raise AssertionError("a schema 2.0 report must not validate as v1")
+    transforms = _load(CONTRACTS_V2 / "scan-report.schema.json")["properties"]["packing"]["properties"]["transforms"]["items"]["enum"]
+    assert set(transforms) == set(TRANSFORMS)

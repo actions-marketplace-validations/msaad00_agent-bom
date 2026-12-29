@@ -1,5 +1,6 @@
 "use client";
 
+import { filterGroups, layerSelection, FilterGroupPills, LayerChoices, type FilterGroupId } from "@/components/graph-filter-groups";
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
 
@@ -11,6 +12,8 @@ export interface FilterState {
   severity: string | null;
   agentName: string | null;
   vulnOnly: boolean;
+  /** Local subtype within the loaded graph; does not imply estate coverage. */
+  findingKind?: "all" | "iac";
   runtimeMode: "all" | "static" | "dynamic";
   relationshipScope: "all" | "inventory" | "attack" | "runtime" | "governance";
   maxDepth: number;
@@ -26,6 +29,7 @@ export const FOCUSED_LAYER_DEFAULTS: Record<LineageNodeType, boolean> = {
   model: false,
   framework: true,
   dataset: false,
+  evalSuite: false,
   container: false,
   cloudResource: false,
   environment: false,
@@ -70,6 +74,7 @@ export const EXPANDED_LAYER_DEFAULTS: Record<LineageNodeType, boolean> = {
   model: true,
   framework: true,
   dataset: true,
+  evalSuite: true,
   container: true,
   cloudResource: true,
   environment: true,
@@ -188,6 +193,11 @@ export function createExpandedGraphFilters(
   };
 }
 
+/** Explicit traversal starts from the selected asset, independent of a previous finding lens. */
+export function createInvestigationGraphFilters(current: FilterState): FilterState {
+  return { ...createExpandedGraphFilters(), maxDepth: 1, runtimeMode: current.runtimeMode };
+}
+
 function selectObservedLayers(
   enabled: LineageNodeType[],
 ): Record<LineageNodeType, boolean> {
@@ -230,7 +240,7 @@ export function createRepositoryGraphFilters(): FilterState {
 export function createEnvironmentGraphFilters(): FilterState {
   return observedScopeFilters([
     "environment", "fleet", "cluster", "agent", "server", "sharedServer",
-    "tool", "toolCall", "credential", "package", "model", "dataset",
+    "tool", "toolCall", "credential", "package", "model", "dataset", "evalSuite",
     "container", "cloudResource", "dataStore", "apiGateway",
     "managedIdentity", "accessGrant", "vulnerability", "misconfiguration",
   ]);
@@ -385,6 +395,9 @@ interface FilterPanelProps {
   /** Click handler for the reset button at the panel header. */
   onReset?: () => void;
   variant?: "rail" | "panel";
+  initialLayersOpen?: boolean;
+  /** Further traversal controls, such as an investigation's direction, shown with the depth. */
+  traversalExtra?: React.ReactNode;
 }
 
 const DIMMED_TOOLTIP = "no nodes currently match — select to widen the graph";
@@ -414,7 +427,9 @@ const SCOPE_RELATIONSHIPS: Record<
   string[]
 > = {
   inventory: [
+    "platform_for",
     "hosts",
+    "hosted_on",
     "uses",
     "depends_on",
     "provides_tool",
@@ -436,7 +451,7 @@ const SCOPE_RELATIONSHIPS: Record<
     "has_permission",
     "exhibits_drift",
   ],
-  runtime: ["invoked", "called", "accessed", "used_credential", "delegated_to"],
+  runtime: ["invoked", "called", "accessed", "used_credential", "delegated_to", "trace_step"],
   governance: [
     "manages",
     "owns",
@@ -475,16 +490,17 @@ export const LAYER_LABELS: {
   label: string;
   color: string;
 }[] = [
-  { key: "provider", label: "Providers", color: "bg-[var(--text-tertiary)]" },
+  { key: "provider", label: "Providers", color: "bg-ink-tertiary" },
   { key: "org", label: "Organizations", color: "bg-teal-800" },
   { key: "account", label: "Accounts", color: "bg-teal-700" },
   { key: "agent", label: "Agents", color: "bg-emerald-500" },
   { key: "server", label: "Servers", color: "bg-blue-500" },
   { key: "sharedServer", label: "Shared Servers", color: "bg-cyan-400" },
-  { key: "package", label: "Packages", color: "bg-[var(--text-tertiary)]" },
+  { key: "package", label: "Packages", color: "bg-ink-tertiary" },
   { key: "model", label: "Models", color: "bg-violet-500" },
   { key: "framework", label: "Frameworks", color: "bg-cyan-500" },
   { key: "dataset", label: "Datasets", color: "bg-cyan-500" },
+  { key: "evalSuite", label: "Eval suites", color: "bg-lime-600" },
   { key: "container", label: "Containers", color: "bg-indigo-500" },
   { key: "cloudResource", label: "Cloud", color: "bg-sky-500" },
   { key: "apiGateway", label: "API Gateways", color: "bg-blue-600" },
@@ -527,15 +543,21 @@ export function FilterPanel({
   validValues,
   onReset,
   variant = "rail",
+  initialLayersOpen = false,
+  traversalExtra,
 }: FilterPanelProps) {
   const [openSections, setOpenSections] = useState({
-    layers: false,
-    severity: true,
+    layers: initialLayersOpen,
+    severity: variant !== "panel",
     edges: false,
     traversal: false,
     agent: true,
     pageSize: false,
   });
+  const [layerQuery, setLayerQuery] = useState("");
+  const panel = variant === "panel";
+  const [group, setGroup] = useState<FilterGroupId>("layers");
+  const shows = (id: FilterGroupId, open: boolean) => panel ? group === id : open;
   const toggle = (key: LineageNodeType) =>
     onChange({
       ...filters,
@@ -573,18 +595,14 @@ export function FilterPanel({
     <div
       className={
         variant === "panel"
-          ? "grid gap-3 text-xs text-[var(--text-secondary)] md:grid-cols-2 xl:grid-cols-4"
-          : "w-48 bg-[var(--surface)] backdrop-blur-sm border-r border-[var(--border-subtle)] p-3 space-y-4 overflow-y-auto text-xs text-[var(--text-secondary)]"
+          ? "grid items-start gap-3 text-xs text-ink-secondary"
+          : "w-48 bg-surface backdrop-blur-sm border-r border-outline p-3 space-y-4 overflow-y-auto text-xs text-ink-secondary"
       }
     >
-      <div
-        className={
-          variant === "panel"
-            ? "flex items-center justify-between md:col-span-2 xl:col-span-4"
-            : "flex items-center justify-between -mt-1 -mx-1 mb-1"
-        }
+      {panel ? <FilterGroupPills selected={group} onSelect={setGroup} groups={filterGroups(filters, agentNames, validValues?.layers)} /> : <div
+        className="flex items-center justify-between -mt-1 -mx-1 mb-1"
       >
-        <span className="text-[10px] uppercase tracking-[0.2em] text-[var(--text-tertiary)] px-1">
+        <span className="text-[10px] uppercase tracking-[0.2em] text-ink-tertiary px-1">
           Filters
         </span>
         {onReset && (
@@ -592,60 +610,90 @@ export function FilterPanel({
             type="button"
             onClick={onReset}
             title="Reset to the bounded graph scope"
-            className="flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-muted)] px-2 py-1 text-[10px] text-[var(--text-secondary)] transition hover:border-emerald-600/40 hover:text-emerald-600 dark:hover:text-emerald-200"
+            className="flex items-center gap-1 rounded border border-outline bg-surface-muted px-2 py-1 text-[10px] text-ink-secondary transition hover:border-emerald-600/40 hover:text-emerald-600 dark:hover:text-emerald-200"
           >
             <RotateCcw className="h-3 w-3" />
             Reset
           </button>
         )}
-      </div>
+      </div>}
 
       <FilterSection
         title="Layers"
-        open={openSections.layers}
+        bare={panel}
+        open={shows("layers", openSections.layers)}
         onToggle={() => toggleSection("layers")}
-        summary={`${Object.values(filters.layers).filter(Boolean).length} visible`}
+        summary={layerSelection(filters, validValues?.layers)}
       >
-        <div className="space-y-1.5">
-          {LAYER_LABELS?.map(({ key, label, color }) => {
-            const enabled = isLayerEnabled(key);
-            const checked = filters.layers[key];
-            return (
-              <label
-                key={key}
-                title={enabled || checked ? undefined : DIMMED_TOOLTIP}
-                className={`flex items-center gap-2 cursor-pointer ${
-                  enabled || checked
-                    ? "text-[var(--text-secondary)] hover:text-[var(--foreground)]"
-                    : "text-[var(--text-tertiary)] opacity-60 hover:opacity-100 hover:text-[var(--text-secondary)]"
-                }`}
+        <div className="space-y-2">
+          <input
+            type="search"
+            aria-label="Filter graph layers"
+            placeholder="Find a layer…"
+            value={layerQuery}
+            onChange={event => setLayerQuery(event.target.value)}
+            className="w-full rounded border border-outline bg-surface px-2 py-1.5 text-foreground"
+          />
+          <div className="flex flex-wrap gap-2">
+            {[true, false].map(visible => (
+              <button
+                key={String(visible)}
+                type="button"
+                className="graph-chip-neutral"
+                aria-label={visible ? "Show all layers" : "Hide all layers"}
+                onClick={() => onChange({
+                  ...filters,
+                  layers: Object.fromEntries(Object.keys(filters.layers).map(key => [key, visible])) as FilterState["layers"],
+                })}
               >
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => toggle(key)}
-                  className="accent-emerald-500 w-3 h-3"
-                />
-                <span className={`w-2 h-2 rounded-full ${color}`} />
-                {label}
-              </label>
-            );
-          })}
+                {visible ? "Show all" : "Hide all"}
+              </button>
+            ))}
+          </div>
+          {panel ? <LayerChoices layers={LAYER_LABELS} checked={key => filters.layers[key]} present={isLayerEnabled} query={layerQuery} onToggle={toggle} /> :
+          <div className="max-h-52 space-y-1.5 overflow-y-auto overscroll-contain pr-1">
+            {LAYER_LABELS.filter(item => item.label.toLowerCase().includes(layerQuery.trim().toLowerCase())).map(({ key, label, color }) => {
+              const enabled = isLayerEnabled(key);
+              const checked = filters.layers[key];
+              return (
+                <label
+                  key={key}
+                  title={enabled || checked ? undefined : DIMMED_TOOLTIP}
+                  className={`flex items-center gap-2 cursor-pointer ${
+                    enabled || checked
+                      ? "text-ink-secondary hover:text-foreground"
+                      : "text-ink-tertiary opacity-60 hover:opacity-100 hover:text-ink-secondary"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggle(key)}
+                    className="accent-emerald-500 w-3 h-3"
+                  />
+                  <span className={`w-2 h-2 rounded-full ${color}`} />
+                  {label}
+                </label>
+              );
+            })}
+          </div>}
         </div>
       </FilterSection>
 
       <FilterSection
         title="Severity"
-        open={openSections.severity}
+        bare={panel}
+        open={shows("severity", openSections.severity)}
         onToggle={() => toggleSection("severity")}
         summary={filters.severity ? `${filters.severity}+` : "all"}
       >
         <select
+          aria-label="Minimum severity"
           value={filters.severity ?? ""}
           onChange={(e) =>
             onChange({ ...filters, severity: e.target.value || null })
           }
-          className="w-full bg-[var(--surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--foreground)] focus:outline-none focus:border-emerald-600"
+          className="w-full bg-surface border border-outline rounded px-2 py-1 text-foreground focus:outline-none focus:border-emerald-600"
         >
           {SEVERITY_OPTIONS.map(({ value, label }) => {
             const enabled = isSeverityEnabled(value);
@@ -661,11 +709,21 @@ export function FilterPanel({
             );
           })}
         </select>
+        <label className="mt-2 block text-xs">
+          Finding kind in loaded graph
+          <select aria-label="Finding kind in loaded graph" value={filters.findingKind ?? "all"}
+            onChange={event => onChange({ ...filters, findingKind: event.target.value as "all" | "iac" })}
+            className="mt-1 w-full rounded border border-outline bg-surface px-2 py-1 text-foreground">
+            <option value="all">All findings</option>
+            <option value="iac">IaC findings and connected assets</option>
+          </select>
+        </label>
       </FilterSection>
 
       <FilterSection
         title="Edges"
-        open={openSections.edges}
+        bare={panel}
+        open={shows("edges", openSections.edges)}
         onToggle={() => toggleSection("edges")}
         summary={
           filters.relationshipScope === "all"
@@ -674,6 +732,7 @@ export function FilterPanel({
         }
       >
         <select
+          aria-label="Relationship scope"
           value={filters.relationshipScope}
           onChange={(e) =>
             onChange({
@@ -682,7 +741,7 @@ export function FilterPanel({
                 .value as FilterState["relationshipScope"],
             })
           }
-          className="w-full bg-[var(--surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--foreground)] focus:outline-none focus:border-emerald-600"
+          className="w-full bg-surface border border-outline rounded px-2 py-1 text-foreground focus:outline-none focus:border-emerald-600"
         >
           {RELATIONSHIP_SCOPE_OPTIONS.map(({ value, label }) => {
             const enabled = isScopeEnabled(value);
@@ -702,12 +761,14 @@ export function FilterPanel({
 
       <FilterSection
         title="Traversal"
-        open={openSections.traversal}
+        bare={panel}
+        open={shows("traversal", openSections.traversal)}
         onToggle={() => toggleSection("traversal")}
         summary={`${filters.runtimeMode === "all" ? "static + runtime" : filters.runtimeMode} · ${graphScopeLabelForFilters(filters)}`}
       >
         <div className="space-y-2">
           <select
+            aria-label="Evidence timing"
             value={filters.runtimeMode}
             onChange={(e) =>
               onChange({
@@ -715,7 +776,7 @@ export function FilterPanel({
                 runtimeMode: e.target.value as FilterState["runtimeMode"],
               })
             }
-            className="w-full bg-[var(--surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--foreground)] focus:outline-none focus:border-emerald-600"
+            className="w-full bg-surface border border-outline rounded px-2 py-1 text-foreground focus:outline-none focus:border-emerald-600"
           >
             <option value="all">Static + runtime</option>
             <option value="static">Static only</option>
@@ -723,6 +784,7 @@ export function FilterPanel({
           </select>
 
           <select
+            aria-label="Graph traversal depth"
             value={String(filters.maxDepth)}
             onChange={(e) =>
               onChange({
@@ -730,20 +792,22 @@ export function FilterPanel({
                 maxDepth: Number(e.target.value),
               })
             }
-            className="w-full bg-[var(--surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--foreground)] focus:outline-none focus:border-emerald-600"
+            className="w-full bg-surface border border-outline rounded px-2 py-1 text-foreground focus:outline-none focus:border-emerald-600"
           >
             <option value="1">Depth 1</option>
             <option value="2">Depth 2</option>
             <option value="3">Depth 3</option>
             <option value="4">Depth 4</option>
           </select>
+          {traversalExtra}
         </div>
       </FilterSection>
 
       {agentNames.length > 1 && (
         <FilterSection
           title="Agent"
-          open={openSections.agent}
+          bare={panel}
+          open={shows("agent", openSections.agent)}
           onToggle={() => toggleSection("agent")}
           summary={filters.agentName ?? "all agents"}
         >
@@ -756,8 +820,8 @@ export function FilterPanel({
         </FilterSection>
       )}
 
-      <div>
-        <label className="flex items-center gap-2 cursor-pointer text-[var(--text-secondary)] hover:text-[var(--foreground)]">
+      {(!panel || group === "severity") && <div>
+        <label className="flex items-center gap-2 cursor-pointer text-ink-secondary hover:text-foreground">
           <input
             type="checkbox"
             checked={filters.vulnOnly}
@@ -768,7 +832,7 @@ export function FilterPanel({
           />
           Vulnerable only
         </label>
-      </div>
+      </div>}
 
     </div>
   );
@@ -825,7 +889,7 @@ function VirtualizedAgentPicker({
         }}
         placeholder={`Filter ${agentNames.length.toLocaleString()} agents`}
         aria-label="Filter graph agents"
-        className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-2 py-1 text-[var(--foreground)] placeholder:text-[var(--text-tertiary)] focus:border-emerald-600 focus:outline-none"
+        className="w-full rounded border border-outline bg-surface px-2 py-1 text-foreground placeholder:text-ink-tertiary focus:border-emerald-600 focus:outline-none"
       />
       <button
         type="button"
@@ -833,13 +897,13 @@ function VirtualizedAgentPicker({
         className={`flex h-8 w-full items-center rounded px-2 text-left text-[11px] transition ${
           selectedAgent === null
             ? "border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200"
-            : "border border-[var(--border-subtle)] bg-[var(--surface-muted)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
+            : "border border-outline bg-surface-muted text-ink-secondary hover:border-outline-strong hover:text-foreground"
         }`}
       >
         All agents
       </button>
       <div
-        className="overflow-y-auto rounded border border-[var(--border-subtle)] bg-[var(--surface)]"
+        className="overflow-y-auto rounded border border-outline bg-surface"
         style={{ height: listHeight }}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         role="listbox"
@@ -860,8 +924,8 @@ function VirtualizedAgentPicker({
                   isSelected
                     ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-200"
                     : enabled
-                      ? "text-[var(--text-secondary)] hover:bg-[var(--surface-elevated)] hover:text-[var(--foreground)]"
-                      : "text-[var(--text-tertiary)] opacity-60 hover:opacity-100 hover:bg-[var(--surface-elevated)] hover:text-[var(--text-secondary)]"
+                      ? "text-ink-secondary hover:bg-surface-elevated hover:text-foreground"
+                      : "text-ink-tertiary opacity-60 hover:opacity-100 hover:bg-surface-elevated hover:text-ink-secondary"
                 }`}
                 title={enabled || isSelected ? agentName : `${agentName} — ${DIMMED_TOOLTIP}`}
               >
@@ -870,13 +934,13 @@ function VirtualizedAgentPicker({
             );
           })}
           {visibleAgents.length === 0 && (
-            <div className="px-2 py-3 text-[11px] text-[var(--text-tertiary)]">
+            <div className="px-2 py-3 text-[11px] text-ink-tertiary">
               No agents match this filter.
             </div>
           )}
         </div>
       </div>
-      <p className="text-[10px] text-[var(--text-tertiary)]">
+      <p className="text-[10px] text-ink-tertiary">
         Showing {visibleAgents.length.toLocaleString()} of{" "}
         {filteredAgents.length.toLocaleString()} matches.
       </p>
@@ -890,38 +954,43 @@ function FilterSection({
   onToggle,
   summary,
   children,
+  bare = false,
 }: {
   title: string;
   open: boolean;
   onToggle: () => void;
   summary?: string;
   children: React.ReactNode;
+  /** Chosen from the group pills: only the group's controls, no fold header. */
+  bare?: boolean;
 }) {
+  if (bare) return open ? <section aria-label={title}>{children}</section> : null;
   return (
-    <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-muted)]">
+    <section className="rounded-xl border border-outline bg-surface-muted">
       <button
         type="button"
         onClick={onToggle}
+        aria-expanded={open}
         className="flex w-full items-center justify-between px-3 py-2 text-left"
       >
         <div>
-          <h3 className="font-semibold text-[var(--text-secondary)] uppercase tracking-wider text-[10px]">
+          <h3 className="font-semibold text-ink-secondary uppercase tracking-wider text-[10px]">
             {title}
           </h3>
           {summary ? (
-            <p className="mt-1 text-[10px] text-[var(--text-tertiary)]">
+            <p className="mt-1 text-[10px] text-ink-tertiary">
               {summary}
             </p>
           ) : null}
         </div>
         {open ? (
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+          <ChevronDown className="h-3.5 w-3.5 text-ink-tertiary" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+          <ChevronRight className="h-3.5 w-3.5 text-ink-tertiary" />
         )}
       </button>
       {open ? (
-        <div className="border-t border-[var(--border-subtle)] px-3 py-3">
+        <div className="border-t border-outline px-3 py-3">
           {children}
         </div>
       ) : null}

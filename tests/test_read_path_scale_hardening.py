@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -156,7 +157,7 @@ def test_overview_concurrent_misses_share_one_fold(monkeypatch) -> None:
     monkeypatch.setattr(overview, "_tenant_id", lambda request: "acme")
     monkeypatch.delenv("AGENT_BOM_OVERVIEW_CACHE_TTL_SECONDS", raising=False)
     monkeypatch.setattr(overview, "_get_store", lambda: _FakeJobStore([]))
-    monkeypatch.setattr(overview, "_hub_severity_snapshot", lambda request: {"critical": 1})
+    monkeypatch.setattr(overview, "_hub_severity_snapshot", lambda request, **kwargs: {"critical": 1})
 
     readers = 8
     parked = threading.Semaphore(0)
@@ -181,7 +182,15 @@ def test_overview_concurrent_misses_share_one_fold(monkeypatch) -> None:
 
     barrier_held = {"ok": True}
 
-    def _slow_compose(request, tenant_id, jobs, hub_severity):
+    def _slow_compose(
+        request,
+        tenant_id,
+        jobs,
+        hub_severity,
+        hub_failing_frameworks,
+        hub_evidence_revision=None,
+        **kwargs,
+    ):
         with folds_lock:
             folds["n"] += 1
         # Hold the leader until every other reader is parked as a follower.
@@ -200,12 +209,12 @@ def test_overview_concurrent_misses_share_one_fold(monkeypatch) -> None:
     monkeypatch.setattr(overview, "_compose_overview", _slow_compose)
 
     results: list[Any] = [None] * readers
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     def _reader(index: int) -> None:
         try:
-            results[index] = overview._build_overview(object())
-        except BaseException as exc:  # noqa: BLE001 — surfaced by the assertion below
+            results[index] = overview._build_overview(SimpleNamespace(state=SimpleNamespace(tenant_id="acme")))
+        except Exception as exc:  # noqa: BLE001 — surfaced by the assertion below
             errors.append(exc)
 
     threads = [threading.Thread(target=_reader, args=(i,)) for i in range(readers)]
@@ -229,11 +238,19 @@ def test_overview_singleflight_follower_recomputes_when_leader_fails(monkeypatch
     overview._reset_overview_cache()
     monkeypatch.setattr(overview, "_tenant_id", lambda request: "acme")
     monkeypatch.setattr(overview, "_get_store", lambda: _FakeJobStore([]))
-    monkeypatch.setattr(overview, "_hub_severity_snapshot", lambda request: {"critical": 1})
+    monkeypatch.setattr(overview, "_hub_severity_snapshot", lambda request, **kwargs: {"critical": 1})
 
     calls = {"n": 0}
 
-    def _flaky_compose(request, tenant_id, jobs, hub_severity):
+    def _flaky_compose(
+        request,
+        tenant_id,
+        jobs,
+        hub_severity,
+        hub_failing_frameworks,
+        hub_evidence_revision=None,
+        **kwargs,
+    ):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("cold fold exploded")
@@ -242,9 +259,12 @@ def test_overview_singleflight_follower_recomputes_when_leader_fails(monkeypatch
     monkeypatch.setattr(overview, "_compose_overview", _flaky_compose)
 
     with pytest.raises(RuntimeError):
-        overview._build_overview(object())
+        overview._build_overview(SimpleNamespace(state=SimpleNamespace(tenant_id="acme")))
     # The in-flight slot must be released so the next reader is not stranded.
-    assert overview._build_overview(object()) == {"schema_version": "overview.v1", "tenant_id": "acme"}
+    assert overview._build_overview(SimpleNamespace(state=SimpleNamespace(tenant_id="acme"))) == {
+        "schema_version": "overview.v1",
+        "tenant_id": "acme",
+    }
     overview._reset_overview_cache()
 
 
@@ -303,8 +323,8 @@ def test_cleanup_tick_runs_store_work_off_the_event_loop(monkeypatch) -> None:
         return {"grants": {}, "dormant": {}, "rotation": {}}
 
     monkeypatch.setattr("agent_bom.api.agent_identity_store.run_nhi_lifecycle_cleanup", _nhi_cleanup)
-    monkeypatch.setattr("agent_bom.api.agent_identity_store.get_agent_identity_store", lambda: object())
-    monkeypatch.setattr("agent_bom.api.governance_audit_log.get_governance_audit_log", lambda: object())
+    monkeypatch.setattr("agent_bom.api.agent_identity_store.get_agent_identity_store", object)
+    monkeypatch.setattr("agent_bom.api.governance_audit_log.get_governance_audit_log", object)
 
     def _fail_stale(store: Any, *, timeout_seconds: int, now: Any) -> int:
         seen["fail_stale_active_scan_jobs"] = threading.get_ident()

@@ -6,12 +6,20 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from deploy.supabase.postgres.compose_migrate import _normalize_sqlalchemy_url, top_up_observation_partition_runway
+from deploy.supabase.postgres.compose_migrate import (
+    _normalize_sqlalchemy_url,
+    assert_migration_role,
+    configure_bootstrap_credentials,
+    top_up_observation_partition_runway,
+)
 
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # The default disables every logger that already exists, which silences
+    # agent-bom's own warnings for the rest of any process that migrates
+    # in-process.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = None
 
@@ -72,12 +80,17 @@ def run_migrations_online() -> None:
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        hide_parameters=True,
     )
 
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            # Refuse runtime roles before any revision runs: 20261023_02 revokes
+            # their alembic_version writes, so they would self-revoke mid-upgrade.
+            assert_migration_role(connection)
+            configure_bootstrap_credentials(connection)
             context.run_migrations()
             # Partition provisioning is migration-owned (the runtime roles are
             # DML-only), so the runway has to be topped up by every deploy —

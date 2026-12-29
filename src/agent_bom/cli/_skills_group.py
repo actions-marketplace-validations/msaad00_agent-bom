@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import click
+from rich import box
 from rich.console import Console
 from rich.table import Table
 
 from agent_bom.cli._grouped_help import SuggestingGroup
-from agent_bom.graph.severity import severity_worst_first_rank
+from agent_bom.core.settings import env_bool
+from agent_bom.core.severity import severity_worst_first_rank
 from agent_bom.skills_policy import SkillsPolicyError, evaluate_skills_policy, load_skills_policy
 from agent_bom.skills_service import rescan_skill_catalog, scan_skill_targets, verify_skill_targets
 
@@ -21,27 +23,38 @@ _CI_DEFAULT_FAIL_VERDICT = "suspicious"
 
 
 def _env_flag(name: str) -> bool:
-    """Return True when an environment variable is set to a truthy value."""
-    value = os.environ.get(name)
-    return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
+    return env_bool(name, False, on_invalid="default")
 
 
-def _resolve_ci_fail_verdict(ci: bool, fail_on_verdict: str | None) -> str | None:
-    """Resolve the effective content fail threshold for CI-friendly gating.
+def _scan_exit_code(report: Any, policy_result: Any) -> int:
+    """A file that could not be scanned is incomplete, whatever the rest of the run decided."""
+    if any(file_report.scan_failed for file_report in report.files):
+        return 2
+    return 1 if policy_result.failed else 0
+
+
+def _resolve_ci_fail_verdict(ci: bool, fail_on_verdict: str | None, audit_only: bool = False) -> str | None:
+    """Fail on malicious content by default; CI also gates suspicious content.
 
     Precedence: an explicit ``--fail-on-verdict`` always wins. Otherwise ``--ci``
     or the ``AGENT_BOM_SKILLS_CI`` env var enables a default ``suspicious`` gate so
     CI can block on suspicious/malicious skills without authoring a policy file.
     ``AGENT_BOM_SKILLS_FAIL_ON_VERDICT`` may override the default level.
+    Audit-only explicitly disables the default, never a separately requested gate.
     """
+    env_level = os.environ.get("AGENT_BOM_SKILLS_FAIL_ON_VERDICT")
+    ci_enabled = ci or _env_flag("AGENT_BOM_SKILLS_CI")
+    if audit_only:
+        if ci_enabled or fail_on_verdict or env_level:
+            raise click.UsageError("--audit-only cannot be combined with a CLI or environment content-verdict gate")
+        return None
     if fail_on_verdict:
         return fail_on_verdict
-    env_level = os.environ.get("AGENT_BOM_SKILLS_FAIL_ON_VERDICT")
     if env_level and env_level.strip().lower() in {"suspicious", "malicious"}:
         return env_level.strip().lower()
-    if ci or _env_flag("AGENT_BOM_SKILLS_CI"):
+    if ci_enabled:
         return _CI_DEFAULT_FAIL_VERDICT
-    return None
+    return "malicious"
 
 
 def _display_path(path: str) -> str:
@@ -50,7 +63,105 @@ def _display_path(path: str) -> str:
     try:
         return str(p.relative_to(Path.cwd()))
     except ValueError:
-        return p.name or str(p)
+        # Keep the parent: a plugin's skills are all named SKILL.md.
+        return str(Path(*p.parts[-2:])) if len(p.parts) >= 2 else str(p)
+
+
+# Wide enough for most skill names at 80 columns; longer ones end in an ellipsis.
+_SKILL_LABEL_WIDTH = 24
+_SURFACE_LEGEND = "Action: handling · Prov.: provenance · Find.: findings · Refs: packages, servers"
+
+
+def _skill_labels(paths: list[str]) -> dict[str, str]:
+    """Name-first row labels: the skill's directory for ``SKILL.md``, else the file name.
+
+    A narrow terminal truncates from the right, so a cwd-relative path showed
+    only its common prefix. Labels that would collide fall back to the path.
+    """
+    heads: dict[str, str] = {}
+    for path in paths:
+        p = Path(path)
+        heads[path] = p.parent.name if p.name.lower() == "skill.md" and p.parent.name else p.name or path
+    counts: dict[str, int] = {}
+    for head in heads.values():
+        counts[head] = counts.get(head, 0) + 1
+    return {path: head if counts[head] == 1 else _display_path(path) for path, head in heads.items()}
+
+
+def _instruction_surface_table(report: Any, labels: dict[str, str], label_width: int) -> Table:
+    """One row per scanned file, named by skill, sized to fit an 80-column terminal."""
+    # The box's one-space divider is the only gap: with cell padding on top, the
+    # widest values (a 24-character name, "unavailable", "high_risk") overflow
+    # 80 columns and Rich crops the last columns away.
+    files_table = Table(
+        title="Instruction Surface",
+        caption=_SURFACE_LEGEND,
+        caption_justify="left",
+        expand=True,
+        box=box.SIMPLE_HEAD,
+        show_edge=False,
+        padding=(0, 0),
+        pad_edge=False,
+    )
+    files_table.add_column("Skill / file", no_wrap=True, overflow="ellipsis", min_width=label_width)
+    files_table.add_column("Status", no_wrap=True)
+    files_table.add_column("Verdict", no_wrap=True)
+    files_table.add_column("Action", no_wrap=True)
+    files_table.add_column("Prov.", min_width=8)
+    files_table.add_column("Find.", justify="right", no_wrap=True)
+    files_table.add_column("Refs", justify="right", no_wrap=True)
+
+    verdict_style = {"benign": "green", "suspicious": "yellow", "malicious": "red"}
+    review_style = {"trusted": "green", "review": "yellow", "high_risk": "red", "blocked": "red bold"}
+    prov_style = {"verified": "green", "unsigned": "yellow", "bundle_found_but_invalid": "red", "missing": "red"}
+    status_style = {"clean": "green", "suspicious": "yellow", "malicious": "red", "pending": "cyan", "unavailable": "dim"}
+
+    for file_report in report.files:
+        verdict = file_report.trust.verdict.value
+        review_verdict = file_report.trust.review_verdict.value
+        provenance = str(file_report.provenance.get("status", "unknown"))
+        status = file_report.status
+        files_table.add_row(
+            labels[str(file_report.path)],
+            f"[{status_style.get(status, 'white')}]{status}[/{status_style.get(status, 'white')}]",
+            f"[{verdict_style.get(verdict, 'white')}]{verdict}[/{verdict_style.get(verdict, 'white')}]",
+            f"[{review_style.get(review_verdict, 'white')}]{review_verdict}[/{review_style.get(review_verdict, 'white')}]",
+            f"[{prov_style.get(provenance, 'white')}]{provenance.replace('_', ' ')}[/{prov_style.get(provenance, 'white')}]",
+            str(len(file_report.audit.findings)),
+            str(len(file_report.scan.packages) + len(file_report.scan.servers)),
+        )
+    return files_table
+
+
+def _print_recommendations(console: Console, report: Any, quiet: bool) -> None:
+    recommendations: list[str] = []
+    for file_report in report.files:
+        for recommendation in [*file_report.trust.reviewer_guidance, *file_report.trust.publisher_guidance]:
+            if recommendation not in recommendations:
+                recommendations.append(recommendation)
+    if recommendations and not quiet:
+        console.print("\n[bold]Recommended next steps[/bold]")
+        for recommendation in recommendations[:5]:
+            console.print(f"  • {recommendation}")
+
+
+def _print_status_notes(console: Console, report: Any, quiet: bool) -> None:
+    """Say plainly when nothing was found, and what a ``pending`` status is waiting on."""
+    if quiet:
+        return
+    findings = sum(len(file_report.audit.findings) for file_report in report.files)
+    clean = sum(1 for file_report in report.files if file_report.status == "clean")
+    if findings == 0 and clean == len(report.files):
+        console.print(f"  [green]No findings in {clean} file(s).[/green] Provenance shows whether each file is signed.")
+        return
+    reasons: list[str] = []
+    for file_report in report.files:
+        if file_report.status == "pending":
+            for reason in file_report.trust.review_reasons or ["provenance is not verified"]:
+                if reason not in reasons:
+                    reasons.append(reason)
+    if reasons:
+        console.print("  [cyan]pending:[/cyan] no findings in the content, but a reviewer should confirm: " + "; ".join(reasons[:3]))
 
 
 @click.group("skills", cls=SuggestingGroup, invoke_without_command=True)
@@ -69,6 +180,7 @@ def skills_group(ctx: click.Context) -> None:
 @click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
 @click.option("-f", "--format", "output_format", type=click.Choice(["console", "json", "sarif"]), default="console", show_default=True)
 @click.option("-o", "--output", "output_path", type=click.Path(path_type=Path), help="Write output to this file")
+@click.option("--audit-only", is_flag=True, help="Disable the default malicious-content gate; explicit policy and review gates still apply")
 @click.option(
     "--ci",
     is_flag=True,
@@ -118,6 +230,7 @@ def skills_scan_cmd(
     output_format: str,
     output_path: Path | None,
     ci: bool,
+    audit_only: bool,
     fail_on_verdict: str | None,
     warn_on_verdict: str | None,
     fail_on_review_verdict: str | None,
@@ -144,7 +257,7 @@ def skills_scan_cmd(
 
     setup_logging(level="ERROR" if quiet else "INFO", json_output=log_json, log_file=str(log_file) if log_file else None)
 
-    effective_fail_on_verdict = _resolve_ci_fail_verdict(ci, fail_on_verdict)
+    effective_fail_on_verdict = _resolve_ci_fail_verdict(ci, fail_on_verdict, audit_only)
 
     report = scan_skill_targets(paths, intel_source=intel_source, catalog_path=catalog_path)
     payload = report.to_dict()
@@ -172,7 +285,7 @@ def skills_scan_cmd(
         else:
             rendered = json.dumps(payload, indent=2)
         if output_path:
-            output_path.write_text(rendered)
+            output_path.write_text(rendered, encoding="utf-8")
         else:
             click.echo(rendered)
     else:
@@ -184,7 +297,7 @@ def skills_scan_cmd(
                 console.print("\n[bold]agent-bom skills scan[/bold]\n")
             console.print("  [yellow]⚠ No supported skill or instruction files found.[/yellow]\n")
             if output_path:
-                output_path.write_text("")
+                output_path.write_text("", encoding="utf-8")
             sys.exit(2)
 
         if not quiet:
@@ -199,41 +312,20 @@ def skills_scan_cmd(
             if report.catalog_path:
                 console.print(f"  [dim]Catalog updated:[/dim] {report.catalog_path}\n")
 
-        files_table = Table(title="Instruction Surface", expand=True)
-        files_table.add_column("File")
-        files_table.add_column("Status", no_wrap=True)
-        files_table.add_column("Verdict", no_wrap=True)
-        files_table.add_column("Review", no_wrap=True)
-        files_table.add_column("Prov.", no_wrap=True)
-        files_table.add_column("Findings", justify="right", no_wrap=True)
-        files_table.add_column("Refs", justify="right", no_wrap=True)
-
-        verdict_style = {"benign": "green", "suspicious": "yellow", "malicious": "red"}
-        review_style = {"trusted": "green", "review": "yellow", "high_risk": "red", "blocked": "red bold"}
-        prov_style = {"verified": "green", "unsigned": "yellow", "bundle_found_but_invalid": "red", "missing": "red"}
-        status_style = {"clean": "green", "suspicious": "yellow", "malicious": "red", "pending": "cyan", "unavailable": "dim"}
-
-        for file_report in report.files:
-            verdict = file_report.trust.verdict.value
-            review_verdict = file_report.trust.review_verdict.value
-            provenance = str(file_report.provenance.get("status", "unknown"))
-            status = file_report.status
-            files_table.add_row(
-                _display_path(str(file_report.path)),
-                f"[{status_style.get(status, 'white')}]{status}[/{status_style.get(status, 'white')}]",
-                f"[{verdict_style.get(verdict, 'white')}]{verdict}[/{verdict_style.get(verdict, 'white')}]",
-                f"[{review_style.get(review_verdict, 'white')}]{review_verdict}[/{review_style.get(review_verdict, 'white')}]",
-                f"[{prov_style.get(provenance, 'white')}]{provenance}[/{prov_style.get(provenance, 'white')}]",
-                str(len(file_report.audit.findings)),
-                str(len(file_report.scan.packages) + len(file_report.scan.servers)),
-            )
+        labels = _skill_labels(
+            [str(file_report.path) for file_report in report.files]
+            + [finding.source_file for file_report in report.files for finding in file_report.audit.findings]
+        )
+        label_width = min(_SKILL_LABEL_WIDTH, max((len(label) for label in labels.values()), default=4))
+        files_table = _instruction_surface_table(report, labels, label_width)
         console.print(files_table)
+        _print_status_notes(console, report, quiet)
 
         all_findings = [finding for file_report in report.files for finding in file_report.audit.findings]
         if all_findings:
-            finding_table = Table(title="Top Findings", expand=True)
+            finding_table = Table(title="Top Findings", expand=True, box=box.SIMPLE_HEAD)
             finding_table.add_column("Sev", no_wrap=True)
-            finding_table.add_column("File", no_wrap=True)
+            finding_table.add_column("Skill / file", no_wrap=True, overflow="ellipsis", min_width=label_width)
             finding_table.add_column("Category", no_wrap=True)
             finding_table.add_column("Title")
             sev_style = {"critical": "red bold", "high": "red", "medium": "yellow", "low": "dim"}
@@ -245,7 +337,7 @@ def skills_scan_cmd(
                 style = sev_style.get(finding.severity, "white")
                 finding_table.add_row(
                     f"[{style}]{finding.severity.upper()}[/{style}]",
-                    _display_path(finding.source_file),
+                    labels[finding.source_file],
                     finding.category,
                     finding.title,
                 )
@@ -261,7 +353,7 @@ def skills_scan_cmd(
                 family_totals[family] = family_totals.get(family, 0) + int(count)
 
         if family_totals and not quiet:
-            behavior_table = Table(title="Behavior Profile", expand=True)
+            behavior_table = Table(title="Behavior Profile", expand=True, box=box.SIMPLE_HEAD)
             behavior_table.add_column("Family")
             behavior_table.add_column("Signals", justify="right", no_wrap=True)
             for family, count in sorted(family_totals.items()):
@@ -269,18 +361,7 @@ def skills_scan_cmd(
             console.print()
             console.print(behavior_table)
 
-        recommendations = []
-        seen_recommendations: set[str] = set()
-        for file_report in report.files:
-            for recommendation in [*file_report.trust.reviewer_guidance, *file_report.trust.publisher_guidance]:
-                if recommendation not in seen_recommendations:
-                    seen_recommendations.add(recommendation)
-                    recommendations.append(recommendation)
-
-        if recommendations and not quiet:
-            console.print("\n[bold]Recommended next steps[/bold]")
-            for recommendation in recommendations[:5]:
-                console.print(f"  • {recommendation}")
+        _print_recommendations(console, report, quiet)
         if policy_result.status != "pass" and not quiet:
             console.print("\n[bold]Skills policy[/bold]")
             for decision in policy_result.violations[:5]:
@@ -291,10 +372,9 @@ def skills_scan_cmd(
             console.print()
 
         if output_path:
-            output_path.write_text(json.dumps(payload, indent=2))
+            output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    if policy_result.failed:
-        sys.exit(1)
+    sys.exit(_scan_exit_code(report, policy_result))
 
 
 @skills_group.command("rescan")
@@ -315,7 +395,7 @@ def skills_rescan_cmd(output_format: str, output_path: Path | None, intel_source
     if output_format == "json":
         rendered = json.dumps(payload, indent=2)
         if output_path:
-            output_path.write_text(rendered)
+            output_path.write_text(rendered, encoding="utf-8")
         else:
             click.echo(rendered)
         return
@@ -359,7 +439,7 @@ def skills_rescan_cmd(output_format: str, output_path: Path | None, intel_source
     console.print()
 
     if output_path:
-        output_path.write_text(json.dumps(payload, indent=2))
+        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 @skills_group.command("verify")
@@ -380,7 +460,7 @@ def skills_verify_cmd(paths: tuple[Path, ...], output_format: str, output_path: 
     if output_format == "json":
         rendered = json.dumps({"files": results}, indent=2)
         if output_path:
-            output_path.write_text(rendered)
+            output_path.write_text(rendered, encoding="utf-8")
         else:
             click.echo(rendered)
     else:
@@ -389,7 +469,7 @@ def skills_verify_cmd(paths: tuple[Path, ...], output_format: str, output_path: 
         if not results:
             console.print("  [yellow]⚠ No supported skill or instruction files found.[/yellow]\n")
             if output_path:
-                output_path.write_text("")
+                output_path.write_text("", encoding="utf-8")
             sys.exit(2)
 
         table = Table(title="Instruction Provenance", expand=True)
@@ -415,7 +495,7 @@ def skills_verify_cmd(paths: tuple[Path, ...], output_format: str, output_path: 
         console.print()
 
         if output_path:
-            output_path.write_text(json.dumps({"files": results}, indent=2))
+            output_path.write_text(json.dumps({"files": results}, indent=2), encoding="utf-8")
 
     if any(result["status"] != "verified" for result in results):
         sys.exit(1)

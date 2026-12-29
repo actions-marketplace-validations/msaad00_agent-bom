@@ -1,6 +1,6 @@
 # AI Infrastructure Scanning
 
-For the comprehensive guide, see [AI_INFRASTRUCTURE_SCANNING.md](https://github.com/msaad00/agent-bom/blob/main/docs/AI_INFRASTRUCTURE_SCANNING.md).
+For the comprehensive guide, see [AI_INFRASTRUCTURE_SCANNING.md](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/AI_INFRASTRUCTURE_SCANNING.md).
 
 For the seven-layer AI-BOM evidence map, see
 [AI-BOM coverage map](ai-bom-coverage.md).
@@ -15,7 +15,7 @@ For the seven-layer AI-BOM evidence map, see
 | **Kubernetes** | Namespace enumeration, pod MCP detection |
 | **Cloud** | AWS, Snowflake, Azure ML, GCP Vertex AI, Databricks, HuggingFace, Ollama |
 | **AI observability** | LangSmith, Langfuse, Braintrust, Arize/Phoenix, Trubrics, Helicone SDK inventory |
-| **Code** | SAST via Semgrep with CWE mapping |
+| **Code** | Native AST analysis plus imported SARIF from any SAST producer, with CWE mapping |
 
 ## Vendor advisory feeds
 
@@ -39,8 +39,8 @@ command should match the system boundary you can actually inspect.
 |---|---|---|---|---|
 | Local agent and MCP inventory | `agent-bom agents -p .` | agents, MCP servers, packages, credential env-var names, findings | local filesystem and project checkout | static scan; no live tool-call causality |
 | Skills and instruction files | `agent-bom skills scan .` | instruction-file findings, referenced packages, MCP mentions, trust notes | repo-local docs and skill files | does not prove a skill is installed in every assistant |
-| Container and GPU images | `agent-bom agents --image <image>` | OS and language packages, CVEs, SBOM-ready package inventory | registry pull credentials when private images are used | image scan does not prove runtime deployment |
-| Kubernetes and GPU workloads | `agent-bom agents --k8s --namespace <ns>` | pod/workload inventory, package paths where available, GPU workload context | kubeconfig or in-cluster service account | depends on Kubernetes permissions and visible namespaces |
+| Container and GPU images | `agent-bom agents --image <image>` | OS and language packages, CVEs, SBOM-ready package inventory, model files in layers with static pickle findings | registry pull credentials when private images are used | image scan does not prove runtime deployment |
+| Kubernetes and GPU workloads | `agent-bom agents --gpu-scan` (or `--k8s --namespace <ns>` for images) | GPU pods with node pool, service account, IRSA role, node driver / Container Toolkit, GPU posture ([details](../features/gpu-ai-infrastructure.md)) | kubeconfig or in-cluster service account | depends on Kubernetes permissions and visible namespaces |
 | Cloud and AI platforms | provider-specific scan flags or enterprise preset | read-only cloud, warehouse, model, and AI service inventory | customer-managed provider credentials | provider coverage varies; mark partial evidence honestly |
 | Vector databases | `agent-bom agents -p . --vector-db-scan --format json --output vector-evidence.json` | reachable Qdrant, Weaviate, Chroma, and Milvus posture plus configured Pinecone index metadata | local endpoint access; optional `PINECONE_API_KEY` is read from the process environment and never written to the artifact | local discovery checks loopback defaults; Pinecone evidence is limited to indexes visible to the supplied key |
 | IaC and repo posture | `agent-bom iac scan .` or CI action | Terraform, Kubernetes, Helm, CloudFormation, Dockerfile findings | repository checkout | planned resources are not proof of deployed state |

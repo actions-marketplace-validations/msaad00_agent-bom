@@ -17,6 +17,7 @@ from agent_bom.api.report_worker import _run_report_job_sync
 from agent_bom.api.server import ScanJob, ScanRequest, app, set_job_store
 from agent_bom.api.store import InMemoryJobStore
 from agent_bom.api.stores import _get_store, set_exception_store
+from tests._clock_helpers import approvable_expiry
 from tests.auth_helpers import disable_trusted_proxy_env, enable_trusted_proxy_env, proxy_headers
 
 
@@ -97,10 +98,10 @@ def test_owner_and_overdue_filters_precede_pagination_and_match_async_export(
 
     assert listed.status_code == 200, listed.text
     assert [row["id"] for row in listed.json()["findings"]] == ["overdue-payments"]
-    # Scope-filtered hub walks are deliberately bounded and do not claim an
-    # exact COUNT. The page and export must still agree on the matching row.
-    assert listed.json()["total"] is None
-    assert listed.json()["total_approximate"] is True
+    # The bounded scope walk exhausted every match on this first page, so its
+    # size is exact. The page and export must still agree on the matching row.
+    assert listed.json()["total"] == 1
+    assert "total_approximate" not in listed.json()
     assert listed.json()["filters"] == {"owner": "payments-security", "sla": "overdue"}
 
     created = client.post(
@@ -136,6 +137,12 @@ def test_openvex_export_filters_by_assignee_and_product() -> None:
             headers=_headers(),
         )
         assert created.status_code == 201, created.text
+        approved = client.put(
+            f"/v1/exceptions/{created.json()['id']}/approve",
+            json={"expires_at": approvable_expiry()},
+            headers={**_headers(), "X-Agent-Bom-Subject": "second-reviewer"},
+        )
+        assert approved.status_code == 200, approved.text
 
     exported = client.get(
         "/v1/findings/triage/vex?assignee=payments-security&package=payments-lib",

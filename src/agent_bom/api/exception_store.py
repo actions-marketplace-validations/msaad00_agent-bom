@@ -11,16 +11,22 @@ Lifecycle:
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
 from uuid import uuid4
 
-from agent_bom.api.storage_schema import ensure_sqlite_schema_version
+from agent_bom.api.storage_schema import ensure_sqlite_schema_version, postgres_deployment_configured
+from agent_bom.api.suppression_approval import suppression_active
+from agent_bom.core.settings import env_raw
+from agent_bom.core.tenancy import require_explicit_tenant_id
+from agent_bom.core.timestamps import parse_identity_timestamp
+from agent_bom.storage.factory import validate_sqlite_path
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +42,12 @@ class ExceptionStatus(str, Enum):
 
 @dataclass
 class VulnException:
-    """A vulnerability exception / waiver."""
+    """A vulnerability or IaC exception / waiver.
+
+    An IaC exception sets ``iac_rule_id`` (an exact rule id) plus a path glob
+    and/or resource selector, and leaves ``vuln_id``/``package_name`` empty, so
+    it can never match a vulnerability finding.
+    """
 
     exception_id: str = ""
     vuln_id: str = ""  # CVE ID or "*" for package-level
@@ -51,6 +62,11 @@ class VulnException:
     approved_at: str = ""
     revoked_at: str = ""
     tenant_id: str = "default"
+    approval_version: int = 0
+    decided_by: str = ""
+    iac_rule_id: str = ""  # IaC rule id (e.g. K8S-001); set only for IaC exceptions
+    iac_path: str = ""  # glob on the finding's repository-relative path
+    iac_resource: dict[str, Any] = field(default_factory=dict)  # kind/name/namespace/labels selector
 
     def __post_init__(self) -> None:
         if not self.exception_id:
@@ -59,21 +75,22 @@ class VulnException:
             self.created_at = datetime.now(timezone.utc).isoformat()
 
     def is_expired(self) -> bool:
-        if not self.expires_at:
-            return False
-        now = datetime.now(timezone.utc).isoformat()
-        return now > self.expires_at
+        expiry = parse_identity_timestamp(self.expires_at, require_timezone=True)
+        return expiry is None or expiry <= datetime.now(timezone.utc)
+
+    def iac_suppression_active(self) -> bool:
+        """An approved, unexpired IaC exception (the same activation contract as vulnerability exceptions)."""
+        return bool(self.iac_rule_id) and suppression_active(self)
 
     def matches(self, vuln_id: str, package_name: str, server_name: str = "") -> bool:
-        """Check if this exception covers a specific finding."""
-        if self.status not in (ExceptionStatus.APPROVED, ExceptionStatus.ACTIVE):
-            return False
-        if self.is_expired():
-            return False
-        vuln_match = self.vuln_id == "*" or self.vuln_id == vuln_id
-        pkg_match = self.package_name == "*" or self.package_name == package_name
-        srv_match = self.server_name == "*" or self.server_name == server_name or not self.server_name
-        return vuln_match and pkg_match and srv_match
+        """Only explicitly approved, bounded exceptions affect a finding."""
+        return (
+            not self.iac_rule_id
+            and suppression_active(self)
+            and self.vuln_id == vuln_id
+            and self.package_name == package_name
+            and (self.server_name in {"", "*", server_name})
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,15 +107,72 @@ class VulnException:
             "approved_at": self.approved_at,
             "revoked_at": self.revoked_at,
             "tenant_id": self.tenant_id,
+            "approval_version": self.approval_version,
+            "decided_by": self.decided_by,
+            "iac_rule_id": self.iac_rule_id,
+            "iac_path": self.iac_path,
+            "iac_resource": dict(self.iac_resource),
         }
 
 
 class ExceptionStore(Protocol):
-    def put(self, exc: VulnException) -> None: ...
-    def get(self, exception_id: str, tenant_id: str | None = None) -> VulnException | None: ...
-    def delete(self, exception_id: str, tenant_id: str | None = None) -> bool: ...
-    def list_all(self, status: str | None = None, tenant_id: str = "default") -> list[VulnException]: ...
-    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", tenant_id: str = "default") -> VulnException | None: ...
+    def put(self, exc: VulnException, *, tenant_id: str) -> None:
+        """Create or replace an exception for a tenant."""
+
+    def get(self, exception_id: str, *, tenant_id: str) -> VulnException | None:
+        """Return one exception for a tenant, if any."""
+
+    def delete(self, exception_id: str, *, tenant_id: str) -> bool:
+        """Delete one exception; return whether it existed."""
+
+    def list_all(self, status: str | None = None, *, tenant_id: str) -> list[VulnException]:
+        """Return a tenant's exceptions, optionally filtered by status."""
+
+    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", *, tenant_id: str) -> VulnException | None:
+        """Return the active exception covering this finding, if any."""
+
+
+def configured_exception_store() -> ExceptionStore:
+    """Select persistence without converting configured storage errors to memory."""
+    if postgres_deployment_configured():
+        from agent_bom.api.postgres_store import PostgresExceptionStore
+
+        return PostgresExceptionStore()
+    if path := env_raw("AGENT_BOM_DB"):
+        return SQLiteExceptionStore(path)
+    return InMemoryExceptionStore()
+
+
+def encode_iac_resource(resource: dict[str, Any]) -> str:
+    return json.dumps(resource, sort_keys=True) if resource else ""
+
+
+def decode_iac_resource(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def exception_write_tenant(exc: VulnException, tenant_id: str) -> str:
+    """An exception record cannot choose a different tenant than its caller."""
+    tenant = require_explicit_tenant_id(tenant_id)
+    if exc.tenant_id != tenant:
+        raise ValueError("Exception tenant does not match the authorized tenant")
+    return tenant
+
+
+def exception_record_for_tenant(exc: VulnException, tenant_id: str) -> VulnException:
+    """Reject serialized exception data whose tenant disagrees with its row."""
+    tenant = require_explicit_tenant_id(tenant_id)
+    if exc.tenant_id != tenant:
+        raise ValueError("Stored exception tenant does not match its row tenant")
+    return exc
 
 
 class InMemoryExceptionStore:
@@ -106,47 +180,51 @@ class InMemoryExceptionStore:
         self._store: dict[str, VulnException] = {}
         self._lock = threading.Lock()
 
-    def put(self, exc: VulnException) -> None:
+    def put(self, exc: VulnException, *, tenant_id: str) -> None:
+        tenant = exception_write_tenant(exc, tenant_id)
         with self._lock:
-            self._store[exc.exception_id] = exc
+            existing = self._store.get(exc.exception_id)
+            if existing is not None and existing.tenant_id != tenant:
+                raise ValueError("Exception identity belongs to a different tenant")
+            self._store[exc.exception_id] = replace(exc)
 
-    def get(self, exception_id: str, tenant_id: str | None = None) -> VulnException | None:
-        exc = self._store.get(exception_id)
-        if exc is None:
-            return None
-        if tenant_id is not None and exc.tenant_id != tenant_id:
-            return None
-        return exc
-
-    def delete(self, exception_id: str, tenant_id: str | None = None) -> bool:
+    def get(self, exception_id: str, *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
             exc = self._store.get(exception_id)
-            if exc is None:
-                return False
-            if tenant_id is not None and exc.tenant_id != tenant_id:
+            if exc is None or exc.tenant_id != tenant:
+                return None
+            return replace(exc)
+
+    def delete(self, exception_id: str, *, tenant_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
+        with self._lock:
+            exc = self._store.get(exception_id)
+            if exc is None or exc.tenant_id != tenant:
                 return False
             self._store.pop(exception_id, None)
             return True
 
-    def list_all(self, status: str | None = None, tenant_id: str = "default") -> list[VulnException]:
+    def list_all(self, status: str | None = None, *, tenant_id: str) -> list[VulnException]:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
-            results = list(self._store.values())
+            results = [replace(exc) for exc in self._store.values() if exc.tenant_id == tenant]
         if status:
             results = [e for e in results if e.status.value == status]
-        results = [e for e in results if e.tenant_id == tenant_id]
         return sorted(results, key=lambda e: e.created_at, reverse=True)
 
-    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", tenant_id: str = "default") -> VulnException | None:
+    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
             for exc in self._store.values():
-                if exc.tenant_id == tenant_id and exc.matches(vuln_id, package_name, server_name):
-                    return exc
+                if exc.tenant_id == tenant and exc.matches(vuln_id, package_name, server_name):
+                    return replace(exc)
         return None
 
 
 class SQLiteExceptionStore:
     def __init__(self, db_path: str = "agent_bom_jobs.db") -> None:
-        self._db_path = db_path
+        self._db_path = validate_sqlite_path(db_path)
         self._local = threading.local()
         self._init_db()
 
@@ -160,7 +238,7 @@ class SQLiteExceptionStore:
         return conn
 
     def _init_db(self) -> None:
-        ensure_sqlite_schema_version(self._conn, "exceptions")
+        ensure_sqlite_schema_version(self._conn, "exceptions", version=4)
         self._conn.execute("""CREATE TABLE IF NOT EXISTS exceptions (
             exception_id TEXT PRIMARY KEY,
             vuln_id TEXT NOT NULL,
@@ -176,6 +254,14 @@ class SQLiteExceptionStore:
             revoked_at TEXT NOT NULL DEFAULT '',
             tenant_id TEXT NOT NULL DEFAULT 'default'
         )""")
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(exceptions)")}
+        if "approval_version" not in columns:
+            self._conn.execute("ALTER TABLE exceptions ADD COLUMN approval_version INTEGER NOT NULL DEFAULT 0")
+        if "decided_by" not in columns:
+            self._conn.execute("ALTER TABLE exceptions ADD COLUMN decided_by TEXT NOT NULL DEFAULT ''")
+        for column in ("iac_rule_id", "iac_path", "iac_resource"):
+            if column not in columns:
+                self._conn.execute(f"ALTER TABLE exceptions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")  # nosec B608 - fixed names
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_status ON exceptions(status)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_tenant ON exceptions(tenant_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_vuln ON exceptions(vuln_id)")
@@ -184,11 +270,19 @@ class SQLiteExceptionStore:
         )
         self._conn.commit()
 
-    def put(self, exc: VulnException) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO exceptions (exception_id, vuln_id, package_name, server_name, reason, "
-            "requested_by, approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    def put(self, exc: VulnException, *, tenant_id: str) -> None:
+        tenant = exception_write_tenant(exc, tenant_id)
+        cursor = self._conn.execute(
+            "INSERT INTO exceptions (exception_id, vuln_id, package_name, server_name, reason, "
+            "requested_by, approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id, approval_version, "
+            "decided_by, iac_rule_id, iac_path, iac_resource) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (exception_id) DO UPDATE SET vuln_id=excluded.vuln_id, package_name=excluded.package_name, "
+            "server_name=excluded.server_name, reason=excluded.reason, requested_by=excluded.requested_by, "
+            "approved_by=excluded.approved_by, status=excluded.status, created_at=excluded.created_at, "
+            "expires_at=excluded.expires_at, approved_at=excluded.approved_at, revoked_at=excluded.revoked_at, "
+            "approval_version=excluded.approval_version, decided_by=excluded.decided_by, "
+            "iac_rule_id=excluded.iac_rule_id, iac_path=excluded.iac_path, iac_resource=excluded.iac_resource "
+            "WHERE exceptions.tenant_id=excluded.tenant_id",
             (
                 exc.exception_id,
                 exc.vuln_id,
@@ -202,90 +296,106 @@ class SQLiteExceptionStore:
                 exc.expires_at,
                 exc.approved_at,
                 exc.revoked_at,
-                exc.tenant_id,
+                tenant,
+                exc.approval_version,
+                exc.decided_by,
+                exc.iac_rule_id,
+                exc.iac_path,
+                encode_iac_resource(exc.iac_resource),
             ),
         )
         self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError("Exception identity belongs to a different tenant")
 
-    def get(self, exception_id: str, tenant_id: str | None = None) -> VulnException | None:
-        if tenant_id is None:
-            row = self._conn.execute(
-                "SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, "
-                "approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id "
-                "FROM exceptions WHERE exception_id = ?",
-                (exception_id,),
-            ).fetchone()
-        else:
-            row = self._conn.execute(
-                "SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, "
-                "approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id "
-                "FROM exceptions WHERE exception_id = ? AND tenant_id = ?",
-                (exception_id, tenant_id),
-            ).fetchone()
+    def get(self, exception_id: str, *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
+        row = self._conn.execute(
+            "SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, "
+            "approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id, approval_version, decided_by, "
+            "iac_rule_id, iac_path, iac_resource FROM exceptions WHERE exception_id = ? AND tenant_id = ?",
+            (exception_id, tenant),
+        ).fetchone()
         if not row:
             return None
-        return VulnException(
-            exception_id=row[0],
-            vuln_id=row[1],
-            package_name=row[2],
-            server_name=row[3],
-            reason=row[4],
-            requested_by=row[5],
-            approved_by=row[6],
-            status=ExceptionStatus(row[7]),
-            created_at=row[8],
-            expires_at=row[9],
-            approved_at=row[10],
-            revoked_at=row[11],
-            tenant_id=row[12],
+        return exception_record_for_tenant(
+            VulnException(
+                exception_id=row[0],
+                vuln_id=row[1],
+                package_name=row[2],
+                server_name=row[3],
+                reason=row[4],
+                requested_by=row[5],
+                approved_by=row[6],
+                status=ExceptionStatus(row[7]),
+                created_at=row[8],
+                expires_at=row[9],
+                approved_at=row[10],
+                revoked_at=row[11],
+                tenant_id=row[12],
+                approval_version=row[13],
+                decided_by=row[14],
+                iac_rule_id=row[15],
+                iac_path=row[16],
+                iac_resource=decode_iac_resource(row[17]),
+            ),
+            tenant,
         )
 
-    def delete(self, exception_id: str, tenant_id: str | None = None) -> bool:
-        if tenant_id is None:
-            cursor = self._conn.execute("DELETE FROM exceptions WHERE exception_id = ?", (exception_id,))
-        else:
-            cursor = self._conn.execute(
-                "DELETE FROM exceptions WHERE exception_id = ? AND tenant_id = ?",
-                (exception_id, tenant_id),
-            )
+    def delete(self, exception_id: str, *, tenant_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
+        cursor = self._conn.execute(
+            "DELETE FROM exceptions WHERE exception_id = ? AND tenant_id = ?",
+            (exception_id, tenant),
+        )
         self._conn.commit()
         return cursor.rowcount > 0
 
-    def list_all(self, status: str | None = None, tenant_id: str = "default") -> list[VulnException]:
+    def list_all(self, status: str | None = None, *, tenant_id: str) -> list[VulnException]:
+        tenant = require_explicit_tenant_id(tenant_id)
         clauses: list[str] = ["tenant_id = ?"]
-        params: list[Any] = [tenant_id]
+        params: list[Any] = [tenant]
         if status:
             clauses.append("status = ?")
             params.append(status)
         where = " AND ".join(clauses)
         rows = self._conn.execute(
             f"SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, "  # nosec B608 — clauses are static strings, values are parameterized
-            f"approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id "
-            f"FROM exceptions WHERE {where} ORDER BY created_at DESC",
+            f"approved_by, status, created_at, expires_at, approved_at, revoked_at, tenant_id, approval_version, decided_by, "
+            f"iac_rule_id, iac_path, iac_resource FROM exceptions WHERE {where} ORDER BY created_at DESC",
             params,
         ).fetchall()
         return [
-            VulnException(
-                exception_id=r[0],
-                vuln_id=r[1],
-                package_name=r[2],
-                server_name=r[3],
-                reason=r[4],
-                requested_by=r[5],
-                approved_by=r[6],
-                status=ExceptionStatus(r[7]),
-                created_at=r[8],
-                expires_at=r[9],
-                approved_at=r[10],
-                revoked_at=r[11],
-                tenant_id=r[12],
+            exception_record_for_tenant(
+                VulnException(
+                    exception_id=r[0],
+                    vuln_id=r[1],
+                    package_name=r[2],
+                    server_name=r[3],
+                    reason=r[4],
+                    requested_by=r[5],
+                    approved_by=r[6],
+                    status=ExceptionStatus(r[7]),
+                    created_at=r[8],
+                    expires_at=r[9],
+                    approved_at=r[10],
+                    revoked_at=r[11],
+                    tenant_id=r[12],
+                    approval_version=r[13],
+                    decided_by=r[14],
+                    iac_rule_id=r[15],
+                    iac_path=r[16],
+                    iac_resource=decode_iac_resource(r[17]),
+                ),
+                tenant,
             )
             for r in rows
         ]
 
-    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", tenant_id: str = "default") -> VulnException | None:
-        exceptions = self.list_all(status="active", tenant_id=tenant_id)
-        exceptions += self.list_all(status="approved", tenant_id=tenant_id)
+    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
+        exceptions = self.list_all(status="active", tenant_id=tenant)
+        exceptions += self.list_all(status="approved", tenant_id=tenant)
         for exc in exceptions:
             if exc.matches(vuln_id, package_name, server_name):
                 return exc

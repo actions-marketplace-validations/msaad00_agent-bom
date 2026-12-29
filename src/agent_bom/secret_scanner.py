@@ -16,7 +16,7 @@ Usage::
         line = f"{f['file']}:{f['line']} [{f['severity']}] {f['type']}"
 
 Compliance:
-- OWASP LLM01 — hardcoded credentials enable account takeover
+- OWASP LLM02 (2025) — sensitive information disclosure
 - CIS Controls 16.4 — encrypt or remove hardcoded secrets
 - SOC 2 CC6.1 — logical access security
 """
@@ -24,13 +24,35 @@ Compliance:
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
-from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_bom.runtime.patterns import CODE_CALL_ASSIGNMENT, CREDENTIAL_PATTERNS, PII_PATTERNS
-from agent_bom.scanners.repo_ignore import GITIGNORE_FILENAME, SCANNER_IGNORE_FILENAME, RepositoryIgnore
+from agent_bom import config
+from agent_bom.core.path_context import CONTEXT_SEVERITY
+from agent_bom.core.scan_budget import budget_stop_detail, current_source_budget
+from agent_bom.redaction.entropy import shannon_entropy as _shannon_entropy
+from agent_bom.runtime.patterns import PII_PATTERNS
+from agent_bom.runtime.pii_numbers import pii_value_valid
+from agent_bom.scanners.aws_secret_validation import AwsCredentialValidator, aws_secret_candidates, nearest_aws_secret
+from agent_bom.scanners.build_metadata import mask_build_config_quantities
+from agent_bom.scanners.credential_validation import CredentialValidator, ValidationStatus
+from agent_bom.scanners.public_source_samples import documentation_lines, mask_public_docstrings, mask_public_module_links
+from agent_bom.scanners.repo_ignore import RepositoryIgnore
+from agent_bom.scanners.secret_lines import ENTROPY_PLACEHOLDER_RE as _ENTROPY_PLACEHOLDER_RE
+from agent_bom.scanners.secret_lines import is_comment_line, is_documentation_sample, match_credential, match_file_secret
+from agent_bom.scanners.secret_models import SecretFinding as SecretFinding
+from agent_bom.scanners.secret_models import SecretScanResult as SecretScanResult
+from agent_bom.scanners.secret_path_context import apply_path_context as apply_path_context
+from agent_bom.scanners.secret_path_context import credential_severity as _credential_severity
+from agent_bom.scanners.secret_value_shape import QUOTED_STRING_EXTENSIONS, LineLocators, is_translation_file
+from agent_bom.scanners.source_pii import bare_number_has_field, machine_identity_match, package_metadata_contact, source_pii_match
 from agent_bom.traversal import iter_discovery_files
+
+logger = logging.getLogger(__name__)
+
+_TRANSLATION_PII_REASON = "translation catalog; personal-looking strings there are usually UI text or sample values, verify before acting"
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
@@ -156,6 +178,7 @@ _PII_CODE_EXTENSIONS = frozenset(
         ".ps1",
     }
 )
+_URL_USERINFO_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@'\"]*$")
 _PII_CONTEXT_RE = re.compile(
     r"(?:=|:|\b(?:addr|address|allowlist|bind|database|endpoint|host|ip|listen|proxy|redis|server|url|uri)\b)",
     re.IGNORECASE,
@@ -167,18 +190,27 @@ _PII_CONTEXT_RE = re.compile(
 # 10MB still holds one file in memory at a time, which is the cost of keeping
 # this simple — raise it further only alongside a line-streaming read.
 _MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
-_MAX_FILES = 1000
+_MAX_FILES = 10_000  # Scan one file at a time; report partial coverage if this budget is exhausted.
 
-# Additional patterns specific to file scanning (not in runtime patterns)
-_FILE_SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("Hardcoded password", re.compile(r'(?:password|passwd|pwd)\s*[=:]\s*["\'][^"\']{8,}["\']', re.IGNORECASE)),
-    ("Hardcoded secret", re.compile(r'(?:secret|secret_key)\s*[=:]\s*["\'][^"\']{8,}["\']', re.IGNORECASE)),
-    (
-        ".env password",
-        re.compile(r"^(?:DB_PASSWORD|DATABASE_PASSWORD|REDIS_PASSWORD|MYSQL_PASSWORD)\s*=\s*\S+", re.MULTILINE | re.IGNORECASE),
-    ),
-    (".env token", re.compile(r"^(?:AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_SECRET)\s*=\s*\S+", re.MULTILINE | re.IGNORECASE)),
-]
+
+# ── AWS live-secret validation (opt-in) ─────────────────────────────────────
+
+
+def _log_aws_validation_attempt(file_path: str, line_number: int, outcome: str) -> None:
+    """Audit-log a live AWS credential validation attempt.
+
+    Logs only the provider, a finding identifier (file:line), a timestamp, and
+    the true/false/unknown outcome — never the access key id, the secret
+    access key, or any field of the STS response (account id, ARN, user id).
+    """
+    logger.info(
+        "secret live-validation attempt provider=aws finding=%s:%s outcome=%s timestamp=%s",
+        file_path,
+        line_number,
+        outcome,
+        datetime.now(timezone.utc).isoformat(),
+    )
+
 
 # ── Entropy detection (opt-in) ───────────────────────────────────────────────
 # The named patterns above catch known credential *formats*. Entropy detection
@@ -186,7 +218,6 @@ _FILE_SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
 # secret-suggesting key — that no fixed pattern names. Opt-in (--detect-entropy)
 # because, even constrained to secret-named keys, it can surface false positives
 # (hashes, UUIDs, build IDs) that a baseline/allowlist would otherwise suppress.
-import math  # noqa: E402
 
 _ENTROPY_MIN_LEN = 20
 _ENTROPY_THRESHOLD = 3.5  # bits/char; base64-ish secrets score ~4.5-6, prose ~3
@@ -200,31 +231,6 @@ _ENTROPY_ASSIGN_RE = re.compile(
     """
     % _ENTROPY_MIN_LEN
 )
-# Obvious non-secrets to skip even when assigned to a secret-named key.
-_ENTROPY_PLACEHOLDER_RE = re.compile(
-    r"(?i)^(?:your[-_][a-z0-9_.-]+|x{3,}|placeholder(?:[-_][a-z0-9_.-]+)?|"
-    r"example(?:[-_][a-z0-9_.-]+)?|changeme(?:[-_]?\d*)?|none|null|true|false|"
-    r"enabled|disabled|\$\{[^}]*\}|\{\{[^}]*\}\}|<[a-z][^>]*>|/[a-z][^\s]*|"
-    r"https?://[^\s]+)$"
-)
-_ASSIGNED_VALUE_RE = re.compile(r"[=:]\s*['\"]?([^'\"\s,;#]+)")
-
-
-def _matched_assignment_is_placeholder(match: re.Match) -> bool:
-    """Return whether a secret-pattern match is an explicit sample value."""
-    assigned = _ASSIGNED_VALUE_RE.search(match.group(0))
-    return bool(assigned and _ENTROPY_PLACEHOLDER_RE.fullmatch(assigned.group(1)))
-
-
-def _shannon_entropy(value: str) -> float:
-    """Shannon entropy in bits/char — high for random tokens, low for words."""
-    if not value:
-        return 0.0
-    counts: dict[str, int] = {}
-    for ch in value:
-        counts[ch] = counts.get(ch, 0) + 1
-    n = len(value)
-    return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
 def _entropy_findings(line: str, rel_path: str, line_num: int) -> list[SecretFinding]:
@@ -251,75 +257,6 @@ def _entropy_findings(line: str, rel_path: str, line_num: int) -> list[SecretFin
 
 
 # ── Data model ───────────────────────────────────────────────────────────────
-
-
-@dataclass
-class SecretFinding:
-    """A hardcoded secret found in a source/config file."""
-
-    file_path: str
-    line_number: int
-    secret_type: str  # "AWS Access Key", "Email Address", etc.
-    severity: str  # "critical", "high", "medium"
-    matched_preview: str  # redacted evidence label; never includes matched bytes
-    category: str  # "credential", "pii", "secret"
-
-    def to_dict(self) -> dict:
-        return {
-            "file": self.file_path,
-            "line": self.line_number,
-            "type": self.secret_type,
-            "severity": self.severity,
-            "preview": self.matched_preview,
-            "category": self.category,
-        }
-
-
-@dataclass
-class SecretScanResult:
-    """Complete secret scan results for a project."""
-
-    findings: list[SecretFinding] = field(default_factory=list)
-    files_scanned: int = 0
-    warnings: list[str] = field(default_factory=list)
-    # Paths excluded by repository ignore rules. Skipping is a coverage claim,
-    # so it is counted and reported rather than silently dropped.
-    ignored_paths: int = 0
-
-    @property
-    def total(self) -> int:
-        return len(self.findings)
-
-    @property
-    def critical_count(self) -> int:
-        return sum(1 for f in self.findings if f.severity == "critical")
-
-    def to_dict(self) -> dict:
-        return {
-            "findings": [f.to_dict() for f in self.findings],
-            "files_scanned": self.files_scanned,
-            "ignored_paths": self.ignored_paths,
-            "total": self.total,
-            "critical": self.critical_count,
-            "by_type": _group_by(self.findings, "secret_type"),
-            "by_category": _group_by(self.findings, "category"),
-            # A refused path or a file-capped walk both report ``total: 0``.
-            # Without the warnings that reads as "this tree holds no secrets"
-            # instead of "we did not finish looking".
-            "warnings": list(self.warnings),
-            "complete": not self.warnings,
-        }
-
-
-def _group_by(findings: list[SecretFinding], attr: str) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for f in findings:
-        key = getattr(f, attr)
-        counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
-# ── Scanner ──────────────────────────────────────────────────────────────────
 
 
 def _should_scan(path: Path) -> bool:
@@ -358,6 +295,21 @@ def _is_agent_bom_report(content: str) -> bool:
     return head.startswith("cve_id,package,version,ecosystem,severity") or head.startswith("﻿cve_id,package,version,ecosystem,severity")
 
 
+def _read_scannable(file_path: Path, rel_path: str) -> str:
+    if file_path.is_symlink():
+        raise FileNotScannedError(f"{rel_path}: not scanned, file symlink")
+    try:
+        size = file_path.stat().st_size
+    except OSError as exc:
+        raise FileNotScannedError(f"{rel_path}: could not stat ({exc.strerror or exc})") from exc
+    if size > _MAX_FILE_SIZE:
+        raise FileNotScannedError(f"{rel_path}: not scanned, {size:,} bytes exceeds the {_MAX_FILE_SIZE:,}-byte ceiling")
+    try:
+        return file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise FileNotScannedError(f"{rel_path}: not scanned, could not be read ({exc.strerror or exc})") from exc
+
+
 class FileNotScannedError(Exception):
     """A file the scanner could not read. Never the same as a clean file.
 
@@ -367,117 +319,152 @@ class FileNotScannedError(Exception):
     """
 
 
-def _scan_file(file_path: Path, rel_path: str, *, detect_entropy: bool = False) -> list[SecretFinding]:
-    """Scan a single file for secrets.
+def scan_content(content: str, file_path: Path, rel_path: str, *, detect_entropy: bool = False) -> list[SecretFinding]:
+    """Scan already-read text with the same matchers and redaction as :func:`scan_secrets`.
+
+    ``file_path`` only decides which line classes apply (PII is limited to
+    config-like files); nothing is read from it.
+    """
+    return _scan_file(file_path, rel_path, detect_entropy=detect_entropy, content=content)
+
+
+def _pii_type(file_path: Path, line: str) -> str | None:
+    """Return the first personal value, continuing past non-personal matches."""
+    if not _should_scan_pii_line(file_path, line):
+        return None
+    locators: LineLocators | None = None
+    for name, pattern in PII_PATTERNS:
+        for match in pattern.finditer(line):
+            if machine_identity_match(name, match) or package_metadata_contact(file_path.name, line, name, match):
+                continue
+            locators = locators or LineLocators(line)
+            if locators.contains(match.start(), match.end()):
+                continue
+            if not pii_value_valid(name, match.group(0)) or not bare_number_has_field(line, name, match):
+                continue
+            if file_path.suffix.lower() in _PII_CODE_EXTENSIONS and not source_pii_match(line, name, match):
+                break
+            if name == "Email Address" and _URL_USERINFO_PREFIX_RE.search(line, 0, match.start()):
+                # URL userinfo belongs to credential detection, not personal email.
+                break
+            if name == "IP Address (IPv4)":
+                if not _IPV4_PII_CONTEXT_RE.search(line) or not _is_reportable_ipv4(match.group(0)):
+                    break
+            return name
+    return None
+
+
+def _aws_pair_status(
+    aws_validator: AwsCredentialValidator,
+    access_key: str,
+    paired_secret: str | None,
+    rel_path: str,
+    line_num: int,
+) -> ValidationStatus:
+    """Validate an access key with its paired secret.
+
+    With no secret key value to pair in this file no sts:GetCallerIdentity call
+    is possible, the same "unknown" verdict the generic validator returns for an
+    unsupported credential type, not a distinct failure state.
+    """
+    if paired_secret is None:
+        return "unknown"
+    status = aws_validator.validate(access_key, paired_secret)
+    _log_aws_validation_attempt(rel_path, line_num, status)
+    return status
+
+
+def _scan_file(
+    file_path: Path,
+    rel_path: str,
+    *,
+    detect_entropy: bool = False,
+    validator: CredentialValidator | None = None,
+    aws_validator: AwsCredentialValidator | None = None,
+    content: str | None = None,
+) -> list[SecretFinding]:
+    """Scan a single file (or its already-read ``content``) for secrets.
 
     Raises:
         FileNotScannedError: the file was not read, and no claim is made about it.
     """
-    try:
-        size = file_path.stat().st_size
-    except OSError as exc:
-        raise FileNotScannedError(f"{rel_path}: could not stat ({exc.strerror or exc})") from exc
-
-    if size > _MAX_FILE_SIZE:
-        raise FileNotScannedError(f"{rel_path}: not scanned, {size:,} bytes exceeds the {_MAX_FILE_SIZE:,}-byte ceiling")
-
-    try:
-        content = file_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise FileNotScannedError(f"{rel_path}: not scanned, could not be read ({exc.strerror or exc})") from exc
-
+    if content is None:
+        content = _read_scannable(file_path, rel_path)
     if _is_agent_bom_report(content):
         return []
 
     findings: list[SecretFinding] = []
-    lines = content.split("\n")
+    lines = mask_public_module_links(mask_public_docstrings(content, file_path), file_path).split("\n")
+    pii_lines = mask_build_config_quantities("\n".join(lines), file_path).split("\n")
+    aws_secrets = aws_secret_candidates(lines) if aws_validator is not None else []
+    code_file = file_path.suffix.lower() in QUOTED_STRING_EXTENSIONS
+    translation_file = is_translation_file(rel_path)
+    docstring_lines = documentation_lines(content, file_path)
 
     # Check each line against all patterns
     for line_num, line in enumerate(lines, 1):
-        # Skip comments
-        stripped = line.strip()
-        if stripped.startswith(("#", "//", "/*", "*")):
+        if is_comment_line(line):
             continue
+        in_docstring = line_num in docstring_lines
 
-        # Credential patterns (CRITICAL)
-        for name, pattern in CREDENTIAL_PATTERNS:
-            match = pattern.search(line)
-            if match:
-                if _matched_assignment_is_placeholder(match):
-                    break
-                # A secret-named variable assigned to a function/method call
-                # (e.g. OAuth token minting:
-                # `access_token = self.signing_key.sign(claims)`) is derived
-                # code, not a hardcoded literal. The generic patterns capture
-                # the value as an identifier/attribute chain; if it is
-                # immediately called, suppress the false positive. A real
-                # literal passed as a call argument (e.g. `k = load("AKIA...")`)
-                # still matches on the literal itself, whose match is not
-                # call-shaped here, so it is preserved.
-                if line[match.end() :].lstrip().startswith("(") and CODE_CALL_ASSIGNMENT.search(line):
-                    break
-                findings.append(
-                    SecretFinding(
-                        file_path=rel_path,
-                        line_number=line_num,
-                        secret_type=name,
-                        severity="critical",
-                        matched_preview="[CREDENTIAL_REDACTED]",
-                        category="credential",
-                    )
+        credential = match_credential(line, code_file=code_file)
+        if credential is not None and in_docstring and is_documentation_sample(credential[1], line):
+            credential = None
+        if credential is not None:
+            secret_type, secret_match = credential
+            validation_status: ValidationStatus | None = (
+                validator.validate(secret_type, secret_match.group(0)) if validator is not None else None
+            )
+            if secret_type == "AWS Access Key" and aws_validator is not None:
+                paired_secret = nearest_aws_secret(aws_secrets, line_num)
+                validation_status = _aws_pair_status(aws_validator, secret_match.group(0), paired_secret, rel_path, line_num)
+            findings.append(
+                SecretFinding(
+                    file_path=rel_path,
+                    line_number=line_num,
+                    secret_type=secret_type,
+                    matched_preview="[CREDENTIAL_REDACTED]",
+                    category="credential",
+                    validation_status=validation_status,
+                    **_credential_severity(rel_path, secret_type, secret_match),
                 )
-                break  # One finding per line for credentials
+            )
 
-        # File-specific secret patterns (HIGH)
-        for name, pattern in _FILE_SECRET_PATTERNS:
-            match = pattern.search(line)
-            if match and not _matched_assignment_is_placeholder(match):
-                findings.append(
-                    SecretFinding(
-                        file_path=rel_path,
-                        line_number=line_num,
-                        secret_type=name,
-                        severity="high",
-                        matched_preview="[SECRET_REDACTED]",
-                        category="secret",
-                    )
+        file_secret = match_file_secret(line, code_file=code_file, translation_file=translation_file)
+        if file_secret is not None and in_docstring and is_documentation_sample(file_secret[1], line):
+            file_secret = None
+        if file_secret is not None:
+            findings.append(
+                SecretFinding(
+                    file_path=rel_path,
+                    line_number=line_num,
+                    secret_type=file_secret[0],
+                    severity="high",
+                    matched_preview="[SECRET_REDACTED]",
+                    category="secret",
                 )
-                break
+            )
 
-        # PII patterns (MEDIUM) stay limited to structured config/secrets
-        # surfaces and config-like code lines. Markdown/plain-text docs are
-        # still scanned for credentials above, but generic emails/IPs there
-        # are usually examples or contacts.
-        if _should_scan_pii_line(file_path, line):
-            for name, pattern in PII_PATTERNS:
-                match = pattern.search(line)
-                if not match:
-                    continue
-                if name == "IP Address (IPv4)":
-                    if not _IPV4_PII_CONTEXT_RE.search(line) or not _is_reportable_ipv4(match.group(0)):
-                        # A routable service/configuration address is not itself
-                        # evidence of personal data. Require an explicit user,
-                        # client, visitor, or request-record field before
-                        # classifying the literal as PII.
-                        continue
-                findings.append(
-                    SecretFinding(
-                        file_path=rel_path,
-                        line_number=line_num,
-                        secret_type=name,
-                        severity="medium",
-                        matched_preview="[PII_REDACTED]",
-                        category="pii",
-                    )
+        pii_type = _pii_type(file_path, pii_lines[line_num - 1])
+        if pii_type is not None:
+            findings.append(
+                SecretFinding(
+                    file_path=rel_path,
+                    line_number=line_num,
+                    secret_type=pii_type,
+                    severity=CONTEXT_SEVERITY if translation_file else "medium",
+                    matched_preview="[PII_REDACTED]",
+                    category="pii",
+                    downgrade_reason=_TRANSLATION_PII_REASON if translation_file else None,
                 )
-                break
+            )
 
         # Entropy detection runs only on lines no named pattern already flagged,
         # so it adds coverage for novel secrets instead of duplicating findings.
         if detect_entropy and not any(f.line_number == line_num for f in findings):
             findings.extend(_entropy_findings(line, rel_path, line_num))
 
-    return findings
+    return apply_path_context(rel_path, findings)
 
 
 # RFC 5737 reserves these purely for documentation and examples; Python's
@@ -527,7 +514,24 @@ def _should_scan_pii_line(file_path: Path, line: str) -> bool:
     return suffix in _PII_CODE_EXTENSIONS and bool(_PII_CONTEXT_RE.search(line))
 
 
-def scan_secrets(project_path: str | Path, *, detect_entropy: bool = False) -> SecretScanResult:
+def _secret_file_limit() -> int:
+    budget = current_source_budget()
+    return min(_MAX_FILES, budget.secret_files) if budget is not None else _MAX_FILES
+
+
+def _file_limit_warning(file_limit: int) -> str:
+    if file_limit < _MAX_FILES:
+        return budget_stop_detail("Secret scan", file_limit)
+    return f"Stopped at {_MAX_FILES} files"
+
+
+def scan_secrets(
+    project_path: str | Path,
+    *,
+    detect_entropy: bool = False,
+    validate_credentials: bool = False,
+    aws_live_validation: bool | None = None,
+) -> SecretScanResult:
     """Scan a project directory for hardcoded secrets and PII.
 
     Uses the same 31 credential + 11 PII patterns from the runtime
@@ -536,9 +540,19 @@ def scan_secrets(project_path: str | Path, *, detect_entropy: bool = False) -> S
 
     Args:
         project_path: Root directory to scan.
+        validate_credentials: Explicit opt-in to bounded read-only authentication
+            checks of supported credentials (GitHub tokens, Stripe keys).
+            Default makes no outbound calls.
         detect_entropy: Also flag high-entropy values assigned to
             secret-suggesting keys (novel/unknown secrets no fixed pattern
             names). Opt-in — higher recall, some false positives.
+        aws_live_validation: Explicit opt-in to a single, bounded, read-only
+            sts:GetCallerIdentity call per discovered AWS access key (paired
+            with a discovered AWS secret key in the same file), to tell a
+            live credential from a dead/rotated one. Defaults to the
+            ``AGENT_BOM_SECRET_LIVE_VALIDATION_ENABLED`` operator setting
+            (off unless explicitly enabled) when left unset. Independent of
+            ``validate_credentials`` — AWS is the only provider this checks.
 
     Returns:
         SecretScanResult with findings, file count, and statistics.
@@ -547,8 +561,13 @@ def scan_secrets(project_path: str | Path, *, detect_entropy: bool = False) -> S
     if not project.is_dir():
         return SecretScanResult(warnings=[f"{project_path} is not a directory"])
 
+    if aws_live_validation is None:
+        aws_live_validation = config.SECRET_LIVE_VALIDATION_ENABLED
+
     result = SecretScanResult()
     file_count = 0
+    validator = CredentialValidator() if validate_credentials else None
+    aws_validator = AwsCredentialValidator() if aws_live_validation else None
 
     def traversal_error(_exc: OSError) -> None:
         warning = "Directory traversal incomplete; one or more paths could not be read"
@@ -557,18 +576,42 @@ def scan_secrets(project_path: str | Path, *, detect_entropy: bool = False) -> S
 
     ignore = RepositoryIgnore.for_root(project)
 
-    for f in sorted(iter_discovery_files(project, extra_skip_dirs=_SKIP_DIRS, on_error=traversal_error, ignore=ignore)):
+    unsafe_pruned = 0
+
+    def note_pruned(_path: Path, _reason: str) -> None:
+        nonlocal unsafe_pruned
+        unsafe_pruned += result.record_pruned_path(_reason)
+
+    def traversal_limit(limit: int) -> None:
+        result.warnings.append(f"Directory traversal stopped at {limit} discovered files")
+
+    # Consume lazily so our scan budget also bounds traversal work and memory.
+    for f in iter_discovery_files(
+        project,
+        extra_skip_dirs=_SKIP_DIRS,
+        on_error=traversal_error,
+        on_prune=note_pruned,
+        on_limit=traversal_limit,
+        ignore=ignore,
+    ):
         if not f.is_file():
             continue
         if not _should_scan(f.relative_to(project)):
             continue
-        if file_count >= _MAX_FILES:
-            result.warnings.append(f"Stopped at {_MAX_FILES} files")
+        if file_count >= _secret_file_limit():
+            result.warnings.append(_file_limit_warning(file_count))
             break
 
         rel = str(f.relative_to(project))
         try:
-            findings = _scan_file(f, rel, detect_entropy=detect_entropy)
+            if validator is None and aws_validator is None:
+                findings = _scan_file(f, rel, detect_entropy=detect_entropy)
+            else:
+                findings = _scan_file(f, rel, detect_entropy=detect_entropy, validator=validator, aws_validator=aws_validator)
+                if validator is not None:
+                    for finding in findings:
+                        if finding.category != "pii" and finding.validation_status is None:
+                            finding.validation_status = "unknown"
         except FileNotScannedError as skipped:
             # Named, and deliberately not counted: `files_scanned` is a coverage
             # claim, and a file nobody opened is not coverage.
@@ -578,9 +621,5 @@ def scan_secrets(project_path: str | Path, *, detect_entropy: bool = False) -> S
         result.findings.extend(findings)
 
     result.files_scanned = file_count
-    result.ignored_paths = ignore.ignored_count
-    if ignore.ignored_count:
-        result.warnings.append(
-            f"Skipped {ignore.ignored_count} path(s) excluded by repository ignore rules ({GITIGNORE_FILENAME} / {SCANNER_IGNORE_FILENAME})"
-        )
+    result.record_exclusions(ignore.ignored_count, unsafe_pruned)
     return result

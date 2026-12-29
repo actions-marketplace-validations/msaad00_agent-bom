@@ -54,3 +54,53 @@ a9ab4c116af8bc5086aca63933d12a675573bb4b:src/agent_bom/cloud/side_scan_targets.p
 9ab04a6e7577f0117410e3baeeddc87ac7ac97a2:tests/cloud/test_runtime_workload_evidence.py:gitlab-pat:379
 9ab04a6e7577f0117410e3baeeddc87ac7ac97a2:tests/cloud/test_runtime_workload_evidence.py:gitlab-deploy-token:381
 9ab04a6e7577f0117410e3baeeddc87ac7ac97a2:tests/cloud/test_runtime_workload_evidence.py:gitlab-runner-authentication-token:382
+
+# History-only: non-functional bearer/JWT redaction fixture. The current test
+# assembles the unusable JWT at runtime; this fingerprint exempts only its old line.
+cd496ee29315908bdc01d925ad155c10d96a4de5:tests/api/test_push_evidence_hardening.py:generic-api-key:209
+
+# History-only detector fixtures: intentionally altered AWS documentation key.
+# Current tests assemble the same non-functional detector input at runtime.
+f7b9e1c3a766d322afa17733fc5a20e8b961709d:tests/test_secret_scanner.py:aws-access-token:143
+f7b9e1c3a766d322afa17733fc5a20e8b961709d:tests/test_scanner_operator_messages.py:aws-access-token:25
+
+# History-only false positives from the default-campaign test fixture.
+# The current test generates its throwaway authentication value at runtime.
+a08bc8ae15904134d15fc289fff0d84a4067e639:tests/test_campaign_default_backend.py:generic-api-key:22
+a08bc8ae15904134d15fc289fff0d84a4067e639:tests/test_campaign_default_backend.py:generic-api-key:43
+
+# History-only false positive: a session lifetime argument name following an
+# authentication-method enum was mistaken for a credential. Arguments are now
+# on separate lines; this entry exempts only the original test call.
+cc3d86f9b6cca9ed3ee186f287ded454fd573207:tests/test_helm_replica_safety.py:generic-api-key:108
+# Historical non-functional detector input in the discovery characterization
+# fixture. The current fixture assembles the same input at runtime.
+458278cf05e2d297dfef9be50a278f701070cea4:tests/test_discovery_characterization.py:generic-api-key:110
+
+# Non-functional fixture value in a normalized-trace test asserting that credential values are rejected.
+615cdc9b75406cdd3a89ef34c2a48c52550c66ac:tests/test_normalized_trace_event.py:generic-api-key:244
+
+# History-only synthetic credential in the IaC path-redaction regression.
+# Replaced by a constructed fixture; no credential was provisioned.
+c64637d9a918d14df8240f8ac5c8f1050878b7ff:tests/test_iac_redacted_graph_roundtrip.py:github-pat:21
+# Side-scan docstring prose matched generic-api-key; no secret.
+3f98a7e090c4fb3e6798b4c030482eae1c4f4f4e:.gitleaksignore:generic-api-key:86
+6c67cca43f53a704055281b877354b899017414f:src/agent_bom/cloud/side_scan_targets.py:generic-api-key:256
+
+# History-only false positive: a hexadecimal digit sequence in the image
+# scanner regression. The current test generates this non-functional value.
+62ca10d6c3a984ff73d0e0b05b918b2b0a66108f:tests/test_image_layer_secrets.py:generic-api-key:124
+f4a1ca473a1e1a691e3d19856acbd8b65aa01028:tests/test_secret_assignment_accuracy.py:generic-api-key:44
+f4a1ca473a1e1a691e3d19856acbd8b65aa01028:tests/test_secret_assignment_accuracy.py:generic-api-key:46
+f4a1ca473a1e1a691e3d19856acbd8b65aa01028:tests/test_secret_assignment_accuracy.py:generic-api-key:100
+f4a1ca473a1e1a691e3d19856acbd8b65aa01028:tests/test_secret_assignment_accuracy.py:generic-api-key:123
+f4a1ca473a1e1a691e3d19856acbd8b65aa01028:tests/test_secret_assignment_accuracy.py:generic-api-key:134
+# Synthetic docstring sample later assembled at runtime (test_secret_docstring_samples.py).
+d4a0276d2a55d1e9eaeeeffa987eb2f6a5afbebe:tests/test_secret_docstring_samples.py:generic-api-key:51
+
+# Hybrid signing PR: two type annotations for an optional post-quantum signing
+# key parameter, and an error-code string passed to a PEM resolver. No secret
+# values; verified by reading each line.
+bdd95be2189886c77c22e2862836428dea78ec33:src/agent_bom/mcp_scan_attestation.py:generic-api-key:372
+bdd95be2189886c77c22e2862836428dea78ec33:src/agent_bom/sbom_attestation.py:generic-api-key:416
+bdd95be2189886c77c22e2862836428dea78ec33:src/agent_bom/hybrid_signing.py:generic-api-key:217

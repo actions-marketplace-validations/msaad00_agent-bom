@@ -26,9 +26,13 @@ import re
 from typing import Any, Optional
 
 from agent_bom.discovery_envelope import RedactionStatus, ScanMode, attach_envelope_to_agents
-from agent_bom.models import Agent, AgentType, MCPServer, Package, TransportType
+from agent_bom.models import Agent, AgentType, MCPServer, Package, ServerSurface, TransportType
 
 from .base import CloudDiscoveryError
+from .collection_errors import COLLECTION_ERRORS
+from .databricks_connection import databricks_read_warning, discovery_error_hint, resolved_workspace_host, sdk_value
+from .databricks_errors import databricks_read_errors, read_inventory
+from .gpu_managed_compute import databricks_gpu_profile, databricks_node_gpu_counts
 from .normalization import build_cloud_origin, build_cloud_state, build_package_purl, normalize_cloud_lifecycle_state
 
 logger = logging.getLogger(__name__)
@@ -37,6 +41,8 @@ logger = logging.getLogger(__name__)
 def discover(
     host: str | None = None,
     token: str | None = None,
+    *,
+    workspace_client: Any = None,
 ) -> tuple[list[Agent], list[str]]:
     """Discover AI agents from Databricks clusters and model serving endpoints.
 
@@ -65,137 +71,20 @@ def discover(
         ws_kwargs["token"] = token
 
     try:
-        ws = WorkspaceClient(**ws_kwargs)
-    except Exception as exc:
-        warnings.append(f"Could not connect to Databricks: {exc}")
+        ws = workspace_client if workspace_client is not None else WorkspaceClient(**ws_kwargs)
+    except databricks_read_errors() as exc:
+        warnings.append(f"Could not connect to Databricks. {databricks_read_warning('workspace', exc)} {discovery_error_hint(exc)}")
         return agents, warnings
 
-    resolved_host = host or os.environ.get("DATABRICKS_HOST", "")
+    resolved_host = resolved_workspace_host(ws, host or os.environ.get("DATABRICKS_HOST", ""))
 
-    # ── Clusters + Libraries ──────────────────────────────────────────────
-    try:
-        clusters = list(ws.clusters.list())
-    except PermissionDenied:
-        warnings.append("Access denied for Databricks clusters API. Check workspace permissions.")
-        clusters = []
-    except Exception as exc:
-        warnings.append(f"Could not list Databricks clusters: {exc}")
-        clusters = []
-
-    for cluster in clusters:
-        cluster_id = getattr(cluster, "cluster_id", "") or ""
-        cluster_name = getattr(cluster, "cluster_name", "") or cluster_id
-        state = getattr(cluster, "state", None)
-
-        # Only scan running or terminated (recently used) clusters
-        state_str = str(state).upper() if state else ""
-        lifecycle_state = normalize_cloud_lifecycle_state(
-            provider="databricks",
-            service="clusters",
-            resource_type="cluster",
-            raw_state=state_str,
-        )
-        if lifecycle_state is None:
-            continue
-
-        packages = _get_cluster_packages(ws, cluster_id, warnings)
-        if not packages:
-            continue
-
-        server = MCPServer(
-            name=f"cluster-libs:{cluster_id}",
-            command="spark",
-            args=[cluster_id],
-            transport=TransportType.UNKNOWN,
-            packages=packages,
-        )
-        agent = Agent(
-            name=f"databricks-cluster:{cluster_name}",
-            agent_type=AgentType.CUSTOM,
-            config_path=f"{resolved_host}/#/setting/clusters/{cluster_id}/configuration",
-            source="databricks",
-            mcp_servers=[server],
-            metadata={
-                "cloud_origin": build_cloud_origin(
-                    provider="databricks",
-                    service="clusters",
-                    resource_type="cluster",
-                    resource_id=cluster_id,
-                    resource_name=cluster_name,
-                    raw_identity={"cluster_id": cluster_id, "cluster_name": cluster_name},
-                ),
-                "cloud_state": build_cloud_state(
-                    provider="databricks",
-                    service="clusters",
-                    resource_type="cluster",
-                    lifecycle_state=lifecycle_state,
-                    raw_state=state_str,
-                    state_source="cluster.state",
-                ),
-            },
-        )
-        agents.append(agent)
-
-    # ── Model Serving Endpoints ───────────────────────────────────────────
-    try:
-        endpoints = list(ws.serving_endpoints.list())
-        for ep in endpoints:
-            ep_name = getattr(ep, "name", "unknown")
-            ep_state = getattr(ep, "state", None)
-            # ep_state.ready is an EndpointStateReady enum — use .value to get
-            # the raw string ("READY" / "NOT_READY") rather than the repr.
-            ready_enum = getattr(ep_state, "ready", None) if ep_state else None
-            state_str = getattr(ready_enum, "value", str(ready_enum or "")).upper()
-            lifecycle_state = normalize_cloud_lifecycle_state(
-                provider="databricks",
-                service="model-serving",
-                resource_type="serving-endpoint",
-                raw_state=state_str,
-            )
-            if lifecycle_state is None:
-                continue
-
-            server = MCPServer(
-                name=f"serving:{ep_name}",
-                command="model-serving",
-                transport=TransportType.STREAMABLE_HTTP,
-            )
-            agent = Agent(
-                name=f"databricks-serving:{ep_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"{resolved_host}/ml/endpoints/{ep_name}",
-                source="databricks",
-                mcp_servers=[server],
-                metadata={
-                    "cloud_origin": build_cloud_origin(
-                        provider="databricks",
-                        service="model-serving",
-                        resource_type="serving-endpoint",
-                        resource_id=ep_name,
-                        resource_name=ep_name,
-                        raw_identity={"name": ep_name},
-                    ),
-                    "cloud_state": build_cloud_state(
-                        provider="databricks",
-                        service="model-serving",
-                        resource_type="serving-endpoint",
-                        lifecycle_state=lifecycle_state,
-                        raw_state=state_str,
-                        state_source="state.ready",
-                    ),
-                },
-            )
-            agents.append(agent)
-
-    except PermissionDenied:
-        warnings.append("Access denied for Databricks model serving API.")
-    except Exception as exc:
-        warnings.append(f"Could not list Databricks serving endpoints: {exc}")
+    agents.extend(_discover_cluster_agents(ws, resolved_host, warnings, PermissionDenied))
+    agents.extend(_discover_serving_agents(ws, resolved_host, warnings, PermissionDenied))
 
     # Per-run discovery envelope (#2083 PR B).
     scope: list[str] = []
-    if host:
-        scope.append(f"databricks:workspace/{host}")
+    if resolved_host:
+        scope.append(f"databricks:workspace/{resolved_host}")
     attach_envelope_to_agents(
         agents,
         scan_mode=ScanMode.SAAS_READ_ONLY,
@@ -203,6 +92,7 @@ def discover(
         permissions_used=(
             "clusters:list",
             "clusters:get",
+            "clusters:list-node-types",
             "libraries:cluster_status:get",
             "serving-endpoints:list",
             "serving-endpoints:get",
@@ -210,6 +100,171 @@ def discover(
         redaction_status=RedactionStatus.CENTRAL_SANITIZER_APPLIED,
     )
     return agents, warnings
+
+
+def _discover_cluster_agents(
+    ws: Any,
+    resolved_host: str,
+    warnings: list[str],
+    permission_denied: Any,
+) -> list[Agent]:
+    """Build one agent per in-scope cluster that has installed libraries."""
+    agents: list[Agent] = []
+    # ── Clusters + Libraries ──────────────────────────────────────────────
+    result = read_inventory("clusters", ws.clusters.list)
+    clusters = result.records
+    warnings.extend(result.warnings)
+
+    node_gpus = databricks_node_gpu_counts(ws) if clusters else {}
+    for cluster in clusters:
+        try:
+            agent = _cluster_agent(ws, cluster, resolved_host, warnings, node_gpus)
+        except COLLECTION_ERRORS as exc:
+            warnings.append(databricks_read_warning("clusters", exc))
+            continue
+        if agent is not None:
+            agents.append(agent)
+    return agents
+
+
+def _cluster_agent(ws: Any, cluster: Any, resolved_host: str, warnings: list[str], node_gpus: dict[str, int] | None = None) -> Agent | None:
+    """Build the agent for a single cluster, or ``None`` when it is skipped.
+
+    A cluster without installed libraries is skipped unless it runs on GPU
+    nodes: GPU capacity is inventory in its own right.
+    """
+    cluster_id = getattr(cluster, "cluster_id", "") or ""
+    cluster_name = getattr(cluster, "cluster_name", "") or cluster_id
+    state = getattr(cluster, "state", None)
+
+    # Only scan running or terminated (recently used) clusters
+    state_str = sdk_value(state)
+    lifecycle_state = normalize_cloud_lifecycle_state(
+        provider="databricks",
+        service="clusters",
+        resource_type="cluster",
+        raw_state=state_str,
+    )
+    if lifecycle_state is None:
+        return None
+
+    packages = _get_cluster_packages(ws, cluster_id, warnings)
+    gpu = databricks_gpu_profile(cluster, node_gpus or {})
+    if not packages and gpu is None:
+        return None
+
+    server = MCPServer(
+        name=f"cluster-libs:{cluster_id}",
+        command="spark",
+        args=[cluster_id],
+        transport=TransportType.UNKNOWN,
+        surface=ServerSurface.AI_INVENTORY,
+        packages=packages,
+    )
+    agent = Agent(
+        name=f"databricks-cluster:{cluster_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"{resolved_host}/#/setting/clusters/{cluster_id}/configuration",
+        source="databricks",
+        mcp_servers=[server],
+        metadata={
+            "cloud_origin": build_cloud_origin(
+                provider="databricks",
+                service="clusters",
+                resource_type="cluster",
+                resource_id=cluster_id,
+                resource_name=cluster_name,
+                project_id=resolved_host or None,
+                raw_identity={"cluster_id": cluster_id, "cluster_name": cluster_name, "workspace_host": resolved_host},
+            ),
+            **({"gpu_compute": {**gpu, "workspace_host": resolved_host}} if gpu else {}),
+            "cloud_state": build_cloud_state(
+                provider="databricks",
+                service="clusters",
+                resource_type="cluster",
+                lifecycle_state=lifecycle_state,
+                raw_state=state_str,
+                state_source="cluster.state",
+            ),
+        },
+    )
+    origin = agent.metadata.get("cloud_origin")
+    if gpu is not None and isinstance(origin, dict) and isinstance(origin.get("scope"), dict):
+        origin["scope"]["gpu"] = True
+    return agent
+
+
+def _discover_serving_agents(
+    ws: Any,
+    resolved_host: str,
+    warnings: list[str],
+    permission_denied: Any,
+) -> list[Agent]:
+    """Build one agent per in-scope model serving endpoint."""
+    agents: list[Agent] = []
+    result = read_inventory("serving-endpoints", ws.serving_endpoints.list)
+    warnings.extend(result.warnings)
+    for ep in result.records:
+        try:
+            agent = _serving_endpoint_agent(ep, resolved_host)
+        except COLLECTION_ERRORS as exc:
+            warnings.append(databricks_read_warning("serving-endpoints", exc))
+            continue
+        if agent is not None:
+            agents.append(agent)
+
+    return agents
+
+
+def _serving_endpoint_agent(ep: Any, resolved_host: str) -> Agent | None:
+    """Build the agent for a single serving endpoint, or ``None`` when it is skipped."""
+    ep_name = getattr(ep, "name", "unknown")
+    ep_state = getattr(ep, "state", None)
+    # ep_state.ready is an EndpointStateReady enum — use .value to get
+    # the raw string ("READY" / "NOT_READY") rather than the repr.
+    ready_enum = getattr(ep_state, "ready", None) if ep_state else None
+    state_str = getattr(ready_enum, "value", str(ready_enum or "")).upper()
+    lifecycle_state = normalize_cloud_lifecycle_state(
+        provider="databricks",
+        service="model-serving",
+        resource_type="serving-endpoint",
+        raw_state=state_str,
+    )
+    if lifecycle_state is None:
+        return None
+
+    server = MCPServer(
+        name=f"serving:{ep_name}",
+        command="model-serving",
+        transport=TransportType.STREAMABLE_HTTP,
+        surface=ServerSurface.AI_INVENTORY,
+    )
+    return Agent(
+        name=f"databricks-serving:{ep_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"{resolved_host}/ml/endpoints/{ep_name}",
+        source="databricks",
+        mcp_servers=[server],
+        metadata={
+            "cloud_origin": build_cloud_origin(
+                provider="databricks",
+                service="model-serving",
+                resource_type="serving-endpoint",
+                resource_id=ep_name,
+                resource_name=ep_name,
+                project_id=resolved_host or None,
+                raw_identity={"name": ep_name, "workspace_host": resolved_host},
+            ),
+            "cloud_state": build_cloud_state(
+                provider="databricks",
+                service="model-serving",
+                resource_type="serving-endpoint",
+                lifecycle_state=lifecycle_state,
+                raw_state=state_str,
+                state_source="state.ready",
+            ),
+        },
+    )
 
 
 def _get_cluster_packages(
@@ -255,8 +310,8 @@ def _get_cluster_packages(
                     seen.add(pkg.name.lower())
                     packages.append(pkg)
 
-    except Exception as exc:
-        warnings.append(f"Could not get library status for cluster {cluster_id}: {exc}")
+    except databricks_read_errors() as exc:
+        warnings.append(databricks_read_warning("cluster-libraries", exc))
 
     return packages
 

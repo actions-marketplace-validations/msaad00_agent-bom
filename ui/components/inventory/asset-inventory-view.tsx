@@ -1,17 +1,22 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 
-import { ApiOfflineState } from "@/components/api-offline-state";
+import { InventoryErrorState } from "@/components/inventory/inventory-error-state";
 import { DataTable, type DataTableColumn } from "@/components/data-table";
+import { InventoryPagination } from "@/components/inventory/inventory-pagination";
 import { InventoryFacetBar } from "@/components/inventory/inventory-facet-bar";
 import { PageLaneHeader } from "@/components/page-lane";
 import { SeverityBadge } from "@/components/severity-badge";
-import { SplitLayout } from "@/components/split-layout";
+import { Drawer } from "@/components/drawer";
 import { StatStrip } from "@/components/stat-strip";
 import { PageEmptyState, PageLoadingState } from "@/components/states/page-state";
 import { AssetDetail } from "@/components/inventory/asset-detail";
+import { InventoryTypeChips } from "@/components/inventory/inventory-type-chips";
+import { capitalize, kindTypeCounts, rowTypeLabel } from "@/lib/inventory-units";
+import { useInventorySelection } from "@/lib/inventory-selection";
 import { useInventory } from "@/lib/inventory-context";
+import { assetIcon, assetKindLabel } from "@/lib/asset-icon-registry";
 import {
   ASSET_KIND_BY_ID,
   summarizeRows,
@@ -30,31 +35,35 @@ export function AssetInventoryView({
   onSeverityFilterChange?: ((severity: string) => void) | undefined;
 }) {
   const config = ASSET_KIND_BY_ID[kind];
+  const multiType = config.entityTypes.length > 1;
   const {
     model,
+    filters,
+    page,
+    summary: estateSummary,
     loading,
-    loadingMore,
-    hasMore,
     error,
     errorKind,
+    scopeConflict,
+    setFilter,
     details,
     detailLoadingId,
     detailError,
     clearFilters,
     reload,
-    loadMore,
     loadAssetDetail,
   } = useInventory();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const allRows = useMemo(() => model?.rowsByKind[kind] ?? [], [model, kind]);
-  const total = model?.totalsByKind[kind] ?? 0;
+  const filtered = Object.values(filters).some(Boolean);
+  const allTypesTotal = useMemo(
+    () => (estateSummary ? kindTypeCounts(config, estateSummary).reduce((sum, part) => sum + part.count, 0) : 0),
+    [config, estateSummary],
+  );
+  const typeNarrowed = multiType && Boolean(filters.type) && allTypesTotal > (model?.matchingTotal ?? 0);
   const loadedCount = model?.loadedByKind[kind] ?? 0;
   const summary = useMemo(() => summarizeRows(allRows), [allRows]);
-  const selected = useMemo(
-    () => allRows.find((row) => row.id === selectedId) ?? null,
-    [allRows, selectedId],
-  );
+  const { selected, select } = useInventorySelection(allRows, model?.scanId, loadAssetDetail);
 
   const header = (
     <PageLaneHeader
@@ -63,6 +72,15 @@ export function AssetInventoryView({
       subtitle={config.description}
     />
   );
+
+  if (scopeConflict) {
+    return <div className="space-y-5">
+      {header}
+      <PageEmptyState title="No assets match these filters"
+        detail="The selected types do not belong to this asset category. Other filters and the selected snapshot are retained." />
+      <button type="button" onClick={() => setFilter("type", "")} className="rounded-lg border border-outline px-3 py-2 text-sm hover:bg-surface-muted">Clear type filter</button>
+    </div>;
+  }
 
   if (loading && !model) {
     return (
@@ -80,12 +98,12 @@ export function AssetInventoryView({
     return (
       <div className="space-y-5">
         {header}
-        <ApiOfflineState detail={error} kind={errorKind} />
+        <InventoryErrorState error={error} errorKind={errorKind} onRetry={reload} />
       </div>
     );
   }
 
-  if (!model || total === 0) {
+  if (!model) {
     return (
       <div className="space-y-5">
         {header}
@@ -109,18 +127,27 @@ export function AssetInventoryView({
   const columns = buildColumns(kind);
 
   return (
-    <div className="flex min-h-0 flex-col gap-5">
+    <div className="flex min-h-0 flex-col gap-5" aria-busy={loading}>
       {header}
+      {loading ? <p role="status" className="text-xs text-ink-secondary">Updating results… showing previous results.</p> : null}
 
       <InventoryFacetBar
         severityFilter={severityFilter === "all" ? "" : severityFilter}
         onSeverityFilterChange={onSeverityFilterChange}
+        showTypeFilter={!multiType}
       />
+      <InventoryTypeChips kind={config} />
 
       <StatStrip
+        data-testid="inventory-kind-stats"
         items={[
-          { label: "Snapshot kind assets", value: total.toLocaleString() },
-          { label: "Matching filters", value: model.matchingTotal.toLocaleString() },
+          {
+            label: filtered ? "Matching filters" : multiType ? "All types" : config.unitLabel,
+            value: model.matchingTotal.toLocaleString(),
+          },
+          // A picked type narrows the count; the type facet still knows the
+          // all-types count under the other filters.
+          ...(typeNarrowed ? [{ label: "All types", value: allTypesTotal.toLocaleString() }] : []),
           { label: "Loaded rows", value: loadedCount.toLocaleString() },
           { label: "Loaded with findings", value: summary.withFindings.toLocaleString(), accent: summary.withFindings > 0 ? "warn" : "neutral" },
           { label: "Loaded direct findings", value: summary.totalFindings.toLocaleString() },
@@ -129,51 +156,30 @@ export function AssetInventoryView({
 
       <div className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-xs leading-5 text-[color:var(--text-secondary)]">
         <span className="font-medium text-[color:var(--text-secondary)]">Coverage:</span> {config.coverageNote}
-        {model.completeness && !model.completeness.complete ? (
-          <span className="ml-1 text-[color:var(--status-warn)]">
-            Exact totals and facets cover the whole filtered snapshot; displayed rows and their direct correlations are {model.completeness.status}.
-          </span>
-        ) : null}
-        {model.matchingTotal > loadedCount || hasMore ? (
-          <span className="text-[color:var(--text-tertiary)]">
-            {" "}
-            Showing {loadedCount.toLocaleString()}
-            {model.matchingTotal > loadedCount ? ` of ${model.matchingTotal.toLocaleString()} matching assets` : " matching assets"}
-            {hasMore ? " — more rows are available from the pinned snapshot." : "."}
-          </span>
-        ) : null}
-        {hasMore ? (
-          <button
-            type="button"
-            data-testid="inventory-load-more"
-            onClick={() => {
-              void loadMore();
-            }}
-            disabled={loadingMore}
-            className="ml-2 inline-flex rounded-md border border-[color:var(--border-subtle)] px-2 py-0.5 text-[11px] font-medium text-[color:var(--foreground)] transition hover:border-[color:var(--border-strong)] disabled:opacity-60"
-          >
-            {loadingMore ? "Loading…" : "Load more"}
-          </button>
-        ) : null}
+
       </div>
+
+      {estateSummary?.collection_coverage?.status === "partial" ? (
+        <p role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-ink-secondary">
+          Collection gap: {estateSummary.collection_coverage.reason}
+        </p>
+      ) : null}
+      <InventoryPagination />
 
       {model.matchingTotal === 0 ? (
         <PageEmptyState
-          title={`No ${config.label.toLowerCase()} match these filters`}
-          detail="The selected snapshot contains this asset kind, but no rows match the current whole-inventory filters."
+          title={Object.values(filters).some(Boolean) || page?.pagination.facet_filtered ? `No ${config.label.toLowerCase()} match these filters` : `No ${config.label.toLowerCase()} in the current scope`}
+          detail="No recorded assets of this type match the selected snapshot and filters. This does not establish collection coverage."
           action={{ label: "Clear filters", onClick: clearFilters, variant: "secondary" }}
         />
       ) : (
-        <SplitLayout
-        masterWidth="60%"
-        master={
+        <>
           <DataTable<AssetRow>
             columns={columns}
             rows={allRows}
             rowKey={(row) => row.id}
             onRowClick={(row) => {
-              setSelectedId(row.id);
-              void loadAssetDetail(row.id);
+              select(row.id);
             }}
             selectedKey={selected?.id}
             maxHeight="calc(100vh - 22rem)"
@@ -192,22 +198,21 @@ export function AssetInventoryView({
             }
             data-testid={`inventory-table-${kind}`}
           />
-        }
-        detail={selected ? (
+        <Drawer open={selected !== null} onClose={() => select(null)} title="Asset details" ariaLabel="Asset details" size="xl" resizable={false}>
+        {selected ? (
           <AssetDetail
             row={selected}
-            config={config}
             detail={details[selected.id]}
             loading={detailLoadingId === selected.id}
             error={detailError}
             scanId={model.scanId}
           />
         ) : null}
-        placeholder={`Select a ${config.singular} to see its posture, attributes, and correlations.`}
-        />
+        </Drawer>
+        </>
       )}
 
-      {error && errorKind === "network" ? (
+      {error && (errorKind === "network" || errorKind === "request") ? (
         <button type="button" onClick={reload} className="self-start text-xs text-[color:var(--text-tertiary)] underline">
           Retry
         </button>
@@ -239,29 +244,45 @@ function FindingsCell({ row }: { row: AssetRow }) {
 
 function buildColumns(kind: AssetKindId): DataTableColumn<AssetRow>[] {
   const config = ASSET_KIND_BY_ID[kind];
-  const secondaryFor = (row: AssetRow): string | undefined => {
+  const secondaryFor = (row: AssetRow, kindLabel: string): string | undefined => {
     if (kind === "packages") return [row.ecosystem, row.version].filter(Boolean).join(" · ") || undefined;
-    if (kind === "cloud") return [row.provider, row.environment].filter(Boolean).join(" · ") || undefined;
-    return row.entityType;
+    // The Type column already names the base type; repeat only a more specific kind.
+    const detail = multiType && rowTypeLabel(row.entityType, row.role).toLowerCase().endsWith(kindLabel.toLowerCase()) ? "" : kindLabel;
+    return [detail, row.provider, row.environment].filter(Boolean).join(" · ") || undefined;
   };
+
+  const multiType = config.entityTypes.length > 1;
+  const typeColumn: DataTableColumn<AssetRow>[] = multiType ? [{
+    key: "type",
+    header: "Type",
+    sortable: false,
+    width: "8rem",
+    cell: (row) => <span className="text-[color:var(--text-secondary)]">{capitalize(rowTypeLabel(row.entityType, row.role))}</span>,
+  }] : [];
 
   return [
     {
       key: "label",
-      header: config.primaryColumn,
+      header: multiType ? "Name" : capitalize(config.singular),
       sortable: false,
       cell: (row) => {
-        const secondary = secondaryFor(row);
+        const asset = { entityType: row.entityType, attributes: row.attributes };
+        const Icon = assetIcon(asset);
+        const secondary = secondaryFor(row, assetKindLabel(asset));
         return (
-          <div className="min-w-0">
-            <div className="truncate font-medium text-[color:var(--foreground)]">{row.label}</div>
-            {secondary ? (
-              <div className="truncate text-[11px] text-[color:var(--text-tertiary)]">{secondary}</div>
-            ) : null}
+          <div className="flex min-w-0 items-start gap-2">
+            <Icon aria-hidden="true" data-asset-glyph="true" className="mt-0.5 h-4 w-4 shrink-0 text-[color:var(--text-secondary)]" />
+            <div className="min-w-0">
+              <div className="break-words [overflow-wrap:anywhere] font-medium text-[color:var(--foreground)]">{row.label}</div>
+              {secondary ? (
+                <div className="break-words [overflow-wrap:anywhere] text-[11px] text-[color:var(--text-tertiary)]">{secondary}</div>
+              ) : null}
+            </div>
           </div>
         );
       },
     },
+    ...typeColumn,
     {
       key: "severity",
       header: "Finding severity",
@@ -283,7 +304,7 @@ function buildColumns(kind: AssetKindId): DataTableColumn<AssetRow>[] {
       width: "12rem",
       cell: (row) =>
         row.dataSources.length > 0 ? (
-          <span className="truncate text-[color:var(--text-tertiary)]">{row.dataSources.join(", ")}</span>
+          <span className="break-words [overflow-wrap:anywhere] text-[color:var(--text-tertiary)]">{row.dataSources.join(", ")}</span>
         ) : (
           <span className="text-[color:var(--text-tertiary)]">—</span>
         ),

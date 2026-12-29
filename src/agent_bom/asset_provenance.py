@@ -13,9 +13,11 @@ PACKAGE_VERSION_SOURCES = frozenset(
         "runtime_process",
         "image_sbom",
         "installed_package",
+        "installed_environment",
         "tool_cache",
         "lockfile",
         "command_pin",
+        "resolved_at_scan",
         "registry_latest",
         "unknown",
     }
@@ -23,6 +25,7 @@ PACKAGE_VERSION_SOURCES = frozenset(
 PACKAGE_VERSION_CONFIDENCE = frozenset({"exact", "high", "medium", "low", "unknown"})
 _VERSION_SOURCE_ALIASES = {
     "registry_fallback": "registry_latest",
+    "registry_latest_prerelease": "registry_latest",
     "registry": "registry_latest",
     "latest": "registry_latest",
     "sbom_ingest": "image_sbom",
@@ -41,16 +44,18 @@ _VERSION_SOURCE_CONFIDENCE = {
     "runtime_process": "exact",
     "image_sbom": "exact",
     "installed_package": "exact",
+    "installed_environment": "exact",
     "tool_cache": "high",
     "lockfile": "exact",
     "command_pin": "exact",
+    "resolved_at_scan": "medium",
     "registry_latest": "low",
     "unknown": "unknown",
 }
 # Version sources where the reported version came from the running/installed
 # host rather than the declared reference — a git ref pinned here is a
 # coincidence, not an exact match.
-_HOST_RESOLVED_VERSION_SOURCES = frozenset({"installed_package", "runtime_process", "image_sbom", "tool_cache"})
+_HOST_RESOLVED_VERSION_SOURCES = frozenset({"installed_package", "installed_environment", "runtime_process", "image_sbom", "tool_cache"})
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 
@@ -69,9 +74,11 @@ _VERSION_SOURCE_PRECEDENCE = {
     "runtime_process": 80,
     "image_sbom": 70,
     "installed_package": 60,
+    "installed_environment": 60,
     "tool_cache": 50,
     "lockfile": 40,
     "command_pin": 30,
+    "resolved_at_scan": 25,
     "registry_latest": 20,
     "unknown": 0,
 }
@@ -112,6 +119,7 @@ _VERSION_PROVENANCE_STRING_FIELDS = (
     "observed_at",
     "version_resolved_at",
     "legacy_version_source",
+    "pinned_version",
 )
 _VERSION_EVIDENCE_STRING_FIELDS = (
     "type",
@@ -124,6 +132,15 @@ _VERSION_EVIDENCE_STRING_FIELDS = (
     "container_image",
     "sbom_ref",
     "package_path",
+    "advisory_id",
+    "assessment",
+    "status",
+    "tag",
+    "checked_at",
+    "boundary",
+    "layer_id",
+    "repository_url",
+    "upstream_fix",
 )
 _VERSION_EVIDENCE_PATH_FIELDS = frozenset({"path", "source_file", "package_path"})
 _SENSITIVE_VALUE_RE = re.compile(r"(token|password|secret|api[_-]?key|credential|bearer|jwt)[^\s]*\s*[:=]", re.IGNORECASE)
@@ -320,6 +337,12 @@ def package_version_provenance(package: Any, inherited: dict[str, Any] | None = 
         if result["confidence"] == "exact":
             result["confidence"] = "low"
 
+    # `pinned_version` is what the source fixes; a floating reference has none,
+    # and its `resolved_version` is only the version observed this time.
+    result["pinned"] = bool(resolved_version) and not result.get("floating_reference", False)
+    if result["pinned"]:
+        result["pinned_version"] = resolved_version
+
     evidence = _sanitize_version_evidence_list(
         explicit.get("evidence") or _field(package, "version_evidence") or _occurrence_version_evidence(package)
     )
@@ -387,7 +410,7 @@ def _sanitize_version_provenance(value: dict[str, Any]) -> dict[str, Any]:
     result["version_source"] = normalize_package_version_source(result.get("version_source") or value.get("version_source"))
     result["confidence"] = normalize_package_version_confidence(result.get("confidence"), version_source=result["version_source"])
 
-    for field_name in ("resolved_from_registry", "floating_reference"):
+    for field_name in ("resolved_from_registry", "floating_reference", "pinned"):
         if value.get(field_name) is not None:
             result[field_name] = bool(value.get(field_name))
 
@@ -427,7 +450,7 @@ def _sanitize_version_evidence_list(value: Any) -> list[dict[str, Any]]:
             if safe:
                 if field_name in _VERSION_EVIDENCE_PATH_FIELDS:
                     safe = sanitize_path_label(safe)
-                elif field_name == "url":
+                elif field_name in {"url", "repository_url", "upstream_fix"}:
                     safe = sanitize_url(safe) or ""
                     if not safe:
                         continue
@@ -435,6 +458,9 @@ def _sanitize_version_evidence_list(value: Any) -> list[dict[str, Any]]:
         line = raw.get("line")
         if isinstance(line, int) and line > 0:
             item["line"] = line
+        count = raw.get("advisory_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            item["advisory_count"] = count
         if item:
             result.append(item)
     return result[:10]

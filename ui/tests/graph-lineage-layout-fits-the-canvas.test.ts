@@ -183,9 +183,9 @@ describe("the raw lineage layout is shaped like the canvas it lands on", () => {
   });
 
   it("leaves a graph that already fits exactly as dagre laid it out", () => {
-    // A 4-node chain and a 3-sibling fan already fit; reflowing them would
-    // churn the layout for no gain and break the one-node-per-rank reading.
-    for (const levels of [[1, 1, 1], [3]]) {
+    // A short chain already fits. Circular glyphs have labels below them,
+    // so sibling fans can benefit from reflow even with only three children.
+    for (const levels of [[1, 1, 1]]) {
       const withFit = layout(levels).nodes.map((n) => n.position);
       const { nodes, edges } = fanout(levels);
       const plain = applyDagreLayout(nodes, edges, {
@@ -195,6 +195,21 @@ describe("the raw lineage layout is shaped like the canvas it lands on", () => {
       }).nodes.map((n) => n.position);
       expect(withFit).toEqual(plain);
     }
+  });
+
+  it("keeps a short rank in one column so no relationship is drawn through a sibling", () => {
+    // Three inputs resolving to one package: wrapping that rank into two
+    // sub-columns routes the far column's links through the near one.
+    const ids = ["source", "image", "deployment", "package", "finding"];
+    const nodes: Node[] = ids.map((id) => ({ id, position: { x: 0, y: 0 }, data: {} }));
+    const edges: Edge[] = [
+      { id: "a", source: "source", target: "package" }, { id: "b", source: "image", target: "package" },
+      { id: "c", source: "deployment", target: "package" }, { id: "d", source: "package", target: "finding" },
+    ];
+    const laid = applyDagreLayout(nodes, edges, { ...READABLE_LINEAGE_DAGRE_LR, direction: "LR" }).nodes;
+    const x = new Map(laid.map((n) => [n.id, n.position.x]));
+    expect(new Set(["source", "image", "deployment"].map((id) => x.get(id))).size).toBe(1);
+    expect(x.get("source")!).toBeLessThan(x.get("package")!);
   });
 
   it("is deterministic for identical input", () => {

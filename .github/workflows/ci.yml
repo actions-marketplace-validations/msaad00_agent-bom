@@ -3,12 +3,32 @@ name: CI/CD Pipeline
 permissions:
   contents: read
 
+# Lanes (see docs/operations/CI_RUNBOOK.md "CI lanes"):
+#   pull_request   Test the PR merge result. Only confirmed Markdown diffs use smoke.
+#   merge_group    Repeat that suite on the actual group, including other PRs.
+#   push to main   the queue pushes the exact commit its merge-group run
+#                  proved, so a push only runs what that run cannot: Docker
+#                  (multi-arch) and, on dependency changes, the full musl
+#                  suite. A push without merge-group proof runs the merge-group
+#                  lanes itself. The release gate reads both runs.
+#   schedule       nightly (and workflow_dispatch): the 4-version suite with
+#                  the coverage floor (full-correctness.yml), the full musl
+#                  suite and every other lane. release.yml reruns the 4-version
+#                  suite on the tagged commit before publishing.
+# Supersede obsolete PR runs. Each main commit keeps an independent run;
+# scheduled/manual evidence uses separate event groups.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha) || github.event.pull_request.number || github.ref }}
+  # Distinct main groups also avoid replacing a pending main commit when
+  # another push arrives. PRs still cancel their superseded runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # Product screenshots are recaptured at release time; release workflows enforce freshness.
+  AGENT_BOM_DEFER_PRODUCT_PROOF: "1"
+  # A presence flag only: the pull token itself is read by the login steps.
+  DOCKERHUB_PULL_AUTH: ${{ secrets.DOCKERHUB_READ_TOKEN != '' }}
 
 on:
   push:
@@ -17,113 +37,155 @@ on:
     branches: [main]
   merge_group:
     types: [checks_requested]
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 jobs:
-  release-workflow-lint:
-    name: Release workflow lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Static guard against the two release-workflow startup_failure classes
-      # that GitHub reports with no logs and actionlint does not model:
-      #   1. a needs.<job> reference to a job not declared in needs:
-      #   2. a reusable-workflow call whose effective permissions are less than
-      #      the union the callee's jobs request (under a deny-all top-level)
-      # Network-free and dependency-free so it can be a hard required check.
-      - name: Validate release call-graph (needs + reusable-workflow permissions)
-        run: python3 scripts/lint_release_workflow.py .github/workflows/release.yml
-
   changes:
     name: Change Path Classifier
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     outputs:
+      # The PR-only Markdown exception never removes a queue check.
+      prose_only: ${{ steps.classify.outputs.prose_only }}
+      # Keep push routing and full-musl selection independent.
+      affected_shards: ${{ steps.affected-plan.outputs.shards }}
       action: ${{ steps.classify.outputs.action }}
       alpine: ${{ steps.classify.outputs.alpine }}
       alpine_full: ${{ steps.classify.outputs.alpine_full }}
-      compose: ${{ steps.classify.outputs.compose }}
-      docs: ${{ steps.classify.outputs.docs }}
-      docs_only: ${{ steps.classify.outputs.docs_only }}
-      endpoint: ${{ steps.classify.outputs.endpoint }}
-      graph_performance: ${{ steps.classify.outputs.graph_performance }}
-      helm: ${{ steps.classify.outputs.helm }}
-      postgres: ${{ steps.classify.outputs.postgres }}
-      python: ${{ steps.classify.outputs.python }}
-      ui: ${{ steps.classify.outputs.ui }}
+      alpine_pr: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.alpine_pr }}
+      native_image: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.native_image }}
+      mcp_images: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.mcp_images }}
+      api_image: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.api_image }}
+      compose: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.compose }}
+      docs: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.docs }}
+      docs_only: ${{ github.event_name == 'pull_request' && 'false' || steps.classify.outputs.docs_only }}
+      full_python: ${{ steps.classify.outputs.full_python }}
+      ui_container: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.ui_container }}
+      endpoint: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.endpoint }}
+      graph_performance: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.graph_performance }}
+      helm: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.helm }}
+      html_report: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.html_report }}
+      postgres: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.postgres }}
+      python: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.python }}
+      ui: ${{ github.event_name == 'pull_request' && 'true' || steps.classify.outputs.ui }}
+      queue_proven: ${{ steps.queue.outputs.queue_proven }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Keep ancestry for merge-base/diff without every historical image blob.
+          filter: blob:none
+          # Keep all ancestry and paths in the index. Materialize only the
+          # classifier, source tree and test catalog on the critical path.
+          sparse-checkout: |
+            scripts
+            src
+            tests
 
       - name: Classify changed paths
         id: classify
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          prose_only=false
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
+            # Compare the actual merge tree, including both sides of moves.
+            prose_only=$(git diff --no-renames --name-only -z "${{ github.event.pull_request.base.sha }}" "$GITHUB_SHA" | python3 scripts/ci_prose_only.py)
+          fi
+          echo "prose_only=$prose_only" >> "$GITHUB_OUTPUT"
+          comparison_base=""
+          comparison_head="$GITHUB_SHA"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")"
+            comparison_head="${{ github.event.pull_request.head.sha }}"
+            comparison_base="$(git merge-base "${{ github.event.pull_request.base.sha }}" "$comparison_head")"
           else
-            before="${{ github.event.before }}"
-            if [ -n "$before" ] && ! printf '%s' "$before" | grep -qE '^0+$'; then
-              changed="$(git diff --name-only "$before" "$GITHUB_SHA")"
+            # Include changes from superseded main runs, not only the last push.
+            # No usable proof/API response means all tracked paths are relevant.
+            candidates="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20" --jq '.workflow_runs[] | select(.conclusion == "success" and .event == "push" and .head_branch == "main" and .path == ".github/workflows/ci.yml") | .head_sha' || true)"
+            while IFS= read -r candidate; do
+              if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$candidate" "$GITHUB_SHA"; then
+                comparison_base="$candidate"
+                break
+              fi
+            done <<< "$candidates"
+            if [ -n "$comparison_base" ]; then
+              changed="$(git diff --name-only "$comparison_base" "$GITHUB_SHA")"
             else
-              changed="$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")"
+              changed="$(git ls-files)"
             fi
           fi
+          dependency_changed="$(printf '%s\n' "$changed" | python3 scripts/classify_ci_changes.py --base-ref "$comparison_base" --head-ref "$comparison_head" --dependency-paths)"
           action=false
           alpine=false
           alpine_full=false
+          native_image=false
           compose=false
           docs=false
           endpoint=false
           graph_performance=false
           helm=false
           postgres=false
-          # UI Validate boots a real Next.js standalone container and runs a
-          # Playwright e2e suite — slow, occasionally cold-runner flaky, and
-          # meaningful only when a PR actually changes UI code or its
-          # immediate API contracts. PRs that touch only deploy/, helm,
-          # docs, or compose used to block on a downstream UI/main
-          # regression they had nothing to do with. Opt in via path filter.
+          # Path hints for pushes and extra PR smoke coverage.
           ui=false
-          if printf '%s\n' "$changed" | grep -Eq '^(action\.yml|\.github/actions/|tests/fixtures/test-(sbom|policy)\.json$)'; then
+          if printf '%s\n' "$changed" | grep -E '^(action\.yml|\.github/actions/|tests/fixtures/test-(sbom(\.cdx)?|policy)\.json$)' > /dev/null; then
             action=true
           fi
           # Compose contract: every shipped compose file, the bootstrap SQL and
           # secrets they mount, the Dockerfiles they build, and the gate itself.
-          if printf '%s\n' "$changed" | grep -Eq '^(deploy/docker-compose|deploy/[^/]+/[^/]*/?docker-compose|deploy/supabase/|deploy/docker/|deploy/secrets/|examples/docker-compose|Dockerfile$|ui/Dockerfile$|scripts/check_compose_contract\.py$|tests/test_compose_)'; then
+          if printf '%s\n' "$changed" | grep -E '^(deploy/docker-compose|deploy/[^/]+/[^/]*/?docker-compose|deploy/supabase/|deploy/docker/|deploy/secrets/|examples/docker-compose|Dockerfile$|ui/Dockerfile$|scripts/check_compose_contract\.py$|tests/test_compose_)' > /dev/null; then
             compose=true
           fi
           # Changes to this workflow must exercise the Alpine job itself;
           # otherwise checkout/bootstrap fixes can merge without ever running
           # in the container they modify.
-          if printf '%s\n' "$changed" | grep -Eq '^(src/|tests/|pyproject\.toml|uv\.lock|Dockerfile|scripts/|\.github/workflows/ci\.yml$|\.github/actions/setup-python/)'; then
+          if printf '%s\n' "$changed" | grep -E '^(src/|tests/|pyproject\.toml|uv\.lock|Dockerfile|scripts/|\.github/workflows/ci\.yml$|\.github/actions/setup-python/)' > /dev/null; then
             alpine=true
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock|Dockerfile|\.github/actions/setup-python/)'; then
+          if printf '%s\n' "$dependency_changed" | grep -E '^(pyproject\.toml|uv\.lock|Dockerfile|\.github/actions/setup-python/)' > /dev/null; then
             alpine_full=true
+          fi
+          # Record dependency or workflow changes for path diagnostics.
+          alpine_pr="$alpine_full"
+          if printf '%s\n' "$changed" | grep -E '^\.github/workflows/ci\.yml$' > /dev/null; then
+            alpine_pr=true
+          fi
+          if printf '%s\n' "$dependency_changed" | grep -E '^(deploy/docker/Dockerfile.(native-app|snowpark)$|deploy/snowflake/native-app/|tests/test_(native_app_persistence|snowpark_image)\.py$|src/agent_bom/(api/snowflake_store\.py|cloud/snowflake)|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' > /dev/null; then
+            native_image=true
+          fi
+          # MCP server images: their Dockerfiles, the server and CLI code they
+          # start, dependency inputs, the smoke itself and the workflows that
+          # build them.
+          mcp_images=false
+          if printf '%s\n' "$dependency_changed" | grep -E '^(deploy/docker/Dockerfile\.(mcp|sse|public-mcp)$|src/agent_bom/(mcp_|mcp_tools/|cli/_server)|scripts/smoke_mcp_image\.py$|pyproject\.toml$|uv\.lock$|\.github/workflows/(ci|publish-mcp)\.yml$)' > /dev/null; then
+            mcp_images=true
+          fi
+          # The released API image: its Dockerfile and dependency inputs. The
+          # multi-arch build runs only after merge, so a package pin that no
+          # longer resolves must fail here first.
+          api_image=false
+          if printf '%s\n' "$dependency_changed" | grep -E '^(Dockerfile|\.dockerignore|pyproject\.toml|uv\.lock|\.github/workflows/ci\.yml)$' > /dev/null; then
+            api_image=true
           fi
           # The measured graph heap/scale assertion takes about six minutes by
           # itself. Keep it out of the general correctness suite, but require it
           # for graph implementation/tests and for changes to its CI contract.
-          if printf '%s\n' "$changed" | grep -Eq '^(src/agent_bom/(graph/|context_graph\.py$|graph_schema\.py$|db/graph_store\.py$)|tests/(graph/|test_(context_graph|graph_api|graph_schema|graph_store).*\.py$)|\.github/workflows/(ci|perf-scale-evidence)\.yml$|scripts/pytest_ci_plan\.py$|pyproject\.toml$)'; then
+          if printf '%s\n' "$dependency_changed" | grep -E '^(src/agent_bom/(graph/|context_graph\.py$|graph_schema\.py$|db/graph_store\.py$)|tests/(graph/|test_(context_graph|graph_api|graph_schema|graph_store).*\.py$)|\.github/workflows/(ci|perf-scale-evidence)\.yml$|scripts/pytest_ci_plan\.py$|pyproject\.toml$)' > /dev/null; then
             graph_performance=true
           fi
           # Strict docs build guard: any change to the MkDocs source tree, its
           # config, or the workflows that build/deploy it must prove
           # `mkdocs build --strict` still passes before it can reach main and
           # then break the release docs-deploy lane (issue #3631).
-          if printf '%s\n' "$changed" | grep -Eq '^(site-docs/|mkdocs\.yml$|\.github/workflows/(docs|ci)\.yml$|\.github/actions/setup-python/)'; then
+          if printf '%s\n' "$changed" | grep -E '^(site-docs/|mkdocs\.yml$|\.github/workflows/(docs|ci)\.yml$|\.github/actions/setup-python/)' > /dev/null; then
             docs=true
           fi
           # Scope rule: every module that writes to Postgres through the
@@ -132,62 +194,123 @@ jobs:
           # `src/agent_bom/api/postgres_` alone missed the scheduler and the
           # continuous-ingest drain, so the Postgres contract job was skipped
           # on the very PR that fixed a cloud_connections RLS WITH CHECK
-          # violation. Request-path binders (api/middleware.py, api/pipeline.py)
-          # are deliberately excluded: no integration test drives the ASGI app
-          # against real Postgres, so the job could not observe a regression
-          # there and gating those hot files would cost time for no signal.
-          if printf '%s\n' "$changed" | grep -Eq '^(src/agent_bom/api/(postgres_|storage_schema\.py|connection_store\.py|connection_scheduler\.py|proxy_replay_store\.py)|src/agent_bom/api/hub_observations_partition\.py|src/agent_bom/cloud/([a-z_]*event_ingest|runtime_workload_evidence_store)\.py|src/agent_bom/ticketing/postgres_store\.py|tests/test_postgres_|deploy/supabase/postgres/|scripts/check_postgres_schema_parity\.py$)'; then
+          # violation. The Python classifier also includes shared API/model
+          # inputs; this writer map preserves narrower ownership outside API.
+          if printf '%s\n' "$changed" | grep -E '^(src/agent_bom/api/(trace_collection/|stored_secrets/|postgres_|storage_schema\.py|connection_store\.py|connection_scheduler\.py|proxy_replay_store\.py|export_destination_store\.py|export_schedule_store\.py|export_scheduler\.py|storage/export_schedules\.py)|src/agent_bom/api/hub_observations_partition\.py|src/agent_bom/cloud/([a-z_]*event_ingest|runtime_workload_evidence_store|side_scan_lifecycle[a-z_]*)\.py|src/agent_bom/ticketing/postgres_store\.py|tests/cloud/test_side_scan_postgres_contract\.py$|tests/test_postgres_|tests/test_trace_collection_(postgres|recovery)\.py$|tests/test_export_(destination|schedule)_postgres\.py$|tests/test_stored_secret_reencrypt_postgres\.py$|tests/test_graph_adjacency_page\.py$|tests/test_graph_cross_vendor_index\.py$|deploy/supabase/postgres/|scripts/check_postgres_schema_parity\.py$)' > /dev/null; then
             postgres=true
           fi
-          # Python test suite: skip only when a PR clearly cannot affect it
-          # (docs/UI/deploy-only changes). Conservative by construction —
-          # anything under src/, tests/, scripts/, data/, packaging, or the
-          # CI definition itself runs the suite.
+          # Python fixture/self-check inputs. Full-suite routing is computed
+          # separately by classify_ci_changes.py.
           python=false
-          if printf '%s\n' "$changed" | grep -Eq '^(src/|tests/|scripts/|pyproject\.toml|uv\.lock|action\.yml|contracts/|data/|\.github/workflows/ci\.yml$|\.github/actions/)'; then
+          if printf '%s\n' "$changed" | grep -E '^(src/|tests/|scripts/|pyproject\.toml|uv\.lock|action\.yml|contracts/|data/|\.github/workflows/ci\.yml$|\.github/actions/)' > /dev/null; then
             python=true
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(deploy/endpoints/|scripts/(build-[^/]+|render_homebrew_formula\.py)|src/agent_bom/cli/_runtime\.py|tests/test_cli_runtime\.py|pyproject\.toml|uv\.lock|\.github/actions/setup-python/|site-docs/deployment/aws-company-rollout\.md$)'; then
+          if printf '%s\n' "$dependency_changed" | grep -E '^(deploy/endpoints/|scripts/(build-[^/]+|qualify_endpoint_collectors\.py|render_homebrew_formula\.py)|src/agent_bom/endpoint/|src/agent_bom/cli/_runtime\.py|src/agent_bom/core/file_lock\.py|src/agent_bom/storage/projection_cache\.py|tests/test_endpoint[^/]*\.py|tests/test_projection_cache_lease\.py|tests/test_cli_runtime\.py|pyproject\.toml|uv\.lock|\.github/actions/setup-python/|site-docs/deployment/aws-company-rollout\.md$)' > /dev/null; then
             endpoint=true
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(deploy/helm/agent-bom/|scripts/validate_helm_profiles\.py$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$changed" | grep -E '^(deploy/helm/agent-bom/|scripts/validate_helm_profiles\.py$|\.github/workflows/ci\.yml$)' > /dev/null; then
             helm=true
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(ui/|action\.yml|contracts/|src/agent_bom/(api/(routes/|models\.py|server\.py)|graph/|context_graph\.py|graph_schema\.py)|src/agent_bom/models\.py)'; then
+          # Report browser check: the HTML report's scripts, its browser test,
+          # the Playwright lockfile it runs from, and this workflow.
+          html_report=false
+          if printf '%s\n' "$changed" | grep -E '^(src/agent_bom/output/html/|tests/test_html_report_cytoscape_styles\.py$|tests/html_report_scale_fixtures\.py$|ui/package-lock\.json$|\.github/actions/setup-ui/|\.github/workflows/ci\.yml$)' > /dev/null; then
+            html_report=true
+          fi
+          if printf '%s\n' "$changed" | grep -E '^(ui/|\.github/workflows/ci\.yml$|\.github/actions/setup-ui/|docs/openapi/|action\.yml|contracts/|src/agent_bom/(api/(routes/|read_models/|error_envelope\.py|versioning\.py|models\.py|server\.py)|graph/|context_graph\.py|graph_schema\.py)|src/agent_bom/models\.py)' > /dev/null; then
             ui=true
           fi
-          classification="$(printf '%s\n' "$changed" | python3 scripts/classify_ci_changes.py)"
+          classification="$(printf '%s\n' "$changed" | python3 scripts/classify_ci_changes.py --base-ref "$comparison_base" --head-ref "$comparison_head")"
           printf '%s\n' "$classification" >> "$GITHUB_OUTPUT"
+          # Shared models/auth/storage and dependency inputs supplement the
+          # writer/migration map above. Only an explicit false may skip proof.
+          postgres_required="$(printf '%s\n' "$classification" | sed -n 's/^postgres_required=//p')"
+          if [ "$postgres_required" != "false" ]; then
+            postgres=true
+          fi
+          ui_container="$(printf '%s\n' "$classification" | sed -n 's/^ui_container=//p')"
+          if [ "$ui_container" != "false" ]; then
+            ui=true
+          fi
+          full_python="$(printf '%s\n' "$classification" | sed -n 's/^full_python=//p')"
           docs_only="$(printf '%s\n' "$classification" | sed -n 's/^docs_only=//p')"
           {
             echo "action=${action}"
             echo "alpine=${alpine}"
             echo "alpine_full=${alpine_full}"
+            echo "alpine_pr=${alpine_pr}"
+            echo "native_image=${native_image}"
+            echo "mcp_images=${mcp_images}"
+            echo "api_image=${api_image}"
             echo "compose=${compose}"
             echo "docs=${docs}"
             echo "endpoint=${endpoint}"
             echo "graph_performance=${graph_performance}"
             echo "helm=${helm}"
+            echo "html_report=${html_report}"
             echo "postgres=${postgres}"
             echo "python=${python}"
             echo "ui=${ui}"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### PR path classification"
+            echo "### CI selection"
+            echo "- Verified Markdown-only PR: $prose_only"
             echo ""
-            echo "- GitHub Action dogfood required: \`${action}\`"
-            echo "- Alpine/musl compatibility required: \`${alpine}\`"
-            echo "- Alpine/musl full-suite required: \`${alpine_full}\`"
-            echo "- Compose contract validation required: \`${compose}\`"
-            echo "- Docs strict build required: \`${docs}\`"
-            echo "- Documentation-only fast path: \`${docs_only}\`"
-            echo "- Endpoint packaging required: \`${endpoint}\`"
-            echo "- Measured graph performance required: \`${graph_performance}\`"
-            echo "- Helm profile validation required: \`${helm}\`"
-            echo "- Real Postgres integration required: \`${postgres}\`"
-            echo "- Python test suite required: \`${python}\`"
-            echo "- UI Validate (lint + test + build + e2e) required: \`${ui}\`"
+            echo "- GitHub Action dogfood input: \`${action}\`"
+            echo "- Alpine/musl compatibility input: \`${alpine}\`"
+            echo "- Alpine/musl full-suite required (post-merge): \`${alpine_full}\`"
+            echo "- Alpine/musl subset input: \`${alpine_pr}\`"
+            echo "- Compose contract validation input: \`${compose}\`"
+            echo "- Docs strict build input: \`${docs}\`"
+            echo "- Documentation-only input: \`${docs_only}\`"
+            echo "- Shared/unmapped Python input: \`${full_python}\`"
+            echo "- UI container build input: \`${ui_container}\`"
+            echo "- Endpoint packaging input: \`${endpoint}\`"
+            echo "- Measured graph performance input: \`${graph_performance}\`"
+            echo "- Helm profile validation input: \`${helm}\`"
+            echo "- HTML report browser check input: \`${html_report}\`"
+            echo "- Real Postgres integration input: \`${postgres}\`"
+            echo "- Python test suite input: \`${python}\`"
+            echo "- UI Validate (lint + test + build) input: \`${ui}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Plan affected-test shards
+        id: affected-plan
+        # Only verified prose PRs consume this matrix. Other PRs and pushes
+        # run the full shards. Manual and scheduled runs use the fixed matrix.
+        if: github.event_name == 'pull_request' && steps.classify.outputs.prose_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANGED_PATHS=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
+          mapfile -t CHANGED <<< "$CHANGED_PATHS"
+          SHARDS=$(python3 scripts/pytest_ci_affected.py --root . --matrix --include-smoke --correctness "${CHANGED[@]}")
+          echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+          echo "Affected-test shards: $SHARDS" >> "$GITHUB_STEP_SUMMARY"
+
+      # The merge queue pushes the exact commit its merge-group run tested, and
+      # that run finishes before the push. Lanes it already passed skip on the
+      # push; only the post-merge lanes (multi-arch Docker, full musl suite)
+      # run. A lookup failure, an unfinished or failed run, or a push that did
+      # not come through the queue keeps every push lane. Last step, so a
+      # failed classification never publishes a proof.
+      - name: Find merge-queue proof for this commit
+        id: queue
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          proven=false
+          listed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=merge_group&head_sha=$GITHUB_SHA&status=success&per_page=20" --jq '.workflow_runs[] | select(.event == "merge_group" and .status == "completed" and .conclusion == "success" and .path == ".github/workflows/ci.yml") | .head_sha')" || listed=""
+          while IFS= read -r candidate; do
+            if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] && [ "$candidate" = "$GITHUB_SHA" ]; then
+              proven=true
+            fi
+          done <<< "$listed"
+          echo "queue_proven=${proven}" >> "$GITHUB_OUTPUT"
+          echo "- Merge-group run already proved this commit: \`${proven}\`" >> "$GITHUB_STEP_SUMMARY"
 
   # 1. Security Scanning
   security:
@@ -195,18 +318,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.outputs.queue_proven != 'true' }}
     permissions:
       contents: read
     steps:
+      # Bound the first fetch, even when the connection never makes progress.
+      # Only the checkout can retry. Both paths require the same source.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
+        id: source
+        timeout-minutes: 1
+        continue-on-error: true
+        with: &security-history
           # The Docker base-image policy gate uses `git blame --porcelain` to
           # read the commit timestamp of `# pending-digest` markers and reject
           # them past 24h. A shallow checkout (the default fetch-depth=1) makes
           # git blame return nothing, which previously let stale markers pass
           # silently. Fetch full history so the gate enforces its SLA.
           fetch-depth: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && 1 || 0 }}
+          # check_version_alignment.py verifies PUBLISHED_VERSION names a real
+          # release tag; the shallow docs-only checkout needs tags for that.
+          fetch-tags: true
+          # Preserve blame, release tags and base lockfiles. Historical
+          # file contents are fetched only when a guard requests them.
+          filter: blob:none
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Retry incomplete security checkout
+        if: steps.source.outcome != 'success'
+        with: *security-history
+
+      - &verify-source
+        name: Verify source
+        id: verified
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      # Static guard against the two release-workflow startup_failure classes
+      # that GitHub reports with no logs and actionlint does not model:
+      #   1. a needs.<job> reference to a job not declared in needs:
+      #   2. a reusable-workflow call whose effective permissions are less than
+      #      the union the callee's jobs request (under a deny-all top-level)
+      # Network-free and dependency-free, so it rides in this required job
+      # instead of paying for its own runner.
+      - name: Validate release call-graph (needs + reusable-workflow permissions)
+        run: python3 scripts/lint_release_workflow.py .github/workflows/release.yml
 
       - name: Block Finder duplicate artifacts
         run: python scripts/check_duplicate_artifacts.py
@@ -235,18 +389,6 @@ jobs:
         # marker for at most one dependabot cycle (~24h).
         run: python scripts/check_docker_base_policy.py
 
-      - name: Workflow job timeout policy
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
-        # Closes the audit-4 P1 finding that #1995 only swept release.yml
-        # + post-merge-self-scan + container-rescan; the rest of
-        # .github/workflows/ still had jobs that could run unbounded and
-        # hold scarce runners. Every workflow job must declare
-        # timeout-minutes; reusable-workflow callers (`uses:`) inherit
-        # the timeout from the called workflow.
-        run: |
-          python -m pip install --quiet pyyaml
-          python scripts/check_workflow_timeouts.py
-
       - name: Comment hygiene — no chat/POC/task-id noise in source
         # Source: scripts/check_comment_hygiene.py
         # Conversational comments, LLM self-references, and internal task/audit
@@ -259,6 +401,13 @@ jobs:
         # re-rate tables belong in private notes — not docs/, site-docs/, or
         # CHANGELOG. Pure stdlib, fails fast.
         run: python scripts/check_public_docs_hygiene.py
+
+      - name: Changelog fragments parse
+        # Source: scripts/assemble_changelog.py
+        # PRs add changelog.d/<slug>.md instead of editing CHANGELOG.md's
+        # Unreleased section; a malformed fragment would only surface at
+        # release time. Pure stdlib, fails fast.
+        run: python scripts/assemble_changelog.py --check
 
       - name: Package layout — no new top-level src/agent_bom/*.py modules
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
@@ -316,12 +465,19 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv sync --frozen --extra dev
 
+      - name: Workflow job timeout policy
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        # Every job declares a timeout; reusable workflows inherit theirs.
+        run: uv run --no-sync python scripts/check_workflow_timeouts.py
+
       - name: Bandit (Static Security Analysis)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv run bandit -r src/ --severity-level medium
 
       - name: OSV Scanner (all lockfiles)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        env:
+          OSV_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         # `shell: bash` runs `bash --noprofile --norc -eo pipefail {0}`. Without
         # pipefail every `osv-scanner ... | tee` below exited with tee's status,
         # so the `|| { ... }` fixable-CVE branch was unreachable and this gate
@@ -336,31 +492,38 @@ jobs:
           echo "${OSV_SCANNER_SHA256}  /tmp/osv-scanner" | sha256sum -c -
           install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
 
-          # Pass only when every remaining CVE is unfixable (FIXED VERSION = --).
-          # Status is captured explicitly rather than inferred from a pipeline so
-          # the branch cannot silently stop being taken again.
+          # Preserve the unfixable-advisory policy using structured output.
+          # Scanner errors and malformed reports always fail closed.
+          # On a pull request or in the merge queue only fixable findings the
+          # change introduces fail: an advisory published against a lockfile
+          # already on main is fixed by its own PR, not by bouncing every
+          # queued one. Pushes, the nightly run and release.yml keep the full gate.
           osv_gate() {
-            lockfile="$1"; label="$2"; report="$3"
+            lockfile="$1"; report="$2"
             status=0
-            osv-scanner scan --config osv-scanner.toml --lockfile="$lockfile" 2>&1 | tee "$report" || status=$?
-            if [ "$status" -eq 0 ]; then
-              return 0
+            osv-scanner scan --format json --config osv-scanner.toml --lockfile="$lockfile" > "$report" || status=$?
+            if [ -z "${OSV_BASE_SHA:-}" ]; then
+              python scripts/check_osv_report.py "$report" "$status"
+              return
             fi
-            fixable=$(grep -E "^\|" "$report" | grep -v "| -- " | grep -v "OSV URL" | grep -v "+--" | head -5 || true)
-            if [ -n "$fixable" ]; then
-              echo "::error::osv-scanner found ${label} vulnerabilities with available fixes:"
-              echo "$fixable"
+            base_dir="$(mktemp -d)"; base_status=0
+            # An unreadable base commit is an error; only a lockfile the base lacks means no baseline.
+            if ! base_entry="$(git ls-tree --name-only "${OSV_BASE_SHA}" -- "$lockfile")"; then
+              echo "::error::cannot read base commit ${OSV_BASE_SHA} for the OSV baseline"
               return 1
             fi
-            echo "::warning::osv-scanner found only unfixable ${label} CVEs (no upstream fix) — passing"
-            return 0
+            if [ -n "$base_entry" ]; then
+              git show "${OSV_BASE_SHA}:${lockfile}" > "$base_dir/$(basename "$lockfile")"
+              osv-scanner scan --format json --config osv-scanner.toml --lockfile="$base_dir/$(basename "$lockfile")" > "$report.base" || base_status=$?
+            else
+              printf '{"results": []}' > "$report.base"
+            fi
+            python scripts/check_osv_report.py "$report" "$status" --baseline "$report.base" "$base_status"
           }
 
-          osv_gate uv.lock "uv.lock" /tmp/osv-uv.txt
-          osv_gate ui/package-lock.json "UI lockfile" /tmp/osv-ui.txt
-          osv_gate sdks/typescript/package-lock.json "TypeScript SDK lockfile" /tmp/osv-sdk.txt
-          # Scan dashboard deps — no unfixable-CVE carve-out, any finding fails.
-          osv-scanner scan --config osv-scanner.toml --lockfile=dashboard/requirements.txt
+          osv_gate uv.lock /tmp/osv-uv.json
+          osv_gate ui/package-lock.json /tmp/osv-ui.json
+          osv_gate sdks/typescript/package-lock.json /tmp/osv-sdk.json
 
       - name: Filesystem vulnerability scan (agent-bom — dogfood)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
@@ -387,25 +550,21 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: python scripts/check_npm_lockfile.py ui/package-lock.json sdks/typescript/package-lock.json
 
-      - name: npm audit (ui/ transitive deps)
+      - name: npm bulk advisory gate (ui/ transitive deps)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: |
           cd ui
-          npm config set fetch-retries 5
-          npm config set fetch-retry-mintimeout 20000
-          npm config set fetch-retry-maxtimeout 120000
-          npm ci --ignore-scripts
-          npm audit --audit-level=high
+          python ../scripts/check_npm_advisories.py package-lock.json
 
-      - name: npm audit (TypeScript SDK transitive deps)
+      - name: npm bulk advisory gate (TypeScript SDK transitive deps)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: |
           cd sdks/typescript
           npm config set fetch-retries 5
           npm config set fetch-retry-mintimeout 20000
           npm config set fetch-retry-maxtimeout 120000
-          npm ci --ignore-scripts
-          npm audit --audit-level=high
+          npm ci --ignore-scripts --no-audit
+          python ../../scripts/check_npm_advisories.py package-lock.json
 
       - name: JavaScript supply-chain guard
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
@@ -438,18 +597,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.outputs.queue_proven != 'true' }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Ratchets read trusted base files and the source gate uses a merge
+          # base. Keep all commits and fetch older file contents on demand.
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Documentation-only lint skip
         if: needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true'
         run: echo "No Python, generated contract, or dependency path changed."
 
       - uses: ./.github/actions/setup-python
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         with:
           python-version: '3.11'
 
@@ -466,13 +629,57 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv run make lint-ruff
 
+      - name: Architecture boundaries and complexity ratchet
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        env:
+          ARCHITECTURE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
+        run: uv run python scripts/check_architecture.py --base-ref "$ARCHITECTURE_BASE"
+
+      - name: Line ceiling (1,000 lines per file, 150 per Python function)
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        env:
+          ARCHITECTURE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
+        run: uv run python scripts/check_line_ceiling.py --base-ref "$ARCHITECTURE_BASE"
+
+      - name: Source changes carry tests
+        if: github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WAIVED: ${{ contains(github.event.pull_request.labels.*.name, 'no-tests-needed') }}
+        run: |
+          args=(--base "$BASE_SHA")
+          if [ "$WAIVED" = true ]; then args+=(--waived); fi
+          uv run python scripts/check_tests_accompany_source.py "${args[@]}"
+
       - name: Ruff format
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv run make format-check
 
+      # mypy's incremental cache re-validates every module by content hash, so
+      # a restored cache can only skip work, never hide an error. PRs restore
+      # main's cache read-only; only main pushes write, which keeps PR runs
+      # from filling the repository cache quota.
+      - name: Restore mypy cache
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}-
+
       - name: MyPy
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv run make lint-mypy
+
+      - name: Save mypy cache
+        if: >-
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
+          (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}-${{ github.sha }}
 
       - name: Env-var reference is current (config.py + allowlist gate)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
@@ -484,6 +691,20 @@ jobs:
         # declared in config.py nor explicitly allowlisted.
         run: uv run python scripts/generate_env_var_reference.py --check
 
+      - name: Graph data-model reference is current
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        # Generator: scripts/generate_graph_data_model.py
+        # Docs: docs/graph/DATA_MODEL.md, docs/graph/data-model/
+        # Fails when an entity, relationship, evidence tier, finding enum or
+        # normalization table changed without regenerating the reference.
+        run: uv run python scripts/generate_graph_data_model.py --check
+
+      - name: Experimental-feature reference is current
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        # Generator: scripts/generate_experimental_docs.py
+        # Doc: docs/EXPERIMENTAL.md (registry: src/agent_bom/core/experimental.py)
+        run: uv run python scripts/generate_experimental_docs.py --check
+
       - name: CLI reference alignment (fast preflight)
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         # Mirrors tests/test_public_docs_cli_alignment.py but runs in Lint so a
@@ -491,274 +712,56 @@ jobs:
         # in ~1 min instead of burning 6-8 min on the Test matrix.
         run: uv run python scripts/check_cli_reference_alignment.py
 
-      - name: Skill CLI citation alignment
+      - name: Docs and skill CLI citation alignment
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         run: uv run python scripts/check_skill_cli_citations.py
 
-  docs-strict:
-    name: Docs Strict Build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    # Build the MkDocs site in strict mode on PRs that touch docs so a broken
-    # link or nav entry fails here — fast, deploy-free — instead of only being
-    # caught by the release docs-deploy lane after it has already reached main
-    # (issue #3631). Mirrors the exact build invocation in
-    # .github/workflows/docs.yml but never publishes.
-    if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.docs == 'true'
-      )
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Plugin skills match the shared spec
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        # Generator: scripts/render_plugin_skills.py (spec: integrations/shared/skills.toml)
+        run: uv run python scripts/render_plugin_skills.py --check
 
-      - uses: ./.github/actions/setup-python
-        with:
-          python-version: '3.11'
+      - name: Plugin MCP launcher lock is current
+        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        # .mcp.json runs `uv run --frozen` against this lock, so it must match its
+        # pyproject. Regenerated by scripts/bump-version.py --published.
+        run: uv lock --check --project integrations/claude-code
 
       - name: Build site (strict, no deploy)
+        if: >-
+          !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+          (github.event_name != 'pull_request' && github.event_name != 'push') ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.docs == 'true'
+          )
         run: >-
           uv tool run
           --from mkdocs==1.6.1
           --with mkdocs-material==9.7.5
           --with mkdocstrings==1.0.3
           --with mkdocstrings-python==2.0.3
+          --with pymdown-extensions==11.0.2
           mkdocs build --strict
 
-  ui:
-    name: UI Validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    needs: changes
-    # PRs that touch no UI / API-contract / workflow paths skip this expensive
-    # lane. On pushes to main, Main UI Smoke is the canary and already builds
-    # the standalone app; keeping this required context skipped avoids a
-    # second full npm install/build for the same commit.
-    if: >-
-      !cancelled() && (
-        github.event_name != 'push' && (
-          github.event_name != 'pull_request' ||
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.ui == 'true'
-        )
-      )
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up UI toolchain
-        uses: ./.github/actions/setup-ui
-
-      - name: Install UI dependencies
-        run: |
-          cd ui
-          npm ci
-
-      - name: Guard UI lockfile drift
-        run: |
-          cd ui
-          cp package-lock.json /tmp/ui-package-lock.before.json
-          npm run lock:normalize
-          if ! diff -u /tmp/ui-package-lock.before.json package-lock.json; then
-            echo "::error::ui/package-lock.json drifted under the canonical UI toolchain. Run: cd ui && npm run lock:normalize"
-            exit 1
-          fi
-
-      - name: Verify UI toolchain contract
-        run: |
-          cd ui
-          npm run verify:toolchain
-
-      - name: UI lint
-        run: |
-          cd ui
-          npm run lint
-
-      - name: UI security headers in sync (next.config + vercel.json)
-        # Source: ui/lib/security-headers.mjs
-        # Sync script: ui/scripts/sync-vercel-headers.mjs
-        # Fails if ui/vercel.json drifts from the canonical security-headers
-        # module — closes #1954 against silent CSP regressions.
-        run: |
-          cd ui
-          npm run headers:check
-
-      - name: Set up Python for graph schema codegen
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: '3.11'
-
-      - name: Install API dependencies for graph schema codegen
-        run: uv sync --frozen --extra dev --extra api
-
-      - name: Graph schema codegen — Python ↔ TypeScript drift gate
-        # Source of truth: agent_bom.graph.types (#2255).
-        # Boots the API on a fresh port, regenerates ui/lib/graph-schema
-        # .generated.ts, and fails the build if the checked-in copy drifts.
-        # The error message tells the dev to run the codegen locally.
-        run: |
-          set -euo pipefail
-          AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1 uv run uvicorn agent_bom.api.server:app \
-            --host 127.0.0.1 --port 8422 --log-level warning \
-            > /tmp/codegen-api.log 2>&1 &
-          API_PID=$!
-          trap 'kill "$API_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:8422/health >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
-          if ! curl -fsS http://127.0.0.1:8422/health >/dev/null 2>&1; then
-            echo "::error::API never became ready on 127.0.0.1:8422 — cannot run graph-schema codegen drift gate"
-            tail -n 50 /tmp/codegen-api.log || true
-            exit 1
-          fi
-          cd ui
-          AGENT_BOM_GRAPH_SCHEMA_URL=http://127.0.0.1:8422/v1/graph/schema \
-            npm run codegen:graph-schema
-          if ! git diff --exit-code lib/graph-schema.generated.ts; then
-            echo ""
-            echo "::error::ui/lib/graph-schema.generated.ts is out of date relative to /v1/graph/schema."
-            echo "Run \`cd ui && npm run codegen:graph-schema\` locally and commit the result."
-            echo "Issue: https://github.com/msaad00/agent-bom/issues/2255"
-            exit 1
-          fi
-
-      - name: UI tests
-        run: |
-          cd ui
-          npm run test:run
-
-      - name: UI production build
-        run: |
-          cd ui
-          npm run build
-
-      - name: Verify standalone server output
-        run: |
-          test -d ui/.next/standalone || {
-            echo "::error::UI production build did not produce .next/standalone"
-            exit 1
-          }
-
-      - name: UI container smoke test
-        run: |
-          set -euo pipefail
-          cleanup() {
-            status=$?
-            if [ $status -ne 0 ]; then
-              docker logs agent-bom-ui-ci-smoke || true
-            fi
-            docker stop agent-bom-ui-ci-smoke >/dev/null 2>&1 || true
-            exit $status
-          }
-          docker build -f ui/Dockerfile -t agent-bom-ui:ci-test ui
-          docker run -d --rm --name agent-bom-ui-ci-smoke -p 3000:3000 -e NEXT_PUBLIC_API_URL= agent-bom-ui:ci-test
-          trap cleanup EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/ >/dev/null; then
-              break
-            fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:3000/ >/dev/null || {
-            echo "::error::UI container did not become healthy in time"
-            exit 1
-          }
-
-      - name: UI bundle budget
-        run: |
-          cd ui
-          npm run bundle:check
-
-      - name: Install Playwright browser
-        run: |
-          cd ui
-          npx playwright install chromium
-
-      - name: UI E2E
-        run: |
-          cd ui
-          npm run test:e2e
-
-      # Release parity gate. The release workflow builds the dashboard with
-      # NEXT_EXPORT=1 (output: export) for the Python package, whereas the
-      # steps above build in standalone mode. Export mode enforces stricter
-      # rules — e.g. every dynamic route must supply generateStaticParams — so
-      # an export-incompatible route (like /accounts/[ref]) passes standalone
-      # CI yet breaks the release build. Run the export build last (it
-      # overwrites .next/out, so it must follow the bundle:check + E2E steps
-      # that consume the standalone output) to catch it in PR CI, not at
-      # release time. Keep in sync with .github/workflows/release.yml.
-      - name: UI static-export build (release parity)
-        run: |
-          cd ui
-          rm -rf .next out
-          NEXT_EXPORT=1 npm run build
-          test -f out/index.html || {
-            echo "::error::NEXT_EXPORT=1 build did not produce ui/out/index.html"
-            exit 1
-          }
-
-  compose-contract:
-    name: Compose Contract Validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    # Path-filtered: this only has something to say when a compose file, the
-    # SQL/secrets it mounts, or a Dockerfile it builds actually changes.
-    if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.compose == 'true'
-      )
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-python
-        with:
-          python-version: "3.11"
-
-      - name: Install dependencies
-        run: uv sync --frozen
-
-      # Nothing in CI has ever run `docker compose config` against these files,
-      # while docs/DEPLOY_PLATFORM.md told operators the stack passes it. The
-      # gate also asserts the RENDERED graph, because "exited 0" is not a test.
       - name: Validate every shipped compose file and overlay combination
+        if: >-
+          !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+          (github.event_name != 'pull_request' && github.event_name != 'push') ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.compose == 'true'
+          )
         shell: bash
         run: |
           set -euo pipefail
           uv run python scripts/check_compose_contract.py
 
-  helm-profiles:
-    name: Helm Profile Validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.helm == 'true'
-      )
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Install Helm
+        if: >-
+          !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+          (github.event_name != 'pull_request' && github.event_name != 'push') ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.helm == 'true'
+          )
         run: |
           set -euo pipefail
           HELM_VERSION="3.18.6"
@@ -771,9 +774,21 @@ jobs:
           helm version
 
       - name: Render shipped Helm profiles
+        if: >-
+          !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+          (github.event_name != 'pull_request' && github.event_name != 'push') ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.helm == 'true'
+          )
         run: python3 scripts/validate_helm_profiles.py
 
       - name: Assert ClusterRoles stay scanner-only (no write verbs)
+        if: >-
+          !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+          (github.event_name != 'pull_request' && github.event_name != 'push') ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.helm == 'true'
+          )
         run: |
           set -euo pipefail
           helm template agent-bom deploy/helm/agent-bom > "${RUNNER_TEMP}/rendered.yaml"
@@ -830,13 +845,578 @@ jobs:
           print("ClusterRole RBAC is read-only (scanner-only posture intact)")
           PY
 
+
+  ui:
+    name: UI Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    # UI validation includes lockfile/toolchain guards, lint,
+    # graph-schema drift. Unit tests run in parallel in ui-unit. `ui-export` builds the NEXT_EXPORT
+    # bundle the release packages in parallel. The standalone container smoke,
+    # bundle budget, and Playwright E2E run in parallel in `ui-e2e`. Main pushes run both jobs, so a green
+    # main run still carries the complete UI proof the release gate reads.
+    if: >-
+      !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      )
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+
+      - name: Install UI dependencies
+        run: |
+          cd ui
+          npm ci
+
+      - name: Guard UI lockfile drift
+        run: |
+          cd ui
+          cp package-lock.json /tmp/ui-package-lock.before.json
+          npm run lock:normalize
+          if ! diff -u /tmp/ui-package-lock.before.json package-lock.json; then
+            echo "::error::ui/package-lock.json drifted under the canonical UI toolchain. Run: cd ui && npm run lock:normalize"
+            exit 1
+          fi
+
+      - name: Verify UI toolchain contract
+        run: |
+          cd ui
+          npm run verify:toolchain
+
+      - name: Verify browser shard recovery
+        run: node --test scripts/ui-shard-watchdog.test.cjs
+
+      - name: Verify development server startup
+        run: |
+          cd ui
+          node scripts/smoke-dev-startup.mjs
+
+      - name: UI lint
+        run: |
+          cd ui
+          npm run lint
+
+      - name: UI security headers in sync (next.config + vercel.json)
+        # Source: ui/lib/security-headers.mjs
+        # Sync script: ui/scripts/sync-vercel-headers.mjs
+        # Fails if ui/vercel.json drifts from the canonical security-headers
+        # module — closes #1954 against silent CSP regressions.
+        run: |
+          cd ui
+          npm run headers:check
+
+      - name: Set up Python for graph schema codegen
+        uses: ./.github/actions/setup-python
+        with:
+          python-version: '3.11'
+
+      - name: Install API dependencies for graph schema codegen
+        run: uv sync --frozen --extra dev --extra api
+
+      - name: Graph schema codegen — Python ↔ TypeScript drift gate
+        # Source of truth: agent_bom.graph.types (#2255).
+        # Boots the API on a fresh port, regenerates ui/lib/graph-schema
+        # .generated.ts, and fails the build if the checked-in copy drifts.
+        # The error message tells the dev to run the codegen locally.
+        run: |
+          set -euo pipefail
+          AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1 uv run uvicorn agent_bom.api.server:app \
+            --host 127.0.0.1 --port 8422 --log-level warning \
+            > /tmp/codegen-api.log 2>&1 &
+          API_PID=$!
+          trap 'kill "$API_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8422/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          if ! curl -fsS http://127.0.0.1:8422/health >/dev/null 2>&1; then
+            echo "::error::API never became ready on 127.0.0.1:8422 — cannot run graph-schema codegen drift gate"
+            tail -n 50 /tmp/codegen-api.log || true
+            exit 1
+          fi
+          cd ui
+          AGENT_BOM_GRAPH_SCHEMA_URL=http://127.0.0.1:8422/v1/graph/schema \
+            npm run codegen:graph-schema
+          if ! git diff --exit-code lib/graph-schema.generated.ts; then
+            echo ""
+            echo "::error::ui/lib/graph-schema.generated.ts is out of date relative to /v1/graph/schema."
+            echo "Run \`cd ui && npm run codegen:graph-schema\` locally and commit the result."
+            echo "Issue: https://github.com/koda-ai-studio/agent-bom/issues/2255"
+            exit 1
+          fi
+
+      - name: OpenAPI and UI API types drift gate
+        # docs/openapi/v1.json is exported from the FastAPI routes and
+        # ui/lib/api-schema.generated.ts is generated from it; both must be
+        # committed in step with the code. Regenerate locally with
+        # `python scripts/export_openapi.py && cd ui && npm run codegen:api-schema`.
+        run: |
+          set -euo pipefail
+          uv run python scripts/export_openapi.py --check
+          cd ui
+          if ! npm run codegen:api-schema:check; then
+            echo "::error::ui/lib/api-schema.generated.ts is out of date relative to docs/openapi/v1.json. Run \`cd ui && npm run codegen:api-schema\` and commit the result."
+            exit 1
+          fi
+          node scripts/codegen-consequence-sdk.mjs --check
+
+
+  ui-unit:
+    name: UI unit tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      )
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+      - name: Install UI dependencies
+        run: cd ui && npm ci
+      - name: UI tests
+        run: cd ui && npm run test:run -- --shard=${{ matrix.shard }}/2
+
+  ui-standalone:
+    name: UI standalone build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        github.event_name != 'push'
+      )
+    outputs:
+      artifact_id: ${{ steps.publish.outputs.artifact-id }}
+      browser_plan: ${{ steps.build.outputs.browser_plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the production sources, runner scripts and reference fixtures.
+          sparse-checkout: |
+            .github/actions
+            scripts
+            examples
+            ui
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ui
+      # Incremental TypeScript rechecks changed inputs. Never cache compiled
+      # assets, dependencies or browser results. Only main publishes metadata.
+      - name: Restore dashboard type metadata
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ui/.next/cache/.tsbuildinfo
+          key: dashboard-types-v1-${{ runner.os }}-${{ hashFiles('ui/package-lock.json', 'ui/tsconfig.json', 'ui/next.config.ts') }}-${{ github.sha }}
+          restore-keys: dashboard-types-v1-${{ runner.os }}-${{ hashFiles('ui/package-lock.json', 'ui/tsconfig.json', 'ui/next.config.ts') }}-
+      - name: UI production build
+        id: build
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline
+          # List once against this checkout while webpack compiles. A planner
+          # failure must block publication even when the dashboard builds.
+          node scripts/e2e-shard-plan.mjs --check 12 --json > "$RUNNER_TEMP/browser-plan.json" &
+          planner=$!
+          npm run build
+          wait "$planner"
+          test -s "$RUNNER_TEMP/browser-plan.json"
+          printf 'browser_plan=%s\n' "$(cat "$RUNNER_TEMP/browser-plan.json")" >> "$GITHUB_OUTPUT"
+      - name: UI bundle budget
+        run: cd ui && npm run bundle:check
+      - name: Stage standalone runtime and static chunks
+        run: python3 scripts/ci_dashboard_build.py stage
+      - id: publish
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dashboard-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dashboard-build
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      # Queue-proven pushes skip this build. Let the existing nightly build
+      # on main refresh incremental type data without another runner.
+      - name: Save dashboard type metadata
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ui/.next/cache/.tsbuildinfo
+          key: dashboard-types-v1-${{ runner.os }}-${{ hashFiles('ui/package-lock.json', 'ui/tsconfig.json', 'ui/next.config.ts') }}-${{ github.sha }}
+
+  ui-product-proof:
+    name: UI product proof
+    runs-on: ubuntu-latest
+    # Install, build and the full capture took 236 s on a hosted runner; it runs beside
+    # the E2E shards, so the queue's wall time is unchanged. The limit only stops a hang.
+    timeout-minutes: 10
+    needs: [changes, ui-standalone]
+    # Run beside the other UI lanes; never publish or commit PR captures.
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      )
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+      - name: Set up Python for capture projections
+        uses: ./.github/actions/setup-python
+      - name: Install capture dependencies
+        run: |
+          uv sync --frozen --extra api
+          cd ui
+          npm ci --prefer-offline
+          npx playwright install chromium --only-shell
+          # Use the same headless shell as E2E. Install OS libraries only if
+          # the runner image cannot launch it, then verify again.
+          probe() { node -e 'require("playwright").chromium.launch().then(browser => browser.close())'; }
+          if ! probe; then
+            npx playwright install --with-deps chromium --only-shell
+            probe
+          fi
+      - name: Restore verified dashboard
+        uses: ./.github/actions/restore-dashboard
+        with:
+          artifact-id: ${{ needs.ui-standalone.outputs.artifact_id }}
+      - name: Verify product proof without publishing
+        run: |
+          set -euo pipefail
+          cd ui
+          PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" npm run capture:product-proof 2>&1 | tee "$RUNNER_TEMP/product-proof.log"
+      - name: Retain capture failure diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: product-proof-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/product-proof.log
+            /tmp/agent-bom-capture-failure-*/**
+            ${{ runner.temp }}/agent-bom-capture-failure-*/**
+          retention-days: 3
+          if-no-files-found: warn
+
+  ui-export:
+    name: UI export build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    # Runs beside `ui` rather than after it so the UI PR lane stays inside the
+    # five-minute budget; same trigger as `ui`.
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      )
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+
+      - name: Install UI dependencies
+        run: |
+          cd ui
+          npm ci
+
+      # Release parity gate. The release workflow builds the dashboard with
+      # NEXT_EXPORT=1 (output: export) for the Python package. Export mode
+      # enforces stricter rules than standalone -- every dynamic route must
+      # supply generateStaticParams -- so an export-incompatible route breaks
+      # the release build. Keep in sync with .github/workflows/release.yml.
+      - name: UI static-export build (release parity)
+        run: |
+          cd ui
+          rm -rf .next out
+          NEXT_EXPORT=1 npm run build
+          test -f out/index.html || {
+            echo "::error::NEXT_EXPORT=1 build did not produce ui/out/index.html"
+            exit 1
+          }
+
+  # Browser workers serve the same immutable build. The required gate below
+  # still rejects missing shards and incomplete product proof.
+  ui-e2e-shard:
+    name: UI E2E shard (${{ matrix.shard }}/12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes, ui-standalone]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        github.event_name != 'push'
+      )
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the production sources, runner scripts and reference fixtures.
+          sparse-checkout: |
+            .github/actions
+            scripts
+            examples
+            ui
+          persist-credentials: false
+
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+
+      - name: Install UI dependencies
+        run: |
+          cd ui
+          npm ci --prefer-offline
+
+      - name: Restore verified dashboard
+        uses: ./.github/actions/restore-dashboard
+        with:
+          artifact-id: ${{ needs.ui-standalone.outputs.artifact_id }}
+
+      - name: Install Playwright browser
+        run: |
+          cd ui
+          npx playwright install chromium --only-shell
+
+      - name: UI E2E
+        env:
+          E2E_PLAN: ${{ needs.ui-standalone.outputs.browser_plan }}
+          # Failure traces contain only the checked-in synthetic graph fixtures.
+          GRAPH_SCAN_ARTIFACT: ""
+        # Shards are planned from recorded per-test durations (ui/e2e/shard-timings.json),
+        # not Playwright's count-based --shard, which grouped the slow graph specs into one
+        # shard that ran three times as long as another. Every listed test is in exactly one shard.
+        run: |
+          cd ui
+          node scripts/e2e-shard-plan.mjs --shard ${{ matrix.shard }}/12 --from-plan > "$RUNNER_TEMP/e2e-shard.txt"
+          # Measure paint without concurrent browsers. All other locations,
+          # including route, accessibility and graph checks, run once below.
+          PAINT=()
+          LOCATIONS=()
+          while IFS= read -r location; do
+            case "$location" in
+              e2e/graph-paint-budget.spec.ts:*) PAINT+=("$location") ;;
+              *) LOCATIONS+=("$location") ;;
+            esac
+          done < "$RUNNER_TEMP/e2e-shard.txt"
+          if (( ${#PAINT[@]} )); then
+            npm run test:e2e -- --workers=1 "${PAINT[@]}"
+          fi
+          test "${#LOCATIONS[@]}" -gt 0
+          node ../scripts/ui-shard-watchdog.cjs "${LOCATIONS[@]}"
+
+      - name: Retain UI failure diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}
+          path: |
+            ui/test-results/**/trace.zip
+            ui/test-results/**/paint-budget.json
+            ui/test-results/**/test-failed-*.png
+            ui/test-results/**/error-context.md
+          retention-days: 3
+          if-no-files-found: warn
+
+  # Loads a generated HTML report in Chromium and fails on any Cytoscape style
+  # warning or page error. The report's pinned CDN scripts are served from the
+  # npm registry tarballs of the same versions, so no CDN is contacted.
+  html-report-browser:
+    name: HTML report browser check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.html_report == 'true'
+      )
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-python
+        with:
+          python-version: "3.13"
+
+      - name: Install Python test dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Set up UI toolchain
+        uses: ./.github/actions/setup-ui
+
+      - name: Install Playwright from the UI lockfile
+        run: |
+          cd ui
+          npm ci
+          npx playwright install chromium --only-shell
+
+      - name: Fetch the report's pinned scripts from the npm registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          vendor="$RUNNER_TEMP/report-js"
+          mkdir -p "$vendor"
+          cd "$vendor"
+          for spec in cytoscape@3.30.2 dagre@0.8.5 cytoscape-dagre@2.5.0 chart.js@4.4.2; do
+            tarball="$(npm pack --silent "$spec")"
+            mkdir -p "$spec"
+            tar -xzf "$tarball" -C "$spec" --strip-components=1
+          done
+          echo "AGENT_BOM_REPORT_JS_DIR=$vendor" >> "$GITHUB_ENV"
+
+      - name: Load the report in Chromium
+        env:
+          AGENT_BOM_PLAYWRIGHT_NODE_MODULES: ${{ github.workspace }}/ui/node_modules
+          AGENT_BOM_REQUIRE_REPORT_BROWSER: "1"
+        run: uv run pytest tests/test_html_report_cytoscape_styles.py -q -rs
+
+  # Release-image smoke for the UI container, once per run, beside the shards.
+  ui-container-smoke:
+    name: UI container smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      ) && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui_container != 'false'
+      )
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: UI container smoke test
+        run: |
+          set -euo pipefail
+          cleanup() {
+            status=$?
+            if [ $status -ne 0 ]; then
+              docker logs agent-bom-ui-ci-smoke || true
+            fi
+            docker stop agent-bom-ui-ci-smoke >/dev/null 2>&1 || true
+            exit $status
+          }
+          docker build -f ui/Dockerfile -t agent-bom-ui:ci-test ui
+          docker run -d --rm --name agent-bom-ui-ci-smoke -p 3000:3000 -e NEXT_PUBLIC_API_URL= agent-bom-ui:ci-test
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/ >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3000/ >/dev/null || {
+            echo "::error::UI container did not become healthy in time"
+            exit 1
+          }
+
+  # Keeps the context that scripts/check_release_main_ci.py and Test (Python
+  # 3.13) require. Every browser shard, product proof and applicable
+  # container smoke must pass, including on the merge queue.
+  ui-e2e:
+    name: UI E2E and container smoke
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    needs: [changes, ui-e2e-shard, ui-container-smoke, ui-product-proof]
+    if: >-
+      !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.ui == 'true'
+      )
+    permissions:
+      contents: read
+    steps:
+      - name: Require every applicable E2E lane and container smoke
+        env:
+          SHARD_RESULT: ${{ needs.ui-e2e-shard.result }}
+          SHARD_REQUIRED: ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') }}
+          CONTAINER_RESULT: ${{ needs.ui-container-smoke.result }}
+          CONTAINER_REQUIRED: ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.ui_container != 'false') }}
+          PROOF_RESULT: ${{ needs.ui-product-proof.result }}
+          PROOF_REQUIRED: ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo '### Dashboard checks'
+              echo '| Browser shards | Product proof | Container |'
+              echo '| --- | --- | --- |'
+              echo "| $SHARD_RESULT | $PROOF_RESULT | $CONTAINER_RESULT |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for lane in SHARD CONTAINER PROOF; do
+            result_var="${lane}_RESULT"
+            required_var="${lane}_REQUIRED"
+            result="${!result_var}"
+            if [ "${!required_var}" != "false" ] && [ "$result" != "success" ]; then
+              echo "Required UI $lane lane ended with: $result" >&2
+              exit 1
+            fi
+            case "$result" in
+              success|skipped) ;;
+              *) echo "UI $lane lane ended with: $result" >&2; exit 1 ;;
+            esac
+          done
+          echo "Every applicable UI E2E lane and container smoke passed."
+
   endpoint-packaging:
     name: Endpoint Packaging (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     needs: changes
     if: >-
-      !cancelled() && (
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
         (github.event_name != 'pull_request' && github.event_name != 'push') ||
         needs.changes.result != 'success' ||
         needs.changes.outputs.endpoint == 'true'
@@ -859,6 +1439,26 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --extra dev
+
+      # File locking differs per OS, and this is the matrix that reaches Windows.
+      - name: Prove projection cache leases on this OS
+        run: uv run pytest tests/test_projection_cache_lease.py --noconftest -q
+        shell: bash
+
+      - name: Qualify native endpoint collectors
+        env:
+          QUALIFICATION_OUTPUT: ${{ runner.temp }}/endpoint-qualification.json
+        run: uv run python scripts/qualify_endpoint_collectors.py --timeout-seconds 30 --output "$QUALIFICATION_OUTPUT"
+        shell: bash
+
+      - name: Retain native collector receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: endpoint-qualification-${{ matrix.os }}
+          path: ${{ runner.temp }}/endpoint-qualification.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Generate endpoint bundle
         env:
@@ -905,69 +1505,73 @@ jobs:
           ./scripts/build-msi.ps1 -BundleDir $env:BUNDLE_DIR -OutputPath (Join-Path $env:RUNNER_TEMP "agent-bom-endpoint.msi") -Version $version -DryRun
 
   # 3. Python correctness
-  # Fast changed-domain/product-boundary feedback starts package proof while
-  # the exhaustive PR shards continue in parallel. The small aggregator below
-  # preserves the branch-protection context `Test (Python 3.13)` and requires
-  # every applicable shard plus measured graph evidence.
+  # Nightly and manual runs also exercise the affected-test planner.
+  # Size the affected selection by measured worker-seconds, up to twelve jobs.
+  # Keep every selected module; missing classifier output uses all twelve.
+  # The aggregator retains every applicable lane; Test (Python 3.13) is the
+  # protection context.
+  # scripts/ci_pytest_workers.py sizes xdist workers to the runner: every
+  # core, capped where demo-estate rebuilds would exhaust its memory.
   test-smoke:
-    name: Python changed-domain and contract smoke
+    name: Python affected tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # Duration estimates size the matrix; this remains a hard failure bound.
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.affected_shards || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') }}
     permissions:
       contents: read
     needs: changes
-    if: ${{ !cancelled() }}
+    # Proven Markdown PRs still execute their affected tests and contract smoke.
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.prose_only == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     steps:
-      - name: Documentation-only test skip
-        if: needs.changes.result == 'success' && needs.changes.outputs.python != 'true'
-        run: echo "No Python test input changed; smoke is not required."
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: >-
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.python == 'true'
         with:
           fetch-depth: 0
+          # Keep ancestry for merge-base/diff without every historical image blob.
+          filter: blob:none
 
       - uses: ./.github/actions/setup-python
-        if: >-
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.python == 'true'
         with:
           python-version: "3.13"
 
       - name: Install dependencies
-        if: >-
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.python == 'true'
-        run: uv sync --frozen --extra dev --extra api --extra mcp-server
+        run: uv sync --frozen --extra dev --extra api --extra mcp-server --extra otel
 
-      - name: Run changed-domain and cross-surface smoke
-        if: >-
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.python == 'true'
+      - name: Run affected tests and contract smoke
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            mapfile -t CHANGED < <(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
+            CHANGED_PATHS=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
           elif [ -n "${{ github.event.before }}" ] && ! printf '%s' "${{ github.event.before }}" | grep -qE '^0+$'; then
-            mapfile -t CHANGED < <(git diff --name-only "${{ github.event.before }}" "$GITHUB_SHA")
+            CHANGED_PATHS=$(git diff --name-only "${{ github.event.before }}" "$GITHUB_SHA")
           else
-            mapfile -t CHANGED < <(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")
+            CHANGED_PATHS=$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")
           fi
-          mapfile -t TARGETED < <(uv run python scripts/pytest_ci_plan.py targeted --root . "${CHANGED[@]}")
-          SMOKE=(
-            tests/test_ci_workflow_contract.py
-            tests/test_cli_entry_points.py
-            tests/test_product_surface_contract.py
-            tests/api/test_api_scan_findings_wiring.py
-          )
-          mapfile -t TESTS < <(printf '%s\n' "${SMOKE[@]}" "${TARGETED[@]}" | sort -u)
-          uv run pytest "${TESTS[@]}" -q --tb=short --durations=15 -m "not network and not slow and not graph_performance" -n 2 --dist loadfile
+          mapfile -t CHANGED <<< "$CHANGED_PATHS"
+          AFFECTED_SELECTION=$(uv run python scripts/pytest_ci_affected.py --root . --include-smoke --correctness "${CHANGED[@]}")
+          mapfile -t TESTS <<< "$AFFECTED_SELECTION"
+          # Keep the full selected set, assigning each module to exactly one job.
+          SELECTION=$(uv run python scripts/pytest_ci_plan.py shard --index "${{ matrix.shard }}" --total "${{ strategy.job-total }}" --files "${TESTS[@]}")
+          mapfile -t TESTS < <(printf '%s\n' "$SELECTION")
+          if [ "${#TESTS[@]}" -eq 0 ] || [ -z "${TESTS[0]}" ]; then
+            echo "Affected-test shard selected no tests" >&2
+            exit 1
+          fi
+          WORKERS=$(uv run python scripts/ci_pytest_workers.py "${TESTS[@]}")
+          echo "Affected shard ${{ matrix.shard }}/${{ strategy.job-total }}: ${#TESTS[@]} test modules, ${WORKERS} workers"
+          uv run pytest "${TESTS[@]}" -v --tb=short --durations=50 -m "not network and not slow and not graph_performance" -n "$WORKERS" --dist worksteal
+
+      - name: Run isolated graph and findings read budgets
+        if: matrix.shard == 0
+        # Wall-clock gates run without xdist/coverage or competing test workers.
+        run: uv run pytest tests/api/test_graph_first_read_budget.py tests/test_push_ingest_perf_budget.py tests/test_workflow_resource_budget.py -q -m graph_performance
 
       - name: Graph accuracy fixture guard (#2259)
         if: >-
-          always() && (
+          always() && matrix.shard == 0 && (
             needs.changes.result != 'success' ||
             needs.changes.outputs.python == 'true'
           )
@@ -976,102 +1580,114 @@ jobs:
 
       - name: DCM scanner self-check (meta-recursive)
         # Runs agent-bom's own DCM scanner against agent-bom's own DCM migrations.
-        # Proves the scanner is alive, its rules fire on real SQL, and our own
-        # migration files are clean (or surface known findings explicitly).
         if: >-
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.python == 'true'
-        run: |
-          uv run python - <<'PYEOF'
-          from pathlib import Path
-          from agent_bom.iac.dcm import is_dcm_migration, scan_dcm_migration
+          matrix.shard == 0 && (needs.changes.result != 'success' ||
+          needs.changes.outputs.python == 'true')
+        run: uv run python scripts/ci_dcm_self_check.py
 
-          dcm_dir = Path("deploy/snowflake/native-app/dcm")
-          files = sorted(p for p in dcm_dir.rglob("*.sql") if is_dcm_migration(p))
-          if not files:
-              raise SystemExit(f"No DCM migrations found in {dcm_dir} — scanner or migration path broken")
+  # Every interpreter, plus the combined 3.11 coverage floor
+  # (.github/workflows/full-correctness.yml). Nightly and manual runs only:
+  # merge groups prove the full 3.13 suite on every commit that lands, and
+  # release.yml reruns this matrix on the tagged commit before publishing.
+  test-main:
+    name: Full matrix
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/full-correctness.yml
 
-          findings = [f for path in files for f in scan_dcm_migration(path)]
-          print(f"DCM self-check: {len(files)} migration(s) scanned, {len(findings)} finding(s)")
-          for f in findings:
-              print(f"  {f.severity.upper()} {f.rule_id} {Path(f.file_path).name}:{f.line_number}: {f.title}")
-
-          # DCM-001 (GRANT MANAGE GRANTS) is expected in V001 — any other
-          # severity:critical finding in our own migrations is a regression.
-          unexpected = [
-              f for f in findings
-              if f.severity == "critical" and f.rule_id != "DCM-001"
-          ]
-          if unexpected:
-              print("FAIL: unexpected critical findings in DCM migrations:")
-              for f in unexpected:
-                  print(f"  {f.rule_id} {f.file_path}:{f.line_number}")
-              raise SystemExit(1)
-          print("OK")
-          PYEOF
-
-  test-pr-shard:
-    name: Python correctness shard ${{ matrix.shard }} of 0-3
+  # Full correctness on 3.13 for PRs and merge groups,
+  # in parallel. scripts/pytest_ci_plan.py assigns every test module to
+  # exactly one shard, so the shards together run the full suite. Eighteen
+  # shards keep each one near three minutes, so the queue can merge in about
+  # five; the demo-estate bootstrap suites are split into modules that each
+  # fit one shard.
+  test-shard:
+    name: Full correctness shard (${{ matrix.shard }}, Python 3.13)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Graph-heavy shards need the same finite headroom as full correctness.
+    timeout-minutes: 45
     permissions:
       contents: read
     needs: changes
-    if: >-
-      github.event_name == 'pull_request' && !cancelled() && (
-        needs.changes.result != 'success' || needs.changes.outputs.python == 'true'
-      )
+    # A main push the merge queue did not prove (an admin merge, a direct push)
+    # proves the same full shards itself.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && needs.changes.outputs.queue_proven != 'true')) }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A single stalled connection held a shard for 135s before git
+      # retried. Limit only the first checkout. Failure of the second
+      # checkout or a mismatched event commit must fail the job.
+      - &checkout-source
+        name: Check out source
+        id: source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        timeout-minutes: 1
+        continue-on-error: true
+
+      - &retry-checkout
+        name: Retry incomplete checkout
+        if: steps.source.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *verify-source
 
       - uses: ./.github/actions/setup-python
         with:
           python-version: "3.13"
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev --extra api --extra mcp-server
+        run: uv sync --frozen --extra dev --extra api --extra mcp-server --extra otel
 
-      - name: Run deterministic test shard
+      - name: Run full correctness shard
         run: |
           set -euo pipefail
-          mapfile -t TEST_FILES < <(uv run python scripts/pytest_ci_plan.py shard --index "${{ matrix.shard }}" --total 4 --root tests)
-          test "${#TEST_FILES[@]}" -gt 0
-          uv run pytest "${TEST_FILES[@]}" -q --tb=short --durations=25 -m "not network and not slow and not graph_performance" -n 2 --dist loadfile
-
-  test-main:
-    name: Full correctness (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    if: ${{ github.event_name != 'pull_request' && !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: uv sync --frozen --extra dev --extra api --extra mcp-server
-
-      - name: Run full correctness suite
-        run: |
-          if [ "${{ matrix.python-version }}" = "3.11" ]; then
-            PYTEST_XDIST_WORKERS="${PYTEST_XDIST_WORKERS:-4}"
-            uv run pytest tests/ -v --tb=short --durations=25 --cov=agent_bom --cov-report=term-missing --cov-fail-under=75 -m "not network and not slow and not graph_performance" -n "$PYTEST_XDIST_WORKERS" --dist worksteal
-          else
-            PYTEST_XDIST_WORKERS="${PYTEST_XDIST_WORKERS:-2}"
-            uv run pytest tests/ -q --tb=short --durations=25 -m "not network and not slow and not graph_performance" -n "$PYTEST_XDIST_WORKERS" --dist worksteal
+          SELECTION=$(mktemp)
+          trap 'rm -f "$SELECTION"' EXIT
+          uv run python scripts/pytest_ci_plan.py shard --index "${{ matrix.shard }}" --total "${{ strategy.job-total }}" > "$SELECTION"
+          mapfile -t TESTS < "$SELECTION"
+          if [ "${#TESTS[@]}" -eq 0 ]; then
+            echo "::error::shard ${{ matrix.shard }} selected no test modules" >&2
+            exit 1
           fi
+          WORKERS=$(uv run python scripts/ci_pytest_workers.py "${TESTS[@]}")
+          DIST=$(uv run python scripts/ci_pytest_workers.py --distribution "${TESTS[@]}")
+          echo "Scheduler: $DIST"
+          echo "Shard ${{ matrix.shard }}/${{ strategy.job-total }}: ${#TESTS[@]} test modules, ${WORKERS} workers"
+          # pytest re-collects the tests package once per module argument, which
+          # cost 90-170 s per shard. Collect the root once and let
+          # tests/_ci_selection.py ignore every module outside this shard.
+          AGENT_BOM_PYTEST_SELECTION="$SELECTION" uv run pytest tests -v --tb=short --durations=50 -m "not network and not slow and not graph_performance" -n "$WORKERS" --dist "$DIST"
+
+      # Smoke is skipped when these shards run; keep its isolated timing gates.
+      - name: Run isolated graph and findings read budgets
+        if: matrix.shard == 0
+        run: uv run pytest tests/api/test_graph_first_read_budget.py tests/test_push_ingest_perf_budget.py tests/test_workflow_resource_budget.py -q -m graph_performance
+
+      # Keep the non-pytest guards too.
+      - name: Graph accuracy fixture guard (#2259)
+        if: >-
+          always() && steps.verified.outcome == 'success' && matrix.shard == 0 && (
+            needs.changes.result != 'success' ||
+            needs.changes.outputs.python == 'true'
+          )
+        run: |
+          uv run python scripts/rebaseline_graph_edges.py --dry-run
+
+      - name: DCM scanner self-check (meta-recursive)
+        # Runs agent-bom's own DCM scanner against agent-bom's own DCM migrations.
+        if: >-
+          matrix.shard == 0 && (needs.changes.result != 'success' ||
+          needs.changes.outputs.python == 'true')
+        run: uv run python scripts/ci_dcm_self_check.py
+
 
   graph-performance:
     name: Graph performance
@@ -1083,41 +1699,20 @@ jobs:
     permissions:
       contents: read
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' }}
     steps:
-      - name: Unrelated PR skip
-        if: >-
-          github.event_name == 'pull_request' &&
-          needs.changes.result == 'success' &&
-          needs.changes.outputs.graph_performance != 'true'
-        run: echo "No graph performance input changed; measured scale proof is not required."
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: >-
-          github.event_name != 'pull_request' ||
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.graph_performance == 'true'
+      - *checkout-source
+      - *retry-checkout
+      - *verify-source
 
       - uses: ./.github/actions/setup-python
-        if: >-
-          github.event_name != 'pull_request' ||
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.graph_performance == 'true'
         with:
           python-version: "3.13"
 
       - name: Install graph test dependencies
-        if: >-
-          github.event_name != 'pull_request' ||
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.graph_performance == 'true'
         run: uv sync --frozen --extra dev --extra graph
 
       - name: Run measured graph scale assertion
-        if: >-
-          github.event_name != 'pull_request' ||
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.graph_performance == 'true'
         run: uv run pytest tests/graph/test_store_backed_build_wiring.py -q -m graph_performance
 
   output-scale-performance:
@@ -1126,16 +1721,11 @@ jobs:
     # Wall-clock assertions need an isolated, uninstrumented process. Running
     # them inside the four-worker Python 3.11 coverage lane measures shared
     # runner contention instead of exporter latency (issue #4968).
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     needs: changes
-    if: >-
-      !cancelled() && (
-        github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.python == 'true'
-      )
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1151,30 +1741,81 @@ jobs:
           uv run pytest tests/test_release_output_scale_contract.py -q
           --tb=short --durations=10 -m output_performance -p no:randomly
 
-  test:
-    name: Test (Python 3.13)
-    runs-on: ubuntu-latest
+      - name: Run measured scan scale assertions
+        run: >-
+          uv run pytest tests/test_scan_scale_contract.py tests/test_image_reference_cve_parity.py -q
+          --tb=short --durations=10 -m scan_performance -p no:randomly
+
+  test-core:
+    name: Python correctness aggregation
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read
-    needs: [changes, test-smoke, test-pr-shard, test-main, graph-performance, output-scale-performance]
+    needs: [changes, test-smoke, test-main, test-shard, graph-performance, output-scale-performance, sdk-import-smoke, postgres-integration]
     if: ${{ !cancelled() }}
     steps:
       - name: Require every applicable correctness lane
         env:
+          PROSE_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.prose_only == 'true' }}
+          EVENT_NAME: ${{ github.event_name }}
+          QUEUE_PROVEN: ${{ needs.changes.outputs.queue_proven == 'true' }}
+          POSTGRES_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.postgres != 'false' }}
           SMOKE_RESULT: ${{ needs.test-smoke.result }}
-          PR_SHARDS_RESULT: ${{ needs.test-pr-shard.result }}
           MAIN_RESULT: ${{ needs.test-main.result }}
+          SHARD_RESULT: ${{ needs.test-shard.result }}
           GRAPH_RESULT: ${{ needs.graph-performance.result }}
           OUTPUT_SCALE_RESULT: ${{ needs.output-scale-performance.result }}
+          SDK_SMOKE_RESULT: ${{ needs.sdk-import-smoke.result }}
+          POSTGRES_RESULT: ${{ needs.postgres-integration.result }}
+        shell: bash
         run: |
           set -euo pipefail
-          for result in "$SMOKE_RESULT" "$PR_SHARDS_RESULT" "$MAIN_RESULT" "$GRAPH_RESULT" "$OUTPUT_SCALE_RESULT"; do
+          require() {
+            if [ "$2" != "success" ]; then
+              echo "$1 ended with: $2" >&2
+              exit 1
+            fi
+          }
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo '### Correctness checks'
+              echo '| Python shards | Postgres | Graph | Output scale | SDK | Affected | Full matrix |'
+              echo '| --- | --- | --- | --- | --- | --- | --- |'
+              echo "| $SHARD_RESULT | $POSTGRES_RESULT | $GRAPH_RESULT | $OUTPUT_SCALE_RESULT | $SDK_SMOKE_RESULT | $SMOKE_RESULT | $MAIN_RESULT |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Lanes an event does not run must be skipped, never failed.
+          for result in "$SMOKE_RESULT" "$MAIN_RESULT" "$SHARD_RESULT" "$POSTGRES_RESULT" "$GRAPH_RESULT" "$OUTPUT_SCALE_RESULT" "$SDK_SMOKE_RESULT"; do
             case "$result" in
               success|skipped) ;;
-              *) echo "Required correctness lane ended with: $result" >&2; exit 1 ;;
+              *) echo "Correctness lane ended with: $result" >&2; exit 1 ;;
             esac
           done
+          # The merge queue pushes the exact commit its merge-group run proved.
+          if [ "$EVENT_NAME" = "push" ] && [ "$QUEUE_PROVEN" = "true" ]; then
+            echo "The merge-group run of this commit proved every correctness lane."
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == pull_request && "${PROSE_ONLY:-false}" == true ]]; then
+            require "Markdown PR affected tests and contract smoke" "$SMOKE_RESULT"
+            echo "Full correctness runs on the merge group."
+            exit 0
+          fi
+          case "$EVENT_NAME" in
+            pull_request|merge_group|push) require "Sharded full correctness suite" "$SHARD_RESULT" ;;
+            *) require "Affected tests and contract smoke" "$SMOKE_RESULT" ;;
+          esac
+          # Nightly and manual runs prove every interpreter and the coverage floor.
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            require "Full correctness matrix and coverage" "$MAIN_RESULT"
+          fi
+          if [ "$POSTGRES_REQUIRED" != "false" ]; then
+            require "Postgres integration suite" "$POSTGRES_RESULT"
+          fi
+          require "Graph performance" "$GRAPH_RESULT"
+          require "Output scale performance" "$OUTPUT_SCALE_RESULT"
+          require "SDK import smoke" "$SDK_SMOKE_RESULT"
           echo "All applicable Python correctness lanes passed."
 
   sdk-import-smoke:
@@ -1189,12 +1830,7 @@ jobs:
     # the normal Test job (which installs none of the cloud extras) — CI stays
     # green while a fresh install loses that discovery path at runtime. Install
     # the cloud extras here and actually execute every extra-gated import line.
-    if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.python == 'true'
-      )
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1202,8 +1838,8 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install cloud extras
-        run: uv sync --frozen --extra dev --extra aws --extra azure --extra gcp
+      - name: Install cloud and signature verification extras
+        run: uv sync --frozen --extra dev --extra aws --extra azure --extra gcp --extra sigstore
 
       - name: Run extra-gated SDK import smoke
         # Extras this job does not install (databricks/snowflake/mcp/…) are
@@ -1213,22 +1849,39 @@ jobs:
         run: |
           uv run pytest tests/test_extra_gated_sdk_imports.py tests/test_gcp_sdk_coverage.py -q
 
+      - name: Verify real Sigstore bundle offline
+        run: |
+          uv run python -c "import sigstore"
+          uv run pytest tests/test_image_keyless_verification.py -q
+
   postgres-integration:
-    name: Postgres Integration Contract
+    name: Postgres Integration Contract (${{ matrix.partition }}/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
+    # The suites run serially against one database, so they are split across
+    # runners: scripts/pytest_ci_plan.py assigns every listed suite to exactly
+    # one partition, balanced by tests/.ci-postgres-durations.json. Each runner
+    # has its own database, so DDL, role changes and shared ledgers never race.
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [0, 1, 2, 3, 4, 5]
     needs: changes
-    if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.postgres == 'true'
-      )
+    # PRs and merge groups prove live Postgres/RLS.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.postgres != 'false') }}
     permissions:
       contents: read
     services:
       postgres:
         image: postgres:16-alpine
+        # Services pull before steps run. Anonymous pulls need an empty mapping:
+        # the runner rejects present username/password keys with blank values.
+        credentials: >-
+          ${{ fromJSON(
+            github.actor != 'dependabot[bot]' &&
+            (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+            secrets.DOCKERHUB_USERNAME && secrets.DOCKERHUB_READ_TOKEN &&
+            format('{{"username":{0},"password":{1}}}', toJSON(secrets.DOCKERHUB_USERNAME), toJSON(secrets.DOCKERHUB_READ_TOKEN)) || '{}') }}
         env:
           POSTGRES_PASSWORD: testpass
           POSTGRES_DB: agentbom_test
@@ -1260,7 +1913,9 @@ jobs:
       AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS: "5"
       PGPASSWORD: testpass
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout-source
+      - *retry-checkout
+      - *verify-source
 
       - uses: ./.github/actions/setup-python
         with:
@@ -1277,11 +1932,20 @@ jobs:
           printf '%s' 'maintenancepass' > "${AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE}"
 
       - name: Install Postgres client
+        # The runner image ships a PostgreSQL client; reach for the package
+        # mirrors only when it is missing, so a mirror outage cannot fail CI.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends postgresql-client
+          if command -v psql >/dev/null 2>&1; then
+            psql --version
+          else
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends postgresql-client
+          fi
 
+      # The schema comparison needs both upgrade databases on the same host.
+      # The tenant key proof creates its own database on another host.
       - name: Verify Alembic bootstrap and init.sql forward upgrade
+        if: matrix.partition == 0
         env:
           PGPASSWORD: testpass
         run: |
@@ -1386,6 +2050,7 @@ jobs:
           test "$(PGPASSWORD=psqlpass psql -h 127.0.0.1 -U agentbom_psql_owner -d agent_bom -Atc "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")" = "f"
 
       - name: Postgres schema parity — both bootstrap paths must render one schema
+        if: matrix.partition == 0
         # Matching `alembic_version` proves the two paths RAN the same revisions,
         # not that they PRODUCED the same schema. The convention here is that a
         # new column lands in a migration and is back-added to init.sql; miss the
@@ -1431,7 +2096,22 @@ jobs:
           ALEMBIC_DATABASE_URL='postgresql+psycopg://postgres:testpass@127.0.0.1:5432/agentbom_test' \
             uv run alembic -c deploy/supabase/postgres/alembic.ini upgrade head
 
+      # init.sql requires the cluster roles created by provisioning and migration.
+      # Keep this serial proof off the runner that rebuilds the entire
+      # demo estate. Partition 2 had the most headroom across eight runs.
+      - name: Verify populated tenant job key upgrades
+        if: matrix.partition == 2
+        env:
+          AGENT_BOM_TEST_ADMIN_URL: postgresql://postgres:testpass@127.0.0.1:5432/postgres
+        run: uv run pytest tests/test_jobs_key_migration.py -q --tb=short
+
       - name: Run real Postgres storage contract
+        env:
+          AGENT_BOM_ADJACENCY_TEST_POSTGRES_URL: ${{ env.AGENT_BOM_POSTGRES_ADMIN_URL }}
+          ENDPOINT_TEST_POSTGRES_URL: ${{ env.AGENT_BOM_POSTGRES_ADMIN_URL }}
+          ENDPOINT_TEST_POSTGRES_APP_URL: postgresql://agent_bom_app:apppass@127.0.0.1:5432/agentbom_test
+          # The DSPM suites create schemas, tables and reader roles of their own.
+          AGENT_BOM_DSPM_TEST_POSTGRES_URL: ${{ env.AGENT_BOM_POSTGRES_ADMIN_URL }}
         # Every suite here SKIPS without AGENT_BOM_POSTGRES_URL, so this job is
         # the only place they ever execute. Two files used to be listed, which
         # left the audit chain, fleet tenancy, hub ingest, partitioning and the
@@ -1441,57 +2121,198 @@ jobs:
         # Postgres ones could not. Add a suite here whenever one starts
         # depending on a live engine.
         #
-        # Three live-PG suites are deliberately NOT listed, each for a reason
-        # that is about the suite rather than the code under test:
-        #   test_postgres_migrated_graph_parity  - connects with a literal
-        #     password; this job authenticates agent_bom_app from a password
-        #     file, so the suite cannot reach the server here.
-        #   test_hub_bulk_ingest                 - asserts >5000 rows/s. A
-        #     shared runner measured 2846. Wall-clock thresholds belong in a
-        #     benchmark, not a correctness gate.
-        #   test_hub_observations_partition_runway - asserts on caplog records
-        #     that do not propagate under this job's logging configuration.
-        # Each is worth fixing so it can join the list; none is worth leaving
-        # the job red for.
+        # tests/test_postgres_ci_suite_coverage.py fails when a suite gated on
+        # AGENT_BOM_POSTGRES_URL or AGENT_BOM_POSTGRES_ADMIN_URL is in neither
+        # this job nor its EXCLUDED map, which records why each exclusion
+        # (currently only a wall-clock throughput benchmark) stays out.
         run: |
-          uv run pytest -q --tb=short \
-            tests/test_postgres_integration.py \
-            tests/test_postgres_gateway_activity.py \
-            tests/test_postgres_schema.py \
-            tests/test_postgres_governance_audit.py \
-            tests/test_postgres_connection_rls_guard.py \
-            tests/test_audit_chain_concurrency.py \
-            tests/test_audit_checkpoint_backfill_4294.py \
-            tests/test_audit_reads_bind_their_tenant.py \
-            tests/test_fleet_agents_tenant_scoped_key.py \
-            tests/test_hub_ingest_atomic.py \
-            tests/test_hub_overview_cache.py \
-            tests/test_partition_maintenance.py \
-            tests/test_graph_traversal_budget_honesty.py \
-            tests/test_graph_traverse_subgraph_completeness.py \
+          set -euo pipefail
+          SUITES=(
+            tests/test_postgres_integration.py
+            tests/test_postgres_ai_assessments.py
+            tests/test_postgres_tenant_session_round_trips.py
+            tests/api/test_finding_lifecycle_sequences.py
+            tests/api/test_finding_durable_lifecycle.py
+            tests/api/test_resolved_finding_identity.py
+            tests/api/test_push_replay_after_retention.py
+            tests/api/test_push_non_finite_numbers.py
+            tests/test_postgres_tenant_upsert_stores.py
+            tests/test_postgres_role_connection_limits_live.py
+            tests/test_job_result_codec.py
+            tests/test_graph_snapshot_ownership.py
+            tests/test_current_graph_assembly_postgres.py
+            tests/test_graph_agent_architecture_postgres.py
+            tests/test_graph_retention_live_postgres.py
+            tests/test_graph_diff_aliases.py
+            tests/test_graph_cluster_rows_stores.py
+            tests/test_graph_node_roles_stores.py
+            tests/test_graph_cluster_map_stored_paths.py
+            tests/test_graph_stored_path_readers.py
+            tests/test_postgres_alembic_ledger.py
+            tests/test_behaviour_profile_postgres.py
+            tests/test_postgres_graph_snapshot_paths.py
+            tests/test_postgres_graph_drill_scopes.py
+            tests/test_postgres_fix_first_index.py
+            tests/test_postgres_page_reads.py
+            tests/test_postgres_walk_frontier_batching.py
+            tests/test_postgres_graph_stats_breakdown.py
+            tests/test_postgres_inventory_summary_stamp.py
+            tests/test_report_jobs_postgres.py
+            tests/test_export_destination_postgres.py
+            tests/test_export_schedule_postgres.py
+            tests/test_stored_secret_reencrypt_postgres.py
+            tests/cloud/test_side_scan_postgres_contract.py
+            tests/test_graph_adjacency_page.py
+            tests/test_graph_cross_vendor_index.py
+            tests/test_graph_page_edge_budget_postgres.py
+            tests/test_graph_snapshot_stats_cache_postgres.py
+            tests/test_vex_graph_severity_counts_postgres.py
+            tests/test_postgres_gateway_activity.py
+            tests/test_postgres_gateway_delivery.py
+            tests/test_trace_collection_postgres.py
+            tests/test_trace_collection_recovery.py
+            tests/test_postgres_agent_lifecycle.py
+            tests/test_postgres_agent_identity_tenant_key.py
+            tests/api/test_operator_api_keys.py
+            tests/api/test_iac_tenant_exceptions.py
+            tests/api/test_job_detail_reads.py
+            tests/test_tenant_key_invariant.py
+            tests/test_postgres_mcp_results.py
+            tests/test_mcp_postgres_tenant_rls.py
+            tests/test_postgres_operator_advisory_store.py
+            tests/test_postgres_advisory_findings.py
+            tests/test_endpoint_connector_postgres.py
+            tests/test_postgres_schema.py
+            tests/test_postgres_migrations.py
+            tests/test_migration_import_boundary.py
+            tests/test_postgres_scan_snapshot.py
+            tests/test_postgres_finding_history.py
+            tests/test_postgres_governance_audit.py
+            tests/test_postgres_connection_rls_guard.py
+            tests/test_audit_chain_concurrency.py
+            tests/test_audit_checkpoint_backfill_4294.py
+            tests/test_audit_ledger_tamper_evidence.py
+            tests/test_api_key_revocation_across_processes.py
+            tests/test_postgres_outage_live.py
+            tests/test_audit_reads_bind_their_tenant.py
+            tests/test_fleet_agents_tenant_scoped_key.py
+            tests/test_hub_ingest_atomic.py
+            tests/test_finding_model_integrity.py
+            tests/test_hub_ingest_replica_postgres.py
+            tests/test_hub_overview_cache.py
+            tests/test_hub_truthful_counts.py
+            tests/test_hub_cve_intel_concurrency.py
+            tests/test_hub_cve_link_repair.py
+            tests/test_kev_catalog.py
+            tests/test_partition_maintenance.py
+            tests/test_graph_traversal_budget_honesty.py
+            tests/test_graph_traverse_subgraph_completeness.py
             tests/test_self_posture_postgres.py
+            tests/test_tenant_quota_store.py
+            tests/test_leader_lock_postgres.py
+            tests/test_postgres_upgrade_catchup_live.py
+            tests/test_tenant_graph_retention_store.py
+            tests/test_storage_sql.py
+            tests/test_jit_grant_tenant_boundary.py
+            tests/test_identity_policy_tenant_boundary.py
+            tests/test_findings_sql_read_contract.py
+            tests/test_findings_sql_backfill.py
+            tests/test_findings_current_sql_contract.py
+            tests/test_jobs_tenant_key_contract.py
+            tests/test_jobs_dispatch_postgres.py
+            tests/test_push_ingest_dispatch_postgres.py
+            tests/test_postgres_idempotency_nonblocking.py
+            tests/test_findings_cursor_keyset_parity.py
+            tests/api/test_api_hosted_invitations.py
+            tests/api/test_authenticated_tenant_backends.py
+            tests/api/test_push_evidence_hardening.py
+            tests/api/test_push_replacement_scope.py
+            tests/api/test_session_authorization_backends.py
+            tests/api/test_store_backed_build_persist.py
+            tests/api/test_suppression_approval_boundary.py
+            tests/cloud/test_runtime_workload_evidence_store.py
+            tests/graph/test_authorization_action_receipts.py
+            tests/graph/test_graph_build_workspace_postgres.py
+            tests/graph/test_permission_derivation_receipts.py
+            tests/graph/test_store_backed_unified_graph_postgres.py
+            tests/test_campaign_evidence_reconciliation.py
+            tests/test_cloud_connection_database_scan.py
+            tests/test_compliance_recovery_import.py
+            tests/test_connection_broker_database.py
+            tests/test_control_plane_imports.py
+            tests/test_db_content_scan.py
+            tests/test_db_role_preflight_live.py
+            tests/test_dspm_findings.py
+            tests/test_exposure_path_query_scope.py
+            tests/test_finding_graph_parity.py
+            tests/test_governance_recovery_import.py
+            tests/test_graph_backend_semantics.py
+            tests/test_graph_correlation_source_preservation.py
+            tests/test_graph_observation_scope.py
+            tests/test_graph_runtime_occurrence_identity.py
+            tests/test_graph_store_port_contract.py
+            tests/test_hub_observations_runway_live.py
+            tests/test_policy_audit_migration_live.py
+            tests/test_postgres_audit_startup.py
+            tests/test_postgres_identity_counts.py
+            tests/test_postgres_inventory_snapshot.py
+            tests/test_postgres_job_evidence_revision.py
+            tests/test_postgres_job_payload_cache.py
+            tests/test_postgres_finding_digests.py
+            tests/test_postgres_tenant_rls_catalog.py
+            tests/test_postgres_migrated_graph_parity.py
+            tests/test_current_graph_postgres_copy.py
+            tests/test_current_graph_postgres_serve_previous.py
+            tests/test_postgres_graph_analyze.py
+            tests/test_postgres_graph_bulk_write.py
+            tests/test_postgres_observation_utc.py
+            tests/test_postgres_registry_stores.py
+            tests/test_registry_import.py
+            tests/test_runtime_recovery_import.py
+            tests/test_runtime_trace_revision_retention.py
+            tests/test_scim_recovery_import.py
+            tests/test_trace_explorer_session_pages.py
+            tests/test_graph_asset_canonicalization.py
+            tests/test_graph_node_aliases.py
+            tests/test_graph_alias_boundaries.py
+          )
+          SELECTION=$(mktemp)
+          uv run python scripts/pytest_ci_plan.py shard --index "${{ matrix.partition }}" --total 6 --durations tests/.ci-postgres-durations.json --files "${SUITES[@]}" > "$SELECTION"
+          if [ ! -s "$SELECTION" ]; then
+            echo "::error::Postgres partition ${{ matrix.partition }} selected no suites" >&2
+            exit 1
+          fi
+          echo "Postgres partition ${{ matrix.partition }}/6: $(wc -l < "$SELECTION") suites"
+          AGENT_BOM_PYTEST_SELECTION="$SELECTION" uv run pytest tests -n 0 -v --tb=short --durations=15
 
   # 3b. Alpine/musl compatibility test
   # Runs the test suite inside an Alpine Linux container (musl libc) to catch
   # glibc-only assumptions in code, compiled extensions, or path handling.
   test-alpine:
-    name: Test (Alpine/musl)
+    name: Test (Alpine/musl, shard ${{ matrix.shard }})
+    # PRs and merge groups run the musl subset. Main pushes run the full
+    # musl suite on dependency changes, and
+    # the subset on Python changes unless the merge group already ran it;
+    # nightly always runs the full suite.
     if: >-
-      !cancelled() && (
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (
         (github.event_name != 'pull_request' && github.event_name != 'push') ||
         needs.changes.result != 'success' ||
-        needs.changes.outputs.alpine == 'true'
+        (github.event_name == 'push' && needs.changes.outputs.alpine == 'true' && (needs.changes.outputs.queue_proven != 'true' || needs.changes.outputs.alpine_full == 'true')) ||
+        (github.event_name == 'pull_request' && needs.changes.outputs.alpine_pr == 'true')
       )
     runs-on: ubuntu-latest
-    # Version and dependency changes run the full suite under musl. The serial
-    # suite reached only 82% at the 45-minute ceiling as the repository grew.
-    # Use two workers: bounded parallelism recovers wall time while staying
-    # below the four-worker hosted-runner OOM threshold documented above.
-    # Keep a finite timeout so a genuinely hung run releases the runner.
+    # One shard isolates demo rebuilds; distribute the rest across three more
+    # runners so it no longer shares one 45-minute job. Keep two workers per
+    # runner and one runner for targeted runs. Test markers stay unchanged.
     timeout-minutes: 45
     permissions:
       contents: read
     needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(((needs.changes.outputs.alpine_full == 'true' && github.event_name != 'pull_request') || github.event_name == 'schedule') && '[0, 1, 2, 3]' || '[0]') }}
     container:
       image: python:3.14.3-alpine3.23@sha256:faee120f7885a06fcc9677922331391fa690d911c020abb9e8025ff3d908e510
     steps:
@@ -1515,18 +2336,18 @@ jobs:
       - name: Install build deps (Alpine)
         run: |
           for attempt in 1 2 3; do
-            if apk add --no-cache bash gcc g++ musl-dev libffi-dev openssl-dev git curl tar; then
+            if apk add --no-cache bash gcc g++ musl-dev libffi-dev openssl-dev git curl tar jq nodejs; then
               exit 0
             fi
             echo "apk add failed on attempt ${attempt}; retrying after transient package-index/network failure..."
             sleep $((attempt * 5))
           done
-          apk add --no-cache bash gcc g++ musl-dev libffi-dev openssl-dev git curl tar
+          apk add --no-cache bash gcc g++ musl-dev libffi-dev openssl-dev git curl tar jq nodejs
 
       - name: Install uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
-          version: "0.7.12"
+          version: "0.13.5"
           # Cache ~/.cache/uv keyed on uv.lock — frozen lockfile means a stale
           # cache can never mask drift (uv sync --frozen would fail first).
           enable-cache: true
@@ -1537,43 +2358,45 @@ jobs:
           uv sync --frozen --extra dev --extra api --extra mcp-server --extra snowflake
 
       - name: Run tests (musl)
+        shell: bash
         env:
-          ALPINE_FULL: ${{ needs.changes.outputs.alpine_full }}
+          ALPINE_FULL: ${{ (needs.changes.outputs.alpine_full == 'true' && github.event_name != 'pull_request') || github.event_name == 'schedule' }}
+          ALPINE_SHARD: ${{ matrix.shard }}
         run: |
           set -euxo pipefail
           if [ "${ALPINE_FULL}" = "true" ]; then
-            uv run pytest tests/ -q --tb=short -m "not network and not slow" -x --durations=20 -n 2 --dist worksteal
+            SELECTION=$(mktemp)
+            uv run python scripts/pytest_ci_plan.py shard --index "$ALPINE_SHARD" --total 4 > "$SELECTION"
+            if [ ! -s "$SELECTION" ]; then
+              echo "::error::Alpine shard $ALPINE_SHARD selected no test modules" >&2
+              exit 1
+            fi
+            echo "Alpine shard $ALPINE_SHARD/4: $(wc -l < "$SELECTION") test modules"
+            # graph_performance runs in the next step: an RSS budget measured inside a
+            # worker that already ran thousands of tests measures those tests too.
+            AGENT_BOM_PYTEST_SELECTION="$SELECTION" uv run pytest tests -q --tb=short -m "not network and not slow and not graph_performance" -x --durations=50 -n 2 --dist worksteal
           else
-            uv run pytest -q --tb=short -m "not network and not slow" --durations=20 \
+            uv run pytest -q --tb=short -m "not network and not slow" --durations=50 \
               tests/api/test_api_auth_me.py \
               tests/test_quickstart.py \
               tests/test_deploy_teardown.py \
+              tests/test_commit_signing_workflow.py::test_signed_and_signed_off \
+              tests/test_release_storefront_contract.py::test_capture_input_digest_matches_the_javascript_mirror \
               tests/api/test_api_compliance_auth.py::test_posture_accepts_trusted_proxy_headers \
               tests/test_context_graph.py::TestAPIContextGraph::test_api_endpoint_returns_graph \
               tests/test_context_graph.py::TestAPIContextGraph::test_api_agent_filter
           fi
 
-  # 3c. PR Base Branch Guard — prevent stacked PRs targeting feature branches
-  base-branch-check:
-    name: PR Base Branch Guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Verify PR targets main
+      # Shard 1 exists only in the full musl suite and is its shortest shard. As in the
+      # glibc jobs, the measured budgets run in a fresh process without xdist; standalone
+      # on musl the workflow budget peaks at 448-462 MiB (glibc 548-552 MiB).
+      - name: Run graph performance and resource budgets (musl)
+        if: matrix.shard == 1
+        shell: bash
         run: |
-          BASE="${{ github.event.pull_request.base.ref }}"
-          if [ "$BASE" != "main" ]; then
-            echo "::error::PR targets '$BASE' instead of 'main'. All PRs must target main to prevent merge-order issues and lost code."
-            echo ""
-            echo "If you have dependent PRs, rebase each onto main independently."
-            echo "Do NOT use stacked PR base branches — they cause cascading conflicts"
-            echo "and code loss when parent branches are deleted after merge."
-            exit 1
-          fi
-          echo "✓ PR correctly targets main"
+          set -euxo pipefail
+          uv run pytest tests/api/test_graph_first_read_budget.py tests/test_push_ingest_perf_budget.py tests/test_workflow_resource_budget.py -q --tb=short -m graph_performance
+          uv run pytest tests -q --tb=short -m "graph_performance and not network and not slow" --ignore=tests/api/test_graph_first_read_budget.py --ignore=tests/test_push_ingest_perf_budget.py --ignore=tests/test_workflow_resource_budget.py
 
   # 3c. Release Surface Consistency Check
   version-check:
@@ -1582,7 +2405,7 @@ jobs:
     timeout-minutes: 15
     needs: changes
     if: >-
-      !cancelled() && (
+      !cancelled() && needs.changes.outputs.queue_proven != 'true' && (
         needs.changes.result != 'success' ||
         needs.changes.outputs.docs_only != 'true'
       )
@@ -1590,6 +2413,13 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # check_version_alignment.py verifies PUBLISHED_VERSION names a real
+          # release tag; a shallow checkout carries no tags without this.
+          # Retain all tag commits for version and SHA checks. Only the
+          # checked-out revision needs its file contents.
+          filter: blob:none
+          fetch-tags: true
 
       - uses: ./.github/actions/setup-python
         with:
@@ -1604,7 +2434,9 @@ jobs:
           python scripts/bump-version.py "$PYPROJECT_VER" --check
 
       - name: Verify version alignment across all deploy/docs surfaces
-        run: python scripts/check_version_alignment.py
+        run: |
+          git rev-parse --verify "refs/tags/v$(cat PUBLISHED_VERSION)^{commit}"
+          python scripts/check_version_alignment.py
 
       - name: Verify README/docs consistency
         run: python scripts/check_release_consistency.py
@@ -1648,12 +2480,17 @@ jobs:
         # importable.
         run: uv run python scripts/generate_v1_schemas.py --check
 
+      - name: Verify per-agent BOM profile schema
+        run: uv run python scripts/generate_agent_bom_schema.py --check
+
       - name: Verify OpenAPI artifacts match FastAPI routes
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
         # Drift gate for generated control-plane clients. Regenerate locally
         # with `python scripts/export_openapi.py` whenever API routes or
         # models change.
-        run: uv run python scripts/export_openapi.py --check
+        run: |
+          uv run python scripts/export_openapi.py --check
+          uv run python scripts/check_api_schema_source.py
 
       - name: Verify synthetic enterprise demo surfaces
         if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
@@ -1680,26 +2517,41 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-    needs: [changes, security, lint, test-smoke]
-    # Package proof starts after the compact changed-domain/contract gate while
-    # exhaustive correctness shards continue in parallel. Branch protection
-    # still requires their `Test (Python 3.13)` aggregator before merge.
-    if: ${{ !cancelled() && needs.security.result == 'success' && needs.lint.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.test-smoke.result) }}
+    needs: [changes]
+    # Required context. Runs in parallel with every other lane: a ~1 minute
+    # wheel build is cheaper than the wall-clock of queueing it behind them.
+    if: ${{ !cancelled() && needs.changes.outputs.queue_proven != 'true' }}
     steps:
       - name: Documentation-only package skip
         if: needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true'
         run: echo "No package input changed; package build is not required."
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+      - name: Check out package source
+        id: source
+        if: &package-required needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        timeout-minutes: 1
+        continue-on-error: true
+
+      - name: Retry incomplete package checkout
+        if: steps.source.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify package source
+        if: *package-required
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - uses: ./.github/actions/setup-python
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        if: *package-required
         with:
           python-version: '3.11'
 
       - name: Build and verify
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        if: *package-required
         run: |
           uv run --with build==1.4.0 python -m build
           uvx twine==6.2.0 check dist/*
@@ -1721,55 +2573,218 @@ jobs:
           PY
 
       - name: Smoke clean unlocked wheel MCP protocol
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        if: *package-required
         run: |
           python -m venv "$RUNNER_TEMP/agent-bom-wheel-smoke"
           "$RUNNER_TEMP/agent-bom-wheel-smoke/bin/pip" install --disable-pip-version-check dist/*.whl
           "$RUNNER_TEMP/agent-bom-wheel-smoke/bin/python" scripts/smoke_mcp_wheel.py
 
+      - name: Smoke clean unlocked wheel HTTP API
+        if: *package-required
+        run: |
+          python -m venv "$RUNNER_TEMP/agent-bom-api-smoke"
+          wheel="$(ls dist/agent_bom-*.whl)"
+          "$RUNNER_TEMP/agent-bom-api-smoke/bin/pip" install --disable-pip-version-check "${wheel}[api]"
+          "$RUNNER_TEMP/agent-bom-api-smoke/bin/python" scripts/smoke_api_wheel.py
+
       - name: Upload package
-        if: needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+        if: *package-required
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: python-package
           path: dist/
 
-  # 5. Docker Build + Scan (multi-arch)
-  # Runs on main push only — Docker builds are slow and not needed per-PR
-  docker:
-    name: Docker (multi-arch)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  native-image:
+    name: Native App image and persistence
+    needs: [changes]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.native_image == 'true'
+      )
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Authenticate Docker Hub pulls
+        if: >-
+          env.DOCKERHUB_PULL_AUTH == 'true' &&
+          github.actor != 'dependabot[bot]' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_READ_TOKEN }}
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+      - name: Build Native App image
+        run: docker buildx build --load --platform linux/amd64 -f deploy/docker/Dockerfile.native-app -t agent-bom:native-test .
+      - uses: ./.github/actions/setup-python
+        with:
+          python-version: '3.11'
+      - name: Build standalone Snowpark image
+        run: docker buildx build --load --platform linux/amd64 -f deploy/docker/Dockerfile.snowpark -t agent-bom:snowpark-test .
+      - name: Verify privilege drop and durable evidence across container replacement
+        env:
+          AGENT_BOM_TEST_NATIVE_IMAGE: agent-bom:native-test
+          AGENT_BOM_TEST_SNOWPARK_IMAGE: agent-bom:snowpark-test
+        run: uv run --extra dev pytest tests/test_native_app_persistence.py tests/test_snowpark_image.py -q
+
+  # MCP server images: publish-mcp.yml pushes Dockerfile.mcp and Dockerfile.sse
+  # after each release, and Dockerfile.public-mcp backs the hosted public lookup.
+  # Build each one and check it starts and serves its tools before merge. The
+  # HTTP images run their own start-up command, which syncs the advisory
+  # database first (60-150 s); the smoke calls no tool, so it adds no upstream
+  # request to that sync.
+  mcp-images:
+    name: MCP image smoke (${{ matrix.image }})
+    needs: [changes]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        github.event_name == 'schedule' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.mcp_images == 'true'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: mcp
+            dockerfile: deploy/docker/Dockerfile.mcp
+            smoke: --transport stdio --min-tools 8
+          - image: sse
+            dockerfile: deploy/docker/Dockerfile.sse
+            smoke: --transport http --bearer --min-tools 8
+          - image: public-mcp
+            dockerfile: deploy/docker/Dockerfile.public-mcp
+            smoke: --transport http --expect-tools check,intel_lookup --env AGENT_BOM_MCP_PUBLIC_TRUSTED_PROXY_HOPS=0
+    steps:
+      - *checkout-source
+      - *retry-checkout
+      - *verify-source
+      - name: Authenticate Docker Hub pulls
+        if: >-
+          env.DOCKERHUB_PULL_AUTH == 'true' &&
+          github.actor != 'dependabot[bot]' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_READ_TOKEN }}
+      - name: Build the image
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          IMAGE: agent-bom-${{ matrix.image }}:ci
+        run: docker build -f "$DOCKERFILE" -t "$IMAGE" .
+      - name: Start the image and list its tools
+        env:
+          IMAGE: agent-bom-${{ matrix.image }}:ci
+          SMOKE_ARGS: ${{ matrix.smoke }}
+        run: |
+          set -euo pipefail
+          read -r -a smoke_args <<< "$SMOKE_ARGS"
+          python3 scripts/smoke_mcp_image.py "$IMAGE" "${smoke_args[@]}" --wait 300
+
+  api-image:
+    name: API image build (amd64)
+    needs: [changes]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' &&
+      github.event_name != 'push' && github.event_name != 'schedule' && (
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.api_image == 'true'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - *checkout-source
+      - *retry-checkout
+      - *verify-source
+      - name: Authenticate Docker Hub pulls
+        if: >-
+          env.DOCKERHUB_PULL_AUTH == 'true' &&
+          github.actor != 'dependabot[bot]' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_READ_TOKEN }}
+      - name: Build the image
+        run: docker build -t agent-bom-api:ci .
+      - name: Start the image as its non-root user
+        run: |
+          set -euo pipefail
+          docker run --rm agent-bom-api:ci --version
+          test "$(docker run --rm --entrypoint id agent-bom-api:ci -u)" != "0"
+
+  # 5. Docker Build + Scan (multi-arch)
+  # Post-merge only: the emulated arm64 build takes ~6 minutes. A Dockerfile or
+  # lockfile change still cannot reach a tag-triggered release without it,
+  # because `Test (Python 3.13)` requires it on main and release.yml requires
+  # a green main push run on the exact tagged SHA.
+  docker:
+    name: Docker (multi-arch) / ${{ matrix.arch }}
+    # A queue-proven push skips Security Scan and Lint: its merge-group run
+    # passed both on this exact commit.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      (needs.security.result == 'success' || (needs.changes.outputs.queue_proven == 'true' && needs.security.result == 'skipped')) &&
+      (needs.lint.result == 'success' || (needs.changes.outputs.queue_proven == 'true' && needs.lint.result == 'skipped')) &&
+      needs.test-core.result == 'success' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        github.event_name == 'schedule'
+      )
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
-    needs: [security, lint, test]
+    needs: [changes, security, lint, test-core]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up QEMU (arm64 emulation)
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+      # Buildx and base images all pull from Docker Hub. This job only
+      # runs on trusted main pushes/schedules; it prefers the pull-scoped token.
+      - name: Authenticate Docker Hub pulls
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_READ_TOKEN || secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
-      - name: Validate multi-arch build (linux/amd64 + linux/arm64)
+      - name: Build and load native image for smoke test and scan
         run: |
           docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            -t agent-bom:multiarch \
-            .
-
-      - name: Build and load amd64 image for smoke test + scan
-        run: |
-          docker buildx build \
-            --platform linux/amd64 \
+            --platform linux/${{ matrix.arch }} \
             --load \
             -t agent-bom:test \
             .
 
       - name: Smoke test
-        run: docker run --rm agent-bom:test --version
+        run: |
+          docker run --rm agent-bom:test --version
+          docker run --rm --entrypoint git agent-bom:test --version
 
       - uses: ./.github/actions/setup-python
         with:
@@ -1779,22 +2794,24 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Image vulnerability scan (agent-bom — dogfood)
-        # Self-hosted image gate over the locally loaded agent-bom:test image
-        # (agent-bom shells `docker save` to read it). Native OS-layer
+        # Scan the exact locally built archive. A local RepoDigest does not
+        # prove registry publication; signature discovery belongs to the
+        # published-image release gate. Native OS-layer
         # (dpkg/rpm/apk) + app-dependency scanning at MEDIUM+ severity
         # (no separate UNKNOWN tier), unfixable findings excluded
         # (= ignore-unfixed), and the .image-scan-ignore CVE allowlist.
         run: |
-          uv run agent-bom image agent-bom:test \
+          docker save agent-bom:test -o /tmp/agent-bom-test.tar
+          uv run agent-bom image --tar /tmp/agent-bom-test.tar \
             --ignore .image-scan-ignore \
             --exclude-unfixable \
             --fail-on-severity medium
 
       - name: agent-bom native image tar scan gate
         run: |
-          docker save agent-bom:test -o /tmp/agent-bom-test.tar
           chmod 0644 /tmp/agent-bom-test.tar
-          docker run --rm -v /tmp:/workspace agent-bom:test \
+          # Private atomic exports must belong to the host validation process.
+          docker run --rm --user "$(id -u):$(id -g)" -v /tmp:/workspace agent-bom:test \
             agents --image-tar /workspace/agent-bom-test.tar --no-scan -f json -o /workspace/native-image-scan.json
           python3 - <<'PY'
           import json
@@ -1829,12 +2846,96 @@ jobs:
               print(f'OS scan parse error (non-blocking): {e}')
           " || true
 
+  # Preserve the existing required branch-protection context while making the
+  # applicable Docker, Alpine and UI E2E proof part of that context. A new job
+  # name alone is not automatically required by branch protection.
+  test:
+    name: Test (Python 3.13)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs: [changes, test-core, docker, test-alpine, ui-e2e, ui-unit, mcp-images, api-image]
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Require correctness and applicable release-image proof
+        env:
+          CORE_RESULT: ${{ needs.test-core.result }}
+          ALPINE_RESULT: ${{ needs.test-alpine.result }}
+          UI_E2E_RESULT: ${{ needs.ui-e2e.result }}
+          UI_UNIT_RESULT: ${{ needs.ui-unit.result }}
+          MCP_IMAGES_RESULT: ${{ needs.mcp-images.result }}
+          API_IMAGE_RESULT: ${{ needs.api-image.result }}
+          # Each *_REQUIRED mirrors its job's condition without !cancelled().
+          MCP_IMAGES_REQUIRED: >-
+            ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (needs.changes.outputs.queue_proven != 'true' && (
+              github.event_name == 'schedule' ||
+              needs.changes.result != 'success' ||
+              needs.changes.outputs.mcp_images == 'true')) }}
+          API_IMAGE_REQUIRED: >-
+            ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (needs.changes.outputs.queue_proven != 'true' &&
+              github.event_name != 'push' && github.event_name != 'schedule' && (
+              needs.changes.result != 'success' ||
+              needs.changes.outputs.api_image == 'true')) }}
+          ALPINE_REQUIRED: >-
+            ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && ((github.event_name != 'pull_request' && github.event_name != 'push') ||
+              needs.changes.result != 'success' ||
+              (github.event_name == 'push' && needs.changes.outputs.alpine == 'true' && (needs.changes.outputs.queue_proven != 'true' || needs.changes.outputs.alpine_full == 'true')) ||
+              (github.event_name == 'pull_request' && needs.changes.outputs.alpine_pr == 'true')) }}
+          UI_E2E_REQUIRED: >-
+            ${{
+              needs.changes.outputs.queue_proven != 'true' && (
+              (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name != 'pull_request' && github.event_name != 'push') ||
+              needs.changes.result != 'success' || needs.changes.outputs.ui == 'true')
+            }}
+          UI_UNIT_REQUIRED: >-
+            ${{ (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && (needs.changes.outputs.queue_proven != 'true' && (
+              (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name != 'pull_request' && github.event_name != 'push') ||
+              needs.changes.result != 'success' || needs.changes.outputs.ui == 'true')) }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+          DOCKER_REQUIRED: >-
+            ${{
+              (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              github.event_name == 'schedule'
+            }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$CORE_RESULT" != "success" ]; then
+            echo "Core correctness aggregation ended with: $CORE_RESULT" >&2
+            exit 1
+          fi
+          if [ "$DOCKER_REQUIRED" = "true" ] && [ "$DOCKER_RESULT" != "success" ]; then
+            echo "Required release-image proof ended with: $DOCKER_RESULT" >&2
+            exit 1
+          fi
+          case "$DOCKER_RESULT" in
+            success|skipped) ;;
+            *) echo "Release-image lane ended with: $DOCKER_RESULT" >&2; exit 1 ;;
+          esac
+          for lane in ALPINE UI_E2E UI_UNIT MCP_IMAGES API_IMAGE; do
+            result_var="${lane}_RESULT"
+            required_var="${lane}_REQUIRED"
+            result="${!result_var}"
+            if [ "${!required_var}" = "true" ] && [ "$result" != "success" ]; then
+              echo "Required $lane proof ended with: $result" >&2
+              exit 1
+            fi
+            case "$result" in
+              success|skipped) ;;
+              *) echo "$lane ended with: $result" >&2; exit 1 ;;
+            esac
+          done
+          echo "Correctness, compatibility, and applicable release-image proof passed."
+
   # 6. Dogfood GitHub Action (test action.yml via uses: ./)
   action-dogfood:
     name: Dogfood GitHub Action
     if: >-
-      !cancelled() && (
-        (github.event_name != 'pull_request' && github.event_name != 'push') ||
+      !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.prose_only != 'true') && needs.changes.outputs.queue_proven != 'true' && (
+        github.event_name != 'push' ||
         needs.changes.result != 'success' ||
         needs.changes.outputs.action == 'true'
       )
@@ -1846,11 +2947,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Fixture output/gate checks retain targeted advisory lookups without
+      # refreshing every ecosystem in the vulnerability database.
       # 7a. Basic SARIF scan (clean SBOM)
       - name: "Dogfood: SARIF format (clean SBOM)"
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           format: sarif
           upload-sarif: 'false'
           install-from-source: 'true'
@@ -1860,6 +2964,7 @@ jobs:
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           format: json
           output: dogfood-results.json
           install-from-source: 'true'
@@ -1872,6 +2977,7 @@ jobs:
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           policy: tests/fixtures/test-policy.json
           format: json
           install-from-source: 'true'
@@ -1881,6 +2987,7 @@ jobs:
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           severity-threshold: critical
           format: json
           install-from-source: 'true'
@@ -1890,6 +2997,7 @@ jobs:
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           badge: dogfood-badge.json
           format: sarif
           install-from-source: 'true'
@@ -1902,6 +3010,7 @@ jobs:
         uses: ./
         with:
           sbom: tests/fixtures/test-sbom.cdx.json
+          auto-update-db: 'false'
           severity-threshold: critical
           warn-on-severity: medium
           format: json
@@ -1918,8 +3027,8 @@ jobs:
           version: 1.0.0
           metadata:
             openclaw:
-              source: https://github.com/msaad00/agent-bom
-              homepage: https://github.com/msaad00/agent-bom
+              source: https://github.com/koda-ai-studio/agent-bom
+              homepage: https://github.com/koda-ai-studio/agent-bom
               install:
                 - kind: pip
                   package: agent-bom

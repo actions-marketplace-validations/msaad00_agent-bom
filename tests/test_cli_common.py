@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # _make_console
 # ---------------------------------------------------------------------------
@@ -167,7 +169,7 @@ def test_should_skip_update_check_honors_offline_argv(monkeypatch):
 
 
 def test_check_for_update_bg_skips_when_offline(monkeypatch):
-    import agent_bom.cli._common as mod
+    from agent_bom.cli import _common as mod
     from agent_bom.cli._common import _check_for_update_bg
 
     old_result = mod._update_check_result
@@ -197,7 +199,7 @@ def test_check_for_update_bg_skips_when_offline(monkeypatch):
 def test_check_for_update_bg_skips_when_offline_argv(monkeypatch):
     import sys
 
-    import agent_bom.cli._common as mod
+    from agent_bom.cli import _common as mod
     from agent_bom.cli._common import _check_for_update_bg
 
     old_result = mod._update_check_result
@@ -227,7 +229,7 @@ def test_check_for_update_bg_skips_when_offline_argv(monkeypatch):
 
 
 def test_print_update_notice_no_result():
-    import agent_bom.cli._common as mod
+    from agent_bom.cli import _common as mod
     from agent_bom.cli._common import _print_update_notice
 
     old_result = mod._update_check_result
@@ -247,7 +249,7 @@ def test_print_update_notice_no_result():
 
 
 def test_print_update_notice_with_result():
-    import agent_bom.cli._common as mod
+    from agent_bom.cli import _common as mod
     from agent_bom.cli._common import _print_update_notice
 
     old_result = mod._update_check_result
@@ -286,4 +288,41 @@ def test_banner_is_string():
 
     assert isinstance(BANNER, str)
     assert "agent-bom" in BANNER
-    assert "Open security scanner for AI infrastructure" in BANNER
+    assert "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach" in BANNER
+    assert "Open security scanner" not in BANNER
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["agent-bom", "mcp", "inventory", "-q", "-f", "json"],
+        ["agent-bom", "mcp", "inventory", "--quiet"],
+        ["agent-bom", "--agent-mode", "scan", "-q"],
+        ["agent-bom", "activity", "--format", "json"],
+        ["agent-bom", "skills", "scan", ".", "--format=json"],
+        ["agent-bom", "mcp", "server", "--profile", "audit"],
+        ["agent-bom", "where", "--json"],
+    ],
+)
+def test_should_skip_update_check_when_notice_cannot_be_shown(monkeypatch, argv):
+    """Quiet, machine-readable and stdio-server runs never show the update
+    notice, so they must not call PyPI for it either."""
+    import sys
+
+    from agent_bom.cli._common import _should_skip_update_check
+
+    monkeypatch.delenv("AGENT_BOM_SKIP_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("AGENT_BOM_OFFLINE", raising=False)
+    monkeypatch.setattr(sys, "argv", argv)
+    assert _should_skip_update_check() is True
+
+
+def test_should_not_skip_update_check_for_interactive_console_run(monkeypatch):
+    import sys
+
+    from agent_bom.cli._common import _should_skip_update_check
+
+    monkeypatch.delenv("AGENT_BOM_SKIP_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("AGENT_BOM_OFFLINE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["agent-bom", "mcp", "inventory"])
+    assert _should_skip_update_check() is False

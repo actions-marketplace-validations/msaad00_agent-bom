@@ -14,14 +14,17 @@ agents+blast_radii produced by the scan, walk it via
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Iterable
 
-from agent_bom.graph.builder import build_unified_graph_from_report
+from agent_bom.canonical_ids import agent_graph_id_for
+from agent_bom.graph import builder as _builder
+from agent_bom.graph.builder import _package_node_id_from_parts
 from agent_bom.graph.dependency_reach import compute_dependency_reach
 
 if TYPE_CHECKING:
     from agent_bom.ast_models import ASTAnalysisResult
     from agent_bom.finding import Finding
+    from agent_bom.graph.container import AttackPath
     from agent_bom.graph.dependency_reach import ReachabilityReport
     from agent_bom.models import Agent, BlastRadius, Package
 
@@ -51,7 +54,7 @@ def apply_dependency_reachability_to_blast_radii(
     agents: list["Agent"],
     *,
     rescore: bool = True,
-    reachability_report: "ReachabilityReport | None" = None,
+    reachability_report: ReachabilityReport | None = None,
 ) -> int:
     """Stamp structural dependency-closure fields on each BlastRadius row.
 
@@ -72,10 +75,12 @@ def apply_dependency_reachability_to_blast_radii(
             # Scan surfaces that already projected the unified graph pass the
             # precomputed report to avoid repeated serialization and building.
             from agent_bom.models import AIBOMReport
-            from agent_bom.output import to_json
+            from agent_bom.output.graph_evidence import graph_evidence_sections
 
             report = AIBOMReport(agents=agents, blast_radii=blast_radii, scan_id="reachability-scratch")
-            graph = build_unified_graph_from_report(to_json(report))
+            # Resolve through the module at call time so a patched builder is
+            # honoured everywhere and never captured by a late first import.
+            graph = _builder.build_unified_graph_from_report(graph_evidence_sections(report))
             reach = compute_dependency_reach(graph)
         else:
             reach = reachability_report
@@ -83,8 +88,14 @@ def apply_dependency_reachability_to_blast_radii(
         _logger.warning("Graph reachability surfacing skipped: %s", exc)
         return 0
 
+    evaluated_agents = frozenset(reach.evaluated_agent_ids)
     stamped = 0
     for br in blast_radii:
+        # Image/SBOM/repository carriers are inventory, not evaluated agent
+        # entrypoints. Absence from an agent-rooted walk is unknown, not proof
+        # that their vulnerable packages cannot be reached.
+        if not any(agent_graph_id_for(agent) in evaluated_agents for agent in br.affected_agents):
+            continue
         # The graph builder mints vulnerability node ids as "vuln:<id>" so
         # the engine's report is keyed by that, not the bare CVE id.
         node_id = f"vuln:{br.vulnerability.id}"
@@ -101,11 +112,62 @@ def apply_dependency_reachability_to_blast_radii(
     return stamped
 
 
+def apply_graph_path_reachability_to_blast_radii(
+    blast_radii: list["BlastRadius"],
+    attack_paths: Iterable["AttackPath"],
+    *,
+    rescore: bool = True,
+) -> int:
+    """Stamp ``graph_reachable*`` from evidence-bearing attack paths.
+
+    Uses the findings API rule: non-trace-order paths count as graph reach,
+    without confirming execution. A path must pass through the row's own
+    package node so a shared CVE on another package is not marked reachable.
+    Unmatched rows keep ``None``. Returns the number of rows marked reachable.
+    """
+    paths = list(attack_paths)
+    if not blast_radii or not paths:
+        return 0
+    try:
+        from agent_bom.api.finding_reachability import project_attack_path_reachability
+
+        rows: list[dict[str, Any]] = []
+        for br in blast_radii:
+            vuln = br.vulnerability
+            pkg = br.package
+            rows.append(
+                {
+                    "cve_id": vuln.id,
+                    "aliases": list(vuln.aliases),
+                    "node_id": _package_node_id_from_parts(pkg.name, pkg.version, pkg.ecosystem, pkg.purl),
+                    "graph_reachable": br.graph_reachable,
+                    "graph_min_hop_distance": br.graph_min_hop_distance,
+                    "graph_reachable_from_agents": list(br.graph_reachable_from_agents),
+                }
+            )
+        stamped = project_attack_path_reachability(rows, paths)
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Attack-path reachability surfacing skipped: %s", exc)
+        return 0
+    if not stamped:
+        return 0
+
+    for br, row in zip(blast_radii, rows):
+        if row["graph_reachable"] is not True:
+            continue
+        br.graph_reachable = True
+        br.graph_min_hop_distance = row["graph_min_hop_distance"]
+        br.graph_reachable_from_agents = list(row["graph_reachable_from_agents"])
+        if rescore:
+            br.calculate_risk_score()
+    return stamped
+
+
 def apply_symbol_reachability_to_blast_radii(
     blast_radii: list["BlastRadius"],
     ast_result: "ASTAnalysisResult",
     *,
-    packages: list["Package"] | None = None,
+    packages: list[Package] | None = None,
     rescore: bool = True,
 ) -> int:
     """Join CVE affected-symbols to AST symbol reach on each BlastRadius row.
@@ -167,6 +229,7 @@ def apply_symbol_reachability_to_blast_radii(
         br.reachable_affected_symbols = list(signal.matched_symbols)
         br.symbol_reachability_reason = signal.reason
         br.runtime_dependency_chain = list(signal.runtime_dependency_chain)
+        br.symbol_reachability_tainted_argument = signal.tainted_argument
         if rescore:
             br.calculate_risk_score()
         stamped += 1
@@ -220,6 +283,7 @@ def resync_cve_findings_from_blast_radii(
 
 __all__ = [
     "apply_dependency_reachability_to_blast_radii",
+    "apply_graph_path_reachability_to_blast_radii",
     "apply_symbol_reachability_to_blast_radii",
     "resync_cve_findings_from_blast_radii",
 ]

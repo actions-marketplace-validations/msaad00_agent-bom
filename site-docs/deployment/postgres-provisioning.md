@@ -80,7 +80,7 @@ Declare the provider separately from credentials so health and diagnostic
 output can name the deployment without parsing or exposing a DSN:
 
 ```bash
-helm upgrade agent-bom deploy/helm/agent-bom \
+helm upgrade agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version 0.116.0 \
   --reuse-values \
   --set controlPlane.postgres.provider=aws-rds
 ```
@@ -175,6 +175,12 @@ Fix it once, on the existing database, before rolling the new image:
 ALTER ROLE agent_bom NOSUPERUSER NOBYPASSRLS;
 ```
 
+Role inspection fails closed: a connection error, missing role record, or rejected
+role blocks pool access on every retry. Successful checks are scoped to each
+application pool and cleared when pools are reset; the idempotency pool cannot
+reuse another pool's authorization. Restart the service after changing database
+role grants so that startup validates the new configuration.
+
 Then point `AGENT_BOM_POSTGRES_URL` at the least-privilege `agent_bom_app` role
 (the intended production connection role). As a temporary stopgap only — for a
 single-tenant or local/dev deployment where tenant isolation is not required —
@@ -213,3 +219,58 @@ It is intentionally the `agent-bom` contract:
 
 If your platform team already provisions Postgres another way, keep that and
 just satisfy the same runtime contract.
+
+## Observation partition timezones
+
+New monthly `hub_findings_current_observations` partitions use explicit UTC
+bounds. Observation admission converts offset timestamps to UTC before choosing
+the month, so an observation at `2026-07-31T20:00:00-04:00` belongs to August.
+The database session timezone does not change these new bounds.
+
+Existing partition bounds are not rewritten during an upgrade. If a previous
+migration created date-only bounds under a non-UTC session, changing the session
+timezone afterward does not repair them. An adjacent UTC partition can overlap
+such an existing partition; PostgreSQL rejects that DDL instead of changing or
+dropping the historical rows.
+
+Before extending a legacy partition set, inspect its actual bounds in a UTC
+migration session:
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT child.oid::regclass AS partition,
+       pg_get_expr(child.relpartbound, child.oid) AS bounds
+FROM pg_inherits inheritance
+JOIN pg_class child ON child.oid = inheritance.inhrelid
+WHERE inheritance.inhparent = 'public.hub_findings_current_observations'::regclass
+ORDER BY child.relname;
+```
+
+Bounds should begin and end at UTC midnight on the first of each month.
+Misaligned existing partitions require a database-owner maintenance plan with a
+backup and verified row preservation before UTC partitions are provisioned.
+There is no automatic detach, data relocation, or partition-bound migration in
+this change. Runtime application roles remain DML-only and cannot repair missing
+or conflicting migration-owned partitions.
+
+
+### Managed PostgreSQL runtime roles
+
+Before the first Helm migration, have the database administrator provision the
+`agent_bom_app` and `agent_bom_maintenance` logins with the credentials supplied
+in their separate Kubernetes Secrets. Both logins must be `NOSUPERUSER` and
+`NOBYPASSRLS`; the app must never inherit `agent_bom_rls_maintenance`. The
+migration identity needs schema ownership and the role-administration rights
+required by the provisioning path.
+
+Initialization creates a missing maintenance marker as `NOLOGIN` and the
+maintenance login as `LOGIN`. For existing roles, it validates those attributes
+and refuses unsafe configurations. It does not reapply the `SUPERUSER` attribute:
+managed PostgreSQL can reject even `ALTER ROLE ... NOSUPERUSER` when the role is
+already safe. An invalid role fails initialization; a database administrator
+must correct it before retrying. Do not enable the application's privileged-role
+escape hatch to bypass this check.
+
+After migrations, use the chart's PostgreSQL verification job to check the app
+and maintenance identities before serving traffic. Successful role setup does
+not establish load capacity, database failover, or backup restoration.

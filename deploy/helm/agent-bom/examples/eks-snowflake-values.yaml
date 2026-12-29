@@ -14,7 +14,7 @@
 #   aws secretsmanager create-secret --name agent-bom/snowflake-key --secret-string file://rsa_key.p8
 #
 # Usage:
-#   helm install agent-bom deploy/helm/agent-bom \
+#   helm install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version 0.116.0 \
 #     -n agent-bom --create-namespace \
 #     -f deploy/helm/agent-bom/examples/eks-snowflake-values.yaml
 
@@ -37,6 +37,10 @@ controlPlane:
     name: agent-bom-control-plane
 
   api:
+    # The auth Secret in envFrom supplies request attestation
+    # (AGENT_BOM_TRUST_PROXY_AUTH*, see control-plane-auth-secret.example.yaml).
+    listenerAttestation:
+      fromSecret: true
     replicas: 2
     env:
       # Backend selection — Snowflake stores scan jobs, fleet, policies, audit

@@ -120,12 +120,13 @@ describe('AttackPathCard', () => {
     expect(riskEl?.className).toContain('text-amber-200')
   })
 
-  it('applies zinc color class for risk below 5', () => {
+  it('uses the secondary text theme token for risk below 5', () => {
     render(
       <AttackPathCard nodes={baseNodes} riskScore={3.0} />
     )
     const riskEl = screen.getByText('3.0').closest('div')
-    expect(riskEl?.className).toContain('text-[color:var(--text-secondary)]')
+    expect(riskEl?.className).toContain('text-ink-secondary')
+    expect(riskEl?.className).toContain('bg-surface-elevated')
   })
 
   it('renders credential node type with key icon', () => {
@@ -173,5 +174,17 @@ describe('AttackPathCard', () => {
     const labelEl = screen.getByText(longLabel)
     expect(labelEl).toHaveAttribute('title', longLabel)
     expect(labelEl.className).not.toContain('truncate')
+  })
+
+  it('draws each hop with its canonical asset glyph, never the finding shield for a plain entity', () => {
+    const { container } = render(<AttackPathCard riskScore={7} nodes={[
+      { type: 'entity' as const, label: 'customer-pii-bucket', entityType: 'data_store', attributes: { resource_type: 's3' } },
+      { type: 'entity' as const, label: 'payments-eks', entityType: 'cluster' },
+      { type: 'entity' as const, label: 'unrecorded' },
+    ]} />)
+    const glyphs = [...container.querySelectorAll('svg.lucide')].map((svg) => svg.getAttribute('class'))
+    expect(container.querySelector('svg[data-asset-glyph="bucket"]')).toBeInTheDocument()
+    expect(glyphs.some((name) => name?.includes('lucide-ship-wheel'))).toBe(true)
+    expect(glyphs.some((name) => name?.includes('lucide-shield-alert'))).toBe(false)
   })
 })

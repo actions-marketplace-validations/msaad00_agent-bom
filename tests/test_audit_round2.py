@@ -131,7 +131,7 @@ def test_max_transitive_cache_defined():
 
 def test_ai_cache_put_bounded():
     """_ai_cache_put evicts entries when exceeding limit."""
-    from agent_bom import ai_enrich
+    from agent_bom.ai_components import call_state as ai_enrich
 
     original = ai_enrich._MAX_AI_CACHE
     try:
@@ -328,7 +328,7 @@ def test_enrichment_cache_load_failure_logged(caplog):
         try:
             enrichment._load_enrichment_cache()
         except Exception:
-            pass
+            pass  # the call's own failure is not under test; the assertions below check side effects
 
     # Restore
     enrichment._enrichment_cache_loaded = False

@@ -44,8 +44,9 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: agentbom/agent-bom:0.102.0
-    container_name: agent-bom-fullstack-migrate
+    image: agentbom/agent-bom:0.116.0
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     working_dir: /opt/agent-bom
     entrypoint: ["python"]
     command: ["deploy/supabase/postgres/compose_migrate.py"]
@@ -69,13 +70,21 @@ services:
 
   # ── FastAPI backend ────────────────────────────────────────────────────────
   api:
+    # Docker's default 10 s stop kills the API mid-drain; 60 s matches the Helm grace period (25 s drain budget).
+    stop_grace_period: 60s
     build:
       context: ..
       dockerfile: Dockerfile
-    image: agentbom/agent-bom:0.102.0
-    container_name: agent-bom-api
+    image: agentbom/agent-bom:0.116.0
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     restart: unless-stopped
     command: api --host 0.0.0.0 --port 8422
+    env_file:
+      # Optional until OIDC browser SSO is configured. The setup wizard writes
+      # this non-secret file; the client secret stays in the read-only mount.
+      - path: ./secrets/oidc.env
+        required: false
     environment:
       # Runtime traffic uses the non-superuser app role so FORCE ROW LEVEL
       # SECURITY cannot be bypassed. Password comes from a mounted secret file
@@ -91,6 +100,14 @@ services:
       SNOWFLAKE_USER: ${SNOWFLAKE_USER:-}
       SNOWFLAKE_AUTHENTICATOR: ${SNOWFLAKE_AUTHENTICATOR:-}
       SNOWFLAKE_PRIVATE_KEY_PATH: ${SNOWFLAKE_PRIVATE_KEY_PATH:-}
+      # Opt-in: admins may read governance/Cortex telemetry with these credentials.
+      AGENT_BOM_SNOWFLAKE_GOVERNANCE: ${AGENT_BOM_SNOWFLAKE_GOVERNANCE:-}
+      # Opt-ins for the API's own kubeconfig, connector tokens and HF_TOKEN (admins only).
+      AGENT_BOM_API_K8S_SCANS: ${AGENT_BOM_API_K8S_SCANS:-}
+      AGENT_BOM_API_K8S_CONTEXTS: ${AGENT_BOM_API_K8S_CONTEXTS:-}
+      AGENT_BOM_API_CONNECTOR_SCANS: ${AGENT_BOM_API_CONNECTOR_SCANS:-}
+      AGENT_BOM_API_MODEL_HUB_CREDENTIALS: ${AGENT_BOM_API_MODEL_HUB_CREDENTIALS:-}
+      AGENT_BOM_AMBIENT_CREDENTIALS_TENANT: ${AGENT_BOM_AMBIENT_CREDENTIALS_TENANT:-}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
@@ -100,8 +117,14 @@ services:
       AGENT_BOM_AUDIT_HMAC_KEY_FILE: /run/secrets/audit_hmac_key
       AGENT_BOM_BROWSER_SESSION_SIGNING_KEY_FILE: /run/secrets/browser_session_signing_key
       AGENT_BOM_CONNECTIONS_KEY_FILE: /run/secrets/connections_key
+      # Set both when a proxy fronts the API, or every client behind it shares one
+      # authentication failure budget. See docs/RUNTIME_FAIL_MODES.md.
+      AGENT_BOM_TRUSTED_PROXY_HOPS: ${AGENT_BOM_TRUSTED_PROXY_HOPS:-}
+      AGENT_BOM_TRUSTED_PROXY_CIDRS: ${AGENT_BOM_TRUSTED_PROXY_CIDRS:-}
       # Local dev stack only: filesystem scans should be explicit in shared API setups.
       AGENT_BOM_API_LOCAL_PATH_SCANS: ${AGENT_BOM_API_LOCAL_PATH_SCANS:-disabled}
+      # 1 makes every log line one JSON object, including access logs.
+      AGENT_BOM_LOG_JSON: ${AGENT_BOM_LOG_JSON:-0}
     secrets:
       - postgres_app_password
       - postgres_maintenance_password
@@ -117,6 +140,7 @@ services:
       - ~/.claude:/home/abom/.claude:ro
       # Persist vuln DB, scan cache, and control-plane state for the abom user
       - ~/.agent-bom:/home/abom/.agent-bom
+      - ./secrets/oidc:/run/agent-bom/oidc:ro
     networks:
       - agent-bom
     depends_on:
@@ -136,14 +160,13 @@ services:
     build:
       context: ../ui/
       dockerfile: Dockerfile
-    image: agentbom/agent-bom-ui:0.102.0
-    container_name: agent-bom-ui
+    image: agentbom/agent-bom-ui:0.116.0
     restart: unless-stopped
     environment:
       # The browser same-origins to this UI; the UI's Node server proxies
-      # /v1,/health,/ws to NEXT_PUBLIC_API_URL, which must be the API
+      # /v1,/health,/version,/ws to AGENT_BOM_API_URL, which must be the API
       # container's in-network DNS name — not the browser's localhost.
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://api:8422}
+      AGENT_BOM_API_URL: ${AGENT_BOM_API_URL:-${NEXT_PUBLIC_API_URL:-http://api:8422}}
     ports:
       - "127.0.0.1:${UI_PORT:-3000}:3000"
     networks:
@@ -163,7 +186,11 @@ services:
   # Bootstrap password + app-role password are Docker secrets only.
   postgres:
     image: postgres:16-alpine
-    container_name: agent-bom-db
+    # Started as the postgres user directly: the image's privilege drop discards
+    # supplementary groups, which its init scripts need to read the secret files.
+    user: postgres
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agent_bom}

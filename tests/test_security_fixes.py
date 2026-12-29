@@ -73,10 +73,12 @@ def test_validate_url_allows_public_resolution():
         validate_url("https://example.com/webhook")  # Should not raise
 
 
-def test_validate_url_unresolvable_host():
-    """Hostname that cannot be resolved should be blocked."""
+def test_validate_url_unresolvable_host(monkeypatch):
+    """Hostname that cannot be resolved should be blocked (no egress proxy configured)."""
     import socket
 
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
     with patch("socket.getaddrinfo", side_effect=socket.gaierror("Name not found")):
         with pytest.raises(SecurityError, match="Cannot resolve"):
             validate_url("https://nonexistent.invalid/callback")
@@ -142,7 +144,7 @@ async def test_send_webhook_rejects_private_url():
     from agent_bom.proxy import _send_webhook
 
     # Should silently return (log warning) without making HTTP request
-    with patch("agent_bom.proxy.logger") as mock_logger:
+    with patch("agent_bom.runtime.proxy_setup.logger") as mock_logger:
         await _send_webhook("https://192.168.1.1/hook", {"test": True})
         mock_logger.warning.assert_called_once()
         assert "rejected" in mock_logger.warning.call_args[0][0].lower()
@@ -153,7 +155,7 @@ async def test_send_webhook_rejects_http():
     """_send_webhook should reject non-HTTPS URLs."""
     from agent_bom.proxy import _send_webhook
 
-    with patch("agent_bom.proxy.logger") as mock_logger:
+    with patch("agent_bom.runtime.proxy_setup.logger") as mock_logger:
         await _send_webhook("http://example.com/hook", {"test": True})
         mock_logger.warning.assert_called_once()
 

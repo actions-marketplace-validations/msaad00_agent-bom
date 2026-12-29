@@ -1,0 +1,1942 @@
+{
+  "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "agent-bom",
+          "version": "0.0.0-golden",
+          "informationUri": "https://github.com/koda-ai-studio/agent-bom",
+          "rules": [
+            {
+              "id": "CVE-2026-1001",
+              "shortDescription": {
+                "text": "CRITICAL: CVE-2026-1001 in express@4.17.1"
+              },
+              "fullDescription": {
+                "text": "CVE-2026-1001 summary"
+              },
+              "helpUri": "https://osv.dev/vulnerability/CVE-2026-1001",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.8",
+                "epss-score": 0.91,
+                "kev": true,
+                "kev_date_added": "2026-01-01",
+                "kev_due_date": "2026-01-22",
+                "attack_vector": null,
+                "attack_complexity": null,
+                "privileges_required": null,
+                "user_interaction": null,
+                "network_exploitable": false,
+                "exploit_likelihood": "actively_exploited",
+                "tags": [
+                  "CWE-94"
+                ]
+              },
+              "help": {
+                "text": "CVE-2026-1001 summary Remediation: Upgrade express to 4.18.0. Reference: https://osv.dev/vulnerability/CVE-2026-1001",
+                "markdown": "CVE-2026-1001 summary **Remediation:** Upgrade express to 4.18.0. [Reference](https://osv.dev/vulnerability/CVE-2026-1001)"
+              },
+              "relationships": [
+                {
+                  "target": {
+                    "id": "94",
+                    "guid": "9419a3ff-e820-5c47-8ef0-548a64590908",
+                    "toolComponent": {
+                      "name": "CWE",
+                      "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+                    }
+                  },
+                  "kinds": [
+                    "relevant"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "CVE-2026-1002",
+              "shortDescription": {
+                "text": "HIGH: CVE-2026-1002 in express@4.17.1"
+              },
+              "fullDescription": {
+                "text": "CVE-2026-1002 summary"
+              },
+              "helpUri": "https://osv.dev/vulnerability/CVE-2026-1002",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "7.5",
+                "attack_vector": null,
+                "attack_complexity": null,
+                "privileges_required": null,
+                "user_interaction": null,
+                "network_exploitable": false,
+                "exploit_likelihood": "unassessed",
+                "tags": [
+                  "CWE-400"
+                ]
+              },
+              "help": {
+                "text": "CVE-2026-1002 summary Remediation: Review the advisory and apply the vendor-recommended mitigation, upgrade path, or compensating control. Reference: https://osv.dev/vulnerability/CVE-2026-1002",
+                "markdown": "CVE-2026-1002 summary **Remediation:** Review the advisory and apply the vendor-recommended mitigation, upgrade path, or compensating control. [Reference](https://osv.dev/vulnerability/CVE-2026-1002)"
+              },
+              "relationships": [
+                {
+                  "target": {
+                    "id": "400",
+                    "guid": "1ff4ea35-d014-53e1-bb2b-dc340ef111ac",
+                    "toolComponent": {
+                      "name": "CWE",
+                      "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+                    }
+                  },
+                  "kinds": [
+                    "relevant"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "GHSA-aaaa-bbbb-cccc",
+              "shortDescription": {
+                "text": "MEDIUM: GHSA-aaaa-bbbb-cccc in requests@2.19.0"
+              },
+              "fullDescription": {
+                "text": "GHSA-aaaa-bbbb-cccc summary"
+              },
+              "helpUri": "https://osv.dev/vulnerability/GHSA-aaaa-bbbb-cccc",
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "security-severity": "5.3",
+                "attack_vector": null,
+                "attack_complexity": null,
+                "privileges_required": null,
+                "user_interaction": null,
+                "network_exploitable": false,
+                "exploit_likelihood": "unassessed"
+              },
+              "help": {
+                "text": "GHSA-aaaa-bbbb-cccc summary Remediation: Review the advisory and apply the vendor-recommended mitigation, upgrade path, or compensating control. Reference: https://osv.dev/vulnerability/GHSA-aaaa-bbbb-cccc",
+                "markdown": "GHSA-aaaa-bbbb-cccc summary **Remediation:** Review the advisory and apply the vendor-recommended mitigation, upgrade path, or compensating control. [Reference](https://osv.dev/vulnerability/GHSA-aaaa-bbbb-cccc)"
+              }
+            },
+            {
+              "id": "finding/CREDENTIAL_EXPOSURE",
+              "shortDescription": {
+                "text": "Hardcoded AWS secret key"
+              },
+              "fullDescription": {
+                "text": "Hardcoded AWS secret key"
+              },
+              "helpUri": "https://github.com/koda-ai-studio/agent-bom",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "7.5",
+                "source": "FILESYSTEM",
+                "finding_type": "CREDENTIAL_EXPOSURE"
+              },
+              "help": {
+                "text": "Hardcoded AWS secret key",
+                "markdown": "Hardcoded AWS secret key"
+              }
+            },
+            {
+              "id": "finding/SAST/AB-SAST-002",
+              "shortDescription": {
+                "text": "SQL string construction"
+              },
+              "fullDescription": {
+                "text": "SQL string construction"
+              },
+              "helpUri": "https://github.com/koda-ai-studio/agent-bom",
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "security-severity": "5.5",
+                "source": "SAST",
+                "finding_type": "SAST",
+                "tags": [
+                  "CWE-89"
+                ]
+              },
+              "help": {
+                "text": "SQL string construction",
+                "markdown": "SQL string construction"
+              },
+              "relationships": [
+                {
+                  "target": {
+                    "id": "89",
+                    "guid": "a3bee1aa-59c0-557b-9d9e-6256f4a5cd4b",
+                    "toolComponent": {
+                      "name": "CWE",
+                      "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+                    }
+                  },
+                  "kinds": [
+                    "relevant"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "finding/CREDENTIAL_EXPOSURE/agent_credential_exposure",
+              "shortDescription": {
+                "text": "Agent exposes a production credential"
+              },
+              "fullDescription": {
+                "text": "Agent exposes a production credential"
+              },
+              "helpUri": "https://github.com/koda-ai-studio/agent-bom",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5",
+                "source": "MCP_SCAN",
+                "finding_type": "CREDENTIAL_EXPOSURE"
+              },
+              "help": {
+                "text": "Agent exposes a production credential",
+                "markdown": "Agent exposes a production credential"
+              }
+            },
+            {
+              "id": "finding/CVE",
+              "shortDescription": {
+                "text": "Imported advisory without a package"
+              },
+              "fullDescription": {
+                "text": "Imported advisory without a package"
+              },
+              "helpUri": "https://github.com/koda-ai-studio/agent-bom",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "7.5",
+                "source": "SBOM",
+                "finding_type": "CVE"
+              },
+              "help": {
+                "text": "Imported advisory without a package",
+                "markdown": "Imported advisory without a package"
+              }
+            },
+            {
+              "id": "finding/CIS_FAIL",
+              "shortDescription": {
+                "text": "Databricks CIS check"
+              },
+              "fullDescription": {
+                "text": "Databricks CIS check"
+              },
+              "helpUri": "https://github.com/koda-ai-studio/agent-bom",
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "security-severity": "2.5",
+                "source": "CLOUD_CIS",
+                "finding_type": "CIS_FAIL"
+              },
+              "help": {
+                "text": "Databricks CIS check",
+                "markdown": "Databricks CIS check"
+              }
+            },
+            {
+              "id": "iac/DKR-001",
+              "shortDescription": {
+                "text": "Container runs as root"
+              },
+              "fullDescription": {
+                "text": "Container runs as root"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "7.5",
+                "category": "iac",
+                "compliance": []
+              },
+              "help": {
+                "text": "Container runs as root. Remediation: Add a non-root USER directive.",
+                "markdown": "Container runs as root. **Remediation:** Add a non-root USER directive."
+              }
+            },
+            {
+              "id": "iac/K8S-010",
+              "shortDescription": {
+                "text": "Pod lacks resource limits"
+              },
+              "fullDescription": {
+                "text": "Pod lacks resource limits"
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "security-severity": "2.5",
+                "category": "iac",
+                "compliance": []
+              },
+              "help": {
+                "text": "Pod lacks resource limits.",
+                "markdown": "Pod lacks resource limits."
+              }
+            },
+            {
+              "id": "ai-inventory/deprecated_model/text-davinci-003",
+              "shortDescription": {
+                "text": "MEDIUM: deprecated model - text-davinci-003"
+              },
+              "fullDescription": {
+                "text": "Deprecated model in use."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "security-severity": "5.5"
+              },
+              "help": {
+                "text": "Deprecated model in use. Remediation: Migrate to a supported model.",
+                "markdown": "Deprecated model in use. **Remediation:** Migrate to a supported model."
+              }
+            },
+            {
+              "id": "ai-inventory/api_key/[REDACTED]",
+              "shortDescription": {
+                "text": "CRITICAL: api key - [REDACTED]"
+              },
+              "fullDescription": {
+                "text": "AI component finding: [REDACTED]"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5"
+              },
+              "help": {
+                "text": "AI component finding: [REDACTED]",
+                "markdown": "AI component finding: [REDACTED]"
+              }
+            },
+            {
+              "id": "cis/aws/1.4",
+              "shortDescription": {
+                "text": "HIGH: CIS AWS 1.4 - Ensure no root account access key exists"
+              },
+              "fullDescription": {
+                "text": "Remove the root access key."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "7.5",
+                "tags": [
+                  "cis",
+                  "aws",
+                  "compliance"
+                ],
+                "cis_section": "1.4"
+              },
+              "helpUri": "https://docs.aws.amazon.com/iam",
+              "help": {
+                "text": "Remove the root access key. Reference: https://docs.aws.amazon.com/iam",
+                "markdown": "Remove the root access key. [Reference](https://docs.aws.amazon.com/iam)"
+              }
+            },
+            {
+              "id": "cis/azure/2.1",
+              "shortDescription": {
+                "text": "UNKNOWN: CIS AZURE 2.1 - Defender plan off"
+              },
+              "fullDescription": {
+                "text": "Defender plan off"
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "security-severity": "0.0",
+                "tags": [
+                  "cis",
+                  "azure",
+                  "compliance"
+                ],
+                "cis_section": ""
+              },
+              "help": {
+                "text": "Defender plan off",
+                "markdown": "Defender plan off"
+              }
+            }
+          ],
+          "supportedTaxonomies": [
+            {
+              "name": "CWE",
+              "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+            }
+          ]
+        },
+        "extensions": [
+          {
+            "name": "owasp-llm-top10",
+            "fullName": "OWASP Top 10 for Large Language Model Applications",
+            "informationUri": "https://owasp.org/www-project-top-10-for-large-language-model-applications/",
+            "taxa": [
+              {
+                "id": "LLM05"
+              }
+            ]
+          },
+          {
+            "name": "mitre-attack",
+            "fullName": "MITRE ATT&CK",
+            "informationUri": "https://attack.mitre.org/",
+            "taxa": [
+              {
+                "id": "T1190"
+              }
+            ]
+          }
+        ]
+      },
+      "results": [
+        {
+          "ruleId": "CVE-2026-1001",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "CVE-2026-1001 (critical) in express@4.17.1. Affects agents: claude-desktop. Fix: upgrade to 4.18.0. Exposure path: claude-desktop \u2192 filesystem \u2192 express@4.17.1 \u2192 CVE-2026-1001 \u2192 read_file. Blast radius: 1 cred(s), 1 tool(s) reachable."
+          },
+          "fingerprints": {
+            "agent-bom/v1": "a9959aa939f66faf8fa51280081fa281330124c9a08063319d7fa4aeeb4638e1"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "package:npm/express@4.17.1"
+                }
+              ]
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 0,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "agent:cfg-3c465df1f13e:claude-desktop",
+                  "kind": "agent"
+                }
+              ],
+              "message": {
+                "text": "claude-desktop"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 1,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "kind": "server"
+                }
+              ],
+              "message": {
+                "text": "filesystem"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 2,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "pkg:npm:express@4.17.1",
+                  "kind": "pkg"
+                }
+              ],
+              "message": {
+                "text": "express@4.17.1"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 3,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "vuln:CVE-2026-1001",
+                  "kind": "finding"
+                }
+              ],
+              "message": {
+                "text": "CVE-2026-1001"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 4,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file",
+                  "kind": "tool"
+                }
+              ],
+              "message": {
+                "text": "read_file"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 5,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN",
+                  "kind": "credential"
+                }
+              ],
+              "message": {
+                "text": "API_TOKEN"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ],
+          "properties": {
+            "advisory_id": "CVE-2026-1001",
+            "asset_canonical_id": "49d580a3-4ff6-556b-a1dc-b4a47dacddba",
+            "occurrence_id": "613e723b-20fb-5ddc-9765-160b9791b01a",
+            "canonical_id": "613e723b-20fb-5ddc-9765-160b9791b01a",
+            "owner": null,
+            "sla_due_at": "2026-01-09T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "blast_score": 10.0,
+            "match_confidence_tier": "",
+            "cve_ids": [
+              "CVE-2026-1001"
+            ],
+            "cwe_ids": [
+              "CWE-94"
+            ],
+            "exposure_path": {
+              "id": "finding:cve-2026-1001:npm:express:4.17.1",
+              "rank": 1,
+              "label": "express@4.17.1 -> CVE-2026-1001",
+              "summary": "CVE-2026-1001 affects express@4.17.1 with confirmed reachability.",
+              "riskScore": 10.0,
+              "severity": "critical",
+              "source": "agent:cfg-3c465df1f13e:claude-desktop",
+              "target": "vuln:CVE-2026-1001",
+              "hops": [
+                "agent:cfg-3c465df1f13e:claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "pkg:npm:express@4.17.1",
+                "vuln:CVE-2026-1001"
+              ],
+              "relationships": [
+                {
+                  "id": "agent:cfg-3c465df1f13e:claude-desktop->uses->server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "type": "uses",
+                  "source": "agent:cfg-3c465df1f13e:claude-desktop",
+                  "target": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1"
+                },
+                {
+                  "id": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->depends_on->pkg:npm:express@4.17.1",
+                  "type": "depends_on",
+                  "source": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "target": "pkg:npm:express@4.17.1"
+                },
+                {
+                  "id": "pkg:npm:express@4.17.1->vulnerable_to->vuln:CVE-2026-1001",
+                  "type": "vulnerable_to",
+                  "source": "pkg:npm:express@4.17.1",
+                  "target": "vuln:CVE-2026-1001"
+                },
+                {
+                  "id": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->provides_tool->tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file",
+                  "type": "provides_tool",
+                  "source": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "target": "tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file"
+                },
+                {
+                  "id": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->exposes_credential->cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN",
+                  "type": "exposes_credential",
+                  "source": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "target": "cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN"
+                }
+              ],
+              "nodeIds": [
+                "agent:cfg-3c465df1f13e:claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "pkg:npm:express@4.17.1",
+                "vuln:CVE-2026-1001",
+                "tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file",
+                "cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN"
+              ],
+              "nodeLabels": {
+                "pkg:npm:express@4.17.1": "express@4.17.1",
+                "agent:cfg-3c465df1f13e:claude-desktop": "claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1": "filesystem",
+                "vuln:CVE-2026-1001": "CVE-2026-1001",
+                "tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file": "read_file",
+                "cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN": "API_TOKEN"
+              },
+              "edgeIds": [
+                "agent:cfg-3c465df1f13e:claude-desktop->uses->server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->depends_on->pkg:npm:express@4.17.1",
+                "pkg:npm:express@4.17.1->vulnerable_to->vuln:CVE-2026-1001",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->provides_tool->tool:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:read_file",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->exposes_credential->cred:server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1:API_TOKEN"
+              ],
+              "findings": [
+                "CVE-2026-1001"
+              ],
+              "affectedAgents": [
+                "claude-desktop"
+              ],
+              "affectedServers": [
+                "filesystem"
+              ],
+              "reachableTools": [
+                "read_file"
+              ],
+              "exposedCredentials": [
+                "API_TOKEN"
+              ],
+              "dependencyContext": {
+                "package": "express",
+                "version": "4.17.1",
+                "ecosystem": "npm",
+                "direct": true,
+                "dependencyDepth": 0,
+                "reachabilityEvidence": "runtime_dependency"
+              },
+              "fix": "Upgrade express to 4.18.0",
+              "evidence": [
+                "1 affected agent(s)",
+                "1 affected server(s)",
+                "1 reachable tool(s)",
+                "1 exposed credential reference(s)",
+                "CISA KEV",
+                "EPSS 0.9100"
+              ],
+              "suppressed": false,
+              "provenance": {
+                "source": "blast_radius_output",
+                "graphPersistence": false
+              }
+            },
+            "exposure_chain": "claude-desktop \u2192 filesystem \u2192 express@4.17.1 \u2192 CVE-2026-1001 \u2192 read_file",
+            "epss_score": 0.91,
+            "is_kev": true,
+            "kev_date_added": "2026-01-01",
+            "kev_due_date": "2026-01-22",
+            "cvss_vector": null,
+            "attack_vector": null,
+            "attack_complexity": null,
+            "privileges_required": null,
+            "user_interaction": null,
+            "network_exploitable": false,
+            "exploit_likelihood": "actively_exploited",
+            "exposed_credentials": [
+              "API_TOKEN"
+            ],
+            "impact_category": "unknown",
+            "attack_vector_summary": null,
+            "reachability": "confirmed",
+            "symbol_reachability": "function_reachable",
+            "reachable_affected_symbols": [
+              "express.static"
+            ],
+            "symbol_reachability_reason": "",
+            "runtime_dependency_chain": [],
+            "affected_servers": [
+              "filesystem"
+            ],
+            "affected_agents": [
+              "claude-desktop"
+            ],
+            "exposed_tools": [
+              "read_file"
+            ],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "suppressed": false,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "fixed_version": "4.18.0",
+            "package_discovery_provenance": {
+              "source_type": "unknown",
+              "version_source": "detected",
+              "resolved_from_registry": false
+            },
+            "package_version_provenance": {
+              "declared_name": "express",
+              "resolved_version": "4.17.1",
+              "version_source": "unknown",
+              "confidence": "unknown",
+              "resolved_from_registry": false
+            },
+            "agent_discovery_provenance": [
+              {
+                "source_type": "local_discovery",
+                "observed_via": [
+                  "local_discovery"
+                ],
+                "confidence": "medium"
+              }
+            ],
+            "owasp_tags": [
+              "LLM05"
+            ],
+            "attack_tags": [
+              "T1190"
+            ],
+            "no_source_file": true
+          },
+          "taxa": [
+            {
+              "index": 0,
+              "toolComponent": {
+                "index": 0
+              }
+            },
+            {
+              "index": 0,
+              "toolComponent": {
+                "index": 1
+              }
+            },
+            {
+              "id": "94",
+              "guid": "9419a3ff-e820-5c47-8ef0-548a64590908",
+              "toolComponent": {
+                "name": "CWE",
+                "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "CVE-2026-1002",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "CVE-2026-1002 (high) in express@4.17.1. Affects agents: claude-desktop. Exposure path: claude-desktop \u2192 filesystem \u2192 express@4.17.1 \u2192 CVE-2026-1002. Blast radius: 0 cred(s), 0 tool(s) reachable."
+          },
+          "fingerprints": {
+            "agent-bom/v1": "4454a46f161e1d99d88baba797d8e0c99bc814e9209c36f65f374c788ff1b749"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "package:npm/express@4.17.1"
+                }
+              ]
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 0,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "agent:cfg-3c465df1f13e:claude-desktop",
+                  "kind": "agent"
+                }
+              ],
+              "message": {
+                "text": "claude-desktop"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 1,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "kind": "server"
+                }
+              ],
+              "message": {
+                "text": "filesystem"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 2,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "pkg:npm:express@4.17.1",
+                  "kind": "pkg"
+                }
+              ],
+              "message": {
+                "text": "express@4.17.1"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 3,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "vuln:CVE-2026-1002",
+                  "kind": "finding"
+                }
+              ],
+              "message": {
+                "text": "CVE-2026-1002"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/npm/express@4.17.1",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ],
+          "properties": {
+            "advisory_id": "CVE-2026-1002",
+            "asset_canonical_id": "49d580a3-4ff6-556b-a1dc-b4a47dacddba",
+            "occurrence_id": "c4d03914-1b1b-5b93-8f2f-36136d38f962",
+            "canonical_id": "c4d03914-1b1b-5b93-8f2f-36136d38f962",
+            "owner": null,
+            "sla_due_at": "2026-02-01T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "blast_score": 6.5,
+            "match_confidence_tier": "",
+            "cve_ids": [
+              "CVE-2026-1002"
+            ],
+            "cwe_ids": [
+              "CWE-400"
+            ],
+            "exposure_path": {
+              "id": "finding:cve-2026-1002:npm:express:4.17.1",
+              "rank": 2,
+              "label": "express@4.17.1 -> CVE-2026-1002",
+              "summary": "CVE-2026-1002 affects express@4.17.1 with likely reachability.",
+              "riskScore": 6.5,
+              "severity": "high",
+              "source": "agent:cfg-3c465df1f13e:claude-desktop",
+              "target": "vuln:CVE-2026-1002",
+              "hops": [
+                "agent:cfg-3c465df1f13e:claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "pkg:npm:express@4.17.1",
+                "vuln:CVE-2026-1002"
+              ],
+              "relationships": [
+                {
+                  "id": "agent:cfg-3c465df1f13e:claude-desktop->uses->server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "type": "uses",
+                  "source": "agent:cfg-3c465df1f13e:claude-desktop",
+                  "target": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1"
+                },
+                {
+                  "id": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->depends_on->pkg:npm:express@4.17.1",
+                  "type": "depends_on",
+                  "source": "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                  "target": "pkg:npm:express@4.17.1"
+                },
+                {
+                  "id": "pkg:npm:express@4.17.1->vulnerable_to->vuln:CVE-2026-1002",
+                  "type": "vulnerable_to",
+                  "source": "pkg:npm:express@4.17.1",
+                  "target": "vuln:CVE-2026-1002"
+                }
+              ],
+              "nodeIds": [
+                "agent:cfg-3c465df1f13e:claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "pkg:npm:express@4.17.1",
+                "vuln:CVE-2026-1002"
+              ],
+              "nodeLabels": {
+                "pkg:npm:express@4.17.1": "express@4.17.1",
+                "agent:cfg-3c465df1f13e:claude-desktop": "claude-desktop",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1": "filesystem",
+                "vuln:CVE-2026-1002": "CVE-2026-1002"
+              },
+              "edgeIds": [
+                "agent:cfg-3c465df1f13e:claude-desktop->uses->server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1",
+                "server:cfg-3c465df1f13e:claude-desktop:0f495e36-e7e7-5b3d-9c41-f6d7331abfb1->depends_on->pkg:npm:express@4.17.1",
+                "pkg:npm:express@4.17.1->vulnerable_to->vuln:CVE-2026-1002"
+              ],
+              "findings": [
+                "CVE-2026-1002"
+              ],
+              "affectedAgents": [
+                "claude-desktop"
+              ],
+              "affectedServers": [
+                "filesystem"
+              ],
+              "reachableTools": [],
+              "exposedCredentials": [],
+              "dependencyContext": {
+                "package": "express",
+                "version": "4.17.1",
+                "ecosystem": "npm",
+                "direct": true,
+                "dependencyDepth": 0,
+                "reachabilityEvidence": "runtime_dependency"
+              },
+              "fix": "No upstream fix recorded; monitor advisory source",
+              "evidence": [
+                "1 affected agent(s)",
+                "1 affected server(s)"
+              ],
+              "suppressed": false,
+              "provenance": {
+                "source": "blast_radius_output",
+                "graphPersistence": false
+              }
+            },
+            "exposure_chain": "claude-desktop \u2192 filesystem \u2192 express@4.17.1 \u2192 CVE-2026-1002",
+            "epss_score": null,
+            "is_kev": false,
+            "cvss_vector": null,
+            "attack_vector": null,
+            "attack_complexity": null,
+            "privileges_required": null,
+            "user_interaction": null,
+            "network_exploitable": false,
+            "exploit_likelihood": "unassessed",
+            "exposed_credentials": [],
+            "impact_category": "unknown",
+            "attack_vector_summary": null,
+            "reachability": "likely",
+            "symbol_reachability": "",
+            "reachable_affected_symbols": [],
+            "symbol_reachability_reason": "",
+            "runtime_dependency_chain": [],
+            "affected_servers": [
+              "filesystem"
+            ],
+            "affected_agents": [
+              "claude-desktop"
+            ],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "suppressed": false,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "package_discovery_provenance": {
+              "source_type": "unknown",
+              "version_source": "detected",
+              "resolved_from_registry": false
+            },
+            "package_version_provenance": {
+              "declared_name": "express",
+              "resolved_version": "4.17.1",
+              "version_source": "unknown",
+              "confidence": "unknown",
+              "resolved_from_registry": false
+            },
+            "agent_discovery_provenance": [
+              {
+                "source_type": "local_discovery",
+                "observed_via": [
+                  "local_discovery"
+                ],
+                "confidence": "medium"
+              }
+            ],
+            "no_source_file": true
+          },
+          "taxa": [
+            {
+              "id": "400",
+              "guid": "1ff4ea35-d014-53e1-bb2b-dc340ef111ac",
+              "toolComponent": {
+                "name": "CWE",
+                "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "GHSA-aaaa-bbbb-cccc",
+          "level": "warning",
+          "kind": "fail",
+          "message": {
+            "text": "GHSA-aaaa-bbbb-cccc (medium) in requests@2.19.0. Affects agents: cursor. Exposure path: cursor \u2192 fetcher \u2192 requests@2.19.0 \u2192 GHSA-aaaa-bbbb-cccc. Blast radius: 0 cred(s), 0 tool(s) reachable."
+          },
+          "fingerprints": {
+            "agent-bom/v1": "f68be5c25504c0bd90cd3268c8f0ad0d1ba4ce81667cbbeff31e3e1120a8abc8"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/pypi/requests@2.19.0",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "package:pypi/requests@2.19.0"
+                }
+              ]
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 0,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "agent:cfg-97fa322c7835:cursor",
+                  "kind": "agent"
+                }
+              ],
+              "message": {
+                "text": "cursor"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/pypi/requests@2.19.0",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 1,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                  "kind": "server"
+                }
+              ],
+              "message": {
+                "text": "fetcher"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/pypi/requests@2.19.0",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 2,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "pkg:pypi:requests@2.19.0",
+                  "kind": "pkg"
+                }
+              ],
+              "message": {
+                "text": "requests@2.19.0"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/pypi/requests@2.19.0",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            },
+            {
+              "id": 3,
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "vuln:GHSA-aaaa-bbbb-cccc",
+                  "kind": "finding"
+                }
+              ],
+              "message": {
+                "text": "GHSA-aaaa-bbbb-cccc"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/pypi/requests@2.19.0",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ],
+          "properties": {
+            "advisory_id": "GHSA-aaaa-bbbb-cccc",
+            "asset_canonical_id": "db5433db-6eed-5bad-be25-4442d133f3a7",
+            "occurrence_id": "fd85ea8e-6d1b-5bbf-8b37-05f6f04ea199",
+            "canonical_id": "fd85ea8e-6d1b-5bbf-8b37-05f6f04ea199",
+            "owner": null,
+            "sla_due_at": "2026-04-02T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "blast_score": 4.5,
+            "match_confidence_tier": "",
+            "cve_ids": [],
+            "cwe_ids": [],
+            "exposure_path": {
+              "id": "finding:ghsa-aaaa-bbbb-cccc:pypi:requests:2.19.0",
+              "rank": 3,
+              "label": "requests@2.19.0 -> GHSA-aaaa-bbbb-cccc",
+              "summary": "GHSA-aaaa-bbbb-cccc affects requests@2.19.0 with likely reachability.",
+              "riskScore": 4.5,
+              "severity": "medium",
+              "source": "agent:cfg-97fa322c7835:cursor",
+              "target": "vuln:GHSA-aaaa-bbbb-cccc",
+              "hops": [
+                "agent:cfg-97fa322c7835:cursor",
+                "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                "pkg:pypi:requests@2.19.0",
+                "vuln:GHSA-aaaa-bbbb-cccc"
+              ],
+              "relationships": [
+                {
+                  "id": "agent:cfg-97fa322c7835:cursor->uses->server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                  "type": "uses",
+                  "source": "agent:cfg-97fa322c7835:cursor",
+                  "target": "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9"
+                },
+                {
+                  "id": "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9->depends_on->pkg:pypi:requests@2.19.0",
+                  "type": "depends_on",
+                  "source": "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                  "target": "pkg:pypi:requests@2.19.0"
+                },
+                {
+                  "id": "pkg:pypi:requests@2.19.0->vulnerable_to->vuln:GHSA-aaaa-bbbb-cccc",
+                  "type": "vulnerable_to",
+                  "source": "pkg:pypi:requests@2.19.0",
+                  "target": "vuln:GHSA-aaaa-bbbb-cccc"
+                }
+              ],
+              "nodeIds": [
+                "agent:cfg-97fa322c7835:cursor",
+                "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                "pkg:pypi:requests@2.19.0",
+                "vuln:GHSA-aaaa-bbbb-cccc"
+              ],
+              "nodeLabels": {
+                "pkg:pypi:requests@2.19.0": "requests@2.19.0",
+                "agent:cfg-97fa322c7835:cursor": "cursor",
+                "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9": "fetcher",
+                "vuln:GHSA-aaaa-bbbb-cccc": "GHSA-aaaa-bbbb-cccc"
+              },
+              "edgeIds": [
+                "agent:cfg-97fa322c7835:cursor->uses->server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9",
+                "server:cfg-97fa322c7835:cursor:76393b6c-59b5-5fdb-97bc-84bb69163bb9->depends_on->pkg:pypi:requests@2.19.0",
+                "pkg:pypi:requests@2.19.0->vulnerable_to->vuln:GHSA-aaaa-bbbb-cccc"
+              ],
+              "findings": [
+                "GHSA-aaaa-bbbb-cccc"
+              ],
+              "affectedAgents": [
+                "cursor"
+              ],
+              "affectedServers": [
+                "fetcher"
+              ],
+              "reachableTools": [],
+              "exposedCredentials": [],
+              "dependencyContext": {
+                "package": "requests",
+                "version": "2.19.0",
+                "ecosystem": "pypi",
+                "direct": true,
+                "dependencyDepth": 0,
+                "reachabilityEvidence": "runtime_dependency"
+              },
+              "fix": "No upstream fix recorded; monitor advisory source",
+              "evidence": [
+                "1 affected agent(s)",
+                "1 affected server(s)"
+              ],
+              "suppressed": true,
+              "suppressionState": "accepted_risk",
+              "provenance": {
+                "source": "blast_radius_output",
+                "graphPersistence": false
+              }
+            },
+            "exposure_chain": "cursor \u2192 fetcher \u2192 requests@2.19.0 \u2192 GHSA-aaaa-bbbb-cccc",
+            "epss_score": null,
+            "is_kev": false,
+            "cvss_vector": null,
+            "attack_vector": null,
+            "attack_complexity": null,
+            "privileges_required": null,
+            "user_interaction": null,
+            "network_exploitable": false,
+            "exploit_likelihood": "unassessed",
+            "exposed_credentials": [],
+            "impact_category": "unknown",
+            "attack_vector_summary": null,
+            "reachability": "likely",
+            "symbol_reachability": "",
+            "reachable_affected_symbols": [],
+            "symbol_reachability_reason": "",
+            "runtime_dependency_chain": [],
+            "affected_servers": [
+              "fetcher"
+            ],
+            "affected_agents": [
+              "cursor"
+            ],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "suppressed": true,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "vex_status": "not_affected",
+            "vex_justification": "vulnerable_code_not_in_execute_path",
+            "package_discovery_provenance": {
+              "source_type": "unknown",
+              "version_source": "detected",
+              "resolved_from_registry": false
+            },
+            "package_version_provenance": {
+              "declared_name": "requests",
+              "resolved_version": "2.19.0",
+              "version_source": "unknown",
+              "confidence": "unknown",
+              "resolved_from_registry": false
+            },
+            "agent_discovery_provenance": [
+              {
+                "source_type": "local_discovery",
+                "observed_via": [
+                  "local_discovery"
+                ],
+                "confidence": "medium"
+              }
+            ],
+            "no_source_file": true
+          },
+          "suppressions": [
+            {
+              "kind": "external",
+              "guid": "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b",
+              "justification": "Not reachable in production",
+              "properties": {
+                "suppression_id": "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b",
+                "suppression_state": "accepted_risk",
+                "unsuppressed_risk_score": 5.1
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "finding/CREDENTIAL_EXPOSURE",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "Hardcoded AWS secret key"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "f570bd757f440119eabbb6a21edfe51bf1abdeb1693d46b8882f88fd6490d2d0"
+          },
+          "properties": {
+            "advisory_id": "finding/CREDENTIAL_EXPOSURE",
+            "cwe_ids": [],
+            "asset_canonical_id": "5fc22edf-8aea-5a3f-bb2a-ac7e9530c52a",
+            "occurrence_id": "b87167c9-eddb-5878-93ff-a089ea95fbb2",
+            "canonical_id": "b87167c9-eddb-5878-93ff-a089ea95fbb2",
+            "risk_score": 8.0,
+            "asset_type": "package",
+            "asset_name": "config.env",
+            "evidence": {},
+            "remediation_guidance": null,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "affected_servers": [],
+            "affected_agents": [],
+            "exposed_credentials": [],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "attack_vector_summary": null,
+            "suppressed": false,
+            "owner": null,
+            "sla_due_at": "2026-02-01T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "config.env",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 4,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "finding/SAST/AB-SAST-002",
+          "level": "warning",
+          "kind": "fail",
+          "message": {
+            "text": "SQL string construction"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "ee5af4731c43c8314e78a271f0d2a0e5706eb28e0cb693aa319939fbe342a40e"
+          },
+          "properties": {
+            "advisory_id": "finding/SAST/AB-SAST-002",
+            "cwe_ids": [
+              "CWE-89"
+            ],
+            "asset_canonical_id": "8a736d4f-953b-56df-a046-eea82ca0ffb4",
+            "occurrence_id": "069a1cbd-ea98-5443-9240-d023c211e7ce",
+            "canonical_id": "069a1cbd-ea98-5443-9240-d023c211e7ce",
+            "risk_score": 5.0,
+            "asset_type": "source_file",
+            "asset_name": "db.py",
+            "evidence": {
+              "rule_id": "AB-SAST-002",
+              "category": "sql_injection",
+              "source": "request.args"
+            },
+            "remediation_guidance": null,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "affected_servers": [],
+            "affected_agents": [],
+            "exposed_credentials": [],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "attack_vector_summary": null,
+            "suppressed": false,
+            "category": "sql_injection",
+            "entrypoint": "handler",
+            "sink": "cursor.execute",
+            "source": "request.args",
+            "call_path": [
+              "handler",
+              "build_query",
+              "cursor.execute"
+            ],
+            "detector_categories": [
+              "taint"
+            ],
+            "owner": null,
+            "sla_due_at": "2026-04-02T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/app/db.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 41,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "taxa": [
+            {
+              "id": "89",
+              "guid": "a3bee1aa-59c0-557b-9d9e-6256f4a5cd4b",
+              "toolComponent": {
+                "name": "CWE",
+                "guid": "ec480a2c-8267-5d90-affc-401687cd64b0"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "finding/CREDENTIAL_EXPOSURE/agent_credential_exposure",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "Agent exposes a production credential"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "99f66983219bfbc07914e7922914e56618f2a788400b7080b9c99a410e3e0d8a"
+          },
+          "properties": {
+            "advisory_id": "finding/CREDENTIAL_EXPOSURE/agent_credential_exposure",
+            "cwe_ids": [],
+            "asset_canonical_id": "e95e6817-44ee-594c-8150-0f93911a7b1b",
+            "occurrence_id": "50f98fdf-fb45-5c02-b84a-aff5029b5d22",
+            "canonical_id": "50f98fdf-fb45-5c02-b84a-aff5029b5d22",
+            "risk_score_status": "not_assessed",
+            "asset_type": "agent",
+            "asset_name": "payments-agent",
+            "evidence": {
+              "category": "agent_credential_exposure"
+            },
+            "remediation_guidance": null,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "affected_servers": [],
+            "affected_agents": [],
+            "exposed_credentials": [],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "attack_vector_summary": null,
+            "suppressed": true,
+            "owner": null,
+            "sla_due_at": "2026-01-09T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "no_source_file": true
+          },
+          "locations": [
+            {
+              "logicalLocations": [
+                {
+                  "name": "payments-agent",
+                  "kind": "agent"
+                }
+              ],
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/agent/payments-agent",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ],
+          "suppressions": [
+            {
+              "kind": "external",
+              "justification": "Credential is a test fixture",
+              "properties": {
+                "suppression_id": "not-a-guid",
+                "suppression_state": "false_positive"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "finding/CVE",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "Imported advisory without a package"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "6443f9eec0c4bd0f5c2afee8680deb2bf1a2d75bf4b973df773266871fc27008"
+          },
+          "properties": {
+            "advisory_id": "finding/CVE",
+            "cwe_ids": [],
+            "asset_canonical_id": "99e08b44-3a53-5f71-9f94-44db942517a1",
+            "occurrence_id": "a215c950-9856-5510-9856-71a33657668d",
+            "canonical_id": "a215c950-9856-5510-9856-71a33657668d",
+            "risk_score_status": "not_assessed",
+            "asset_type": "package",
+            "asset_name": "imported-advisory",
+            "evidence": {},
+            "remediation_guidance": null,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "affected_servers": [],
+            "affected_agents": [],
+            "exposed_credentials": [],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "attack_vector_summary": null,
+            "suppressed": false,
+            "owner": null,
+            "sla_due_at": "2026-02-01T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "no_source_file": true
+          },
+          "locations": [
+            {
+              "logicalLocations": [
+                {
+                  "name": "imported-advisory",
+                  "kind": "package"
+                }
+              ],
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/package/imported-advisory",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "finding/CIS_FAIL",
+          "level": "note",
+          "kind": "informational",
+          "message": {
+            "text": "Databricks CIS check"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "8ca3b500e6edb6b54918d8eafe0716fca34c4740de62ecdb32a8258c8cad82b4"
+          },
+          "properties": {
+            "advisory_id": "finding/CIS_FAIL",
+            "cwe_ids": [],
+            "asset_canonical_id": "52ead4ad-40f5-57fb-aaca-ed5761d04031",
+            "occurrence_id": "7e00260b-b4e7-5736-8a5a-5f517c7a19e1",
+            "canonical_id": "7e00260b-b4e7-5736-8a5a-5f517c7a19e1",
+            "risk_score_status": "not_assessed",
+            "asset_type": "cloud_resource",
+            "asset_name": "workspace",
+            "evidence": {
+              "provider": "databricks"
+            },
+            "remediation_guidance": null,
+            "is_malicious": false,
+            "malicious_reason": null,
+            "affected_servers": [],
+            "affected_agents": [],
+            "exposed_credentials": [],
+            "exposed_tools": [],
+            "ai_risk_context": null,
+            "ai_summary": null,
+            "attack_vector_summary": null,
+            "suppressed": false,
+            "owner": null,
+            "sla_due_at": "2026-07-01T03:04:05+00:00",
+            "sla_due_at_source": "severity-kev/v1",
+            "workflow_status": null,
+            "no_source_file": true
+          },
+          "locations": [
+            {
+              "logicalLocations": [
+                {
+                  "name": "workspace",
+                  "kind": "cloud_resource"
+                }
+              ],
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "agent-bom-findings/cloud_resource/workspace",
+                  "uriBaseId": "%SRCROOT%"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "iac/DKR-001",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "No USER directive; container runs as root."
+          },
+          "fingerprints": {
+            "agent-bom/v1": "71ed8dc0af25e29b4351dc7141e5e7e97f68859254e03c755f12ded838582788"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "Dockerfile",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 3,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "properties": {
+            "compliance": [
+              "CIS-Docker-4.1"
+            ]
+          }
+        },
+        {
+          "ruleId": "iac/DKR-001",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "Container runs as root"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "17ca5150d081457a7264fb3e1926d7c41d933ade540c296d81a69d477481c5c0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "Dockerfile",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "properties": {
+            "compliance": []
+          }
+        },
+        {
+          "ruleId": "iac/K8S-010",
+          "level": "note",
+          "kind": "fail",
+          "message": {
+            "text": "Pod lacks resource limits"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "302edbfaa80607bf25d2d29a2d08dfdc64d09fd894e0c716bef400dec5b6b916"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "unknown",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "properties": {
+            "compliance": []
+          }
+        },
+        {
+          "ruleId": "ai-inventory/deprecated_model/text-davinci-003",
+          "level": "warning",
+          "kind": "fail",
+          "message": {
+            "text": "Deprecated model in use."
+          },
+          "fingerprints": {
+            "agent-bom/v1": "f6901527b0efb72326a768c0f0fd6f7f3c59fcc661486dc821d39daac9c1ebbe"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "llm.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 12,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "ai-inventory/api_key/[REDACTED]",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "api key: <redacted>"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "d944496de8983bd9d6d0f2fdf10aa905669d8e6aa261f2fcf0765a0f5ba83a38"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "keys.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "cis/aws/1.4",
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "CIS AWS 1.4 failed: Ensure no root account access key exists"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "5800682275341f6a9f3cea6490febc6619c4a418b27e30d381080e68392e3a27"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cis-aws-benchmark",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "properties": {
+            "remediation": {
+              "docs": "https://docs.aws.amazon.com/iam",
+              "fix_cli": null,
+              "effort": "manual",
+              "priority": 1,
+              "guardrails": [
+                "confirm break-glass access"
+              ],
+              "requires_human_review": true
+            },
+            "cis_section": "1.4",
+            "evidence": null,
+            "resource_ids": [
+              "arn:aws:iam::123456789012:root"
+            ],
+            "fix_cli": null,
+            "fix_console": "",
+            "effort": "manual",
+            "priority": 1,
+            "guardrails": [
+              "confirm break-glass access"
+            ],
+            "requires_human_review": true
+          }
+        },
+        {
+          "ruleId": "cis/azure/2.1",
+          "level": "note",
+          "kind": "fail",
+          "message": {
+            "text": "CIS AZURE 2.1 failed: Defender plan off"
+          },
+          "fingerprints": {
+            "agent-bom/v1": "3de46e2f8728e010384f3442d5bc4a05f112a5ad7952c926eb37d8004e057cad"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cis-azure-benchmark",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "properties": {
+            "remediation": {
+              "fix_cli": null,
+              "effort": "manual",
+              "requires_human_review": true
+            },
+            "cis_section": "",
+            "evidence": null,
+            "resource_ids": [],
+            "fix_cli": null,
+            "fix_console": "",
+            "effort": "manual",
+            "priority": 3,
+            "guardrails": [],
+            "requires_human_review": true
+          }
+        }
+      ],
+      "properties": {
+        "scan_outcome": "partial",
+        "posture_grade": "N/A",
+        "posture_grade_label": "N/A",
+        "exposure_path_count": 2,
+        "trust_assessment": {
+          "verdict": "review",
+          "confidence": "medium"
+        },
+        "total_possibly_affected": 0
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "registry_timeout"
+              },
+              "level": "warning",
+              "message": {
+                "text": "Registry lookup timed out"
+              },
+              "properties": {
+                "stage": "enrichment",
+                "source": "registry",
+                "affectsCoverage": true
+              }
+            },
+            {
+              "descriptor": {
+                "id": "vulnerability_coverage_gap"
+              },
+              "level": "warning",
+              "message": {
+                "text": "osv-2026-01: Partial advisory coverage"
+              },
+              "properties": {
+                "stage": "scanning",
+                "source": "pypi",
+                "affectsCoverage": true
+              }
+            }
+          ]
+        }
+      ],
+      "automationDetails": {
+        "id": "agent-bom/golden-rich"
+      },
+      "taxonomies": [
+        {
+          "name": "owasp-llm-top10",
+          "fullName": "OWASP Top 10 for Large Language Model Applications",
+          "informationUri": "https://owasp.org/www-project-top-10-for-large-language-model-applications/",
+          "properties": {
+            "agent-bom:mappingProvenance": "vendor-asserted",
+            "agent-bom:mappingProvenanceNote": "Finding-to-control mappings are agent-bom's own asserted judgment of which control a finding evidences, not an authority-published crosswalk."
+          },
+          "taxa": [
+            {
+              "id": "LLM05",
+              "name": "LLM05"
+            }
+          ]
+        },
+        {
+          "name": "mitre-attack",
+          "fullName": "MITRE ATT&CK",
+          "informationUri": "https://attack.mitre.org/",
+          "properties": {
+            "agent-bom:mappingProvenance": "vendor-asserted",
+            "agent-bom:mappingProvenanceNote": "Finding-to-control mappings are agent-bom's own asserted judgment of which control a finding evidences, not an authority-published crosswalk."
+          },
+          "taxa": [
+            {
+              "id": "T1190",
+              "name": "T1190"
+            }
+          ]
+        },
+        {
+          "name": "CWE",
+          "guid": "ec480a2c-8267-5d90-affc-401687cd64b0",
+          "fullName": "Common Weakness Enumeration",
+          "informationUri": "https://cwe.mitre.org/",
+          "organization": "MITRE",
+          "isComprehensive": false,
+          "taxa": [
+            {
+              "id": "89",
+              "guid": "a3bee1aa-59c0-557b-9d9e-6256f4a5cd4b",
+              "name": "CWE-89",
+              "helpUri": "https://cwe.mitre.org/data/definitions/89.html"
+            },
+            {
+              "id": "94",
+              "guid": "9419a3ff-e820-5c47-8ef0-548a64590908",
+              "name": "CWE-94",
+              "helpUri": "https://cwe.mitre.org/data/definitions/94.html"
+            },
+            {
+              "id": "400",
+              "guid": "1ff4ea35-d014-53e1-bb2b-dc340ef111ac",
+              "name": "CWE-400",
+              "helpUri": "https://cwe.mitre.org/data/definitions/400.html"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

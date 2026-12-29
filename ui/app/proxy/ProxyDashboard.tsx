@@ -1,5 +1,6 @@
 "use client";
 
+import { blockedBreakdown, proxyConnectionLabel } from "@/lib/proxy-runtime-labels";
 import { useEffect, useRef, useState } from "react";
 import {
   api,
@@ -9,6 +10,7 @@ import {
 } from "@/lib/api";
 import { getSessionWebSocketToken } from "@/lib/auth";
 import { getConfiguredApiUrl } from "@/lib/runtime-config";
+import { isStaticDemo } from "@/lib/static-demo";
 import {
   ResponsiveContainer,
   BarChart,
@@ -39,22 +41,26 @@ import {
 
 import { useDeploymentContext } from "@/hooks/use-deployment-context";
 import { ProxyAlertDrawer } from "@/components/proxy-alert-drawer";
+import { producerEvidenceLabel, PRODUCER_EVIDENCE_HINT } from "@/lib/gateway-feed";
 import { proxyAlertKey, proxyAlertSummary } from "@/lib/proxy-alerts";
 import { useChartTheme } from "@/lib/theme-colors";
+import { severityChipClass } from "@/lib/severity";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 const SEVERITY_COLORS: Record<string, string> = {
-  critical: "bg-red-950 text-red-300 border-red-800",
-  high: "bg-orange-950 text-orange-300 border-orange-800",
-  medium: "bg-yellow-950 text-yellow-300 border-yellow-800",
-  low: "bg-blue-950 text-blue-300 border-blue-800",
+  critical: severityChipClass("critical"),
+  high: severityChipClass("high"),
+  medium: severityChipClass("medium"),
+  low: severityChipClass("low"),
   info: "bg-[var(--surface-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
 };
 
 // ─── WebSocket metrics type ──────────────────────────────────────────────────
 
 interface LiveMetrics {
+  producer_assurance?: ProxyStatusResponse["producer_assurance"];
+  health?: ProxyStatusResponse["health"];
   ts: number;
   tool_calls: Record<string, number>;
   blocked: Record<string, number>;
@@ -125,6 +131,7 @@ export default function ProxyDashboard() {
 
   // WebSocket for live metrics
   useEffect(() => {
+    if (isStaticDemo()) return;
     const base = getConfiguredApiUrl() || window.location.origin;
     const wsTarget = new URL(base.replace(/^http/, "ws") + "/ws/proxy/metrics");
     const token = getSessionWebSocketToken();
@@ -184,6 +191,9 @@ export default function ProxyDashboard() {
   const alertCount = live?.alerts_last_60s ?? 0;
   const latencyP95 = live?.latency_p95_ms ?? status?.latency?.p95_ms ?? null;
   const isActive = status?.status !== "no_proxy_session";
+  const transportHealth = live ? live.health : status?.health;
+  const liveTransport = wsConnected && transportHealth?.state === "live" && transportHealth.live;
+  const producerAssurance = live ? live.producer_assurance : status?.producer_assurance;
 
   // Tool call chart data
   const toolCalls = live?.tool_calls ?? status?.calls_by_tool ?? {};
@@ -197,9 +207,7 @@ export default function ProxyDashboard() {
 
   // Blocked breakdown for pie chart
   const blockedMap = live?.blocked ?? status?.blocked_by_reason ?? {};
-  const blockedPieData = Object.entries(blockedMap)
-    .filter(([, v]) => v > 0)
-    .map(([reason, count]) => ({ name: reason, value: count }));
+  const blockedPieData = blockedBreakdown(blockedMap, totalBlocked);
 
   // Filtered alerts
   const filteredAlerts = severityFilter
@@ -208,9 +216,8 @@ export default function ProxyDashboard() {
 
   return (
     <div className="space-y-6">
-      {!embedded ? (
-      <div className="flex items-start justify-between">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        {!embedded ? <div>
           <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
             <Shield className="w-6 h-6 text-emerald-400" />
             Proxy Dashboard
@@ -218,21 +225,26 @@ export default function ProxyDashboard() {
           <p className="text-[var(--text-secondary)] text-sm mt-1">
             Runtime MCP proxy metrics, detector activity, and security alerts
           </p>
-        </div>
-        <div className="flex items-center gap-3">
+        </div> : null}
+        <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5 text-xs">
             {wsConnected ? (
               <>
                 <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="text-emerald-400">Live</span>
+                <span className="text-emerald-400">{liveTransport ? "Live transport" : "Connected"}</span>
               </>
             ) : (
               <>
                 <WifiOff className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
-                <span className="text-[var(--text-tertiary)]">Disconnected</span>
+                <span className="text-[var(--text-tertiary)]">
+                  {proxyConnectionLabel({ connected: false, liveTransport, hasSnapshot: Boolean(live || status) })}
+                </span>
               </>
             )}
           </div>
+          <span className="text-xs text-[var(--text-tertiary)]" title={PRODUCER_EVIDENCE_HINT}>
+            {producerEvidenceLabel(producerAssurance)}
+          </span>
           <button
             onClick={load}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--surface-elevated)] hover:bg-[var(--surface-muted)] border border-[var(--border-subtle)] rounded-lg text-xs text-[var(--text-secondary)] transition-colors"
@@ -242,7 +254,6 @@ export default function ProxyDashboard() {
           </button>
         </div>
       </div>
-      ) : null}
 
       {/* Loading */}
       {loading && (
@@ -380,6 +391,7 @@ export default function ProxyDashboard() {
                         labelStyle={{ color: chart.text, marginBottom: 4 }}
                       />
                       <Bar
+                        isAnimationActive={false}
                         dataKey="count"
                         name="Calls"
                         fill={chart.accent}
@@ -397,7 +409,7 @@ export default function ProxyDashboard() {
             </div>
 
             {/* Blocked breakdown pie */}
-            <div className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-5">
+            <div className="min-w-0 bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-5">
               <h3 className="text-sm font-semibold text-[var(--text-secondary)] mb-1">
                 Block Reasons
               </h3>
@@ -405,56 +417,60 @@ export default function ProxyDashboard() {
                 Why tool calls were blocked
               </p>
               {blockedPieData.length > 0 ? (
-                <div className="h-52">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={blockedPieData}
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={40}
-                        outerRadius={70}
-                        dataKey="value"
-                        nameKey="name"
-                        stroke={chart.bg}
-                        strokeWidth={2}
-                      >
-                        {blockedPieData?.map((_, i) => (
-                          <Cell
-                            key={i}
-                            fill={pieColors[i % pieColors.length] ?? chart.severity.unrated}
-                            fillOpacity={0.85}
-                          />
-                        ))}
-                      </Pie>
-                      <Tooltip
-                        contentStyle={{
-                          background: chart.tooltip.bg,
-                          border: `1px solid ${chart.tooltip.border}`,
-                          borderRadius: 8,
-                          fontSize: 12,
-                        }}
-                        itemStyle={{ color: chart.tooltip.text }}
-                      />
-                    </PieChart>
-                  </ResponsiveContainer>
-                  <div className="flex flex-wrap gap-2 mt-2">
+                <div>
+                  <div className="h-40">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          isAnimationActive={false}
+                          data={blockedPieData}
+                          cx="50%"
+                          cy="50%"
+                          innerRadius={40}
+                          outerRadius={70}
+                          dataKey="value"
+                          nameKey="name"
+                          stroke={chart.bg}
+                          strokeWidth={2}
+                        >
+                          {blockedPieData?.map((_, i) => (
+                            <Cell
+                              key={i}
+                              fill={pieColors[i % pieColors.length] ?? chart.severity.unrated}
+                              fillOpacity={0.85}
+                            />
+                          ))}
+                        </Pie>
+                        <Tooltip
+                          contentStyle={{
+                            background: chart.tooltip.bg,
+                            border: `1px solid ${chart.tooltip.border}`,
+                            borderRadius: 8,
+                            fontSize: 12,
+                          }}
+                          itemStyle={{ color: chart.tooltip.text }}
+                        />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <ul aria-label="Block reason counts" tabIndex={0} className="mt-3 max-h-36 space-y-2 overflow-y-auto pr-1 focus-visible:outline-2 focus-visible:outline-emerald-500">
                     {blockedPieData?.map((d, i) => (
-                      <div
+                      <li
                         key={d.name}
-                        className="flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)]"
+                        className="flex items-start gap-2 text-xs text-[var(--text-secondary)]"
                       >
                         <span
-                          className="w-2 h-2 rounded-full"
+                          aria-hidden="true"
+                          className="mt-1 h-2 w-2 shrink-0 rounded-full"
                           style={{
                             backgroundColor:
                               pieColors[i % pieColors.length],
                           }}
                         />
-                        {d.name}: {d.value}
-                      </div>
+                        <span className="min-w-0 break-words [overflow-wrap:anywhere]">{d.name}: {d.value}</span>
+                      </li>
                     ))}
-                  </div>
+                  </ul>
                 </div>
               ) : (
                 <div className="h-52 flex items-center justify-center">
@@ -490,7 +506,7 @@ export default function ProxyDashboard() {
 
           {/* Alerts */}
           <div className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-5">
-            <div className="flex items-center justify-between mb-4">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--text-secondary)]">
                   Recent Alerts
@@ -530,7 +546,7 @@ export default function ProxyDashboard() {
                     onClick={() => setSelectedAlert(alert)}
                     className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/50 px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-elevated)]"
                   >
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                       <span
                         className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${
                           SEVERITY_COLORS[alert.severity] ?? SEVERITY_COLORS.info
@@ -543,6 +559,9 @@ export default function ProxyDashboard() {
                       </span>
                       <span className="shrink-0 font-mono text-xs text-[var(--text-secondary)]">
                         {alert.tool_name}
+                      </span>
+                      <span className="text-xs text-[var(--text-tertiary)]" title={PRODUCER_EVIDENCE_HINT}>
+                        {producerEvidenceLabel(alert.producer_assurance)}
                       </span>
                       <span className="truncate text-xs text-[var(--text-tertiary)]">
                         {proxyAlertSummary(alert)}

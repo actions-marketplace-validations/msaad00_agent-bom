@@ -7,11 +7,13 @@ import logging
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
 from rich.console import Console
 
+from agent_bom.core.packages import apply_registry_latest, apply_registry_range, copy_registry_observation
 from agent_bom.http_client import (
     create_client,
     registry_breaker_tripped,
@@ -19,6 +21,16 @@ from agent_bom.http_client import (
     reset_rate_limit_breaker,
 )
 from agent_bom.models import Package
+from agent_bom.parsers.npm_semver import classify_npm_spec
+from agent_bom.resolvers.registry_budget import (
+    RESOLVE_ALL_TIMEOUT,
+    latest_deadline,
+    record_registry_degraded,
+    record_registry_timeout,
+    registry_latest_get,
+    reset_registry_degradation,
+)
+from agent_bom.resolvers.version_constraints import _constraint_admits, _declared_constraint
 
 console = Console(stderr=True)
 _logger = logging.getLogger(__name__)
@@ -70,6 +82,7 @@ def reset_performance_stats() -> None:
         _PERF_STATS.update(_PERF_TEMPLATE)
         _NPM_RATE_LIMIT_UNTIL = 0.0
         _NPM_RATE_LIMIT_HITS = 0
+    reset_registry_degradation()
     # Start each scan with a fresh registry rate-limit breaker.
     reset_rate_limit_breaker()
 
@@ -157,15 +170,18 @@ def _apply_registry_version_fallback(pkg: Package) -> bool:
     fallback_version = getattr(pkg, "registry_version", None)
     if not fallback_version or fallback_version in _INVALID_VERSIONS:
         return False
-    pkg.version = fallback_version
-    pkg.purl = f"pkg:{pkg.ecosystem}/{pkg.name}@{fallback_version}"
+    apply_registry_latest(pkg, fallback_version)
     pkg.version_source = "registry_fallback"
     return True
 
 
-def _resolution_key(pkg: Package) -> tuple[str, str]:
-    """Stable key for deduping identical registry lookups within one run."""
-    return (pkg.ecosystem.lower(), pkg.name.lower())
+def _resolution_key(pkg: Package) -> tuple[str, str, str]:
+    """Stable key for deduping identical registry lookups within one run.
+
+    The declared constraint is part of the key: two ``minipass`` entries
+    declared ``^5`` and ``^7`` resolve to different versions.
+    """
+    return (pkg.ecosystem.lower(), pkg.name.lower(), _declared_constraint(pkg) or "")
 
 
 def _copy_resolution_fields(source: Package, target: Package) -> bool:
@@ -174,6 +190,11 @@ def _copy_resolution_fields(source: Package, target: Package) -> bool:
         return False
     target.version = source.version
     target.purl = source.purl
+    if source.resolved_version:
+        target.resolved_version = source.resolved_version
+        target.resolved_from_registry = source.resolved_from_registry
+        target.version_resolved_at = source.version_resolved_at
+    copy_registry_observation(source, target)
     if source.license and not target.license:
         target.license = source.license
     if source.version_source == "registry_fallback":
@@ -227,6 +248,7 @@ async def _get_npm_latest_doc(package_name: str, client: httpx.AsyncClient) -> d
         # avoids constructing the request/future at all.
         if time.monotonic() < _NPM_RATE_LIMIT_UNTIL or registry_breaker_tripped(NPM_REGISTRY):
             _PERF_STATS["npm_rate_limit_short_circuits"] = int(_PERF_STATS.get("npm_rate_limit_short_circuits", 0)) + 1
+            record_registry_degraded("registry.npmjs.org", "rate-limited the lookup (HTTP 429)", package_name)
             return None
         inflight = _NPM_LATEST_INFLIGHT.get(cache_key)
         if inflight is None:
@@ -241,11 +263,7 @@ async def _get_npm_latest_doc(package_name: str, client: httpx.AsyncClient) -> d
     encoded_name = package_name.replace("/", "%2F")
     inflight = _NPM_LATEST_INFLIGHT[cache_key]
     try:
-        response = await request_with_retry(
-            client,
-            "GET",
-            f"{NPM_REGISTRY}/{encoded_name}/latest",
-        )
+        response = await registry_latest_get(client, f"{NPM_REGISTRY}/{encoded_name}/latest", package_name, request_with_retry)
         data: dict | None = None
         if response and response.status_code == 429:
             _record_npm_rate_limit(response)
@@ -267,6 +285,10 @@ async def _get_npm_latest_doc(package_name: str, client: httpx.AsyncClient) -> d
     except Exception as exc:
         if not inflight.done():
             inflight.set_exception(exc)
+            # The owner also raises directly. Mark its coordination future as
+            # observed so a no-waiter outage cannot emit an asyncio traceback;
+            # concurrent waiters still receive the stored exception.
+            inflight.exception()
         raise
     finally:
         with _RESOLVER_STATE_LOCK:
@@ -293,11 +315,7 @@ async def _get_pypi_info_doc(package_name: str, client: httpx.AsyncClient) -> di
 
     inflight = _PYPI_INFO_INFLIGHT[cache_key]
     try:
-        response = await request_with_retry(
-            client,
-            "GET",
-            f"{PYPI_API}/{package_name}/json",
-        )
+        response = await registry_latest_get(client, f"{PYPI_API}/{package_name}/json", package_name, request_with_retry)
         info: dict | None = None
         if response and response.status_code == 200:
             try:
@@ -315,6 +333,9 @@ async def _get_pypi_info_doc(package_name: str, client: httpx.AsyncClient) -> di
     except Exception as exc:
         if not inflight.done():
             inflight.set_exception(exc)
+            # See the npm path above: the owner raises directly, while this
+            # retrieval prevents an orphaned-future traceback with no waiter.
+            inflight.exception()
         raise
     finally:
         with _RESOLVER_STATE_LOCK:
@@ -421,35 +442,56 @@ async def resolve_pypi_supply_chain(
         _logger.debug("Failed to parse PyPI supply chain metadata for %s: %s", pkg.name, exc)
 
 
+async def _resolve_declared_constraint(pkg: Package, constraint: str, client: httpx.AsyncClient) -> bool:
+    """Resolve a declared range to the version a fresh install selects; never to ``latest``."""
+    from agent_bom import transitive
+
+    ecosystem = pkg.ecosystem.lower()
+    resolved: Optional[str] = None
+    if ecosystem == "npm" and classify_npm_spec(constraint) in ("range", "tag"):
+        resolved = await transitive.resolve_npm_range_version(pkg.name, constraint, client)
+    elif ecosystem == "pypi":
+        resolved = await transitive.resolve_pypi_spec_version(pkg.name, constraint, client)
+    if resolved:
+        apply_registry_range(pkg, resolved, constraint, datetime.now(timezone.utc).isoformat())
+        return True
+    fallback = pkg.registry_version
+    if fallback and fallback not in _INVALID_VERSIONS and _constraint_admits(ecosystem, fallback, constraint):
+        return _apply_registry_version_fallback(pkg)
+    return False
+
+
 async def resolve_package_version(pkg: Package, client: httpx.AsyncClient) -> bool:
+    """Resolve an unpinned package to its latest stable published version.
+
+    The registry wait is bounded by ``latest_deadline()`` (the bulk-scan budget
+    unless a caller widened it). A package whose registry has published only
+    pre-releases resolves to the newest one with
+    ``version_source="registry_latest_prerelease"``.
+    """
+    from agent_bom.resolvers.latest_stable import PRERELEASE_VERSION_SOURCE, resolve_latest_release
+
     if pkg.version not in _INVALID_VERSIONS - {"{{VERSION}}"}:
         return False
-    version, lic = None, None
-    if pkg.ecosystem == "npm":
-        version, lic = await resolve_npm_metadata(pkg.name, client)
-    elif pkg.ecosystem == "pypi":
-        version, lic = await resolve_pypi_metadata(pkg.name, client)
-    elif pkg.ecosystem == "go":
-        from agent_bom.version_utils import resolve_go_metadata
-
-        version, lic = await resolve_go_metadata(pkg.name, client)
-    elif pkg.ecosystem == "cargo":
-        from agent_bom.version_utils import resolve_cargo_metadata
-
-        version, lic = await resolve_cargo_metadata(pkg.name, client)
-    elif pkg.ecosystem == "conda":
-        # Conda packages often have PyPI equivalents — try PyPI resolution
-        version, lic = await resolve_pypi_metadata(pkg.name, client)
-    elif pkg.ecosystem == "maven" and ":" in pkg.name:
-        from agent_bom.version_utils import resolve_maven_metadata
-
-        group, artifact = pkg.name.split(":", 1)
-        version, lic = await resolve_maven_metadata(group, artifact, client)
-    if version:
-        pkg.version = version
-        pkg.purl = f"pkg:{pkg.ecosystem}/{pkg.name}@{version}"
-        if lic and not pkg.license:
-            pkg.license = lic
+    budget = latest_deadline()
+    constraint = _declared_constraint(pkg)
+    if constraint is not None:
+        try:
+            return await asyncio.wait_for(_resolve_declared_constraint(pkg, constraint, client), timeout=budget + 0.5)
+        except asyncio.TimeoutError:
+            record_registry_timeout(pkg.ecosystem, pkg.name, budget)
+            return False
+    try:
+        release = await asyncio.wait_for(resolve_latest_release(pkg, client), timeout=budget + 0.5)
+    except asyncio.TimeoutError:
+        record_registry_timeout(pkg.ecosystem, pkg.name, budget)
+        release = None
+    if release is not None:
+        apply_registry_latest(pkg, release.version)
+        if release.is_prerelease:
+            pkg.version_source = PRERELEASE_VERSION_SOURCE
+        if release.license and not pkg.license:
+            pkg.license = release.license
         return True
     return _apply_registry_version_fallback(pkg)
 
@@ -602,11 +644,55 @@ async def enrich_supply_chain_metadata(
     return count
 
 
+def _collect_completed_resolutions(done, tasks, groups, *, quiet: bool) -> int:
+    """Apply finished lookups to their package groups; return resolved count."""
+    resolved_count = 0
+    for task in done:
+        pkg = tasks[task]
+        peers = groups[_resolution_key(pkg)]
+        result: bool | Exception
+        try:
+            result = task.result()
+        except Exception as exc:  # noqa: BLE001
+            result = exc
+        if result is True:
+            peer_resolved = 0
+            for peer in peers:
+                if peer is pkg:
+                    peer_resolved += 1
+                    continue
+                if _copy_resolution_fields(pkg, peer):
+                    peer_resolved += 1
+            resolved_count += peer_resolved
+            if pkg.version_source == "registry_fallback":
+                _bump_perf("version_resolved_fallback", peer_resolved)
+            else:
+                _bump_perf("version_resolved_live", peer_resolved)
+            if not quiet:
+                lic_tag = ""
+                if pkg.license:
+                    short_lic = (pkg.license or "").split("\n", 1)[0][:60]
+                    lic_tag = f" ({short_lic})"
+                icon = "[green]✓[/green]"
+                note = ""
+                if pkg.version_source == "registry_fallback":
+                    icon = "[yellow]↺[/yellow]"
+                    note = " [dim](bundled registry fallback)[/dim]"
+                peer_note = f" [dim](applied to {len(peers)} package entries)[/dim]" if len(peers) > 1 else ""
+                console.print(f"  {icon} Resolved {pkg.name} → {pkg.version}{lic_tag}{note}{peer_note}")
+        elif isinstance(result, Exception):
+            if not quiet:
+                console.print(f"  [yellow]⚠[/yellow] Failed to resolve {pkg.name}: {result}")
+        elif not quiet:
+            console.print(f"  [yellow]⚠[/yellow] Could not resolve {pkg.name} from live registries")
+    return resolved_count
+
+
 async def resolve_all_versions(
     packages: list[Package],
     *,
     quiet: bool = False,
-    global_timeout: float = 30.0,
+    global_timeout: float = RESOLVE_ALL_TIMEOUT,
     enrich_license_metadata: bool = True,
 ) -> int:
     """Resolve unresolved package versions from registries.
@@ -625,7 +711,7 @@ async def resolve_all_versions(
     _bump_perf("version_candidates", len(unresolved))
     npm_rate_limit_hits_before = _npm_rate_limit_hits()
     resolved_count = 0
-    groups: dict[tuple[str, str], list[Package]] = defaultdict(list)
+    groups: dict[tuple[str, str, str], list[Package]] = defaultdict(list)
     for pkg in unresolved:
         groups[_resolution_key(pkg)].append(pkg)
     representatives = [members[0] for members in groups.values()]
@@ -644,49 +730,12 @@ async def resolve_all_versions(
             tasks = {asyncio.create_task(_resolve_with_limit(pkg)): pkg for pkg in representatives}
             done, pending = await asyncio.wait(tasks.keys(), timeout=global_timeout)
 
-            for task in done:
-                pkg = tasks[task]
-                peers = groups[_resolution_key(pkg)]
-                result: bool | Exception
-                try:
-                    result = task.result()
-                except Exception as exc:  # noqa: BLE001
-                    result = exc
-                if result is True:
-                    peer_resolved = 0
-                    for peer in peers:
-                        if peer is pkg:
-                            peer_resolved += 1
-                            continue
-                        if _copy_resolution_fields(pkg, peer):
-                            peer_resolved += 1
-                    resolved_count += peer_resolved
-                    if pkg.version_source == "registry_fallback":
-                        _bump_perf("version_resolved_fallback", peer_resolved)
-                    else:
-                        _bump_perf("version_resolved_live", peer_resolved)
-                    if not quiet:
-                        lic_tag = ""
-                        if pkg.license:
-                            short_lic = (pkg.license or "").split("\n", 1)[0][:60]
-                            lic_tag = f" ({short_lic})"
-                        icon = "[green]✓[/green]"
-                        note = ""
-                        if pkg.version_source == "registry_fallback":
-                            icon = "[yellow]↺[/yellow]"
-                            note = " [dim](bundled registry fallback)[/dim]"
-                        peer_note = f" [dim](applied to {len(peers)} package entries)[/dim]" if len(peers) > 1 else ""
-                        console.print(f"  {icon} Resolved {pkg.name} → {pkg.version}{lic_tag}{note}{peer_note}")
-                elif isinstance(result, Exception):
-                    if not quiet:
-                        console.print(f"  [yellow]⚠[/yellow] Failed to resolve {pkg.name}: {result}")
-                elif not quiet:
-                    console.print(f"  [yellow]⚠[/yellow] Could not resolve {pkg.name} from live registries")
-
+            resolved_count += _collect_completed_resolutions(done, tasks, groups, quiet=quiet)
             for task in pending:
                 pkg = tasks[task]
                 peers = groups[_resolution_key(pkg)]
                 task.cancel()
+                record_registry_timeout(pkg.ecosystem, pkg.name, global_timeout)
                 group_fallbacks = 0
                 if _apply_registry_version_fallback(pkg):
                     group_fallbacks += 1
@@ -709,7 +758,6 @@ async def resolve_all_versions(
                         )
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-
             # License metadata is optional and can require one registry lookup
             # per already-versioned package. Keep it behind the caller's
             # explicit enrichment boundary so version resolution stays bounded.

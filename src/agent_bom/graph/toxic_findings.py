@@ -30,13 +30,15 @@ Design notes:
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
+from agent_bom.cloud.normalization import coerce_truthy
+from agent_bom.compliance_hub import apply_hub_classification
+from agent_bom.core.severity import severity_rank
+from agent_bom.domain.finding_rehydrate import findings_from_dicts as toxic_combination_findings_from_data
 from agent_bom.finding import Asset, Finding, FindingSource, FindingType
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.node import UnifiedNode
-from agent_bom.graph.severity import severity_rank
 from agent_bom.graph.types import EntityType, RelationshipType
 
 _GRAPH_SOURCE = "graph-toxic-combination"
@@ -115,6 +117,7 @@ class ToxicMatch:
     path: tuple[str, ...]
     severities: tuple[str, ...]
     detail: str = ""
+    subject: str = ""
 
     @property
     def dedupe_key(self) -> tuple[str, ...]:
@@ -126,12 +129,10 @@ class ToxicMatch:
 
 @dataclass(frozen=True)
 class ToxicRule:
-    """A declarative toxic-combination pattern.
+    """A declarative toxic-combination pattern. ``match`` is a pure ``(graph) -> list[ToxicMatch]``.
 
-    ``match`` is a pure callable ``(graph) -> list[ToxicMatch]``. ``severity`` is
-    the *base* tier of the worst single component the rule looks for; the actual
-    finding escalates one tier above the matched components (see
-    :func:`_escalate`).
+    ``severity`` is the *base* tier of the worst component it looks for; the finding escalates one
+    tier above (see :func:`_escalate`). ``short_name`` names its graph node, whose edges hold the rest.
     """
 
     id: str
@@ -141,7 +142,7 @@ class ToxicRule:
     description: str
     remediation: str
     match: Callable[[UnifiedGraph], list[ToxicMatch]]
-    owasp_tags: tuple[str, ...] = field(default_factory=tuple)
+    short_name: str = ""
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -226,7 +227,7 @@ def _match_public_exposed_vulnerability_where(
 ) -> list[ToxicMatch]:
     matches: list[ToxicMatch] = []
     for node in graph.nodes.values():
-        if not node.attributes.get("toxic_exposed_vulnerable"):
+        if not coerce_truthy(node.attributes.get("toxic_exposed_vulnerable")):
             continue
         vuln_ids = [
             e.target
@@ -284,7 +285,7 @@ def _match_public_to_sensitive_data(graph: UnifiedGraph) -> list[ToxicMatch]:
         if store.entity_type != EntityType.DATA_STORE:
             continue
         is_crown = _is_crown_jewel(store)
-        directly_exposed = bool(store.attributes.get("toxic_exposed_sensitive"))
+        directly_exposed = coerce_truthy(store.attributes.get("toxic_exposed_sensitive"))
         if not is_crown and not directly_exposed:
             continue
         # Find an internet-exposed node that reaches this store via STORES/EXPOSED_TO/HAS_PERMISSION.
@@ -293,7 +294,7 @@ def _match_public_to_sensitive_data(graph: UnifiedGraph) -> list[ToxicMatch]:
             for e in graph.reverse_adjacency.get(store.id, [])
             if e.relationship in (RelationshipType.STORES, RelationshipType.EXPOSED_TO, RelationshipType.HAS_PERMISSION)
             and (src := graph.nodes.get(e.source)) is not None
-            and src.attributes.get("internet_exposed")
+            and coerce_truthy(src.attributes.get("internet_exposed"))
         ]
         node_ids: tuple[str, ...]
         sevs: tuple[str, ...]
@@ -335,7 +336,7 @@ def _match_overpermissioned_to_sensitive(graph: UnifiedGraph) -> list[ToxicMatch
             continue
         if principal.entity_type not in _PRINCIPAL_TYPES:
             continue
-        sensitive = target.entity_type == EntityType.DATA_STORE and (_is_crown_jewel(target) or target.attributes.get("data_sensitivity"))
+        sensitive = target.entity_type == EntityType.DATA_STORE and _is_crown_jewel(target)
         if not sensitive:
             continue
         if not _is_write_permission(edge.evidence):
@@ -358,32 +359,13 @@ def _match_overpermissioned_to_sensitive(graph: UnifiedGraph) -> list[ToxicMatch
 def _match_agent_reaches_privileged(graph: UnifiedGraph) -> list[ToxicMatch]:
     """An AGENT that reaches a credential / privileged tool — the agentic-AI moat."""
     matches: list[ToxicMatch] = []
-    privileged_rels = frozenset(
-        {
-            RelationshipType.EXPOSES_CRED,
-            RelationshipType.REACHES_TOOL,
-            RelationshipType.USES,
-            RelationshipType.USED_CREDENTIAL,
-        }
-    )
-    # Precompute the set of nodes that are the source of any privileged edge in
-    # a single O(E) pass, instead of re-scanning every edge per agent (which is
-    # O(agents x edges)). Membership-testing this set per agent is O(1) amortized.
-    priv_sources = {e.source for e in graph.edges if e.relationship in privileged_rels}
-    for agent in graph.nodes_by_type(EntityType.AGENT):
-        reached = graph.reachable_from(agent.id, max_depth=6, include_source=False)
-        cred_hits: list[str] = []
-        for nid in reached:
-            target = graph.nodes.get(nid)
-            if target is None:
-                continue
-            if target.entity_type in (EntityType.CREDENTIAL, EntityType.CREDENTIAL_REF):
-                cred_hits.append(nid)
+    from agent_bom.graph.credential_reach import credential_routes, route_subject
+
+    routes = credential_routes(graph, (a.id for a in graph.nodes_by_type(EntityType.AGENT)), analyzer="credential_reach")
+    for owner, credentials in routes.items():
+        agent = graph.nodes[owner]
+        cred_hits = list(credentials)
         if not cred_hits:
-            continue
-        # Require the reach to actually traverse a credential/tool relationship
-        # (not merely co-membership), so the path is a real harvest chain.
-        if agent.id not in priv_sources and priv_sources.isdisjoint(reached):
             continue
         ranked = sorted(set(cred_hits))
         node_ids = (agent.id, *ranked)
@@ -394,6 +376,7 @@ def _match_agent_reaches_privileged(graph: UnifiedGraph) -> list[ToxicMatch]:
                 node_ids=node_ids,
                 path=(RelationshipType.USES.value, RelationshipType.EXPOSES_CRED.value, RelationshipType.REACHES_TOOL.value),
                 severities=sevs,
+                subject=route_subject(graph, [credentials[c][0] for c in ranked]),
                 detail=(
                     f"Agent {agent.label} can reach {len(ranked)} credential/privileged tool node(s) along its "
                     "tool-use chain (agentic credential-harvest exposure)."
@@ -407,7 +390,7 @@ def _match_public_permission_lateral(graph: UnifiedGraph) -> list[ToxicMatch]:
     """Internet-exposed node with permission/assume edges enabling lateral movement."""
     matches: list[ToxicMatch] = []
     for node in graph.nodes.values():
-        if not node.attributes.get("internet_exposed"):
+        if not coerce_truthy(node.attributes.get("internet_exposed")):
             continue
         lateral_targets: list[str] = []
         path_rels: set[str] = set()
@@ -455,7 +438,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
         ),
         remediation=("Patch or remove the vulnerable component immediately and remove public exposure until remediation is verified."),
         match=_match_public_exposed_kev,
-        owasp_tags=("A06:2021",),
     ),
     ToxicRule(
         id="PUBLIC_EXPOSED_RCE",
@@ -467,7 +449,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
         ),
         remediation=("Patch the vulnerable component or remove the public path before leaving the workload in service."),
         match=_match_public_exposed_rce,
-        owasp_tags=("A06:2021",),
     ),
     ToxicRule(
         id="PUBLIC_EXPOSED_NETWORK_EXPLOITABLE",
@@ -482,7 +463,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "component; prioritize when paired with low complexity or no privileges."
         ),
         match=_match_public_exposed_network_exploitable,
-        owasp_tags=("A06:2021",),
     ),
     ToxicRule(
         id="PUBLIC_EXPOSED_VULNERABLE",
@@ -499,7 +479,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "access block) or patch the vulnerable component — ideally both."
         ),
         match=_match_public_exposed_vulnerable,
-        owasp_tags=("A06:2021",),
     ),
     ToxicRule(
         id="PUBLIC_TO_SENSITIVE_DATA",
@@ -516,7 +495,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "private network boundary and tighten its access policy."
         ),
         match=_match_public_to_sensitive_data,
-        owasp_tags=("A01:2021",),
     ),
     ToxicRule(
         id="OVERPERMISSIONED_TO_SENSITIVE",
@@ -533,7 +511,6 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "least-privilege and require just-in-time elevation for write access."
         ),
         match=_match_overpermissioned_to_sensitive,
-        owasp_tags=("A01:2021",),
     ),
     ToxicRule(
         id="AGENT_REACHES_PRIVILEGED",
@@ -550,7 +527,7 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "them to the agent, and scope the agent's tools to the minimum required."
         ),
         match=_match_agent_reaches_privileged,
-        owasp_tags=("LLM06:2025",),
+        short_name="Agent reaches credential",
     ),
     ToxicRule(
         id="PUBLIC_PERMISSION_LATERAL",
@@ -567,21 +544,17 @@ TOXIC_RULES: tuple[ToxicRule, ...] = (
             "the exposed identity cannot pivot across accounts or roles."
         ),
         match=_match_public_permission_lateral,
-        owasp_tags=("A01:2021",),
     ),
 )
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
-# The four "public, internet-exposed + vulnerable" rules overlap: a single KEV
-# vuln is also "a known vulnerability" (VULNERABLE), a network-exploitable RCE
-# KEV satisfies all four. Left un-subsumed, one exposure is counted 2-4x in the
-# severity totals and the fail-on-severity gate. They are listed in TOXIC_RULES
-# highest-specificity/severity first (KEV > RCE > NETWORK_EXPLOITABLE >
-# VULNERABLE), so the first family rule to match an exposed entry node subsumes
-# the rest for that node: one exposure yields one finding at its highest
-# applicable severity.
+# The four "public, internet-exposed + vulnerable" rules overlap (a network-exploitable
+# RCE KEV satisfies all four), so un-subsumed, one exposure counts 2-4x in severity
+# totals and the fail-on-severity gate. TOXIC_RULES lists them most specific first
+# (KEV > RCE > NETWORK_EXPLOITABLE > VULNERABLE); the first family rule to match an
+# exposed entry node subsumes the rest: one finding at its highest applicable severity.
 _EXPOSED_VULN_FAMILY: frozenset[str] = frozenset(
     {
         "PUBLIC_EXPOSED_KEV",
@@ -640,6 +613,7 @@ def _finding_from_match(graph: UnifiedGraph, rule: ToxicRule, match: ToxicMatch)
         "mitre_attack": list(rule.mitre),
         "detail": match.detail or rule.description,
         "source": _GRAPH_SOURCE,
+        **({"route": match.subject} if match.subject else {}),
     }
     entry = match.entry
     entry_type = _entity_type_of(graph, entry.id)
@@ -653,7 +627,7 @@ def _finding_from_match(graph: UnifiedGraph, rule: ToxicRule, match: ToxicMatch)
         if et in {EntityType.VULNERABILITY, EntityType.MISCONFIGURATION}:
             finding_node_id = nid
             break
-    return Finding(
+    finding = Finding(
         finding_type=FindingType.COMBINATION,
         source=FindingSource.GRAPH_ANALYSIS,
         asset=_asset_for(entry),
@@ -661,17 +635,18 @@ def _finding_from_match(graph: UnifiedGraph, rule: ToxicRule, match: ToxicMatch)
         finding_node_id=finding_node_id,
         entity_type=entry_type or None,
         severity=severity,
-        title=f"{rule.title}: {entry.label}",
+        title=f"{rule.title}: {match.subject or entry.label}",
         description=f"{rule.description} {match.detail}".strip(),
         remediation_guidance=rule.remediation,
         attack_tags=list(rule.mitre),
-        owasp_tags=list(rule.owasp_tags),
         evidence=evidence,
         risk_score=_SEVERITY_RISK.get(severity, 5.0),
         is_actionable=True,
         impact_category="toxic_combination",
         id=_combination_finding_id(rule.id, match.dedupe_key),
     )
+    # Shape controls come from evidence["rule_id"]; applicability then covers every tagged framework.
+    return apply_hub_classification(finding)
 
 
 def _entity_type_of(graph: UnifiedGraph, node_id: str) -> str:
@@ -704,61 +679,3 @@ __all__ = [
     "build_toxic_combination_findings_data",
     "toxic_combination_findings_from_data",
 ]
-
-
-def toxic_combination_findings_from_data(data: list[dict]) -> list[Finding]:
-    """Rehydrate stored toxic-combination dicts into Findings for the unified stream."""
-    findings: list[Finding] = []
-    for item in data or []:
-        if not isinstance(item, dict):
-            continue
-        finding = _finding_from_dict(item)
-        if finding is not None:
-            findings.append(finding)
-    return findings
-
-
-def _optional_str(value: object) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _finding_from_dict(item: dict) -> Optional[Finding]:
-    """Rehydrate a Finding dict, preserving graph investigation FKs when present."""
-    asset_data = item.get("asset") or {}
-    asset = Asset(
-        name=str(asset_data.get("name", "")),
-        asset_type=str(asset_data.get("asset_type", "cloud_resource")),
-        identifier=asset_data.get("identifier"),
-        location=asset_data.get("location"),
-    )
-    try:
-        finding_type = FindingType(item.get("finding_type", FindingType.COMBINATION.value))
-    except ValueError:
-        finding_type = FindingType.COMBINATION
-    try:
-        source = FindingSource(item.get("source", FindingSource.GRAPH_ANALYSIS.value))
-    except ValueError:
-        source = FindingSource.GRAPH_ANALYSIS
-    return Finding(
-        finding_type=finding_type,
-        source=source,
-        asset=asset,
-        severity=str(item.get("severity", "high")),
-        title=str(item.get("title", "")),
-        description=str(item.get("description", "")),
-        remediation_guidance=item.get("remediation_guidance"),
-        attack_tags=list(item.get("attack_tags", []) or []),
-        owasp_tags=list(item.get("owasp_tags", []) or []),
-        evidence=item.get("evidence", {}) or {},
-        risk_score=float(item.get("risk_score", 0.0) or 0.0),
-        is_actionable=item.get("is_actionable"),
-        impact_category=item.get("impact_category"),
-        id=str(item.get("id", "")),
-        cve_id=_optional_str(item.get("cve_id")),
-        node_id=_optional_str(item.get("node_id")),
-        finding_node_id=_optional_str(item.get("finding_node_id")),
-        entity_type=_optional_str(item.get("entity_type")),
-    )

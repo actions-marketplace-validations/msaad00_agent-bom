@@ -8,6 +8,8 @@ should reference that same contract instead of drifting into parallel models.
 
 from __future__ import annotations
 
+import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,8 +36,29 @@ def _require_v1_routes(path: str, routes: list[tuple[str, str]], failures: list[
             continue
         route_path = full_path.removeprefix(prefix) or "/"
         needle = f'@router.{method.lower()}("{route_path}"'
-        if needle not in text:
+        # Split route modules register on named sub-routers (``@search_router.get``).
+        if not re.search(rf'@\w*router\.{method.lower()}\("{re.escape(route_path)}"', text):
             failures.append(f"{path}: missing {needle!r} for {method.upper()} {full_path}")
+
+
+def _require_route_policy(failures: list[str]) -> None:
+    """Check enforced policy, independent of the module's source formatting."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from agent_bom.api.route_policy import required_role, required_scope
+
+    expected = (
+        ("GET", "/v1/auth/policy", "auth:read"),
+        ("GET", "/v1/auth/scim/config", "auth.scim:read"),
+        ("GET", "/v1/auth/secrets/lifecycle", "auth.secrets:read"),
+        ("GET", "/v1/auth/secrets/rotation-plan", "auth.secrets:read"),
+        ("GET", "/v1/auth/secrets/credential-expiry", "auth.secrets:read"),
+        ("GET", "/v1/auth/quota", "auth.quota:read"),
+        ("PUT", "/v1/auth/quota", "auth.quota:write"),
+        ("POST", "/v1/fleet/sync", "fleet:write"),
+    )
+    for method, path, scope in expected:
+        if required_role(method, path) != "admin" or required_scope(method, path) != scope:
+            failures.append(f"Route policy mismatch: {method} {path} requires admin and scope {scope!r}")
 
 
 def main() -> int:
@@ -49,10 +72,10 @@ def main() -> int:
         ],
         failures,
     )
+    _require_v1_routes("src/agent_bom/api/routes/enterprise.py", [("GET", "/v1/auth/policy")], failures)
     _require_v1_routes(
-        "src/agent_bom/api/routes/enterprise.py",
+        "src/agent_bom/api/routes/enterprise_routes/trials.py",
         [
-            ("GET", "/v1/auth/policy"),
             ("GET", "/v1/auth/scim/config"),
             ("GET", "/v1/auth/secrets/lifecycle"),
             ("GET", "/v1/auth/secrets/rotation-plan"),
@@ -73,25 +96,7 @@ def main() -> int:
         ],
         failures,
     )
-    _require_text(
-        "src/agent_bom/api/middleware.py",
-        [
-            '("GET", "/v1/auth/policy", "admin")',
-            '("GET", "/v1/auth/scim/config", "admin")',
-            '("GET", "/v1/auth/secrets/lifecycle", "admin")',
-            '("GET", "/v1/auth/secrets/rotation-plan", "admin")',
-            '("GET", "/v1/auth/secrets/credential-expiry", "admin")',
-            '("GET", "/v1/auth/quota", "admin")',
-            '("POST", "/v1/fleet/sync", "admin")',
-            '("GET", "/v1/auth/scim/config", "auth.scim:read")',
-            '("GET", "/v1/auth/secrets/lifecycle", "auth.secrets:read")',
-            '("GET", "/v1/auth/secrets/rotation-plan", "auth.secrets:read")',
-            '("GET", "/v1/auth/secrets/credential-expiry", "auth.secrets:read")',
-            '("PUT", "/v1/auth/quota", "auth.quota:write")',
-            '("POST", "/v1/fleet/sync", "fleet:write")',
-        ],
-        failures,
-    )
+    _require_route_policy(failures)
     _require_text(
         "src/agent_bom/api/routes/scim.py",
         [
@@ -124,13 +129,13 @@ def main() -> int:
         ],
         failures,
     )
+    _require_v1_routes("src/agent_bom/api/routes/graph.py", [("GET", "/v1/graph")], failures)
     _require_v1_routes(
-        "src/agent_bom/api/routes/graph.py",
+        "src/agent_bom/api/routes/graph_routes/reads.py",
         [
-            ("GET", "/v1/graph"),
             ("GET", "/v1/graph/agents"),
             ("GET", "/v1/graph/search"),
-            ("GET", "/v1/graph/node/{node_id}"),
+            ("GET", "/v1/graph/node/{node_id:path}"),
         ],
         failures,
     )
@@ -144,15 +149,23 @@ def main() -> int:
     )
 
     _require_text(
-        "ui/lib/api.ts",
+        "ui/lib/api-auth.ts",
         [
             'getAuthPolicy: () => get<AuthPolicyResponse>("/v1/auth/policy")',
             'getTenantQuota: () => get<AuthPolicyResponse["tenant_quota_runtime"]>("/v1/auth/quota")',
             'put<AuthPolicyResponse["tenant_quota_runtime"]>("/v1/auth/quota", body)',
             'del("/v1/auth/quota")',
-            'return get<GraphAgentsResponse>(`/v1/graph/agents${qs ? `?${qs}` : ""}`)',
-            'return get<FleetResponse>(`/v1/fleet${qs ? `?${qs}` : ""}`)',
         ],
+        failures,
+    )
+    _require_text(
+        "ui/lib/api-graph.ts",
+        ['return get<GraphAgentsResponse>(`/v1/graph/agents${qs ? `?${qs}` : ""}`, signal ? { signal } : {})'],
+        failures,
+    )
+    _require_text(
+        "ui/lib/api-fleet.ts",
+        ['return get<FleetResponse>(`/v1/fleet${qs ? `?${qs}` : ""}`)'],
         failures,
     )
     _require_text(
@@ -194,7 +207,7 @@ def main() -> int:
     )
 
     _require_text(
-        "DOCKER_HUB_README.md",
+        "docs/registry/DOCKER_HUB_README.md",
         [
             "one product with two deployable container images",
             "agentbom/agent-bom",
@@ -210,7 +223,7 @@ def main() -> int:
         failures,
     )
     _require_text(
-        "DOCKER_HUB_UI_README.md",
+        "docs/registry/DOCKER_HUB_UI_README.md",
         [
             "not a separate product",
             "Control-Plane Contract",
@@ -253,12 +266,14 @@ def main() -> int:
             "python scripts/check_release_consistency.py",
             "python scripts/check_product_surface_contract.py",
             "Test (Python 3.13)",
-            # PRs run 3.13 only; pushes to main must still exercise the full
-            # advertised interpreter matrix.
-            'python-version: ["3.11", "3.13", "3.14"]',
         ],
         failures,
     )
+    # PRs and the merge queue run 3.13; the full advertised interpreter matrix
+    # runs nightly and gates every release on the tagged commit.
+    _require_text(".github/workflows/full-correctness.yml", ['python-version: ["3.11", "3.12", "3.13", "3.14"]'], failures)
+    _require_text(".github/workflows/ci.yml", ["uses: ./.github/workflows/full-correctness.yml"], failures)
+    _require_text(".github/workflows/release.yml", ["./.github/workflows/full-correctness.yml"], failures)
     _require_text(".github/workflows/pr-security-gate.yml", ["merge_group:", "agent-bom self-scan on PR"], failures)
     _require_text(".github/workflows/codeql.yml", ["merge_group:", "Analyze"], failures)
     _require_text(".github/workflows/release.yml", ["python scripts/check_release_consistency.py"], failures)

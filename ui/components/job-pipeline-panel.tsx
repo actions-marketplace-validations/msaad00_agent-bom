@@ -19,6 +19,7 @@ import {
   type JobStatus,
   type ScanJob,
   type Summary,
+  type StepEvent,
 } from "@/lib/api";
 import { useScanStream } from "@/lib/use-scan-stream";
 import {
@@ -92,11 +93,22 @@ function deriveResultView(
   const { lanes, reconciled, cis } = domainFindingsForScan({ result, summary, summarized });
 
   const stats: ResultStat[] = [];
-  if (reconciled.domainsRun > 0) {
+  // `critical_findings` counts blast-radius rows (vuln x package x agent), a
+  // different unit from any findings total; prefer the unified finding summary
+  // where critical is a true subset of the total.
+  const unifiedTotal = summary?.total_findings;
+  const unifiedCritical = summary?.critical_unified_findings;
+  if (typeof unifiedTotal === "number") {
+    stats.push({ key: "findings", label: "findings", value: String(unifiedTotal) });
+    if (typeof unifiedCritical === "number" && unifiedCritical > 0 && unifiedCritical <= unifiedTotal) {
+      stats.push({ key: "critical", label: "critical", value: String(unifiedCritical) });
+    }
+  } else if (Object.values(reconciled.byDomain).some((count) => count != null)) {
     stats.push({ key: "findings", label: "findings", value: String(reconciled.total) });
-  }
-  if ((summary?.critical_findings ?? 0) > 0) {
-    stats.push({ key: "critical", label: "critical", value: String(summary!.critical_findings) });
+    const legacyCritical = summary?.critical_findings ?? 0;
+    if (legacyCritical > 0 && legacyCritical <= reconciled.total) {
+      stats.push({ key: "critical", label: "critical", value: String(legacyCritical) });
+    }
   }
   if ((summary?.total_packages ?? 0) > 0) {
     stats.push({ key: "packages", label: "packages", value: String(summary!.total_packages) });
@@ -118,7 +130,7 @@ function deriveResultView(
       stats.push({ key: "cis-fail", label: "CIS fail", value: String(failed) });
     }
     if (cis.passRate != null) {
-      stats.push({ key: "cis-pass", label: "CIS pass", value: `${cis.passRate.toFixed(0)}%` });
+      stats.push({ key: "cis-pass", label: "CIS evaluated pass", value: `${cis.passRate.toFixed(0)}%` });
     }
   }
 
@@ -209,6 +221,8 @@ export function JobPipelinePanel({
   completedAt,
   summary: listSummary,
   className,
+  loadedJob,
+  liveEvidence,
 }: {
   jobId: string;
   status: JobStatus;
@@ -216,24 +230,32 @@ export function JobPipelinePanel({
   completedAt?: string | undefined;
   summary?: Summary | undefined;
   className?: string;
+  loadedJob?: ScanJob;
+  liveEvidence?: { pipelineSteps: Map<string, StepEvent>; streaming: boolean; messages: string[] };
 }) {
-  const [job, setJob] = useState<ScanJob | null>(null);
+  const [fetchedJob, setJob] = useState<ScanJob | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
-  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [detailsOpen, setDetailsOpen] = useState(!loadedJob);
 
+  const job = loadedJob ?? fetchedJob;
   const isActive = status === "pending" || status === "running";
-  const { pipelineSteps: liveSteps, streaming, messages } = useScanStream(jobId, {
-    enabled: isActive,
+  const ownStream = useScanStream(jobId, {
+    enabled: isActive && !liveEvidence,
   });
+  const { pipelineSteps: liveSteps, streaming, messages } = liveEvidence ?? ownStream;
 
   useEffect(() => {
+    if (loadedJob) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError("");
     api
-      .getScan(jobId)
+      .getScanDashboard(jobId)
       .then((full) => {
         if (!cancelled) setJob(full);
       })
@@ -248,7 +270,7 @@ export function JobPipelinePanel({
     return () => {
       cancelled = true;
     };
-  }, [jobId]);
+  }, [jobId, loadedJob]);
 
   const { steps, state: telemetryState } = useMemo(() => {
     const persisted = parsePipelineStepsFromProgress(job?.progress ?? []);
@@ -295,6 +317,7 @@ export function JobPipelinePanel({
   const selectedMeta = selectedStepId
     ? PIPELINE_GRAPH.find((node) => node.id === selectedStepId)
     : undefined;
+  const selectedLane = selectedMeta?.domain ? lanes?.[selectedMeta.domain] : undefined;
   const selectedIssues = useMemo(
     () =>
       (job?.result?.scan_run?.issues ?? []).filter(
@@ -312,7 +335,7 @@ export function JobPipelinePanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-emerald-400">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-[color:var(--accent)]">
             Scan pipeline DAG
           </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
@@ -329,10 +352,10 @@ export function JobPipelinePanel({
                   ? "Stage telemetry unavailable"
                   : telemetryState === "partial"
                     ? `${steps.size}/${summary.totalSteps} stages observed`
-                    : `${summary.completedSteps}/${summary.totalSteps} stages complete`}
+                    : `${summary.completedSteps}/${summary.totalSteps} stages complete${summary.skippedSteps > 0 ? ` · ${summary.skippedSteps} skipped` : ""}`}
             </span>
           </div>
-          {resultStats.length > 0 ? (
+          {!loadedJob && resultStats.length > 0 ? (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {resultStats.map((stat) => (
                 <span
@@ -376,22 +399,24 @@ export function JobPipelinePanel({
           ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-tertiary)]">
-          <span>
-            Wall clock{" "}
-            <span className="font-mono text-[var(--text-secondary)]">
-              {describeWallClock(summary.wallClockMs, {
-                unavailable: telemetryState === "unavailable" && summary.wallClockMs == null,
-                running: status === "running" || status === "pending",
-              })}
+          {telemetryState === "unavailable" && (summary.wallClockMs == null || summary.wallClockMs <= 0) ? null : (
+            <span>
+              Wall clock{" "}
+              <span className="font-mono text-[var(--text-secondary)]">
+                {describeWallClock(summary.wallClockMs, {
+                  unavailable: false,
+                  running: status === "running" || status === "pending",
+                })}
+              </span>
             </span>
-          </span>
-          <Link
+          )}
+          {!loadedJob && <Link
             href={`/scan?id=${encodeURIComponent(jobId)}`}
             className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
           >
             Full scan
             <ExternalLink className="h-3 w-3" />
-          </Link>
+          </Link>}
         </div>
       </div>
 
@@ -401,20 +426,27 @@ export function JobPipelinePanel({
           Loading persisted pipeline events…
         </div>
       ) : null}
-      {error ? <p className="mt-3 text-sm text-amber-300">{error}</p> : null}
+      {error ? <p className="mt-3 text-sm text-[color:var(--status-warn)]">{error}</p> : null}
+
+      {steps.size > 0 && <nav aria-label="Scan stages" className="mt-3 flex flex-wrap gap-1">
+        {PIPELINE_GRAPH.map((node) => <button key={node.id} type="button"
+          aria-pressed={selectedStepId === node.id}
+          onClick={() => setSelectedStepId(current => current === node.id ? null : node.id)}
+          className={`rounded-md px-2 py-1.5 text-xs ${selectedStepId === node.id ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "text-[var(--text-secondary)] hover:bg-[var(--surface-elevated)]"}`}>
+          {node.label}
+        </button>)}
+      </nav>}
 
       {/* DAG + drill-in detail side panel */}
       <div className="mt-4 flex flex-col gap-3 lg:flex-row">
-        {telemetryState !== "observed" && !loading && !isActive ? (
+        {telemetryState === "unavailable" && !loading && !isActive ? (
           <div className="flex h-[160px] flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] px-6 text-center">
             <div>
               <p className="text-sm font-medium text-[var(--text-secondary)]">
-                {telemetryState === "partial" ? "Partial stage telemetry" : "Per-stage telemetry unavailable"}
+                Per-stage telemetry unavailable
               </p>
               <p className="mt-1 text-xs text-[var(--text-tertiary)]">
-                {telemetryState === "partial"
-                  ? `${steps.size} of ${summary.totalSteps} stages emitted events. Missing stages are not inferred.`
-                  : "The scan result is available, but this executor did not emit stage events or stage timestamps."}
+                The scan result is available, but this executor did not emit stage events or stage timestamps.
               </p>
             </div>
           </div>
@@ -422,7 +454,7 @@ export function JobPipelinePanel({
           <ScanPipeline
             steps={steps}
             lanes={lanes}
-            className="h-[300px] flex-1 rounded-lg border border-[var(--border-subtle)]"
+            className="h-[320px] min-w-0 shrink-0 rounded-lg border border-[var(--border-subtle)] lg:h-[460px] lg:flex-1"
             selectedStepId={selectedStepId}
             onStepClick={(nodeId) =>
               setSelectedStepId((current) => (current === nodeId ? null : nodeId))
@@ -430,7 +462,7 @@ export function JobPipelinePanel({
           />
         )}
         {selectedStepId ? (
-          <aside className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 lg:w-64">
+          <aside aria-label="Stage details" className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 lg:w-64">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-[10px] uppercase tracking-[0.18em] text-[var(--text-tertiary)]">
@@ -446,11 +478,15 @@ export function JobPipelinePanel({
                 className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--surface)] hover:text-[var(--foreground)]"
                 aria-label="Close stage detail"
               >
-                <XCircle className="h-4 w-4" />
+                <span className="text-xs">All stages</span>
               </button>
             </div>
+            {selectedMeta?.kind === "scanner" && <p className="mt-2 text-xs text-[var(--text-secondary)]">
+              {selectedLane?.findings != null ? `${selectedLane.findings} domain findings` : "Domain finding count not recorded"}
+              <span className="mt-1 block text-[var(--text-tertiary)]">The status, timing, and statistics below describe the shared scanning stage.</span>
+            </p>}
             <p className="mt-2 text-[11px] capitalize text-[var(--text-secondary)]">
-              Status: {selectedStep?.status ?? "pending"}
+              Status: {selectedStep?.status ?? "Not recorded"}
             </p>
             {selectedStep?.message ? (
               <p className="mt-1 text-[11px] leading-5 text-[var(--text-tertiary)]">
@@ -532,7 +568,8 @@ export function JobPipelinePanel({
         </button>
 
         {detailsOpen ? (
-          <div className="mt-3 grid gap-3 lg:grid-cols-2">
+          <div className={`mt-3 grid gap-3 ${telemetryState === "unavailable" ? "" : "lg:grid-cols-2"}`}>
+            {telemetryState === "unavailable" ? null : (
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3">
               <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--text-tertiary)]">
                 Stage timing
@@ -555,6 +592,7 @@ export function JobPipelinePanel({
                 })}
               </dl>
             </div>
+            )}
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3">
               <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--text-tertiary)]">
                 Recent activity

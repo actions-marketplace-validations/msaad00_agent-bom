@@ -33,12 +33,15 @@ export interface GraphRendererDecision {
  * Roll-up navigation already bounds the React Flow node set to the current
  * hierarchy level. Virtualizing that tiny set before the first fitView
  * measurement can leave every card outside the initial viewport, so render
- * roll-up cards eagerly and retain virtualization for ordinary topology.
+ * roll-up cards and small neighborhoods eagerly; retain virtualization for
+ * larger topology. Unmeasured off-screen cards otherwise stall fitView.
  */
 export function shouldVirtualizeReactFlowNodes({
   rollupActive = false,
-}: Pick<GraphRendererDecisionInput, "rollupActive">): boolean {
-  return !rollupActive;
+  nodeCount,
+  nodesInitialized = true,
+}: Pick<GraphRendererDecisionInput, "rollupActive"> & { nodeCount?: number; nodesInitialized?: boolean }): boolean {
+  return nodesInitialized && !rollupActive && (nodeCount === undefined || nodeCount > 80);
 }
 
 export function decideGraphRenderer({
@@ -66,7 +69,7 @@ export function decideGraphRenderer({
       supportsInvestigation: true,
     };
   }
-  if (reachabilityActive) {
+  if (reachabilityActive && nodeCount < LARGE_GRAPH_OVERVIEW_NODE_THRESHOLD && edgeCount < LARGE_GRAPH_OVERVIEW_EDGE_THRESHOLD) {
     return {
       kind: "react-flow",
       reason: "reachability-drill-in",

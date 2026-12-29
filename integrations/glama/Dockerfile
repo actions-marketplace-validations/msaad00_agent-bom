@@ -7,24 +7,25 @@
 # Provide this Dockerfile via Glama Admin > Server Settings > Build.
 
 ## ── Builder stage ────────────────────────────────────────────────────────────
-# Base image: python:3.12.13-slim (Debian-based). The main Dockerfile uses
-# python:3.14.3-alpine3.23 (musl) instead — Glama's Dockerfile deliberately
+# Base image: python:3.12.16-slim (Debian-based). The main Dockerfile uses
+# python:3.14.10-alpine3.23 (musl) instead — Glama's Dockerfile deliberately
 # diverges because its locked wheels (cryptography, lxml, etc.) may lack
 # musl-built artefacts, which would force a long compile
 # step or wheel-incompatibility errors on Alpine. Both bases are
 # independently digest-pinned and bumped by dependabot. Tracking: #1961.
-FROM python:3.12.13-slim@sha256:7026274c107626d7e940e0e5d6730481a4600ae95d5ca7eb532dd4180313fea9 AS builder
+FROM python:3.12.16-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS builder
 
 WORKDIR /app
 
-COPY --from=ghcr.io/astral-sh/uv:0.10.9@sha256:10902f58a1606787602f303954cea099626a4adb02acbac4c69920fe9d278f82 /uv /uvx /bin/
-COPY pyproject.toml uv.lock README.md PYPI_README.md LICENSE ./
+COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /uvx /bin/
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY docs/registry/PYPI_README.md ./docs/registry/
 COPY src/ ./src/
 
 RUN uv sync --locked --no-dev --no-editable --extra mcp-server
 
 ## ── Runtime stage ────────────────────────────────────────────────────────────
-FROM python:3.12.13-slim@sha256:7026274c107626d7e940e0e5d6730481a4600ae95d5ca7eb532dd4180313fea9
+FROM python:3.12.16-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
 
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/LICENSE /app/LICENSE

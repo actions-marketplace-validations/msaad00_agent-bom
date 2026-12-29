@@ -8,9 +8,12 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models.governance_b import VulnerabilityAssetsResponse, VulnerabilityAssetStatsResponse
 from agent_bom.api.tenancy import require_request_tenant_id
 
 router = APIRouter()
@@ -21,12 +24,12 @@ _ASSET_COUNT_DEFINITION = "tracked vulnerability-package records after lifecycle
 _ASSET_STATS_COUNT_DEFINITION = "tracked vulnerability-package records across lifecycle states; not unified estate assets"
 
 
-@router.get("/assets", tags=["assets"])
-async def list_assets(
+@router.get("/assets", **documented(VulnerabilityAssetsResponse), tags=["assets"])
+def list_assets(
     request: Request,
     status: str | None = None,
     severity: str | None = None,
-    limit: int = 500,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
 ) -> dict:
     """List tracked vulnerability assets with first_seen / last_seen / status.
 
@@ -65,8 +68,8 @@ async def list_assets(
         }
 
 
-@router.get("/assets/stats", tags=["assets"])
-async def get_asset_stats(request: Request) -> dict:
+@router.get("/assets/stats", **documented(VulnerabilityAssetStatsResponse), tags=["assets"])
+def get_asset_stats(request: Request) -> dict:
     """Return aggregate asset tracking statistics including MTTR."""
     try:
         from agent_bom.asset_tracker import AssetTracker

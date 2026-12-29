@@ -5,6 +5,7 @@ import ConnectionsPage from "@/app/connections/page";
 
 const { apiMock, navState, replaceMock, authState } = vi.hoisted(() => ({
   apiMock: {
+    endpointConnections: vi.fn(),
     health: vi.fn(),
     listCloudConnections: vi.fn(),
     getCloudConnection: vi.fn(),
@@ -152,6 +153,7 @@ const SOURCE_RECORD = {
 };
 
 function primeSourceApis() {
+  apiMock.endpointConnections.mockResolvedValue({connections: []});
   apiMock.health.mockResolvedValue({
     status: "ok",
     version: "0.0.0-test",
@@ -174,7 +176,7 @@ function primeSourceApis() {
 
 beforeEach(() => {
   Object.values(apiMock).forEach((fn) => fn.mockReset());
-  navState.search = "";
+  navState.search = "tab=connect";
   replaceMock.mockReset();
   authState.authRequired = true;
   authState.authMethod = "api_key";
@@ -226,6 +228,15 @@ function openAwsWizard(): HTMLElement {
 }
 
 describe("ConnectionsPage — Connect segment", () => {
+  it("shows missing server SDK prerequisites before credential setup", async () => {
+    apiMock.listDiscoveryProviders.mockResolvedValue({providers: [{name: "aws", module: "agent_bom.cloud.aws", source: "builtin", discover_attr: "discover", trust_contract: {read_only: true, supports_scope_zero: true, agentless: true, redaction_status: "central", data_residency: "operator_environment"}, capabilities: {permissions_used: [], scan_modes: [], outbound_destinations: [], required_scopes: [], guarantees: []}, sdk_readiness: [{distribution: "boto3", status: "not_installed", installed_version: null, recommended_floor: "1.34"}]}]});
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+    const wizard = openAwsWizard();
+    expect(within(wizard).getByText("boto3: not installed")).toBeInTheDocument();
+    expect(within(wizard).getByText("pip install 'agent-bom[ui,aws]'" )).toBeInTheDocument();
+  });
+
   const TEST_OK = {
     schema_version: "cloud.connections.test.v1",
     connection_id: "conn-1",
@@ -263,6 +274,7 @@ describe("ConnectionsPage — Connect segment", () => {
     const connectAws = screen.getByRole("button", { name: "Connect Amazon Web Services" });
     expect(addAccount).toBeDisabled();
     expect(connectAws).toBeDisabled();
+    expect(screen.getAllByText(/read-only for this action/i)).toHaveLength(1);
     fireEvent.click(addAccount);
     fireEvent.click(connectAws);
     expect(screen.queryByRole("dialog", { name: "Add cloud account" })).not.toBeInTheDocument();
@@ -388,8 +400,33 @@ describe("ConnectionsPage — Connect segment", () => {
 
     expect(screen.queryByText(/Cloud accounts is not configured yet/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/No completed scans yet/i)).not.toBeInTheDocument();
-    expect(screen.getByText("Last scan")).toBeInTheDocument();
+    expect(screen.getByText("Last cloud scan")).toBeInTheDocument();
     expect(screen.getByText("Jun 27")).toBeInTheDocument();
+  });
+
+  it("counts pushed cloud scans in the source status banner", async () => {
+    apiMock.getPostureCounts.mockResolvedValue({
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      total: 0,
+      kev: 0,
+      compound_issues: 0,
+      scan_count: 3,
+      services: {
+        cloud_accounts: { state: "live", count: 2, detail: "aws,azure", last_scan_at: "2026-09-20T12:00:00Z", connections: 0, scanned_scopes: 2 },
+        data_sources: { state: "locked", count: 0 },
+      },
+    });
+
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+
+    const status = screen.getByLabelText("Source status");
+    await waitFor(() => expect(within(status).getByText("Cloud accounts").nextElementSibling).toHaveTextContent("2"));
+    expect(within(status).getByText("Last cloud scan").nextElementSibling).toHaveTextContent("Sep 20");
+    expect(within(status).queryByText("Never")).not.toBeInTheDocument();
   });
 
   it("carries one AWS ExternalId from setup through details into create + verify", async () => {
@@ -440,7 +477,7 @@ describe("ConnectionsPage — Connect segment", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText("Connected Production account.")).toBeInTheDocument(),
+      expect(screen.getByText("Saved Production account. Verify access before collecting evidence.")).toBeInTheDocument(),
     );
 
     // Create advances to Verify (does not close), which auto-runs the real test.
@@ -608,6 +645,28 @@ describe("ConnectionsPage — Connect segment", () => {
     );
   });
 
+  it.each([
+    { provider: "azure", label: /Microsoft Azure/, scope: "Discovered subscriptions", fields: { "Client ID (app registration)": "fixture-client", "Tenant ID": "fixture-tenant", "Subscription ID": "fixture-sub", "Client secret": SECRET } },
+    { provider: "gcp", label: /Google Cloud/, scope: "Discovered organization projects", fields: { "Service account email": "agent-bom@fixture.iam.gserviceaccount.com", "Project ID": "fixture-project", "Service account key (JSON)": SECRET } },
+  ])("persists explicit multi-scope onboarding for $provider", async ({ provider, label, scope, fields }) => {
+    apiMock.createCloudConnection.mockResolvedValue({ ...CREATED_RECORD, provider, inventory_scope: "organization" });
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+    fireEvent.click(screen.getByRole("button", { name: "Add cloud account" }));
+    const wizard = screen.getByRole("dialog", { name: "Add cloud account" });
+    fireEvent.click(within(wizard).getByRole("button", { name: label }));
+    fireEvent.click(within(wizard).getByRole("button", { name: /Next/ }));
+    fireEvent.click(within(wizard).getByRole("button", { name: scope }));
+    expect(within(wizard).getByText(/only the scopes returned by discovery/i)).toBeInTheDocument();
+    fireEvent.click(within(wizard).getByRole("button", { name: /Next/ }));
+    fireEvent.change(screen.getByPlaceholderText("Production account"), { target: { value: "Scoped estate" } });
+    for (const [label, value] of Object.entries(fields)) {
+      fireEvent.change(within(wizard).getByLabelText(label, { exact: false }), { target: { value } });
+    }
+    fireEvent.click(within(wizard).getByRole("button", { name: "Create connection" }));
+    await waitFor(() => expect(apiMock.createCloudConnection).toHaveBeenCalledWith(expect.objectContaining({ provider, inventory_scope: "organization" })));
+  });
+
   it("maps provider-specific GCP fields to role_ref / external_id / auth_params", async () => {
     apiMock.createCloudConnection.mockResolvedValue({ ...CREATED_RECORD, provider: "gcp" });
 
@@ -629,6 +688,7 @@ describe("ConnectionsPage — Connect segment", () => {
     fireEvent.change(screen.getByPlaceholderText("my-project-123"), {
       target: { value: "proj-123" },
     });
+    expect(within(wizard).queryByRole("combobox", { name: "Authentication method" })).not.toBeInTheDocument();
     const keyInput = screen.getByPlaceholderText("Paste the service-account key JSON") as HTMLTextAreaElement;
     fireEvent.change(keyInput, { target: { value: SECRET } });
 
@@ -803,7 +863,7 @@ describe("ConnectionsPage — Connect segment", () => {
 
     // Non-cloud surfaces register in-hub (a button that jumps to the Sources tab).
     expect(screen.getByRole("button", { name: "Register Repositories" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Register Warehouse & lake" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Register SaaS connector" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Set up coding agent" })).toBeInTheDocument();
   });
 
@@ -822,6 +882,7 @@ describe("ConnectionsPage — Connect segment", () => {
       config: { scan_request: { repo_url: "https://github.com/acme/payments" } },
     });
     render(<ConnectionsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Register a source" }));
     fireEvent.change(await screen.findByPlaceholderText("Payments monorepo"), {
       target: { value: "Payments monorepo" },
     });
@@ -846,13 +907,69 @@ describe("ConnectionsPage — Connect segment", () => {
     );
   });
 
+  it("registers backend connectors without claiming a credential-reference binding", async () => {
+    navState.search = "?tab=sources";
+    apiMock.listConnectors.mockResolvedValue({ connectors: ["jira"] });
+    apiMock.getConnectorHealth.mockResolvedValue({
+      connector: "jira",
+      state: "healthy",
+      message: "ready",
+      api_version: null,
+    });
+    apiMock.createSource.mockResolvedValue({
+      ...SOURCE_RECORD,
+      kind: "connector.cloud_read_only",
+      connector_name: "jira",
+      credential_mode: "none",
+    });
+    render(<ConnectionsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Register a source" }));
+    fireEvent.change(await screen.findByPlaceholderText("Payments monorepo"), {
+      target: { value: "Jira evidence" },
+    });
+    const kind = screen.getByRole("combobox", { name: "Kind" });
+    fireEvent.change(kind, {
+      target: { value: "connector.cloud_read_only" },
+    });
+    await waitFor(() => expect(kind).toHaveValue("connector.cloud_read_only"));
+    const connector = await screen.findByRole("combobox", { name: "Connector name" });
+    await screen.findByRole("option", { name: "jira" });
+    fireEvent.change(connector, {
+      target: { value: "jira" },
+    });
+    await waitFor(() => expect(connector).toHaveValue("jira"));
+    fireEvent.click(screen.getByRole("button", { name: "Register source" }));
+
+    await waitFor(() =>
+      expect(apiMock.createSource).toHaveBeenCalledWith(
+        expect.objectContaining({
+          display_name: "Jira evidence",
+          kind: "connector.cloud_read_only",
+          connector_name: "jira",
+          credential_mode: "none",
+        }),
+      ),
+    );
+  });
+
+  it("does not advertise unshipped registry or warehouse connector families", async () => {
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+
+    expect(screen.getByRole("button", { name: "Register SaaS connector" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Register Package registry" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Register Warehouse & lake" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Snowflake, BigQuery read-only/i)).not.toBeInTheDocument();
+  });
+
   it("filters the gallery by category and free-text search", async () => {
     render(<ConnectionsPage />);
     await waitForConnectTab();
 
     fireEvent.click(screen.getByRole("tab", { name: /^Data/ }));
     expect(screen.queryByRole("button", { name: "Connect Amazon Web Services" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Register Warehouse & lake" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Register SaaS connector" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
     fireEvent.change(screen.getByRole("searchbox", { name: "Search connectors" }), {
@@ -870,7 +987,11 @@ describe("ConnectionsPage — Connect segment", () => {
 
     const drawer = await screen.findByRole("dialog", { name: /Connect a coding agent/ });
     expect(within(drawer).getByText("agent-bom mcp-server")).toBeInTheDocument();
-    expect(within(drawer).getByText(/84 MCP tools/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/101 MCP tools/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/Collection uses read-only source access/)).toHaveTextContent(
+      /Scan evidence and connection settings are stored in the control plane/,
+    );
+    expect(within(drawer).queryByText(/never writes.*control-plane data/)).not.toBeInTheDocument();
   });
 
   it("syncs the segmented tab to the URL", async () => {
@@ -885,6 +1006,34 @@ describe("ConnectionsPage — Connect segment", () => {
 describe("ConnectionsPage — Sources segment (unified table)", () => {
   beforeEach(() => {
     navState.search = "tab=sources";
+  });
+
+  it.each([
+    ["aws", {}, "AWS AssumeRole"],
+    ["azure", { auth_mode: "managed_identity", credential_binding: "operator-binding", client_secret: SECRET }, "Managed identity"],
+    ["gcp", { auth_mode: "workload_identity", credential_binding: "operator-binding" }, "Workload identity"],
+    ["snowflake", { auth_mode: "workload_identity", credential_binding: "operator-binding" }, "Native App workload identity"],
+    ["azure", {}, "Client secret (legacy)"],
+  ])("shows recorded %s configuration without implying verified coverage", async (provider, auth_params, mode) => {
+    apiMock.listCloudConnections.mockResolvedValue({ connections: [{ ...CREATED_RECORD, provider, auth_params,
+      inventory_scope: "organization", scan_interval_minutes: 60, capability_probe_status: "permission_denied",
+      credential_present: true, verified_capabilities: [],
+    }], count: 1 });
+    render(<ConnectionsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Production account" }));
+    const drawer = await screen.findByRole("dialog", { name: "Production account" });
+    const configuration = within(drawer).getByRole("region", { name: "Recorded connection configuration" });
+    expect(configuration).toHaveTextContent(mode);
+    expect(configuration).toHaveTextContent("Organization");
+    expect(configuration).toHaveTextContent("Every 60 minutes");
+    expect(configuration).toHaveTextContent("us-east-1");
+    fireEvent.click(within(drawer).getByText("Capability evidence"));
+    expect(drawer).toHaveTextContent(/permission denied/i);
+    expect(drawer).toHaveTextContent("Verification timeUnavailable");
+    expect(drawer).toHaveTextContent("Verified readsNone recorded");
+    expect(drawer).toHaveTextContent("Collection gapsNot reported by this connection record");
+    expect(drawer).not.toHaveTextContent(SECRET);
+    expect(drawer).not.toHaveTextContent("operator-binding");
   });
 
   it("queues a durable read-only scan and links to its job", async () => {
@@ -1014,12 +1163,20 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
       tenant_id: "tenant-acme",
       provider: "aws",
       status: "ok",
+      credential_present: true,
+      capability_probe_status: "verified",
+      verified_capabilities: ["bedrock:list-agents"],
       audit_metadata: {
         read_only: true,
         writes_performed: false,
         note: "Connection test brokered a read-only credential only.",
       },
-      connection: { ...CREATED_RECORD, status: "active" },
+      connection: {
+        ...CREATED_RECORD,
+        status: "active",
+        capability_probe_status: "verified",
+        verified_capabilities: ["bedrock:list-agents"],
+      },
     });
 
     render(<ConnectionsPage />);
@@ -1029,7 +1186,7 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
     await waitFor(() => expect(apiMock.testCloudConnection).toHaveBeenCalledWith("conn-1"));
     expect(apiMock.scanCloudConnection).not.toHaveBeenCalled();
     await waitFor(() =>
-      expect(screen.getByText("Production account read-only credential verified.")).toBeInTheDocument(),
+      expect(screen.getByText("Production account read-only provider capability verified.")).toBeInTheDocument(),
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Production account" }));
@@ -1331,6 +1488,67 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
     expect(apiMock.deleteSource).not.toHaveBeenCalled();
   });
 
+  it("does not offer Run now for push-driven or runtime sources", async () => {
+    apiMock.listSources.mockResolvedValue({
+      schema_version: "sources.v1",
+      tenant_id: "tenant-acme",
+      count: 1,
+      sources: [
+        {
+          ...SOURCE_RECORD,
+          source_id: "src-push",
+          display_name: "Trace producer",
+          kind: "ingest.trace_push",
+          credential_mode: "reference",
+          credential_ref: "producer-workload",
+        },
+      ],
+    });
+
+    render(<ConnectionsPage />);
+    await waitFor(() => expect(screen.getByText("Trace producer")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Trace producer" }));
+
+    expect(screen.getByText("Metadata only (not executable)")).toBeInTheDocument();
+    const run = screen.getByRole("button", { name: "Run now" });
+    expect(run).toBeDisabled();
+    expect(run).toHaveAttribute("title", "Push and runtime sources receive evidence externally and cannot run directly.");
+    fireEvent.click(run);
+    expect(apiMock.runSource).not.toHaveBeenCalled();
+  });
+
+  it("does not offer Run now for a legacy runnable source with a metadata-only credential reference", async () => {
+    apiMock.listSources.mockResolvedValue({
+      schema_version: "sources.v1",
+      tenant_id: "tenant-acme",
+      count: 1,
+      sources: [
+        {
+          ...SOURCE_RECORD,
+          source_id: "src-legacy-ref",
+          display_name: "Legacy Jira source",
+          kind: "connector.cloud_read_only",
+          connector_name: "jira",
+          credential_mode: "reference",
+          credential_ref: "credential-ref-1",
+        },
+      ],
+    });
+
+    render(<ConnectionsPage />);
+    await waitFor(() => expect(screen.getByText("Legacy Jira source")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Legacy Jira source" }));
+
+    const run = screen.getByRole("button", { name: "Run now" });
+    expect(run).toBeDisabled();
+    expect(run).toHaveAttribute(
+      "title",
+      "Credential references are governance metadata and cannot execute this source. Detach the reference first.",
+    );
+    fireEvent.click(run);
+    expect(apiMock.runSource).not.toHaveBeenCalled();
+  });
+
   it("enables source deletion only for an Admin", async () => {
     authState.role = "admin";
     authState.capabilities = ["inventory.read", "scan.run", "sources.manage", "keys.manage"];
@@ -1347,7 +1565,7 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
     expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
   });
 
-  it("dedupes a cloud account registered as both a connection and a cloud-kind source", async () => {
+  it("retains equally named connection and source records without a stable binding", async () => {
     apiMock.listCloudConnections.mockResolvedValue({
       schema_version: "cloud.connections.v1",
       tenant_id: "tenant-acme",
@@ -1385,11 +1603,9 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
     });
 
     render(<ConnectionsPage />);
-    await waitFor(() => expect(screen.getByText("Production account")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("Production account")).toHaveLength(2));
 
-    // Exactly one row for the account — the cloud connection wins the dedup, so
-    // the schedule <select> (cloud-only affordance) is present and unique.
-    expect(screen.getAllByText("Production account")).toHaveLength(1);
+    // Independent source identities survive; only the cloud row has this action.
     expect(screen.getByLabelText("Scan schedule")).toBeInTheDocument();
   });
 
@@ -1454,4 +1670,101 @@ describe("ConnectionsPage — Sources segment (unified table)", () => {
     expect(screen.queryByText("Healthy repo")).not.toBeInTheDocument();
     expect(screen.getByText("Degraded lake")).toBeInTheDocument();
   });
+});
+
+describe("Connections initial workspace", () => {
+  it("opens source results first for an established estate", async () => {
+    navState.search = "";
+    apiMock.listCloudConnections.mockResolvedValue({ connections: [CREATED_RECORD], count: 1 });
+    render(<ConnectionsPage />);
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Sources/ })).toHaveAttribute("aria-selected", "true"));
+    expect(screen.getByRole("table")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Connect Amazon Web Services" })).not.toBeInTheDocument();
+  });
+  it("opens the catalog for a confirmed empty estate", async () => {
+    navState.search = "";
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+    expect(screen.getByRole("tab", { name: /Add source/ })).toHaveAttribute("aria-selected", "true");
+  });
+  it("keeps explicit add-source navigation even when sources exist", async () => {
+    navState.search = "tab=connect";
+    apiMock.listSources.mockResolvedValue({ sources: [SOURCE_RECORD], count: 1 });
+    render(<ConnectionsPage />);
+    await waitForConnectTab();
+    expect(screen.getByRole("tab", { name: /Add source/ })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+it.each([
+  { provider: "snowflake", label: /Snowflake/, mode: "workload_identity", role: "account-a", scope: { account: "account-a" } },
+  { provider: "gcp", label: /Google Cloud/, mode: "workload_identity", role: "agent-bom@proj.iam.gserviceaccount.com", scope: { project_id: "proj-123" } },
+  { provider: "azure", label: /Microsoft Azure/, mode: "managed_identity", role: "client-123", scope: { tenant_id: "tenant-123", subscription_id: "sub-123" } },
+])("requires an operator binding for advertised $provider workload authentication", async ({ provider, label, mode, role, scope }) => {
+  apiMock.listCloudConnections.mockResolvedValue({ connections: [], count: 0, workload_auth_modes: { [provider]: [mode] } });
+  apiMock.createCloudConnection.mockResolvedValue({ ...CREATED_RECORD, provider });
+  render(<ConnectionsPage />);
+  await waitForConnectTab();
+  fireEvent.click(screen.getByRole("button", { name: "Add cloud account" }));
+  const wizard = screen.getByRole("dialog", { name: "Add cloud account" });
+  fireEvent.click(within(wizard).getByRole("button", { name: label }));
+  expect(within(wizard).getByRole("combobox", { name: "Authentication method" })).toHaveValue(mode);
+  fireEvent.click(within(wizard).getByRole("button", { name: /Next/ }));
+  expect(within(wizard).getByText("Operator-managed workload binding")).toBeInTheDocument();
+  fireEvent.click(within(wizard).getByRole("button", { name: /Next/ }));
+  fireEvent.change(within(wizard).getByPlaceholderText("Production account"), { target: { value: "Bound account" } });
+  fireEvent.change(within(wizard).getByLabelText(provider === "gcp" ? "Service account email" : provider === "snowflake" ? "Account" : "Client ID (app registration)"), { target: { value: role } });
+  for (const [key, value] of Object.entries(scope)) {
+    if (provider === "snowflake") continue;
+    const field = { project_id: "Project ID", tenant_id: "Tenant ID", subscription_id: "Subscription ID" }[key]!;
+    fireEvent.change(within(wizard).getByLabelText(field), { target: { value } });
+  }
+  expect(wizard.querySelector('input[type="password"], textarea')).toBeNull();
+  if (provider === "snowflake") {
+    for (const label of ["User", "Role", "Warehouse"]) expect(within(wizard).queryByLabelText(label)).not.toBeInTheDocument();
+  }
+  fireEvent.click(within(wizard).getByRole("button", { name: "Create connection" }));
+  expect(apiMock.createCloudConnection).not.toHaveBeenCalled();
+  expect(within(wizard).getByText("Operator binding ID is required.")).toBeInTheDocument();
+  fireEvent.change(within(wizard).getByLabelText("Operator binding ID"), { target: { value: "readonly-prod" } });
+  fireEvent.click(within(wizard).getByRole("button", { name: "Create connection" }));
+  await waitFor(() => expect(apiMock.createCloudConnection).toHaveBeenCalledWith(expect.objectContaining({
+    provider, role_ref: role, external_id: "", auth_params: { ...scope, auth_mode: mode, credential_binding: "readonly-prod" },
+  })));
+});
+
+
+it("keeps endpoint inventory in its own tab without stacking it above other sources", async () => {
+  render(<ConnectionsPage />);
+  expect(await screen.findByRole("tab", { name: "Endpoints" })).toBeInTheDocument();
+  expect(screen.queryByLabelText("Endpoint inventory connections")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Endpoints" }));
+  expect(replaceMock).toHaveBeenCalledWith("/connections?tab=endpoints");
+});
+
+
+it("opens the endpoint deep link without cloud setup banners or stacked source sections", async () => {
+  navState.search = "tab=endpoints";
+  render(<ConnectionsPage />);
+  expect(await screen.findByLabelText("Endpoint inventory connections")).toBeInTheDocument();
+  expect(screen.getByRole("tab", {name: "Endpoints"})).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("button", {name: "Add cloud account"})).not.toBeInTheDocument();
+  expect(screen.queryByTestId("connections-scheduler-disabled-banner")).not.toBeInTheDocument();
+  expect(screen.queryByText("Access verification pending")).not.toBeInTheDocument();
+});
+
+
+it("keeps the static demo source list free of mutation forms and production warnings", async () => {
+  vi.stubEnv("NEXT_PUBLIC_STATIC_DEMO", "1");
+  try {
+    navState.search = "tab=sources";
+    apiMock.listCloudConnections.mockResolvedValue({ connections: [{ ...CREATED_RECORD, scan_interval_minutes: 60 }], count: 1 });
+    render(<ConnectionsPage />);
+    await screen.findByRole("button", { name: "Production account" });
+    expect(screen.queryByRole("button", { name: "Register a source" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add cloud account" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("connections-scheduler-disabled-banner")).not.toBeInTheDocument();
+    expect(screen.queryByText("This environment is read-only for this action.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Fleet sync" })).not.toBeInTheDocument();
+  } finally { vi.unstubAllEnvs(); }
 });

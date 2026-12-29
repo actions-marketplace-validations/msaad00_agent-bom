@@ -8,18 +8,21 @@ Works with raw JSON dicts (same as output/attack_flow.py) so both CLI and
 API can call it without model reconstruction.  Zero new dependencies —
 stdlib ``collections.deque`` for BFS.
 
-Types and severity constants are sourced from :mod:`graph_schema` — the
+Types and severity constants are sourced from :mod:`agent_bom.graph.types` — the
 single source of truth for the entire graph subsystem.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
+from agent_bom.constants import is_blank_env_value
 from agent_bom.constants import is_credential_key as _is_credential_key
 from agent_bom.graph import (
     EDGE_KIND_TO_RELATIONSHIP as _EDGE_KIND_TO_RELATIONSHIP,
@@ -31,14 +34,12 @@ from agent_bom.graph import (
     SEVERITY_RISK_SCORE as _SEVERITY_SCORES,
 )
 from agent_bom.graph import (
-    AttackPath,
     EntityType,
     InteractionRisk,
-    NodeDimensions,
-    UnifiedEdge,
-    UnifiedGraph,
-    UnifiedNode,
 )
+from agent_bom.graph.context_hosts import InventoryHosts
+from agent_bom.graph.context_hosts import finding_package_identity as _finding_package_identity
+from agent_bom.graph.context_servers import ServerIndex as _ServerIndex
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _UNTRUSTED_PREFIX = "[UNTRUSTED MCP METADATA] "
@@ -50,7 +51,7 @@ def _untrusted_metadata_text(value: object, *, max_length: int = 1000) -> str:
 
 
 # ── Enums (backward-compat — existing consumers import these) ────────────
-# These map 1:1 to graph_schema.EntityType / RelationshipType but keep the
+# These map 1:1 to agent_bom.graph.EntityType / RelationshipType but keep the
 # original string values so serialised JSON is stable.
 
 
@@ -156,252 +157,275 @@ def _classify_tool(name: str, description: str = "", declared_capabilities: obje
 # ── Graph builder ─────────────────────────────────────────────────────────
 
 
+def _configured_endpoint_identity(server: dict) -> str | None:
+    """Correlate a configured remote endpoint, never a stdio process or name."""
+    if server.get("transport") not in {"sse", "http", "streamable-http", "streamable_http"}:
+        return None
+    endpoint = server.get("url")
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return None
+    try:
+        parsed = urlsplit(endpoint.strip())
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.port == 0:
+            return None
+    except ValueError:
+        return None
+    # Include query/userinfo in equality so distinct tenant endpoints cannot
+    # collapse. Only the opaque digest leaves this function, never the URL.
+    return hashlib.sha256(endpoint.strip().encode()).hexdigest()
+
+
+def _add_cloud_principal(graph: ContextGraph, agent_id: str, agent_dict: dict) -> None:
+    """Wire the IAM role / cloud principal a cloud provider recorded as the agent's workload identity."""
+    cloud_principal = (agent_dict.get("metadata") or {}).get("cloud_principal")
+    if not (cloud_principal and isinstance(cloud_principal, dict)):
+        return
+    principal_id = cloud_principal.get("principal_id") or cloud_principal.get("principal_name", "")
+    if not principal_id:
+        return
+    role_id = f"iam_role:{principal_id}"
+    if role_id not in graph.nodes:
+        metadata = {key: cloud_principal.get(key, "") for key in ("principal_type", "provider", "service")}
+        graph.add_node(GraphNode(id=role_id, kind=NodeKind.IAM_ROLE, label=principal_id, metadata=metadata))
+    graph.add_edge(
+        GraphEdge(
+            source=role_id,
+            target=agent_id,
+            kind=EdgeKind.ATTACHED_TO,
+            weight=2.0,
+            metadata={"principal_type": cloud_principal.get("principal_type", "")},
+        )
+    )
+
+
+def _add_server_credentials(graph: ContextGraph, srv_id: str, srv_dict: dict) -> None:
+    # Serialized scans preserve credential names, never values. Include
+    # embedded launch/header slots and legacy inline environment keys.
+    cred_keys = list(srv_dict.get("credential_env_vars", []))
+    embedded = srv_dict.get("embedded_credential_names", [])
+    cred_keys += [key for key in embedded if isinstance(key, str) and key.strip()] if isinstance(embedded, list) else []
+    cred_keys += [k for k, v in srv_dict.get("env", {}).items() if _is_credential_key(k) and not is_blank_env_value(v)]
+    for env_key in dict.fromkeys(cred_keys):
+        # The report carries only a credential env-var name, not proof
+        # that two servers resolve it to the same secret.  Keep each
+        # credential slot server-scoped and fail closed on correlation.
+        cred_id = f"cred:{srv_id}:{env_key}"
+        graph.add_node(GraphNode(id=cred_id, kind=NodeKind.CREDENTIAL, label=env_key, metadata={"server": srv_id, "servers": [srv_id]}))
+        graph.add_edge(GraphEdge(source=srv_id, target=cred_id, kind=EdgeKind.EXPOSES, weight=2.0))
+
+
+def _add_server_tools(graph: ContextGraph, srv_id: str, srv_dict: dict, agent_name: str, index: _ServerIndex) -> None:
+    for tool_dict in srv_dict.get("tools", []):
+        tool_name = tool_dict.get("name", "unknown")
+        tool_desc = tool_dict.get("description", "")
+        tool_id = f"tool:{srv_id}:{tool_name}"
+        capabilities = index.capabilities(_classify_tool, tool_name, tool_desc, tool_dict.get("capabilities"))
+        graph.add_node(
+            GraphNode(
+                id=tool_id,
+                kind=NodeKind.TOOL,
+                label=tool_name,
+                metadata={
+                    "description": _untrusted_metadata_text(tool_desc),
+                    "description_trust": "untrusted_external_mcp_metadata",
+                    "capabilities": capabilities,
+                    "server": srv_id,
+                    "agent": agent_name,
+                },
+            )
+        )
+        weight = 3.0 if "execute" in capabilities else 1.0
+        graph.add_edge(GraphEdge(source=srv_id, target=tool_id, kind=EdgeKind.PROVIDES, weight=weight))
+
+
+def _add_agent(graph: ContextGraph, agent_dict: dict, index: _ServerIndex) -> None:
+    """Agent → server → credential / tool nodes and edges."""
+    agent_name = agent_dict.get("name", "unknown")
+    agent_id = str(agent_dict.get("graph_id") or f"agent:{agent_name}")
+    graph.add_node(
+        GraphNode(
+            id=agent_id,
+            kind=NodeKind.AGENT,
+            label=agent_name,
+            metadata={
+                **({"canonical_id": agent_dict.get("canonical_id", "")} if agent_dict.get("graph_id") else {}),
+                "agent_type": agent_dict.get("type", ""),
+                "status": agent_dict.get("status", ""),
+                "server_count": len(agent_dict.get("mcp_servers", [])),
+            },
+        )
+    )
+    _add_cloud_principal(graph, agent_id, agent_dict)
+    for srv_dict in agent_dict.get("mcp_servers", []):
+        srv_name = srv_dict.get("name", "unknown")
+        srv_id = f"server:{agent_id.removeprefix('agent:')}:{srv_name}"
+        index.server_inventory[srv_id] = (agent_id, srv_name, srv_dict.get("packages") or [])
+        metadata = {
+            "command": srv_dict.get("command", ""),
+            "transport": srv_dict.get("transport", ""),
+            "package_count": len(srv_dict.get("packages", [])),
+            "agent": agent_name,
+        }
+        graph.add_node(GraphNode(id=srv_id, kind=NodeKind.SERVER, label=srv_name, metadata=metadata))
+        graph.add_edge(GraphEdge(source=agent_id, target=srv_id, kind=EdgeKind.USES))
+        # Equal labels/commands do not prove common runtime ownership.
+        shared_identity = _configured_endpoint_identity(srv_dict)
+        if shared_identity:
+            index.server_to_agents[shared_identity].append(agent_id)
+            index.shared_server_labels.setdefault(shared_identity, srv_name)
+            graph.nodes[srv_id].metadata["shared_identity_key"] = shared_identity
+            graph.nodes[srv_id].metadata["identity_basis"] = "configured_endpoint"
+        _add_server_credentials(graph, srv_id, srv_dict)
+        if not index.defer_tools(srv_id, srv_dict, agent_name):
+            _add_server_tools(graph, srv_id, srv_dict, agent_name, index)
+
+
+def _merge_package(metadata: dict, list_key: str, single_key: str, package_ref: str, evidence: dict) -> None:
+    metadata[list_key] = sorted(set(metadata[list_key]) | ({package_ref} if package_ref else set()))
+    metadata[single_key] = metadata[list_key][0] if len(metadata[list_key]) == 1 else ""
+    if evidence not in metadata["package_evidence"]:
+        metadata["package_evidence"].append(evidence)
+
+
+def _vulnerability_node(vuln_id: str, severity: str, br_dict: dict) -> GraphNode:
+    metadata = {
+        "severity": severity,
+        "cvss_score": br_dict.get("cvss_score"),
+        "epss_score": br_dict.get("epss_score"),
+        "is_kev": br_dict.get("is_kev", False),
+        "risk_score": br_dict.get("risk_score", 0),
+        "package": br_dict.get("package", ""),
+        "affected_packages": [],
+        "package_evidence": [],
+    }
+    return GraphNode(id=f"vuln:{vuln_id}", kind=NodeKind.VULNERABILITY, label=vuln_id, metadata=metadata)
+
+
+def _add_vulnerability(
+    graph: ContextGraph, br_dict: dict, hosts: list[str], seen_vulns: set[str], edges: dict[tuple[str, str], GraphEdge]
+) -> None:
+    """One blast-radius record: the vuln node, its package evidence, and VULNERABLE_TO edges from hosting servers."""
+    vuln_id = br_dict["vulnerability_id"]
+    severity = br_dict.get("severity", "").lower()
+    if vuln_id not in seen_vulns:
+        seen_vulns.add(vuln_id)
+        graph.add_node(_vulnerability_node(vuln_id, severity, br_dict))
+    ecosystem, package_name, package_version = _finding_package_identity(br_dict)
+    package_ref = f"{package_name}@{package_version}" if package_version else package_name
+    evidence = {
+        "package": package_ref,
+        "ecosystem": ecosystem,
+        "affected_server_ids": hosts,
+        "association_status": "linked" if hosts else "unresolved",
+        "symbol_reachability": br_dict.get("symbol_reachability"),
+        "symbol_reachability_reason": br_dict.get("symbol_reachability_reason"),
+        "runtime_dependency_chain": list(br_dict.get("runtime_dependency_chain") or []),
+    }
+    _merge_package(graph.nodes[f"vuln:{vuln_id}"].metadata, "affected_packages", "package", package_ref, evidence)
+    for srv_id in hosts:
+        edge = edges.get((srv_id, vuln_id))
+        if edge is None:
+            weight = _SEVERITY_SCORES.get(severity, 1.0)
+            edge = GraphEdge(srv_id, f"vuln:{vuln_id}", EdgeKind.VULNERABLE_TO, weight, {"package_evidence": [], "packages": []})
+            edges[(srv_id, vuln_id)] = edge
+            graph.add_edge(edge)
+        _merge_package(edge.metadata, "packages", "package", package_ref, evidence)
+
+
+def _add_shared_server_edges(graph: ContextGraph, index: _ServerIndex) -> None:
+    """Pairwise SHARES_SERVER edges for small groups, one bounded hub node beyond the pairwise threshold.
+
+    Pairwise edges become O(N²) for a common shared MCP server; the hub stays
+    traversable by the lateral-path BFS and carries the full group in metadata.
+    """
+    for identity_key, agent_names in index.server_to_agents.items():
+        srv_name = index.shared_server_labels[identity_key]
+        unique = sorted(set(agent_names))
+        if len(unique) < 2:
+            continue
+        shared = {"server": srv_name, "identity_basis": "configured_endpoint", "shared_identity_key": identity_key}
+        if len(unique) <= _MAX_PAIRWISE_SHARED_AGENTS:
+            for i, a1 in enumerate(unique):
+                for a2 in unique[i + 1 :]:
+                    graph.add_edge(GraphEdge(source=a1, target=a2, kind=EdgeKind.SHARES_SERVER, weight=3.0, metadata=dict(shared)))
+            continue
+        hub_id = f"shared-server:{identity_key}"
+        hub_metadata = {
+            "shared_group": True,
+            "identity_basis": "configured_endpoint",
+            "shared_identity_key": identity_key,
+            "shared_agent_count": len(unique),
+            "shared_agents": [graph.nodes[member].label for member in unique],
+        }
+        graph.add_node(GraphNode(id=hub_id, kind=NodeKind.SERVER, label=srv_name, metadata=hub_metadata))
+        for agent_name in unique:
+            metadata = {
+                "server": srv_name,
+                "shared_group": True,
+                "identity_basis": "configured_endpoint",
+                "shared_identity_key": identity_key,
+                "shared_agent_count": len(unique),
+            }
+            graph.add_edge(GraphEdge(source=agent_name, target=hub_id, kind=EdgeKind.SHARES_SERVER, weight=3.0, metadata=metadata))
+
+
 def build_context_graph(
     agents_data: list[dict],
     blast_data: list[dict],
+    *,
+    reach_only: bool = False,
 ) -> ContextGraph:
     """Build a context graph from raw JSON scan data.
 
     Args:
-        agents_data: The ``agents`` list from ``to_json()`` output.
+        agents_data: The ``agents`` list from ``to_json()`` output; an estate agent's ``graph_id`` keys its node.
         blast_data: The ``blast_radius`` list from ``to_json()`` output.
-
-    Returns:
-        A populated ``ContextGraph`` with nodes, edges, and adjacency map.
+        reach_only: Build only what per-occurrence reach reads: tools of linked servers, no annotation.
+    Returns: A populated ``ContextGraph`` with nodes, edges, and adjacency map.
     """
+    from agent_bom.graph.builder import _is_repository_inventory, _is_sbom_import
+
     graph = ContextGraph()
+    static_agents = [agent for agent in agents_data if _is_sbom_import(agent) or _is_repository_inventory(agent)]
+    agents_data = [agent for agent in agents_data if not (_is_sbom_import(agent) or _is_repository_inventory(agent))]
+    if not agents_data:
+        return graph
+    static_names = {agent.get("name") for agent in static_agents}
+    runtime_names = {agent.get("name") for agent in agents_data}
+    static_inventory = {
+        f"static:{index}:{server_index}": (f"agent:{agent.get('name', '')}", server.get("name", ""), server.get("packages") or [])
+        for index, agent in enumerate(static_agents)
+        for server_index, server in enumerate(agent.get("mcp_servers", []))
+    }
 
-    # Track which agents use which server names.
-    server_to_agents: dict[str, list[str]] = defaultdict(list)
-
-    # ── Build agent → server → credential / tool nodes & edges ────────
+    index = _ServerIndex(defer_tools=reach_only)
     for agent_dict in agents_data:
-        agent_name = agent_dict.get("name", "unknown")
-        agent_id = f"agent:{agent_name}"
-        graph.add_node(
-            GraphNode(
-                id=agent_id,
-                kind=NodeKind.AGENT,
-                label=agent_name,
-                metadata={
-                    "agent_type": agent_dict.get("type", ""),
-                    "status": agent_dict.get("status", ""),
-                    "server_count": len(agent_dict.get("mcp_servers", [])),
-                },
-            )
-        )
+        _add_agent(graph, agent_dict, index)
 
-        # Wire IAM role / cloud principal → agent edge when cloud providers
-        # have recorded workload identity in agent metadata.
-        cloud_principal = (agent_dict.get("metadata") or {}).get("cloud_principal")
-        if cloud_principal and isinstance(cloud_principal, dict):
-            principal_id = cloud_principal.get("principal_id") or cloud_principal.get("principal_name", "")
-            if principal_id:
-                role_id = f"iam_role:{principal_id}"
-                if role_id not in graph.nodes:
-                    graph.add_node(
-                        GraphNode(
-                            id=role_id,
-                            kind=NodeKind.IAM_ROLE,
-                            label=principal_id,
-                            metadata={
-                                "principal_type": cloud_principal.get("principal_type", ""),
-                                "provider": cloud_principal.get("provider", ""),
-                                "service": cloud_principal.get("service", ""),
-                            },
-                        )
-                    )
-                graph.add_edge(
-                    GraphEdge(
-                        source=role_id,
-                        target=agent_id,
-                        kind=EdgeKind.ATTACHED_TO,
-                        weight=2.0,
-                        metadata={"principal_type": cloud_principal.get("principal_type", "")},
-                    )
-                )
-
-        for srv_dict in agent_dict.get("mcp_servers", []):
-            srv_name = srv_dict.get("name", "unknown")
-            srv_id = f"server:{agent_name}:{srv_name}"
-            graph.add_node(
-                GraphNode(
-                    id=srv_id,
-                    kind=NodeKind.SERVER,
-                    label=srv_name,
-                    metadata={
-                        "command": srv_dict.get("command", ""),
-                        "transport": srv_dict.get("transport", ""),
-                        "package_count": len(srv_dict.get("packages", [])),
-                        "agent": agent_name,
-                    },
-                )
-            )
-            graph.add_edge(GraphEdge(source=agent_id, target=srv_id, kind=EdgeKind.USES))
-
-            # Track shared server detection
-            server_to_agents[srv_name].append(agent_name)
-
-            # Credentials. The serialized scan contract surfaces credential env
-            # var names via ``credential_env_vars`` (the canonical builder writes
-            # them there and leaves ``env`` empty/redacted in output), so reading
-            # only ``env`` produced zero credential nodes on real scan JSON. Read
-            # both the explicit credential list and any credential-looking inline
-            # env keys, deduped within this server.
-            cred_keys = list(srv_dict.get("credential_env_vars", []))
-            cred_keys += [k for k in srv_dict.get("env", {}) if _is_credential_key(k)]
-            for env_key in dict.fromkeys(cred_keys):
-                # The report carries only a credential env-var name, not proof
-                # that two servers resolve it to the same secret.  Keep each
-                # credential slot server-scoped and fail closed on correlation.
-                cred_id = f"cred:{srv_id}:{env_key}"
-                graph.add_node(
-                    GraphNode(
-                        id=cred_id,
-                        kind=NodeKind.CREDENTIAL,
-                        label=env_key,
-                        metadata={"server": srv_id, "servers": [srv_id]},
-                    )
-                )
-                graph.add_edge(
-                    GraphEdge(
-                        source=srv_id,
-                        target=cred_id,
-                        kind=EdgeKind.EXPOSES,
-                        weight=2.0,
-                    )
-                )
-
-            # Tools
-            for tool_dict in srv_dict.get("tools", []):
-                tool_name = tool_dict.get("name", "unknown")
-                tool_desc = tool_dict.get("description", "")
-                tool_id = f"tool:{srv_id}:{tool_name}"
-                capabilities = _classify_tool(tool_name, tool_desc, tool_dict.get("capabilities"))
-                graph.add_node(
-                    GraphNode(
-                        id=tool_id,
-                        kind=NodeKind.TOOL,
-                        label=tool_name,
-                        metadata={
-                            "description": _untrusted_metadata_text(tool_desc),
-                            "description_trust": "untrusted_external_mcp_metadata",
-                            "capabilities": capabilities,
-                            "server": srv_id,
-                            "agent": agent_name,
-                        },
-                    )
-                )
-                weight = 3.0 if "execute" in capabilities else 1.0
-                graph.add_edge(
-                    GraphEdge(
-                        source=srv_id,
-                        target=tool_id,
-                        kind=EdgeKind.PROVIDES,
-                        weight=weight,
-                    )
-                )
-
-    # ── Vulnerability nodes from blast radius ─────────────────────────
+    # Vulnerabilities from the blast radius; records that only touch static
+    # (SBOM / repository) inventory never enter the runtime graph.
     seen_vulns: set[str] = set()
+    vulnerability_edges: dict[tuple[str, str], GraphEdge] = {}
+    server_hosts, static_hosts = InventoryHosts(index.server_inventory), InventoryHosts(static_inventory)
     for br_dict in blast_data:
-        vuln_id = br_dict.get("vulnerability_id", "")
-        if not vuln_id:
+        affected_agents = set(br_dict.get("affected_agents") or [])
+        if affected_agents and affected_agents <= static_names and not affected_agents & runtime_names:
             continue
-        severity = br_dict.get("severity", "").lower()
+        hosts = server_hosts.hosts(br_dict)
+        if not hosts and static_inventory and static_hosts.hosts(br_dict):
+            continue
+        if br_dict.get("vulnerability_id", ""):
+            _add_vulnerability(graph, br_dict, hosts, seen_vulns, vulnerability_edges)
 
-        if vuln_id not in seen_vulns:
-            seen_vulns.add(vuln_id)
-            graph.add_node(
-                GraphNode(
-                    id=f"vuln:{vuln_id}",
-                    kind=NodeKind.VULNERABILITY,
-                    label=vuln_id,
-                    metadata={
-                        "severity": severity,
-                        "cvss_score": br_dict.get("cvss_score"),
-                        "epss_score": br_dict.get("epss_score"),
-                        "is_kev": br_dict.get("is_kev", False),
-                        "risk_score": br_dict.get("risk_score", 0),
-                        "package": br_dict.get("package", ""),
-                        "symbol_reachability": br_dict.get("symbol_reachability"),
-                        "symbol_reachability_reason": br_dict.get("symbol_reachability_reason"),
-                        "runtime_dependency_chain": list(br_dict.get("runtime_dependency_chain") or []),
-                    },
-                )
-            )
+    _add_shared_server_edges(graph, index)
+    if reach_only:
+        for srv_id, srv_dict, agent_name in index.deferred_tools(source for source, _vuln in vulnerability_edges):
+            _add_server_tools(graph, srv_id, srv_dict, agent_name, index)
+        return graph
 
-        # Link affected servers → vulnerability
-        for agent_name in br_dict.get("affected_agents", []):
-            for srv_name in br_dict.get("affected_servers", []):
-                srv_id = f"server:{agent_name}:{srv_name}"
-                if srv_id in graph.nodes:
-                    graph.add_edge(
-                        GraphEdge(
-                            source=srv_id,
-                            target=f"vuln:{vuln_id}",
-                            kind=EdgeKind.VULNERABLE_TO,
-                            weight=_SEVERITY_SCORES.get(severity, 1.0),
-                            metadata={"package": br_dict.get("package", "")},
-                        )
-                    )
-
-    # ── Shared server edges ───────────────────────────────────────────
-    # Pairwise edges are useful for small groups, but become O(N²) for a
-    # common shared MCP server.  Keep the readable direct form up to a fixed
-    # threshold and use one bounded hub node for larger groups.  The hub is
-    # still traversable by the lateral-path BFS and carries the full group in
-    # metadata for risk/reporting consumers.
-    for _srv_name, agent_names in server_to_agents.items():
-        unique = sorted(set(agent_names))
-        if len(unique) >= 2:
-            if len(unique) > _MAX_PAIRWISE_SHARED_AGENTS:
-                hub_id = f"shared-server:{_srv_name}"
-                graph.add_node(
-                    GraphNode(
-                        id=hub_id,
-                        kind=NodeKind.SERVER,
-                        label=_srv_name,
-                        metadata={
-                            "shared_group": True,
-                            "shared_agent_count": len(unique),
-                            "shared_agents": unique,
-                        },
-                    )
-                )
-                for agent_name in unique:
-                    graph.add_edge(
-                        GraphEdge(
-                            source=f"agent:{agent_name}",
-                            target=hub_id,
-                            kind=EdgeKind.SHARES_SERVER,
-                            weight=3.0,
-                            metadata={
-                                "server": _srv_name,
-                                "shared_group": True,
-                                "shared_agent_count": len(unique),
-                            },
-                        )
-                    )
-            else:
-                for i, a1 in enumerate(unique):
-                    for a2 in unique[i + 1 :]:
-                        graph.add_edge(
-                            GraphEdge(
-                                source=f"agent:{a1}",
-                                target=f"agent:{a2}",
-                                kind=EdgeKind.SHARES_SERVER,
-                                weight=3.0,
-                                metadata={"server": _srv_name},
-                            )
-                        )
-
-    # ── Effective-reach scoring (issue #2262) ─────────────────────────
-    # Annotate every vulnerability node with a deterministic 0..100
-    # composite that combines CVSS/EPSS/KEV with reachable tool
-    # capability + credential visibility + agent breadth.  Edges
-    # adjacent to scored nodes inherit the higher endpoint score for
-    # the dashboard's edge-thickness signal.
+    # Effective-reach scoring (issue #2262): a deterministic 0..100 composite
+    # on every vulnerability node; adjacent edges inherit the higher endpoint
+    # score for the dashboard's edge-thickness signal.
     try:
         from agent_bom.effective_reach import annotate_graph
 
@@ -438,35 +462,26 @@ def collect_lateral_paths(
     """
     paths: list[LateralPath] = []
     sources_seen = 0
+    truncated = False
     for source_id in source_node_ids:
         if sources_seen >= max_sources or len(paths) >= max_paths:
             return paths[:max_paths], True
         sources_seen += 1
         remaining = max_paths - len(paths)
-        paths.extend(find_lateral_paths(graph, source_id, max_depth=max_depth)[:remaining])
-    return paths[:max_paths], False
+        source_paths, source_truncated = _find_lateral_paths(graph, source_id, max_depth=max_depth)
+        truncated = truncated or source_truncated or len(source_paths) > remaining
+        paths.extend(source_paths[:remaining])
+    return paths[:max_paths], truncated
 
 
-def find_lateral_paths(
+def _find_lateral_paths(
     graph: ContextGraph,
     source_node_id: str,
     max_depth: int = 4,
-) -> list[LateralPath]:
-    """BFS from a node to find all lateral movement paths.
-
-    A lateral path is one that reaches a *different* agent node, or reaches
-    a credential/tool belonging to a different agent.
-
-    Args:
-        graph: The context graph.
-        source_node_id: Starting node (typically ``"agent:<name>"``).
-        max_depth: Maximum hop depth for BFS (1-6).
-
-    Returns:
-        Up to 100 ``LateralPath`` objects, sorted by composite_risk desc.
-    """
+) -> tuple[list[LateralPath], bool]:
+    """Retain per-source budget exhaustion for multi-source/API completeness."""
     if source_node_id not in graph.nodes:
-        return []
+        return [], False
 
     source_node = graph.nodes[source_node_id]
     source_agent = source_node.label if source_node.kind == NodeKind.AGENT else source_node.metadata.get("agent", "")
@@ -477,6 +492,7 @@ def find_lateral_paths(
     queue.append((source_node_id, [source_node_id], [], frozenset([source_node_id])))
 
     visited_paths: set[tuple[str, ...]] = set()
+    truncated = False
 
     while queue and len(paths) < _MAX_PATHS:
         current_id, path_nodes, path_edges, visited = queue.popleft()
@@ -511,12 +527,16 @@ def find_lateral_paths(
                         paths.append(lp)
                         continue  # Don't expand further from this target
 
-        # Expand neighbors (bounded queue prevents OOM on dense graphs)
-        if len(queue) >= _MAX_QUEUE_SIZE:
+        # The requested hop depth is query scope, not an omitted queue entry.
+        if len(path_nodes) >= max_depth + 1:
             continue
+        # Check each append: one high-degree node can exceed the entire budget.
         for edge in graph.adjacency.get(current_id, []):
             neighbor = edge.target
             if neighbor not in visited:  # O(1) cycle check via frozenset
+                if len(queue) >= _MAX_QUEUE_SIZE:
+                    truncated = True
+                    break
                 queue.append(
                     (
                         neighbor,
@@ -527,7 +547,7 @@ def find_lateral_paths(
                 )
 
     paths.sort(key=lambda p: p.composite_risk, reverse=True)
-    return paths[:_MAX_PATHS]
+    return paths[:_MAX_PATHS], truncated or bool(queue)
 
 
 def _build_lateral_path(
@@ -653,36 +673,35 @@ def _build_lateral_path(
 # ── Interaction risk detector ─────────────────────────────────────────────
 
 
-def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
-    """Identify risky cross-agent interaction patterns in the graph."""
-    risks: list[InteractionRisk] = []
-
-    # Collect cross-agent patterns from edges
+def _collect_shared_agents(graph: ContextGraph) -> tuple[dict[str, list[str]], dict[str, str], dict[str, list[str]]]:
+    """Collect agents sharing a server or credential, keyed by identity."""
     shared_servers: dict[str, list[str]] = defaultdict(list)
+    shared_labels: dict[str, str] = {}
     shared_creds: dict[str, list[str]] = defaultdict(list)
 
-    # Large shared groups keep membership once on the shared resource node,
-    # rather than duplicating a full agent list on every linear edge.
+    # Large shared groups keep membership once on the shared resource node.
     for node in graph.nodes.values():
         members = node.metadata.get("shared_agents")
         if not isinstance(members, list):
             continue
         if node.kind == NodeKind.SERVER:
-            shared_servers[node.label].extend(str(name) for name in members)
+            identity_key = node.metadata.get("shared_identity_key", node.label)
+            shared_servers[identity_key].extend(str(name) for name in members)
+            shared_labels[identity_key] = node.label
         elif node.kind == NodeKind.CREDENTIAL:
             shared_creds[node.label].extend(str(name) for name in members)
-
     for edge in graph.edges:
         if edge.kind == EdgeKind.SHARES_SERVER:
-            srv_name = edge.metadata.get("server", "")
+            srv_name = edge.metadata.get("shared_identity_key", edge.metadata.get("server", ""))
+            shared_labels[srv_name] = edge.metadata.get("server", "")
             members = edge.metadata.get("shared_agents")
             if isinstance(members, list):
                 shared_servers[srv_name].extend(str(name) for name in members)
             elif edge.metadata.get("shared_group"):
                 continue
             elif edge.source.startswith("agent:") and edge.target.startswith("agent:"):
-                a1 = edge.source.removeprefix("agent:")
-                a2 = edge.target.removeprefix("agent:")
+                a1 = graph.nodes[edge.source].label if edge.source in graph.nodes else edge.source.removeprefix("agent:")
+                a2 = graph.nodes[edge.target].label if edge.target in graph.nodes else edge.target.removeprefix("agent:")
                 shared_servers[srv_name].extend([a1, a2])
         elif edge.kind == EdgeKind.SHARES_CREDENTIAL:
             cred_name = edge.metadata.get("credential", "")
@@ -692,11 +711,17 @@ def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
             elif edge.metadata.get("shared_group"):
                 continue
             elif edge.source.startswith("agent:") and edge.target.startswith("agent:"):
-                a1 = edge.source.removeprefix("agent:")
-                a2 = edge.target.removeprefix("agent:")
+                a1 = graph.nodes[edge.source].label if edge.source in graph.nodes else edge.source.removeprefix("agent:")
+                a2 = graph.nodes[edge.target].label if edge.target in graph.nodes else edge.target.removeprefix("agent:")
                 shared_creds[cred_name].extend([a1, a2])
+    return shared_servers, shared_labels, shared_creds
 
-    # ── Pattern: shared credential ────────────────────────────────────
+
+def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
+    """Identify risky cross-agent interaction patterns in the graph."""
+    risks: list[InteractionRisk] = []
+    shared_servers, shared_labels, shared_creds = _collect_shared_agents(graph)
+
     for cred_name, agent_names in shared_creds.items():
         unique = sorted(set(agent_names))
         if len(unique) >= 2:
@@ -714,8 +739,8 @@ def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
                 )
             )
 
-    # ── Pattern: shared server ────────────────────────────────────────
-    for srv_name, agent_names in shared_servers.items():
+    for identity_key, agent_names in shared_servers.items():
+        srv_name = shared_labels.get(identity_key, "remote server")
         unique = sorted(set(agent_names))
         if len(unique) >= 2:
             risks.append(
@@ -724,13 +749,12 @@ def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
                     agents=unique,
                     risk_score=5.0 + min(len(unique) * 0.5, 2.0),
                     description=(
-                        f"MCP server '{srv_name}' is shared across {len(unique)} agents "
-                        f"({', '.join(unique)}). A vulnerability in this server affects all."
+                        f"The same configured MCP endpoint (label '{srv_name}') appears for {len(unique)} agents "
+                        f"({', '.join(unique)}). This does not establish a shared runtime process or cross-agent access."
                     ),
                 )
             )
 
-    # ── Pattern: EXECUTE tool overlap ─────────────────────────────────
     execute_agents: dict[str, set[str]] = defaultdict(set)
     for node in graph.nodes.values():
         if node.kind == NodeKind.TOOL:
@@ -757,7 +781,6 @@ def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
                 )
             )
 
-    # ── Pattern: multi-hop vulnerability in shared server ─────────────
     for edge in graph.edges:
         if edge.kind == EdgeKind.VULNERABLE_TO:
             srv_id = edge.source
@@ -770,17 +793,18 @@ def compute_interaction_risks(graph: ContextGraph) -> list[InteractionRisk]:
             if sev not in ("critical", "high"):
                 continue
             srv_name = srv_node.label
-            if srv_name in shared_servers:
-                unique = sorted(set(shared_servers[srv_name]))
+            vuln_identity_key = srv_node.metadata.get("shared_identity_key")
+            if isinstance(vuln_identity_key, str) and vuln_identity_key in shared_servers:
+                unique = sorted(set(shared_servers[vuln_identity_key]))
                 risks.append(
                     InteractionRisk(
                         pattern="multi_hop_vuln",
                         agents=unique,
                         risk_score=8.0 + (1.0 if sev == "critical" else 0.0),
                         description=(
-                            f"{sev.upper()} vulnerability {vuln_node.label} in shared server "
-                            f"'{srv_name}' affects agents: {', '.join(unique)}. "
-                            f"Exploit chains across agents are possible."
+                            f"{sev.upper()} vulnerability {vuln_node.label} is recorded for server '{srv_name}'. "
+                            f"Agents with the same configured endpoint: {', '.join(unique)}. "
+                            f"Shared runtime and cross-agent exploitability are not established."
                         ),
                         owasp_agentic_tag="ASI07",
                     )
@@ -875,86 +899,3 @@ def to_serializable(
             "interaction_risk_count": len(risks),
         },
     }
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Unified Graph bridge — converts ContextGraph ↔ UnifiedGraph
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-def to_unified_graph(
-    graph: ContextGraph,
-    lateral_paths: Optional[list[LateralPath]] = None,
-    interaction_risks: Optional[list[InteractionRisk]] = None,
-    *,
-    scan_id: str = "",
-    tenant_id: str = "",
-) -> UnifiedGraph:
-    """Convert a ContextGraph to a UnifiedGraph (the canonical representation).
-
-    This is the bridge between the legacy context graph builder and the
-    unified schema.  All downstream consumers (SIEM push, persistence,
-    graph export, UI) should work from the UnifiedGraph.
-    """
-    ug = UnifiedGraph(scan_id=scan_id, tenant_id=tenant_id)
-
-    for node in graph.nodes.values():
-        entity_type = _NODE_KIND_TO_ENTITY.get(node.kind.value, EntityType.SERVER)
-        severity = node.metadata.get("severity", "")
-        ug.add_node(
-            UnifiedNode(
-                id=node.id,
-                entity_type=entity_type,
-                label=node.label,
-                severity=severity if isinstance(severity, str) else "",
-                risk_score=float(node.metadata.get("risk_score", 0)),
-                attributes=node.metadata,
-                dimensions=NodeDimensions(
-                    agent_type=node.metadata.get("agent_type", ""),
-                    surface="mcp-server" if entity_type == EntityType.SERVER else "",
-                ),
-                data_sources=["mcp-scan"],
-            )
-        )
-
-    for edge in graph.edges:
-        rel = _EDGE_KIND_TO_RELATIONSHIP.get(edge.kind.value)
-        if not rel:
-            continue
-        ug.add_edge(
-            UnifiedEdge(
-                source=edge.source,
-                target=edge.target,
-                relationship=rel,
-                direction="bidirectional"
-                if edge.kind
-                in (
-                    EdgeKind.SHARES_SERVER,
-                    EdgeKind.SHARES_CREDENTIAL,
-                )
-                else "directed",
-                weight=edge.weight,
-                evidence=edge.metadata,
-            )
-        )
-
-    # Convert lateral paths → AttackPath
-    for lp in lateral_paths or []:
-        ug.attack_paths.append(
-            AttackPath(
-                source=lp.source,
-                target=lp.target,
-                hops=lp.hops,
-                edges=[ek.value if isinstance(ek, EdgeKind) else str(ek) for ek in lp.edges],
-                composite_risk=lp.composite_risk,
-                summary=lp.summary,
-                credential_exposure=lp.credential_exposure,
-                tool_exposure=lp.tool_exposure,
-                vuln_ids=lp.vuln_ids,
-            )
-        )
-
-    # InteractionRisk is already imported from graph_schema — same type
-    ug.interaction_risks = list(interaction_risks or [])
-
-    return ug

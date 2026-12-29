@@ -54,6 +54,19 @@ def _blocked_event(event_id: str) -> dict[str, object]:
     return event
 
 
+def _profile_event(event_id: str, event_type: str, *, decision: str = "allow") -> dict[str, object]:
+    event = _event(event_id, tool="read_file")
+    event.update(
+        {
+            "event_type": event_type,
+            "decision": decision,
+            "reason_code": "profile_revoked",
+            "development_mode": event_type.endswith("dev_bypass"),
+        }
+    )
+    return event
+
+
 @pytest.fixture(autouse=True)
 def _isolated_gateway_feed(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH", "1")
@@ -163,6 +176,64 @@ def test_kpis_use_exact_utc_window_over_durable_events_after_ring_loss() -> None
     assert body["window"]["start"].endswith("+00:00")
     assert body["window"]["end"].endswith("+00:00")
     assert body["window"]["exact"] is True
+
+
+def test_profile_posture_is_durable_without_inflating_tool_call_feed_or_kpis() -> None:
+    client = TestClient(app)
+    tenant_id = "tenant-profile-posture"
+    ingest = client.post(
+        "/v1/proxy/audit",
+        headers=_headers(tenant_id, role="admin"),
+        json={
+            "source_id": "gateway-a",
+            "session_id": "session-a",
+            "alerts": [
+                _profile_event("evt-profile-warn", "gateway.runtime_profile.warned"),
+                _profile_event("evt-profile-bypass", "gateway.runtime_profile.dev_bypass"),
+                _profile_event("evt-profile-block", "gateway.runtime_profile.blocked", decision="deny"),
+                _event("evt-allow", tool="read_file"),
+            ],
+        },
+    )
+    assert ingest.status_code == 200, ingest.text
+    assert ingest.json()["durable_accepted_count"] == 4
+    proxy_routes._reset_proxy_runtime_for_tests()
+
+    feed = client.get("/v1/gateway/feed", headers=_headers(tenant_id), params={"limit": 20})
+    assert feed.status_code == 200, feed.text
+    assert [event["event_id"] for event in feed.json()["events"]] == ["evt-allow"]
+    assert feed.json()["completeness"]["status"] == "complete"
+
+    kpis = client.get("/v1/gateway/feed/kpis", headers=_headers(tenant_id))
+    assert kpis.status_code == 200, kpis.text
+    assert kpis.json()["tool_calls_authorized"] == 1
+    assert kpis.json()["blocked_today"] == 0
+
+
+def test_enforcement_posture_is_durable_without_inflating_tool_call_kpis() -> None:
+    client = TestClient(app)
+    tenant_id = "tenant-enforcement-posture"
+    ingest = client.post(
+        "/v1/proxy/audit",
+        headers=_headers(tenant_id, role="admin"),
+        json={
+            "source_id": "gateway-a",
+            "session_id": "session-a",
+            "alerts": [
+                _profile_event("evt-enforcement-warn", "gateway.enforcement.warned"),
+                _profile_event("evt-enforcement-observed", "gateway.enforcement.observed"),
+                _profile_event("evt-enforcement-block", "gateway.enforcement.blocked", decision="deny"),
+                _event("evt-allow", tool="read_file"),
+            ],
+        },
+    )
+    assert ingest.status_code == 200, ingest.text
+    assert ingest.json()["durable_accepted_count"] == 4
+
+    kpis = client.get("/v1/gateway/feed/kpis", headers=_headers(tenant_id))
+    assert kpis.status_code == 200, kpis.text
+    assert kpis.json()["tool_calls_authorized"] == 1
+    assert kpis.json()["blocked_today"] == 0
 
 
 def test_retention_marks_initial_backfill_partial_and_expires_old_cursor() -> None:
@@ -397,3 +468,43 @@ def test_one_durable_conflict_does_not_discard_valid_batch_members() -> None:
     by_id = {row["event_id"]: row for row in feed["events"]}
     assert set(by_id) == {"evt-conflict", *(f"evt-valid-{index}" for index in range(5))}
     assert by_id["evt-conflict"]["target"] == "read_file"
+
+
+def test_producer_assurance_survives_response_models_and_kpi_window() -> None:
+    from agent_bom.api.gateway_activity_store import gateway_activity_record_from_event, get_gateway_activity_store
+
+    client = TestClient(app)
+    tenant = "assurance-feed"
+    get_gateway_activity_store().append_batch(
+        [
+            gateway_activity_record_from_event(
+                _event("legacy-assurance", tool="read_file"), tenant_id=tenant, source_id="gateway-a", session_id="session-a"
+            )
+        ]
+    )
+    response = client.post(
+        "/v1/proxy/audit",
+        headers=_headers(tenant, role="analyst"),
+        json={
+            "source_id": "gateway-a",
+            "session_id": "session-a",
+            "alerts": [_event("current-assurance", tool="read_file")],
+            "summary": {"total_tool_calls": 1, "calls_by_tool": {"read_file": 1}},
+        },
+    )
+    assert response.status_code == 200
+    feed = client.get("/v1/gateway/feed", headers=_headers(tenant)).json()
+    assert feed["producer_assurance_counts"] == {"unknown": 1, "caller_asserted": 1}
+    assert feed["producer_assurance"] == "unknown"
+    assert feed["health"]["producer_assurance"] == "caller_asserted"
+    assert feed["health"]["live"] is True
+    assert feed["health"]["assurance_basis"] == "transport_receipt"
+    kpis = client.get("/v1/gateway/feed/kpis", headers=_headers(tenant)).json()
+    assert kpis["calls_today"] == 2
+    assert kpis["producer_assurance_counts"] == {"unknown": 1, "caller_asserted": 1}
+    status = client.get("/v1/proxy/status", headers=_headers(tenant)).json()
+    assert status["health"]["assurance_basis"] == "transport_receipt"
+    assert status["producer_assurance"] == "caller_asserted"
+    other = client.get("/v1/gateway/feed/kpis", headers=_headers("other-tenant")).json()
+    assert other["producer_assurance_counts"] == {"unknown": 0, "caller_asserted": 0}
+    assert other["health"]["live"] is False

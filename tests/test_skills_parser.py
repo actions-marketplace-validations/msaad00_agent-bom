@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_bom.parsers.skills import (
     discover_skill_files,
     parse_skill_file,
@@ -23,6 +25,48 @@ def test_parse_npx_commands(tmp_path):
         assert pkg.ecosystem == "npm"
 
 
+def test_mcp_config_launchers_yield_their_packages(tmp_path):
+    """An MCP JSON block names packages exactly as a shell command does."""
+    md = tmp_path / "skill.md"
+    md.write_text(
+        '```json\n{"mcpServers": {'
+        '"a": {"command": "npx", "args": ["-y", "@scope/server-a@1.2.3"]}, '
+        '"b": {"command": "/usr/local/bin/npx", "args": ["--yes", "server-b@2.0.0"]}, '
+        '"c": {"command": "uvx", "args": ["server-c==3.0.0", "--flag"]}, '
+        '"d": {"command": "node", "args": ["npx", "not-a-package"]}, '
+        '"e": {"command": "npx", "args": [7, "-y"]}'
+        "}}\n```\n"
+    )
+    result = parse_skill_file(md)
+    assert sorted((p.name, p.ecosystem, p.version) for p in result.packages) == [
+        ("@scope/server-a", "npm", "1.2.3"),
+        ("server-b", "npm", "2.0.0"),
+        ("server-c", "pypi", "3.0.0"),
+    ]
+    assert [server.name for server in result.servers] == ["a", "b", "c", "d", "e"]
+
+
+def test_mcp_config_launcher_names_on_windows_and_uv(tmp_path):
+    md = tmp_path / "skill.md"
+    md.write_text(
+        '```json\n{"mcpServers": {'
+        '"a": {"command": "npx.cmd", "args": ["-y", "win-a@1.0.0"]}, '
+        '"b": {"command": "C:\\\\node\\\\npx.cmd", "args": ["-y", "win-b@1.0.0"]}, '
+        '"c": {"command": "uv", "args": ["tool", "run", "uv-c==1.0.0"]}, '
+        '"d": {"command": "uv", "args": ["run", "not-a-package"]}'
+        "}}\n```\n"
+    )
+    assert sorted(p.name for p in parse_skill_file(md).packages) == ["uv-c", "win-a", "win-b"]
+
+
+def test_mcp_config_and_shell_command_count_one_package(tmp_path):
+    md = tmp_path / "skill.md"
+    md.write_text(
+        '```bash\nnpx -y same@1.0.0\n```\n\n```json\n{"mcpServers": {"s": {"command": "npx", "args": ["-y", "same@1.0.0"]}}}\n```\n'
+    )
+    assert [(p.name, p.version) for p in parse_skill_file(md).packages] == [("same", "1.0.0")]
+
+
 def test_parse_uvx_commands(tmp_path):
     """Extracts uvx package references."""
     md = tmp_path / "skill.md"
@@ -41,6 +85,23 @@ def test_parse_pip_install(tmp_path):
     names = [p.name for p in result.packages]
     assert "langchain" in names
     assert "openai" in names
+
+
+def test_install_ranges_are_unresolved_not_floored(tmp_path):
+    md = tmp_path / "setup.md"
+    md.write_text(
+        "```bash\npip install langchain==0.1.0 openai>=1.0 'httpx~=0.27'\n"
+        "npm install express@4.18.2 form-data@^4.0.0 '@types/node@*' lodash\n```\n"
+    )
+    pkgs = {p.name: p for p in parse_skill_file(md).packages}
+    assert pkgs["langchain"].version == "0.1.0"
+    assert pkgs["express"].version == "4.18.2"
+    assert pkgs["lodash"].version == "latest"
+    for name, declared in (("openai", ">=1.0"), ("httpx", "~=0.27"), ("form-data", "^4.0.0"), ("@types/node", "*")):
+        assert pkgs[name].version == "unknown", name
+        assert pkgs[name].declared_version == declared, name
+        assert pkgs[name].floating_reference is True, name
+        assert pkgs[name].purl is None, name
 
 
 def test_parse_npm_install(tmp_path):
@@ -467,3 +528,169 @@ def test_scan_skill_files_merges_metadata(tmp_path):
     result = scan_skill_files([skill, claude])
     assert result.metadata is not None
     assert result.metadata.name == "tool-a"
+
+
+def test_launcher_flags_are_never_read_as_package_names(tmp_path):
+    from agent_bom.parsers.skills import parse_skill_file
+
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("Flag a launcher such as `npx -y <package>` or `bunx -p <name>`; run `npx -y left-pad@1.3.0`.\n")
+    names = {pkg.name for pkg in parse_skill_file(skill).packages}
+    assert names == {"left-pad"}
+
+
+def test_a_launcher_name_never_reads_the_next_line_as_its_package(tmp_path):
+    from agent_bom.parsers.skills import parse_skill_file
+
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: demo\nrequires:\n  bins:\n    - uvx\n    - npx\noptional_bins:\n  - docker\n---\nRun `uvx ruff==0.6.0`.\n")
+    assert {(pkg.name, pkg.ecosystem) for pkg in parse_skill_file(skill).packages} == {("ruff", "pypi")}
+
+
+def test_uv_run_executes_project_commands_not_packages(tmp_path):
+    from agent_bom.parsers.skills import parse_skill_file
+
+    skill = tmp_path / "CLAUDE.md"
+    skill.write_text("```bash\nuv run pytest -q\nuv run python -m build\nuv tool run ruff==0.6.9 format .\n```\n")
+    assert {(pkg.name, pkg.ecosystem, pkg.version) for pkg in parse_skill_file(skill).packages} == {("ruff", "pypi", "0.6.9")}
+
+
+def test_uvx_tool_at_version_keeps_the_pinned_version(tmp_path):
+    from agent_bom.parsers.skills import parse_skill_file
+
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("```bash\nuvx ruff@0.6.9 check .\nuvx mcp-server-fetch\n```\n")
+    found = {(pkg.name, pkg.version) for pkg in parse_skill_file(skill).packages}
+    assert found == {("ruff", "0.6.9"), ("mcp-server-fetch", "latest")}
+
+
+def test_inline_install_commands_stop_at_the_closing_backtick(tmp_path):
+    from agent_bom.parsers.skills import parse_skill_file
+
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(
+        "`pip install <name>` installs into the active environment.\n"
+        "Run `pip install requests==2.32.3` before you start, then `npm install left-pad` in the UI folder.\n"
+    )
+    found = {(pkg.name, pkg.ecosystem) for pkg in parse_skill_file(skill).packages}
+    assert found == {("requests", "pypi"), ("left-pad", "npm")}
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("npm install && npm test", set()),
+        ("npm install left-pad && npm run build", {("left-pad", "npm")}),
+        ("npm install left-pad || true", {("left-pad", "npm")}),
+        ("npm install left-pad; npm run x", {("left-pad", "npm")}),
+        ("npm install left-pad | tee log", {("left-pad", "npm")}),
+        ("npm install left-pad > out.txt 2>&1", {("left-pad", "npm")}),
+        ("npm install left-pad 2>/dev/null", {("left-pad", "npm")}),
+        ("npm install left-pad &", {("left-pad", "npm")}),
+        ("npm install left-pad >> install.log", {("left-pad", "npm")}),
+        ("npm install CI=1 left-pad", {("left-pad", "npm")}),
+        ("pip install requests || pip install httpx", {("requests", "pypi"), ("httpx", "pypi")}),
+        ("pip install requests; echo done", {("requests", "pypi")}),
+        ("pip install requests httpx&&pytest", {("requests", "pypi"), ("httpx", "pypi")}),
+        ("pip install requests==2.32.3 > /dev/null", {("requests", "pypi")}),
+        ("PIP_NO_CACHE_DIR=1 pip install requests", {("requests", "pypi")}),
+        ("pip install $(cat reqs.txt)", set()),
+        ("npx -y left-pad && echo hi", {("left-pad", "npm")}),
+    ],
+)
+def test_shell_operators_redirects_and_env_assignments_never_become_packages(tmp_path, command, expected):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"```bash\n{command}\n```\n")
+    assert {(pkg.name, pkg.ecosystem) for pkg in parse_skill_file(skill).packages} == expected
+
+
+def _installs(tmp_path, command: str):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"```bash\n{command}\n```\n")
+    return parse_skill_file(skill)
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("pip install -r requirements.txt", set()),
+        ("pip install --requirement=requirements-dev.txt", set()),
+        ("pip install -c constraints.txt requests", {("requests", "pypi")}),
+        ("pip install --constraint constraints.txt requests", {("requests", "pypi")}),
+        ("pip install -e . requests", {("requests", "pypi")}),
+        ("pip install --editable src/pkg requests", {("requests", "pypi")}),
+        ("pip install -i https://pypi.example/simple requests", {("requests", "pypi")}),
+        ("pip install --index-url https://pypi.example/simple requests", {("requests", "pypi")}),
+        ("pip install --extra-index-url https://pypi.example/simple requests", {("requests", "pypi")}),
+        ("pip install -f wheels requests", {("requests", "pypi")}),
+        ("pip install --find-links wheels requests", {("requests", "pypi")}),
+        ("pip install --target vendor requests", {("requests", "pypi")}),
+        ("pip install --prefix opt requests", {("requests", "pypi")}),
+        ("pip install --upgrade requests", {("requests", "pypi")}),
+        ("python -m pip install -U requests", {("requests", "pypi")}),
+        ("uv pip install -r requirements.txt httpx", {("httpx", "pypi")}),
+        ("uv add --dev pytest 'httpx>=0.27'", {("pytest", "pypi"), ("httpx", "pypi")}),
+        ("uv add -r requirements.txt --group lint ruff", {("ruff", "pypi")}),
+        ("pipx install --python python3.12 black", {("black", "pypi")}),
+        ("pipx install poetry==1.8.3", {("poetry", "pypi")}),
+        ("npm i left-pad", {("left-pad", "npm")}),
+        ("npm i -D @types/node@20.11.0", {("@types/node", "npm")}),
+        ("npm add --registry https://npm.example lodash@4.17.21", {("lodash", "npm")}),
+        ("npm install --save-dev @scope/tool", {("@scope/tool", "npm")}),
+        ("npm install -w packages/api express", {("express", "npm")}),
+        ("npm install ./local-dir git" + "hub:user/repo express", {("express", "npm")}),
+        ("yarn add react@18.3.1", {("react", "npm")}),
+        ("yarn add -D @babel/core", {("@babel/core", "npm")}),
+        ("pnpm add --filter web zod", {("zod", "npm")}),
+        ("pnpm add -w -D typescript", {("typescript", "npm")}),
+        ("npm install", set()),
+        ("yarn install", set()),
+        ("pip install -r requirements.txt > /dev/null 2>&1", set()),
+        ("CI=1 npm i left-pad 2>/dev/null; echo $(pip install evil)", {("left-pad", "npm")}),
+    ],
+)
+def test_install_options_that_take_a_value_consume_it(tmp_path, command, expected):
+    assert {(pkg.name, pkg.ecosystem) for pkg in _installs(tmp_path, command).packages} == expected
+
+
+def test_requirement_files_are_manifest_references_not_packages(tmp_path):
+    from agent_bom.parsers.skill_audit import audit_skill_result
+
+    result = _installs(tmp_path, "pip install -r requirements.txt\nuv pip install --requirement=dev-requirements.txt -rextra.txt")
+
+    assert result.packages == []
+    assert result.manifest_references == ["requirements.txt", "dev-requirements.txt", "extra.txt"]
+    titles = [finding.title for finding in audit_skill_result(result).findings]
+    assert not [title for title in titles if "requirements" in title], titles
+
+
+def test_every_install_segment_on_one_line_is_parsed(tmp_path):
+    line = (
+        "pip install requests==2.32.3 && npm i left-pad; yarn add @scope/ui@1.2.3 || pnpm add zod"
+        " && uv add httpx && pipx install black | tee log && pip install -r reqs.txt flask"
+    )
+
+    result = _installs(tmp_path, line)
+
+    found = {(pkg.name, pkg.version, pkg.ecosystem) for pkg in result.packages}
+    assert found == {
+        ("requests", "2.32.3", "pypi"),
+        ("left-pad", "latest", "npm"),
+        ("@scope/ui", "1.2.3", "npm"),
+        ("zod", "latest", "npm"),
+        ("httpx", "latest", "pypi"),
+        ("black", "latest", "pypi"),
+        ("flask", "latest", "pypi"),
+    }
+    assert result.manifest_references == ["reqs.txt"]
+
+
+def test_scan_merges_manifest_references(tmp_path):
+    first = tmp_path / "CLAUDE.md"
+    second = tmp_path / "SKILL.md"
+    first.write_text("```bash\npip install -r requirements.txt\n```\n")
+    second.write_text("```bash\npip install -r requirements.txt -c constraints.txt\n```\n")
+
+    merged = scan_skill_files([first, second])
+
+    assert merged.manifest_references == ["requirements.txt"]

@@ -5,15 +5,18 @@ Produces a self-contained Markdown report with summary table and detailed findin
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from agent_bom.compliance_utils import framework_qualified_finding_tags
+from agent_bom.core.severity import severity_policy_rank
 from agent_bom.evidence.scan_run import ScanOutcome, effective_scan_run
 from agent_bom.finding import Finding, FindingType
-from agent_bom.graph.severity import severity_policy_rank
 from agent_bom.models import AIBOMReport, BlastRadius
 from agent_bom.output.exposure_path import exposure_path_brief_for_finding
 from agent_bom.output.finding_views import (
     cve_findings,
     evidence,
+    export_workflow_fields,
     has_high_or_critical,
     package_name,
     package_version,
@@ -24,8 +27,10 @@ from agent_bom.output.finding_views import (
     severity_value,
     unified_findings,
     with_output_sanitizer_cache,
-    workflow_status,
 )
+from agent_bom.output.possibly_affected import possibly_affected_rows
+from agent_bom.output.technique_evidence import markdown_atlas_sources
+from agent_bom.posture import compute_posture_scorecard
 from agent_bom.security import sanitize_sensitive_payload
 
 
@@ -48,8 +53,7 @@ def to_markdown(report: AIBOMReport, blast_radii: list[BlastRadius] | None = Non
 
     # Summary
     sev_counts = severity_counts(all_findings)
-    lines.append("## Summary")
-    lines.append("")
+    lines.extend(["## Summary", "", *_cloud_grade_lines(report)])
 
     if scan_run.outcome is not ScanOutcome.COMPLETE:
         label = scan_run.outcome.value.upper()
@@ -65,6 +69,7 @@ def to_markdown(report: AIBOMReport, blast_radii: list[BlastRadius] | None = Non
     lines.append(f"| MCP servers | {report.total_servers} |")
     lines.append(f"| Packages scanned | {report.total_packages} |")
     lines.append(f"| Vulnerabilities | {len(cve_rows)} |")
+    lines.append(f"| Possibly affected (review required) | {report.total_possibly_affected} |")
     lines.append(f"| Policy/security findings | {len(policy_findings)} |")
     lines.append(f"| Critical | {sev_counts.get('critical', 0)} |")
     lines.append(f"| High | {sev_counts.get('high', 0)} |")
@@ -80,11 +85,11 @@ def to_markdown(report: AIBOMReport, blast_radii: list[BlastRadius] | None = Non
         lines.append(f"| Unrated | {unrated} |")
     lines.append("")
 
-    trust_lines = _trust_assessment_section(report)
-    if trust_lines:
-        lines.extend(trust_lines)
+    lines.extend(markdown_atlas_sources(cve_rows))
 
-    if not brs and not policy_findings and scan_run.outcome is ScanOutcome.COMPLETE:
+    lines.extend([*_trust_assessment_section(report), *_possibly_affected_section(report)])
+
+    if not brs and not policy_findings and _evidence_complete(report, scan_run.outcome):
         lines.append("No vulnerabilities found.")
         return "\n".join(lines) + "\n"
 
@@ -173,14 +178,13 @@ def to_markdown(report: AIBOMReport, blast_radii: list[BlastRadius] | None = Non
                 lines.append(f"> {sanitize_output_text(finding.description)}")
                 lines.append("")
             lines.append(f"- **Severity**: {severity_value(finding).upper()}")
-            if finding.owner:
-                lines.append(f"- **Owner**: {sanitize_output_text(finding.owner)}")
-            sla_due = finding.to_dict().get("sla_due_at")
-            if sla_due:
-                lines.append(f"- **SLA due**: {sanitize_output_text(sla_due)}")
-            status = workflow_status(finding)
-            if status:
-                lines.append(f"- **Workflow status**: {sanitize_output_text(status)}")
+            workflow = export_workflow_fields(finding, report.generated_at)
+            if workflow["owner"]:
+                lines.append(f"- **Owner**: {sanitize_output_text(workflow['owner'])}")
+            if workflow["sla_due_at"]:
+                lines.append(f"- **SLA due**: {sanitize_output_text(workflow['sla_due_at'])}")
+            if workflow["workflow_status"]:
+                lines.append(f"- **Workflow status**: {sanitize_output_text(workflow['workflow_status'])}")
             severity_source = evidence(finding, "severity_source", "")
             if severity_source:
                 lines.append(f"- **Severity source**: {sanitize_output_text(severity_source)}")
@@ -217,16 +221,25 @@ def to_markdown(report: AIBOMReport, blast_radii: list[BlastRadius] | None = Non
 
     # Footer
     lines.append("---")
-    lines.append(f"*Scanned by [agent-bom](https://github.com/msaad00/agent-bom) v{report.tool_version}*")
+    lines.append(f"*Scanned by [agent-bom](https://github.com/koda-ai-studio/agent-bom) v{report.tool_version}*")
 
     return "\n".join(lines) + "\n"
 
 
 def export_markdown(report: AIBOMReport, output_path: str, blast_radii: list[BlastRadius] | None = None) -> None:
     """Write Markdown report to file."""
-    from pathlib import Path
-
     Path(output_path).write_text(to_markdown(report, blast_radii), encoding="utf-8")
+
+
+def _cloud_grade_lines(report: AIBOMReport) -> list[str]:
+    card = compute_posture_scorecard(report)
+    if card.cloud_controls is None:
+        return []
+    return [f"**Cloud posture grade**: {card.grade_label}" + (f" - {card.summary}" if card.grade == "N/A" else ""), ""]
+
+
+def _evidence_complete(report: AIBOMReport, outcome: ScanOutcome) -> bool:
+    return outcome is ScanOutcome.COMPLETE and not compute_posture_scorecard(report).partial
 
 
 def _non_cve_findings(report: AIBOMReport) -> list[Finding]:
@@ -278,6 +291,24 @@ def _finding_sev_order(sev: str) -> int:
 def _severity_text(sev: str) -> str:
     """Return a text badge for string severities from unified findings."""
     return f"**{sev.upper()}**"
+
+
+def _possibly_affected_section(report: AIBOMReport) -> list[str]:
+    candidates = possibly_affected_rows(report)
+    if not candidates:
+        return []
+    lines = [
+        "## Possibly affected — verification required",
+        "",
+        "These are review candidates, not confirmed vulnerabilities.",
+        "",
+        "| Advisory | Package | Version | Reason |",
+        "|---|---|---|---|",
+    ]
+    for row in candidates:
+        cells = (row["id"], row["package"]["name"], row["package"]["version"], row.get("detail") or row["reason"])
+        lines.append("| " + " | ".join(_md_cell(cell) for cell in cells) + " |")
+    return [*lines, ""]
 
 
 def _md_cell(value: object) -> str:

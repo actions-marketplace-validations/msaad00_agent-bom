@@ -1,6 +1,6 @@
 # Gateway Relay Latency Evidence
 
-Evidence status: measured
+Evidence status: historical measurement (2026-07-23)
 Related decision: [ADR-009](../decisions/009-python-primary-go-sidecar-later.md)
 Raw result artifacts:
 
@@ -25,7 +25,7 @@ DLP / visual-leak paths, or stdio proxy performance.
 
 ## Scope
 
-- Harness: `scripts/run_gateway_relay_benchmark.py`
+- Historical harness: [`scripts/run_gateway_relay_benchmark.py` at the measurement commit](https://github.com/koda-ai-studio/agent-bom/blob/52152995e/scripts/run_gateway_relay_benchmark.py); removed when the Go runtime tier was retired in #4474.
 - Mock upstream: `scripts/perf/mock_mcp_upstream.py` (`POST /mcp` JSON-RPC echo)
 - Gateway: `agent-bom gateway serve --bind 127.0.0.1:<port> --upstreams <tmp.yaml>`
 - Client path: `POST /mcp/echo` with `tools/call`
@@ -59,10 +59,15 @@ At concurrency **500** (200 requests per level in this run), the gate trips if
   (policy engine not under test)
 - Tuned uvloop: enabled (`uvloop` present in the api extra / venv)
 - Gateway upstream pool: `GatewaySettings.upstream_http_max_connections=100`
-  / keepalive `20` — **not** env-configurable today; tuned mode could not enlarge
+  / keepalive `20` — was **not** env-configurable at measurement time; tuned mode could not enlarge
   the gateway pool without a CLI/settings change
 
-## Commands
+## Historical commands
+
+These commands record the original measurement procedure at commit
+`52152995e`; the retired harness is not available on current main. The
+retained JSON artifacts above preserve the measurements. See ADR-009 for the
+retirement decision; these results do not establish current-release latency.
 
 ```bash
 uv run python scripts/run_gateway_relay_benchmark.py \
@@ -114,8 +119,8 @@ pool, not the load generator).
 
 ## Gaps
 
-- Gateway upstream pool size is not exposed via `AGENT_BOM_*` env; a follow-up
-  settings/CLI knob is required before claiming a “fully tuned” Python pool.
+- Upstream pool/timeout/circuit settings are configurable (below), but these
+  historical samples have not been rerun with the new operator controls.
 - Single-process loopback only — no multi-replica Helm gateway, TLS, or auth.
 - Empty / fail-open policy path only — no enforce-mode policy, DLP, firewall,
   or visual-leak cost in the samples.
@@ -127,3 +132,64 @@ pool, not the load generator).
 `gate_tripped=true` → proceed to Phase 2 (Python-only relay interface +
 contract tests). Do not implement a Go sidecar until that contract exists
 (ADR-009). Phase 2 Python extract: [`docs/design/GATEWAY_RELAY_CONTRACT.md`](../design/GATEWAY_RELAY_CONTRACT.md).
+
+## Configure upstream limits
+
+Start with an upstreams YAML and bind locally for a first-run check:
+
+```bash
+agent-bom gateway serve --upstreams upstreams.yaml --bind 127.0.0.1:8090 \
+  --upstream-http-max-connections 100 \
+  --upstream-http-max-keepalive-connections 20 \
+  --upstream-http-timeout-seconds 30 \
+  --upstream-failure-threshold 3 \
+  --upstream-circuit-cooldown-seconds 30
+```
+
+The gateway exposes the configured upstreams on its MCP endpoint. Connect a
+client and verify a permitted tool call before increasing concurrency. Preserve
+incoming authentication and agent identity enforcement for non-loopback deploys.
+These controls do not alter policy, authentication, or tenant isolation.
+
+Each flag has an environment equivalent, shown by `gateway serve --help`:
+
+| Flag | Environment variable | Default |
+|---|---|---:|
+| `--upstream-http-max-connections` | `AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_CONNECTIONS` | 100 |
+| `--upstream-http-max-keepalive-connections` | `AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_KEEPALIVE_CONNECTIONS` | 20 |
+| `--upstream-http-timeout-seconds` | `AGENT_BOM_GATEWAY_UPSTREAM_HTTP_TIMEOUT_SECONDS` | 30 |
+| `--upstream-failure-threshold` | `AGENT_BOM_GATEWAY_UPSTREAM_FAILURE_THRESHOLD` | 3 |
+| `--upstream-circuit-cooldown-seconds` | `AGENT_BOM_GATEWAY_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS` | 30 |
+
+CLI flags override environment values. The existing runtime validator rejects
+invalid settings before control-plane discovery or listener startup: total
+connections and failure threshold must be positive integers; keepalive must be
+an integer from zero through the total pool; timeout must be finite and at least
+0.001 seconds; cooldown must be finite and non-negative. Invalid settings fail
+closed at startup. An open circuit continues to deny upstream calls until its
+configured retry window. Benchmark with representative upstream latency and
+policy enforcement before increasing pools; larger limits do not prove higher
+throughput or a latency SLO.
+
+The same environment variables work in Docker (`--env`) and Helm
+(`gateway.env`). For example, in an existing gateway values file:
+
+```yaml
+gateway:
+  env:
+    - name: AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_CONNECTIONS
+      value: "100"
+    - name: AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_KEEPALIVE_CONNECTIONS
+      value: "20"
+    - name: AGENT_BOM_GATEWAY_UPSTREAM_HTTP_TIMEOUT_SECONDS
+      value: "30"
+```
+
+Render the chart with `helm template agent-bom deploy/helm/agent-bom -f values.yaml`
+before deploying, then check `/healthz` for the effective pool and circuit settings.
+These controls do not enable multi-replica gateway persistence; the chart retains
+its existing replica and durable-audit restrictions.
+
+Valid boundary values are preserved by the relay: sub-second timeouts remain
+sub-second, zero keepalive connections disables idle connection retention, and
+a zero circuit cooldown permits an immediate retry.

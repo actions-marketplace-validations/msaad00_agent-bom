@@ -38,6 +38,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Literal
 
+from agent_bom.storage import state_home
+
 # Shared truthy vocabulary — matches every gate in the codebase (side-scan,
 # audit-trail, the inventory flags, registry airgap). Kept here so the registry
 # probes a gate the same way the gated module does.
@@ -185,7 +187,7 @@ def _scan_cache_db_path() -> Path:
     override = os.environ.get("AGENT_BOM_SCAN_CACHE")
     if override and override.strip():
         return Path(override)
-    return Path.home() / ".agent-bom" / "scan_cache.db"
+    return state_home.state_path("scan_cache.db")
 
 
 def _vuln_cache_probe() -> CapabilityStatus:
@@ -367,9 +369,9 @@ def _build_registry() -> tuple[Capability, ...]:
         # ---- Vuln-DB cache + freshness (data present) ------------------------
         Capability(
             key="vuln_db_cache",
-            name="Local vuln-DB cache",
+            name="Local OSV lookup cache",
             group="data",
-            does="Serves CVE matches from a local cache for fast, offline-capable scans.",
+            does="Reuses recent OSV lookup results so repeat scans make fewer network calls.",
             condition="data present: a populated local cache; freshness within threshold",
             unlock="run a scan to populate it, or `agent-bom db update` to refresh",
             env_vars=("AGENT_BOM_SCAN_CACHE", "AGENT_BOM_VULN_DB_MAX_AGE_HOURS", "AGENT_BOM_VULN_DB_OFFLINE"),

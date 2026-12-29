@@ -3,10 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   graphRollupCanvasMode,
   graphRollupEligible,
+  MAX_ROLLUP_AUTO_DESCEND_DEPTH,
   parseGraphRollupUrlPreference,
+  rollupAutoDescendTarget,
   parseRollupNodeParam,
   rollupDismissedForPreference,
   rollupViewHasContainers,
+  rollupLandingHasScopes,
 } from "@/lib/graph-rollup-default";
 
 describe("parseGraphRollupUrlPreference", () => {
@@ -18,6 +21,8 @@ describe("parseGraphRollupUrlPreference", () => {
     expect(parseGraphRollupUrlPreference(new URLSearchParams("rollup=0"))).toBe(
       "off",
     );
+    // The scope summary is roll-up navigation too.
+    expect(parseGraphRollupUrlPreference(new URLSearchParams("rollup=summary"))).toBe("force");
   });
 
   it("parses rollup_node drill param", () => {
@@ -38,6 +43,13 @@ describe("graphRollupEligible", () => {
     reachabilityActive: false,
     blastRadiusActive: false,
   };
+
+  it("reads the scope roll-up for every large estate so ranked accounts can lead", () => {
+    // Whether the grouped map leads is decided from the roll-up itself: only a
+    // flat estate (no scope to rank) hands the landing to the grouped map.
+    expect(graphRollupEligible({ ...base, estateNodeCount: 5_000 })).toBe(true);
+    expect(graphRollupEligible({ ...base, estateNodeCount: 5_000, rollupPreference: "force" })).toBe(true);
+  });
 
   it("defaults to real topology below 200 nodes and roll-up at 200 or more", () => {
     expect(graphRollupEligible(base)).toBe(false);
@@ -160,6 +172,74 @@ describe("roll-up presentation state", () => {
   });
 });
 
+describe("failed roll-up on an eligible estate", () => {
+  it("does not fall back to the raw topology without an explicit request", () => {
+    expect(
+      graphRollupCanvasMode({
+        eligible: true,
+        dismissed: false,
+        hasView: false,
+        unavailable: false,
+        failed: true,
+      }),
+    ).toBe("failed");
+    expect(
+      graphRollupCanvasMode({
+        eligible: true,
+        dismissed: true,
+        hasView: false,
+        unavailable: false,
+        failed: true,
+      }),
+    ).toBe("raw");
+  });
+});
+
+describe("rollupAutoDescendTarget", () => {
+  const org = { id: "org:northstar", label: "Northstar", is_container: true, has_children: true };
+  const account = { id: "account:prod", label: "prod", is_container: true, has_children: true };
+
+  it("descends through a lone top-level container so the first view is a ranked summary", () => {
+    expect(
+      rollupAutoDescendTarget({ mode: "rollup", top_level: [org] }, { stack: [], allowed: true }),
+    ).toEqual({ id: "org:northstar", label: "Northstar" });
+    expect(
+      rollupAutoDescendTarget({ mode: "drilldown", children: [account] }, { stack: [{ id: "org:northstar" }], allowed: true }),
+    ).toEqual({ id: "account:prod", label: "prod" });
+  });
+
+  it("stops at a level that already offers a choice", () => {
+    expect(
+      rollupAutoDescendTarget({ mode: "rollup", top_level: [org, account] }, { stack: [], allowed: true }),
+    ).toBeNull();
+    expect(rollupAutoDescendTarget({ mode: "rollup", top_level: [] }, { stack: [], allowed: true })).toBeNull();
+  });
+
+  it("never descends into a leaf, past the depth bound, or after an operator navigates", () => {
+    const leaf = { id: "asset:db", label: "db", is_container: false, has_children: false };
+    expect(rollupAutoDescendTarget({ mode: "rollup", top_level: [leaf] }, { stack: [], allowed: true })).toBeNull();
+    expect(
+      rollupAutoDescendTarget(
+        { mode: "drilldown", children: [account] },
+        { stack: Array.from({ length: MAX_ROLLUP_AUTO_DESCEND_DEPTH }, (_, i) => ({ id: `scope:${i}` })), allowed: true },
+      ),
+    ).toBeNull();
+    expect(rollupAutoDescendTarget({ mode: "rollup", top_level: [org] }, { stack: [], allowed: false })).toBeNull();
+  });
+
+  it("does not reopen a scope that is already on the stack", () => {
+    expect(
+      rollupAutoDescendTarget({ mode: "drilldown", children: [org] }, { stack: [{ id: "org:northstar" }], allowed: true }),
+    ).toBeNull();
+  });
+
+  it("ignores the attack-path view", () => {
+    expect(
+      rollupAutoDescendTarget({ mode: "attack_path", top_level: [org] }, { stack: [], allowed: true }),
+    ).toBeNull();
+  });
+});
+
 describe("rollupViewHasContainers", () => {
   it("detects empty roll-up payloads", () => {
     expect(rollupViewHasContainers("rollup", [], undefined)).toBe(false);
@@ -169,5 +249,29 @@ describe("rollupViewHasContainers", () => {
     expect(
       rollupViewHasContainers("drilldown", undefined, [{ id: "fleet:a" }]),
     ).toBe(true);
+  });
+});
+
+describe("rollupLandingHasScopes", () => {
+  const org = { id: "org:northstar", is_container: true, has_children: true };
+  const pkg = { id: "pkg:42", is_container: false, has_children: false };
+
+  it("keeps scope navigation when the top level ranks organizations or accounts", () => {
+    expect(rollupLandingHasScopes({ mode: "rollup", top_level: [org], summary: { container_count: 1 } })).toBe(true);
+    expect(rollupLandingHasScopes({ mode: "rollup", top_level: [pkg, org] })).toBe(true);
+  });
+
+  it("hands a flat estate to the grouped map", () => {
+    expect(rollupLandingHasScopes({ mode: "rollup", top_level: [pkg], summary: { container_count: 0 } })).toBe(false);
+    expect(rollupLandingHasScopes({ mode: "rollup", top_level: [pkg] })).toBe(false);
+  });
+
+  it("trusts the estate-wide container count over one ranked page", () => {
+    // Orphans can outrank every scope on the first page; the summary still counts the scopes.
+    expect(rollupLandingHasScopes({ mode: "rollup", top_level: [pkg], summary: { container_count: 2 } })).toBe(true);
+  });
+
+  it("never second-guesses a drill-down the reader is already in", () => {
+    expect(rollupLandingHasScopes({ mode: "drilldown", children: [pkg] })).toBe(true);
   });
 });

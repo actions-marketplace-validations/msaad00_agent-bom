@@ -15,16 +15,78 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 
+from agent_bom.api.ambient_access import caller_may_use_ambient, require_ambient_scan_targets
 from agent_bom.api.models import ScheduleCreate
-from agent_bom.api.stores import _get_schedule_store
+from agent_bom.api.read_models import admin as m
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models.admin import documented_list
+from agent_bom.api.stores import _get_schedule_store, _get_source_store
 from agent_bom.api.tenancy import require_body_tenant_match, require_request_tenant_id
 from agent_bom.api.tenant_quota import enforce_schedule_quota, tenant_quota_guard
 
 router = APIRouter()
 
 
+def _validate_enabled_source_schedule(tenant_id: str, scan_config: dict, *, ambient_caller: bool) -> None:
+    """Require an enabled source-backed schedule to reference a runnable source."""
+    source_id = str(scan_config.get("source_id") or "").strip()
+    raw_source_ids = scan_config.get("source_ids")
+    if raw_source_ids is not None:
+        if source_id or not isinstance(raw_source_ids, list):
+            raise HTTPException(
+                status_code=422,
+                detail="Correlation schedules require an exact source_ids list without source_id",
+            )
+        source_ids = sorted(str(value).strip() for value in raw_source_ids)
+        if not 2 <= len(source_ids) <= 32 or any(not value for value in source_ids) or len(set(source_ids)) != len(source_ids):
+            raise HTTPException(status_code=422, detail="Correlation schedules require 2-32 distinct source ids")
+        max_age_hours = scan_config.get("max_age_hours", 168)
+        if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, int) or not 1 <= max_age_hours <= 8760:
+            raise HTTPException(status_code=422, detail="max_age_hours must be between 1 and 8760")
+
+        from agent_bom.api.routes.sources import _request_for_source, _validate_credential_ref_for_tenant
+        from agent_bom.api.scan_batches import scan_request_targets
+
+        for member_source_id in source_ids:
+            source = _get_source_store().get(member_source_id, tenant_id=tenant_id)
+            if source is None or source.tenant_id != tenant_id or not source.enabled:
+                raise HTTPException(status_code=409, detail="Scheduled source is not available in this tenant")
+            _validate_credential_ref_for_tenant(tenant_id, source)
+            request = _request_for_source(source, ambient_caller=ambient_caller)
+            if len(scan_request_targets(request)) != 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Each correlation schedule source must resolve to exactly one scan target",
+                )
+        return
+    if not source_id:
+        require_ambient_scan_targets(scan_config, tenant_id=tenant_id, ambient_caller=ambient_caller)
+        if "discover_host" in scan_config:
+            from pydantic import ValidationError
+
+            from agent_bom.api.models import ScanRequest
+            from agent_bom.api.scan_request_context import _sanitize_scan_request_paths
+
+            try:
+                host_request = ScanRequest(discover_host=scan_config["discover_host"])
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail="Invalid host discovery setting") from exc
+            _sanitize_scan_request_paths(host_request, tenant_id=tenant_id, ambient_caller=ambient_caller)
+        return
+    source = _get_source_store().get(source_id, tenant_id=tenant_id)
+    if source is None or source.tenant_id != tenant_id or not source.enabled:
+        raise HTTPException(status_code=409, detail="Scheduled source is not available in this tenant")
+
+    # Keep schedule admission aligned with the canonical source execution
+    # contract instead of letting an impossible run fail hours later.
+    from agent_bom.api.routes.sources import _request_for_source, _validate_credential_ref_for_tenant
+
+    _validate_credential_ref_for_tenant(tenant_id, source)
+    _request_for_source(source, ambient_caller=ambient_caller)
+
+
 @router.post("/schedules", tags=["schedules"], status_code=201)
-async def create_schedule(request: Request, body: ScheduleCreate) -> dict:
+def create_schedule(request: Request, body: ScheduleCreate) -> dict:
     """Create a recurring scan schedule."""
     from agent_bom.api.managed_trial import require_managed_trial_feature
 
@@ -55,7 +117,9 @@ async def create_schedule(request: Request, body: ScheduleCreate) -> dict:
     )
     # Per-tenant quota lock keeps (check + insert) atomic (audit-4 P1).
     with tenant_quota_guard(tenant_id, lambda: enforce_schedule_quota(tenant_id)):
-        _get_schedule_store().put(schedule)
+        if schedule.enabled:
+            _validate_enabled_source_schedule(tenant_id, schedule.scan_config, ambient_caller=caller_may_use_ambient(request))
+        _get_schedule_store().put(schedule, tenant_id=tenant_id)
     log_action(
         "schedule.create",
         actor=actor,
@@ -67,15 +131,15 @@ async def create_schedule(request: Request, body: ScheduleCreate) -> dict:
     return schedule.model_dump()
 
 
-@router.get("/schedules", tags=["schedules"])
-async def list_schedules(request: Request) -> list[dict]:
+@router.get("/schedules", **documented_list(m.ScanSchedulesResponse), tags=["schedules"])
+def list_schedules(request: Request) -> list[dict]:
     """List all scan schedules."""
     tenant_id = require_request_tenant_id(request)
     return [s.model_dump() for s in _get_schedule_store().list_all(tenant_id=tenant_id)]
 
 
-@router.get("/schedules/{schedule_id}", tags=["schedules"])
-async def get_schedule(request: Request, schedule_id: str) -> dict:
+@router.get("/schedules/{schedule_id}", **documented(m.ScanScheduleResponse), tags=["schedules"])
+def get_schedule(request: Request, schedule_id: str) -> dict:
     """Get a specific schedule."""
     tenant_id = require_request_tenant_id(request)
     s = _get_schedule_store().get(schedule_id, tenant_id=tenant_id)
@@ -85,32 +149,37 @@ async def get_schedule(request: Request, schedule_id: str) -> dict:
 
 
 @router.delete("/schedules/{schedule_id}", tags=["schedules"], status_code=204)
-async def delete_schedule(request: Request, schedule_id: str) -> None:
+def delete_schedule(request: Request, schedule_id: str) -> None:
     """Delete a schedule."""
     from agent_bom.api.audit_log import log_action
 
     tenant_id = require_request_tenant_id(request)
     actor = getattr(request.state, "api_key_name", "") or "system"
-    s = _get_schedule_store().get(schedule_id, tenant_id=tenant_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail=f"Schedule {schedule_id} not found")
-    _get_schedule_store().delete(schedule_id, tenant_id=tenant_id)
+    with tenant_quota_guard(tenant_id):
+        s = _get_schedule_store().get(schedule_id, tenant_id=tenant_id)
+        if s is None:
+            raise HTTPException(status_code=404, detail=f"Schedule {schedule_id} not found")
+        _get_schedule_store().delete(schedule_id, tenant_id=tenant_id)
     log_action("schedule.delete", actor=actor, resource=f"schedule/{schedule_id}", tenant_id=tenant_id)
 
 
 @router.put("/schedules/{schedule_id}/toggle", tags=["schedules"])
-async def toggle_schedule(request: Request, schedule_id: str) -> dict:
+def toggle_schedule(request: Request, schedule_id: str) -> dict:
     """Enable or disable a schedule."""
     from agent_bom.api.audit_log import log_action
 
     tenant_id = require_request_tenant_id(request)
     actor = getattr(request.state, "api_key_name", "") or "system"
-    s = _get_schedule_store().get(schedule_id, tenant_id=tenant_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail=f"Schedule {schedule_id} not found")
-    s.enabled = not s.enabled
-    s.updated_at = datetime.now(timezone.utc).isoformat()
-    _get_schedule_store().put(s)
+    with tenant_quota_guard(tenant_id):
+        s = _get_schedule_store().get(schedule_id, tenant_id=tenant_id)
+        if s is None:
+            raise HTTPException(status_code=404, detail=f"Schedule {schedule_id} not found")
+        enabling = not s.enabled
+        if enabling:
+            _validate_enabled_source_schedule(tenant_id, s.scan_config, ambient_caller=caller_may_use_ambient(request))
+        s.enabled = enabling
+        s.updated_at = datetime.now(timezone.utc).isoformat()
+        _get_schedule_store().put(s, tenant_id=tenant_id)
     log_action(
         "schedule.toggle",
         actor=actor,

@@ -1,182 +1,28 @@
 "use client";
+import { formatBoundaryList,formatModeLabel,formatRateLimitRotationDetail,formatRotationDetail,formatSeconds,formatStatusLabel,isSessionKey,keyStateTone,modeTone,quotaInputValue,quotaStatusLabel,quotaStatusTone,stateLabel,toIsoOrNull,type QuotaCard,type QuotaForm,type QuotaKey } from "@/components/key-lifecycle/format";
 
-import { useEffect, useMemo, useState } from "react";
+import { SsoSetupPresets } from "@/components/sso-setup-presets";
 import {
-  api,
-  type ApiKeyRecord,
-  type AuthPolicyResponse,
-  type CreateApiKeyRequest,
-  type RotateApiKeyRequest,
-  type TenantQuotaUpdateRequest,
-  formatDate,
+api,
+formatDate,
+type ApiKeyRecord,
+type AuthPolicyResponse,
+type CreateApiKeyRequest,
+type RotateApiKeyRequest,
+type TenantQuotaUpdateRequest,
 } from "@/lib/api";
 import {
-  CheckCircle2,
-  Copy,
-  KeyRound,
-  Loader2,
-  Plus,
-  RefreshCw,
-  RotateCw,
-  ShieldAlert,
-  ShieldOff,
+CheckCircle2,
+Copy,
+KeyRound,
+Loader2,
+Plus,
+RefreshCw,
+RotateCw,
+ShieldAlert,
+ShieldOff,
 } from "lucide-react";
-import { SsoSetupPresets } from "@/components/sso-setup-presets";
-
-function formatSeconds(value: number): string {
-  if (value < 60) return `${value}s`;
-  if (value < 3600) return `${Math.floor(value / 60)}m`;
-  if (value < 86400) return `${Math.floor(value / 3600)}h`;
-  return `${Math.floor(value / 86400)}d`;
-}
-
-function toIsoOrNull(value: string): string | null {
-  if (!value.trim()) return null;
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error("Expiration must be a valid date/time");
-  }
-  return parsed.toISOString();
-}
-
-function keyStateTone(state: ApiKeyRecord["state"]): string {
-  switch (state) {
-    case "active":
-      return "border-emerald-500/30 dark:border-emerald-900/60 bg-emerald-500/10 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300";
-    case "rotation_overlap":
-      return "border-sky-500/30 dark:border-sky-900/60 bg-sky-500/10 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300";
-    case "rotated":
-      return "border-amber-500/30 dark:border-amber-900/60 bg-amber-500/10 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300";
-    case "revoked":
-      return "border-red-500/30 dark:border-red-900/60 bg-red-500/10 dark:bg-red-950/30 text-red-700 dark:text-red-300";
-    case "expired":
-    default:
-      return "border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--text-secondary)]";
-  }
-}
-
-function stateLabel(state: ApiKeyRecord["state"]): string {
-  switch (state) {
-    case "rotation_overlap":
-      return "Rotation overlap";
-    default:
-      return state.charAt(0).toUpperCase() + state.slice(1);
-  }
-}
-
-type TenantQuotaUsageEntry =
-  AuthPolicyResponse["tenant_quota_runtime"]["usage"][keyof AuthPolicyResponse["tenant_quota_runtime"]["usage"]];
-type QuotaKey = keyof AuthPolicyResponse["tenant_quota_runtime"]["usage"];
-type QuotaCard = {
-  field: QuotaKey;
-  label: string;
-  value: TenantQuotaUsageEntry;
-};
-type QuotaForm = Record<QuotaKey, string>;
-
-function isSessionKey(key: ApiKeyRecord): boolean {
-  return key.name.startsWith("saml:") || key.scopes.includes("saml-session");
-}
-
-function formatModeLabel(value: string): string {
-  const acronyms: Record<string, string> = {
-    oidc: "OIDC",
-    api: "API",
-    ui: "UI",
-    saml: "SAML",
-    sso: "SSO",
-  };
-  return value
-    .split("_")
-    .filter(Boolean)
-    .map((segment) => acronyms[segment] ?? (segment.charAt(0).toUpperCase() + segment.slice(1)))
-    .join(" ");
-}
-
-function modeTone(value: string): string {
-  switch (value) {
-    case "reverse_proxy_oidc":
-    case "trusted_proxy":
-      return "border-emerald-500/30 dark:border-emerald-900/60 bg-emerald-500/10 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300";
-    case "oidc_bearer":
-    case "saml_sso":
-      return "border-sky-500/30 dark:border-sky-900/60 bg-sky-500/10 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300";
-    case "session_api_key":
-    case "api_key":
-      return "border-amber-500/30 dark:border-amber-900/60 bg-amber-500/10 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300";
-    case "no_auth":
-    default:
-      return "border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--text-secondary)]";
-  }
-}
-
-function quotaInputValue(value: number | null | undefined): string {
-  return value == null ? "" : String(value);
-}
-
-function quotaStatusTone(status: string): string {
-  switch (status) {
-    case "ok":
-      return "border-emerald-500/30 dark:border-emerald-900/60 bg-emerald-500/10 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300";
-    case "near_limit":
-      return "border-amber-500/30 dark:border-amber-900/60 bg-amber-500/10 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300";
-    case "at_limit":
-      return "border-red-500/30 dark:border-red-900/60 bg-red-500/10 dark:bg-red-950/30 text-red-700 dark:text-red-300";
-    case "unlimited":
-    default:
-      return "border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--text-secondary)]";
-  }
-}
-
-function quotaStatusLabel(status: string): string {
-  return status.replaceAll("_", " ");
-}
-
-function formatStatusLabel(value: string): string {
-  return value.replaceAll("_", " ");
-}
-
-function formatBoundaryList(values: string[]): string {
-  return values.map(formatStatusLabel).join(" · ");
-}
-
-function formatCadence(rotationDays: number | null, maxAgeDays: number | null): string | null {
-  const parts = [];
-  if (rotationDays != null) parts.push(`rotate ${rotationDays}d`);
-  if (maxAgeDays != null) parts.push(`max ${maxAgeDays}d`);
-  return parts.length ? parts.join(" · ") : null;
-}
-
-function formatRotationDetail(posture: {
-  rotation_status: string;
-  rotation_method: string;
-  last_rotated: string | null;
-  age_days: number | null;
-  rotation_days: number | null;
-  max_age_days: number | null;
-}): string {
-  return [
-    formatStatusLabel(posture.rotation_status),
-    posture.last_rotated ? `rotated ${formatDate(posture.last_rotated)}` : "timestamp unset",
-    posture.age_days != null ? `${posture.age_days}d old` : null,
-    formatCadence(posture.rotation_days, posture.max_age_days),
-    posture.rotation_method.replaceAll("_", " "),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
-
-function formatRateLimitRotationDetail(rateLimit: AuthPolicyResponse["rate_limit_key"]): string {
-  return [
-    formatStatusLabel(rateLimit.status),
-    rateLimit.last_rotated ? `rotated ${formatDate(rateLimit.last_rotated)}` : "timestamp unset",
-    rateLimit.age_days != null ? `${rateLimit.age_days}d old` : null,
-    formatCadence(rateLimit.rotation_days ?? null, rateLimit.max_age_days ?? null),
-    rateLimit.fallback_source ? `fallback ${rateLimit.fallback_source}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
+import { useEffect,useMemo,useState } from "react";
 
 export function KeyLifecyclePanel({
   loading,
@@ -493,7 +339,7 @@ export function KeyLifecyclePanel({
               <button
                 type="submit"
                 disabled={busyAction === "create"}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-[var(--on-accent)] transition hover:bg-emerald-400 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[color:var(--accent)] px-4 py-2 text-sm font-medium text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:opacity-60"
               >
                 {busyAction === "create" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
                 Create key
@@ -556,7 +402,7 @@ export function KeyLifecyclePanel({
               <button
                 type="submit"
                 disabled={busyAction === "rotate"}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-sm font-medium text-[var(--on-accent)] transition hover:bg-sky-400 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[color:var(--accent)] px-4 py-2 text-sm font-medium text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:opacity-60"
               >
                 {busyAction === "rotate" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCw className="h-4 w-4" />}
                 Rotate key
@@ -572,14 +418,14 @@ export function KeyLifecyclePanel({
           Loading auth policy and keys...
         </div>
       ) : error ? (
-        <div className="rounded-2xl border border-amber-900/50 bg-amber-950/20 p-4">
+        <div className="rounded-2xl border border-[color:var(--severity-medium-border)] bg-[color:var(--severity-medium-bg)] p-4">
           <div className="flex items-start gap-3">
-            <ShieldAlert className="mt-0.5 h-5 w-5 text-amber-300" />
+            <ShieldAlert className="mt-0.5 h-5 w-5 text-amber-700 dark:text-amber-300" />
             <div>
-              <p className="text-sm font-semibold text-amber-200">Admin access is required for key lifecycle operations</p>
-              <p className="mt-1 text-sm text-amber-100/80">{error}</p>
+              <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">Admin access is required for key lifecycle operations</p>
+              <p className="mt-1 text-sm text-amber-900/80 dark:text-amber-100/80">{error}</p>
               {roleLabel ? (
-                <p className="mt-2 text-xs text-amber-100/70">
+                <p className="mt-2 text-xs text-amber-900/70 dark:text-amber-100/70">
                   Current role: {roleLabel}. Contributors and viewers can review audit state, but only admins can manage service keys.
                 </p>
               ) : null}
@@ -704,7 +550,7 @@ export function KeyLifecyclePanel({
                     <button
                       type="submit"
                       disabled={busyAction === "quota"}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-[var(--on-accent)] transition hover:bg-emerald-400 disabled:opacity-60"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[color:var(--accent)] px-4 py-2 text-sm font-medium text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:opacity-60"
                     >
                       {busyAction === "quota" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                       Save overrides
@@ -883,8 +729,8 @@ export function KeyLifecyclePanel({
 
           <SsoSetupPresets />
 
-          <section className="rounded-2xl border border-amber-900/40 bg-amber-950/10 p-4">
-            <p className="text-xs uppercase tracking-[0.18em] text-amber-200/70">Revocation boundaries</p>
+          <section className="rounded-2xl border border-[color:var(--severity-medium-border)] bg-[color:var(--severity-medium-bg)] p-4">
+            <p className="text-xs uppercase tracking-[0.18em] text-amber-800/80 dark:text-amber-200/70">Revocation boundaries</p>
             <div className="mt-3 grid gap-3 lg:grid-cols-3">
               <BoundaryCard
                 title="Service keys"
@@ -1031,13 +877,13 @@ function BoundaryCard({
     accent === "teal"
       ? {
           border: "border-teal-900/30",
-          title: "text-teal-100",
-          detail: "text-teal-200/70",
+          title: "text-teal-950 dark:text-teal-100",
+          detail: "text-teal-800/80 dark:text-teal-200/70",
         }
       : {
           border: "border-amber-900/30",
-          title: "text-amber-100",
-          detail: "text-amber-200/70",
+          title: "text-amber-950 dark:text-amber-100",
+          detail: "text-amber-800/80 dark:text-amber-200/70",
         };
   return (
     <div className={`min-w-0 rounded-xl border bg-[var(--background)]/50 p-3 ${tone.border}`}>

@@ -5,14 +5,21 @@ Commands:
     agent-bom db update-frameworks — refresh local MITRE framework catalogs
     agent-bom db status   — show DB stats and last-sync timestamps
     agent-bom db path     — print the DB file path
+    agent-bom db reencrypt-secrets — rebind stored secrets to their tenant and record
 """
 
 from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
 from agent_bom.cli._grouped_help import SuggestingGroup
 from agent_bom.db.sync import GHSA_ECOSYSTEMS, OSV_APPLICATION_ECOSYSTEMS
+
+if TYPE_CHECKING:
+    from rich.console import Console
 
 
 @click.group("db", cls=SuggestingGroup)
@@ -25,13 +32,16 @@ def db_cmd() -> None:
     "--source",
     "sources",
     multiple=True,
-    type=click.Choice(["osv", "alpine", "debian", "epss", "kev", "ghsa", "nvd"], case_sensitive=False),
-    help="Which sources to sync (default: osv, alpine, debian, epss, kev). Repeatable. "
+    type=click.Choice(["osv", "alpine", "debian", "epss", "kev", "ghsa", "nvd", "nodejs"], case_sensitive=False),
+    help="Which sources to sync (default: osv, alpine, debian, epss, kev, nvd, nodejs). Repeatable. "
     "Use --source alpine to sync Alpine package secfix data from Alpine secdb. "
     "Use --source debian to sync the Debian Security Tracker (authoritative per-release "
     "status + backported fixes, including end-of-life releases such as buster/Debian 10). "
     "Use --source ghsa to sync GitHub Security Advisories (all ecosystems). "
-    "Use --source nvd to enrich unknown-severity CVEs from NVD (slow without NVD_API_KEY).",
+    "Use --source nvd to ingest CVEs NVD published or modified recently, with their CPE ranges "
+    "(14-day window without NVD_API_KEY, 120 days with it), and backfill unknown severities. "
+    "Use --source nodejs to refresh the Node.js security working group core advisory snapshot "
+    "that offline scans of Node.js runtimes read (written next to the DB file).",
 )
 @click.option("--path", "db_path", type=click.Path(), default=None, help="Override DB file path.")
 @click.option(
@@ -51,9 +61,16 @@ def db_cmd() -> None:
 @click.option(
     "--max-nvd-entries",
     type=int,
-    default=1000,
-    help="Limit NVD CVEs to enrich (default: 1000).",
+    default=None,
+    help="Cap NVD records read per run (default: whole window with NVD_API_KEY, 60,000 without) and keyless CVSS lookups (default 50).",
     hidden=True,
+)
+@click.option(
+    "--nvd-time-budget",
+    type=click.FloatRange(min=0),
+    default=None,
+    help="Seconds the NVD sync may run before stopping as PARTIAL and resuming next time "
+    "(default: 480 without NVD_API_KEY, unlimited with it; env AGENT_BOM_NVD_TIME_BUDGET_SECONDS; 0 = no limit).",
 )
 @click.option(
     "--osv-ecosystem",
@@ -74,7 +91,8 @@ def db_update(
     db_path: str | None,
     max_osv_entries: int,
     max_ghsa_entries: int,
-    max_nvd_entries: int,
+    max_nvd_entries: int | None,
+    nvd_time_budget: float | None,
     osv_ecosystems: tuple,
     ghsa_ecosystems: tuple,
 ) -> None:
@@ -87,8 +105,8 @@ def db_update(
     Pass --source ghsa to also fetch GitHub Security Advisories across all supported
     ecosystems (pip, npm, go, maven, nuget, rubygems, cargo, composer, swift,
     pub, erlang, actions).
-    Pass --source nvd to enrich CVEs missing CVSS data from the NVD API (requires NVD_API_KEY
-    for reasonable speed; without a key the rate limit is 5 req/30s).
+    Pass --source nvd to ingest recently published/modified NVD CVEs with their CPE
+    ranges (14-day window keyless, 120 days with NVD_API_KEY); partial windows resume.
 
     Requires internet access. Use --osv-ecosystem for a smaller, explicitly
     scoped application-ecosystem archive. The OSV all-ecosystems archive can
@@ -96,17 +114,17 @@ def db_update(
     size. Repeat syncs download the selected archive again, then update records
     by advisory ID.
     """
-    from pathlib import Path
-
     from rich.console import Console
-    from rich.progress import BarColumn, DownloadColumn, Progress, SpinnerColumn, TaskID, TextColumn, TimeElapsedColumn
+    from rich.progress import BarColumn, DownloadColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
-    from agent_bom.db.sync import sync_db
+    from agent_bom.cli._db_progress import SyncProgress, progress_note
+    from agent_bom.core.settings import env_opt
+    from agent_bom.db.sync import DEFAULT_SYNC_SOURCES, sync_db
 
     con = Console()
     if sources and osv_ecosystems and "osv" not in {str(source).lower() for source in sources}:
         raise click.UsageError("--osv-ecosystem requires --source osv when --source is specified")
-    selected = list(sources) or (["osv"] if osv_ecosystems else ["osv", "alpine", "debian", "epss", "kev"])
+    selected = list(sources) or (["osv"] if osv_ecosystems else list(DEFAULT_SYNC_SOURCES))
     con.print(f"[bold]Syncing local vuln DB[/bold] — sources: {', '.join(selected)}")
     selected_sources = {str(source).lower() for source in selected}
     if "osv" in selected_sources and osv_ecosystems:
@@ -114,11 +132,9 @@ def db_update(
             "Coverage is limited to the selected OSV ecosystem(s): "
             f"{', '.join(osv_ecosystems)}. Other ecosystems remain uncovered for offline scans."
         )
-    elif "osv" in selected_sources:
-        con.print("The OSV all-ecosystems archive can exceed 1 GB and take several minutes; live progress follows.")
+    for note in progress_note(selected_sources, osv_ecosystems, nvd_keyless=not env_opt("NVD_API_KEY")):
+        con.print(note)
 
-    tasks: dict[str, TaskID] = {}
-    downloaded: dict[str, int] = {}
     renderer = Progress(
         SpinnerColumn(),
         TextColumn("{task.description}"),
@@ -128,31 +144,7 @@ def db_update(
         console=con,
         transient=False,
     )
-
-    def _format_mb(value: int) -> str:
-        return f"{value / (1024 * 1024):.1f} MB"
-
-    def _progress(source: str, phase: str, current: int, total: int | None) -> None:
-        if phase == "download":
-            downloaded[source] = current
-        if not con.is_terminal:
-            if phase == "start":
-                con.print(f"  [cyan]→[/cyan] {source}: starting")
-            elif phase == "complete":
-                size = f"; downloaded {_format_mb(downloaded[source])}" if source in downloaded else ""
-                con.print(f"  [green]✓[/green] {source}: complete{size}")
-            return
-
-        task_id = tasks.get(source)
-        if task_id is None:
-            task_id = renderer.add_task(f"{source}: starting", total=None)
-            tasks[source] = task_id
-        if phase == "download":
-            renderer.update(task_id, description=f"{source}: downloading", completed=current, total=total)
-        elif phase == "complete":
-            byte_count = downloaded.get(source, 1)
-            renderer.update(task_id, description=f"{source}: complete", completed=byte_count, total=byte_count)
-            renderer.stop_task(task_id)
+    _progress = SyncProgress(con, renderer)
 
     try:
         with renderer:
@@ -162,6 +154,7 @@ def db_update(
                 max_osv_entries=max_osv_entries,
                 max_ghsa_entries=max_ghsa_entries,
                 max_nvd_entries=max_nvd_entries,
+                nvd_time_budget=nvd_time_budget,
                 osv_ecosystems=list(osv_ecosystems) if osv_ecosystems else None,
                 ghsa_ecosystems=list(ghsa_ecosystems) if ghsa_ecosystems else None,
                 progress=_progress,
@@ -170,9 +163,41 @@ def db_update(
         con.print(f"[red]Sync failed: {exc}[/red]")
         raise SystemExit(1) from exc
 
-    for src, count in results.items():
-        con.print(f"  [green]✓[/green] {src}: {count:,} records")
+    _print_sync_results(con, Path(db_path) if db_path else None, results)
     con.print("[bold green]Done.[/bold green]")
+
+
+from agent_bom.cli._db_progress import DONE_MARKS as _DONE_MARKS  # noqa: E402
+
+
+def _print_sync_results(con: Console, db_path: Path | None, results: dict) -> None:
+    """Per-source record counts; a rate-limited, timed-out or capped NVD window is PARTIAL, never complete."""
+    from agent_bom.db.schema import DB_PATH, init_db
+    from agent_bom.db.sync_common import _read_sync_metadata
+
+    meta: dict = {}
+    if "nvd" in results:
+        conn = init_db(db_path or DB_PATH)
+        try:
+            meta = _read_sync_metadata(conn, "nvd")
+        finally:
+            conn.close()
+    partial = meta.get("status") == "partial"
+    for src, count in results.items():
+        con.print(f"  {_DONE_MARKS['partial' if src == 'nvd' and partial else 'complete']} {src}: {count:,} records")
+    if not partial:
+        return
+    if meta.get("partial_reason") == "time_budget":
+        con.print(
+            f"  [yellow]![/yellow] nvd: PARTIAL (time_budget) — stopped at the {meta.get('time_budget_seconds') or 0:g}-second "
+            "time budget with the window checkpoint saved; run `agent-bom db update --source nvd` again to resume, "
+            "or raise --nvd-time-budget / AGENT_BOM_NVD_TIME_BUDGET_SECONDS (0 = no limit)."
+        )
+        return
+    con.print(
+        f"  [yellow]![/yellow] nvd: PARTIAL ({meta.get('partial_reason')}) — this is not a complete NVD window; "
+        "the next `agent-bom db update --source nvd` resumes from the last synced checkpoint."
+    )
 
 
 @db_cmd.command("status")
@@ -236,6 +261,8 @@ def db_status(db_path: str | None) -> None:
             coverage = str(metadata.get("coverage") or metadata.get("mode") or "—")
             if metadata.get("cap_hit"):
                 coverage = f"{coverage} [yellow](cap hit)[/yellow]"
+            if metadata.get("status") == "partial":
+                coverage = f"{coverage} [yellow]partial ({metadata.get('partial_reason')})[/yellow]"
             table.add_row(src, info.get("last_synced") or "—", f"{info.get('count', 0):,}", coverage)
         con.print(table)
     else:
@@ -531,3 +558,12 @@ def db_path_cmd(db_path: str | None) -> None:
     from agent_bom.db.schema import DB_PATH
 
     click.echo(str(Path(db_path) if db_path else DB_PATH))
+
+
+from agent_bom.cli._db_advisory import advisory_group  # noqa: E402
+from agent_bom.cli._db_prune import db_prune_cmd  # noqa: E402
+from agent_bom.cli._db_reencrypt import db_reencrypt_secrets_cmd  # noqa: E402
+
+db_cmd.add_command(advisory_group)
+db_cmd.add_command(db_prune_cmd)
+db_cmd.add_command(db_reencrypt_secrets_cmd)

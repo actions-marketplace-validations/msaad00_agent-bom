@@ -12,27 +12,21 @@ Design contract
 * **Read-only** — only the providers' read/lookup APIs are ever called
   (``cloudtrail:LookupEvents``, ``Microsoft.Insights/eventtypes/values/read``,
   ``logging.logEntries.list``). No write/mutate API is referenced anywhere.
-* **No new IAM role** — reuses the SAME existing read-only connect role
-  (AWS ``SecurityAudit``, Azure ``Reader``/``Security Reader``, GCP
-  ``roles/viewer``). On AWS, ``cloudtrail:LookupEvents`` is already granted by
-  the AWS-managed ``SecurityAudit`` policy, so enabling this adds *zero* new
-  permission; on Azure/GCP the reads above sit inside the existing
-  ``Reader``/``viewer`` grants in standard setups. Turning on audit-trail
-  behavioral edges costs no new role and (in standard setups) no new permission.
+* **No new IAM role** — reuses the existing read-only connect role (AWS
+  ``SecurityAudit``, which already grants ``cloudtrail:LookupEvents``; Azure
+  ``Reader``/``Security Reader``; GCP ``roles/viewer``).
 * **Opt-in** — disabled unless ``AGENT_BOM_AUDIT_TRAIL`` is truthy. A scan that
   does not set it is a clean no-op; nothing is read.
 * **Nothing-silent** — a missing read permission yields a clear, actionable
   warning naming the exact grant required, never a silent skip or a crash.
 * **Bounded** — lookback window and event count are capped (env-configurable);
   hitting a cap appends a ``truncated`` warning, never silent truncation.
-* **No raw-log retention** — the reader returns normalized
-  ``(principal, action, resource, time, outcome)`` tuples only. The builder
-  aggregates them into ``(principal, resource, action) → count + last_seen``
-  edges; the raw event list is never persisted into the report contract.
+* **No raw-log retention** — the reader keeps normalized principal, caller
+  identity, action, resource, time and outcome only, aggregated into
+  ``(principal, resource, action) → count + last_seen`` edges.
 
-The output of :func:`collect_audit_trail` is the ``status: ok`` payload contract
-that :func:`agent_bom.graph.builder._add_cloud_audit_behavioral` consumes,
-mirroring the Snowflake ACCESS_HISTORY → ACCESSED layer.
+:func:`collect_audit_trail` returns the ``status: ok`` payload that
+:mod:`agent_bom.graph.cloud_audit_projection` projects.
 """
 
 from __future__ import annotations
@@ -43,6 +37,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from agent_bom.cloud.audit_trail_aws import aws_error_types, aws_event_fields
+from agent_bom.cloud.audit_trail_findings import derive_behavioral_findings
+from agent_bom.security import sanitize_error
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +170,10 @@ class AuditEvent:
     action: str
     resource: str
     time: str = ""
-    outcome: str = "success"  # "success" | "failure"
+    outcome: str = "success"  # success, failure, accepted or unknown
+    principal_arn: str = ""  # recorded caller identity, typed by the graph
+    principal_type: str = ""
+    region: str = ""
 
     def as_tuple(self) -> tuple[str, str, str, str, str]:
         return (self.principal, self.action, self.resource, self.time, self.outcome)
@@ -183,9 +184,7 @@ def _now() -> datetime:
 
 
 def _clean(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
+    return "" if value is None else str(value).strip()
 
 
 def _iso(value: Any) -> str:
@@ -261,19 +260,15 @@ def read_aws_cloudtrail(
         except ImportError:
             return [], ["aws: boto3 not installed; install 'agent-bom[aws]' to enable audit-trail edges"]
 
-    try:
-        from botocore.exceptions import ClientError, NoCredentialsError  # type: ignore
-    except ImportError:  # pragma: no cover - boto3 implies botocore
-        ClientError = Exception  # type: ignore[assignment,misc]  # noqa: N806
-        NoCredentialsError = Exception  # type: ignore[assignment,misc]  # noqa: N806
+    client_errors, credential_errors = aws_error_types()
 
     try:
         session = session_factory()
         client = session.client("cloudtrail")
-    except NoCredentialsError:
+    except credential_errors:
         return [], ["aws: no credentials resolved for CloudTrail audit-trail read"]
     except Exception as exc:  # pragma: no cover - defensive
-        return [], [f"aws: could not initialize CloudTrail client ({exc})"]
+        return [], [f"aws: could not initialize CloudTrail client ({sanitize_error(exc, generic=True)})"]
 
     events: list[AuditEvent] = []
     truncated = False
@@ -295,13 +290,14 @@ def read_aws_cloudtrail(
                     break
             if truncated:
                 break
-    except ClientError as exc:  # type: ignore[misc]
+    except client_errors as exc:
         code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
         if code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}:
             return [], [_permission_warning("aws", "cloudtrail:LookupEvents denied")]
-        return [], [f"aws: CloudTrail LookupEvents failed ({code or exc})"]
+        detail = sanitize_error(code) if code else sanitize_error(exc, generic=True)
+        return [], [f"aws: CloudTrail LookupEvents failed ({detail})"]
     except Exception as exc:  # pragma: no cover - defensive
-        return [], [f"aws: CloudTrail read error ({exc})"]
+        return [], [f"aws: CloudTrail read error ({sanitize_error(exc, generic=True)})"]
 
     if truncated:
         warnings.append(f"aws: audit-trail capped at {cap} events (raise {_MAX_EVENTS_ENV} to widen)")
@@ -309,26 +305,8 @@ def read_aws_cloudtrail(
 
 
 def _normalize_aws_event(raw: Any) -> AuditEvent | None:
-    if not isinstance(raw, dict):
-        return None
-    action = _clean(raw.get("EventName"))
-    principal = _clean(raw.get("Username"))
-    resources = raw.get("Resources") or []
-    resource = ""
-    if isinstance(resources, list) and resources:
-        first = resources[0]
-        if isinstance(first, dict):
-            resource = _clean(first.get("ResourceName")) or _clean(first.get("ResourceType"))
-    resource = resource or _clean(raw.get("EventSource"))
-    if not principal or not action or not resource:
-        return None
-    return AuditEvent(
-        principal=principal,
-        action=action,
-        resource=resource,
-        time=_iso(raw.get("EventTime")),
-        outcome="success",
-    )
+    fields = aws_event_fields(raw)
+    return AuditEvent(**fields, time=_iso(raw.get("EventTime"))) if fields else None
 
 
 # ── Azure Activity Log (read-only) ────────────────────────────────────────
@@ -407,7 +385,13 @@ def _normalize_azure_event(raw: Any) -> AuditEvent | None:
     resource = _clean(_azure_attr(raw, "resource_id"))
     status_obj = _azure_attr(raw, "status")
     status_val = _clean(_azure_attr(status_obj, "value") if status_obj is not None else "")
-    outcome = "failure" if status_val.lower() in {"failed", "failure"} else "success"
+    outcome = {
+        "succeeded": "success",
+        "success": "success",
+        "failed": "failure",
+        "failure": "failure",
+        "accepted": "accepted",
+    }.get(status_val.casefold(), "unknown")
     if not caller or not action or not resource:
         return None
     return AuditEvent(
@@ -516,40 +500,47 @@ class _Aggregate:
     count: int = 0
     last_seen: str = ""
     failures: int = 0
+    successes: int = 0
+    accepted: int = 0
+    last_success: str = ""
+    last_failure: str = ""
     sensitive: bool = False
+    identity: dict[str, str] | None = None
 
 
 def aggregate_events(events: Iterable[AuditEvent]) -> list[dict[str, Any]]:
-    """Collapse raw events into ``(principal, resource, action)`` edge records.
-
-    Deterministic: records are keyed by ``(principal, resource, action)``,
-    counted, and stamped with the latest ``time`` seen. The raw events are
-    *not* retained — only the aggregate edge descriptor is returned. Output is
-    sorted for byte-stable downstream graph construction.
-    """
-    buckets: dict[tuple[str, str, str], _Aggregate] = {}
+    """Group by caller identity, resource scope and action within a provider account."""
+    buckets: dict[tuple[str, ...], _Aggregate] = {}
     for evt in events:
         principal = _clean(evt.principal)
         action = _clean(evt.action)
         resource = _clean(evt.resource)
         if not principal or not action or not resource:
             continue
-        rel = classify_action(action)
-        key = (principal, resource, action)
+        arn, kind, region = _clean(evt.principal_arn), _clean(evt.principal_type), _clean(evt.region)
+        key = (principal, resource, action, arn, kind, region)
         agg = buckets.get(key)
         if agg is None:
             agg = _Aggregate(
                 principal=principal,
                 action=action,
                 resource=resource,
-                relationship=rel,
+                relationship=classify_action(action),
                 sensitive=_is_sensitive_resource(resource),
+                identity={k: v for k, v in (("principal_arn", arn), ("principal_type", kind), ("region", region)) if v},
             )
             buckets[key] = agg
         agg.count += 1
-        if _clean(evt.outcome).lower() == "failure":
-            agg.failures += 1
         ts = _iso(evt.time)
+        outcome = _clean(evt.outcome).casefold()
+        if outcome == "success":
+            agg.successes += 1
+            agg.last_success = max(agg.last_success, ts)
+        elif outcome == "failure":
+            agg.failures += 1
+            agg.last_failure = max(agg.last_failure, ts)
+        elif outcome == "accepted":
+            agg.accepted += 1
         if ts and ts > agg.last_seen:
             agg.last_seen = ts
 
@@ -562,54 +553,17 @@ def aggregate_events(events: Iterable[AuditEvent]) -> list[dict[str, Any]]:
             "count": agg.count,
             "last_seen": agg.last_seen,
             "failure_count": agg.failures,
+            "success_count": agg.successes,
+            "accepted_count": agg.accepted,
+            "unknown_count": agg.count - agg.successes - agg.failures - agg.accepted,
+            "last_success": agg.last_success,
+            "last_failure": agg.last_failure,
             "is_sensitive_resource": agg.sensitive,
+            **(agg.identity or {}),
         }
-        for agg in buckets.values()
+        for _, agg in sorted(buckets.items())
     ]
-    records.sort(key=lambda r: (r["principal"], r["resource"], r["action"]))
     return records
-
-
-def derive_behavioral_findings(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Derive a few behavioral findings from aggregated edges (security signal).
-
-    No raw logs are referenced — only the aggregate descriptors. Findings:
-
-    * **sensitive-resource access** — a principal reached a secret/IAM/KMS-class
-      resource.
-    * **repeated authorization failure** — a principal accumulated denied
-      attempts against a resource (probing signal).
-    """
-    findings: list[dict[str, Any]] = []
-    for rec in records:
-        if rec.get("is_sensitive_resource"):
-            findings.append(
-                {
-                    "kind": "sensitive_resource_access",
-                    "severity": "medium",
-                    "principal": rec["principal"],
-                    "resource": rec["resource"],
-                    "action": rec["action"],
-                    "observed_count": rec["count"],
-                    "last_seen": rec["last_seen"],
-                    "message": (f"{rec['principal']} {rec['action']} sensitive resource {rec['resource']} ({rec['count']}x)"),
-                }
-            )
-        if rec.get("failure_count", 0) >= 3:
-            findings.append(
-                {
-                    "kind": "repeated_access_failure",
-                    "severity": "low",
-                    "principal": rec["principal"],
-                    "resource": rec["resource"],
-                    "action": rec["action"],
-                    "failure_count": rec["failure_count"],
-                    "last_seen": rec["last_seen"],
-                    "message": (f"{rec['principal']} had {rec['failure_count']} denied {rec['action']} attempts on {rec['resource']}"),
-                }
-            )
-    findings.sort(key=lambda f: (f["kind"], f["principal"], f["resource"], f["action"]))
-    return findings
 
 
 def collect_audit_trail(

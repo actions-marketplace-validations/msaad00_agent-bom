@@ -8,11 +8,13 @@ webhook outbox. The signing secret is returned exactly once at registration.
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from agent_bom.api.audit_log import log_action
+from agent_bom.api.read_models import admin as m
+from agent_bom.api.read_models import documented
 from agent_bom.api.request_contract import reject_unknown_fields, require_scalar_str
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.api.webhook_store import (
@@ -22,6 +24,7 @@ from agent_bom.api.webhook_store import (
     get_webhook_subscription_store,
     set_subscription_status,
 )
+from agent_bom.core.settings import env_flag
 from agent_bom.rbac import require_authenticated_permission
 from agent_bom.security import redact_secret_url, sanitize_error
 
@@ -41,19 +44,24 @@ def _actor(request: Request) -> str:
 
 
 def _subscription_for_tenant(request: Request, subscription_id: str) -> WebhookSubscription:
-    subscription = get_webhook_subscription_store().get(subscription_id)
+    subscription = get_webhook_subscription_store().get(subscription_id, tenant_id=_tenant(request))
     if subscription is None or subscription.tenant_id != _tenant(request):
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
     return subscription
 
 
 @router.post("/webhooks", status_code=201, dependencies=[_dep("config")])
-async def create_webhook_subscription(request: Request, body: dict) -> dict[str, object]:
+def create_webhook_subscription(request: Request, body: dict) -> dict[str, object]:
     """Register a governance webhook destination. Returns the signing secret once."""
     reject_unknown_fields(body, ("url", "event_types", "description", "signing_secret", "allow_private_networks"))
     url = require_scalar_str(body, "url", max_length=2048)
     if not url:
         raise HTTPException(status_code=400, detail="'url' is required")
+    allow_private = body.get("allow_private_networks", False)
+    if not isinstance(allow_private, bool):
+        raise HTTPException(status_code=400, detail="'allow_private_networks' must be a boolean")
+    if allow_private and not env_flag("AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS"):
+        raise HTTPException(status_code=400, detail="private webhook destinations require operator opt-in")
     raw_events = body.get("event_types", [])
     if not isinstance(raw_events, list):
         raise HTTPException(status_code=400, detail="'event_types' must be a list")
@@ -69,7 +77,7 @@ async def create_webhook_subscription(request: Request, body: dict) -> dict[str,
             event_types=event_types,
             description=str(body.get("description", "") or ""),
             signing_secret=str(body.get("signing_secret", "") or ""),
-            allow_private_networks=bool(body.get("allow_private_networks", False)),
+            allow_private_networks=allow_private,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"invalid webhook URL: {sanitize_error(exc)}") from exc
@@ -92,8 +100,10 @@ async def create_webhook_subscription(request: Request, body: dict) -> dict[str,
     }
 
 
-@router.get("/webhooks", dependencies=[_dep("read")])
-async def list_webhook_subscriptions(request: Request, include_disabled: bool = False, limit: int = 200) -> dict[str, object]:
+@router.get("/webhooks", **documented(m.WebhookSubscriptionsResponse), dependencies=[_dep("read")])
+def list_webhook_subscriptions(
+    request: Request, include_disabled: bool = False, limit: Annotated[int, Query(ge=1, le=1000)] = 200
+) -> dict[str, object]:
     """List governance webhook subscriptions for the active tenant."""
     tenant_id = _tenant(request)
     bounded = max(1, min(limit, 1000))
@@ -107,18 +117,18 @@ async def list_webhook_subscriptions(request: Request, include_disabled: bool = 
     }
 
 
-@router.get("/webhooks/{subscription_id}", dependencies=[_dep("read")])
-async def get_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
+@router.get("/webhooks/{subscription_id}", **documented(m.WebhookSubscriptionResponse), dependencies=[_dep("read")])
+def get_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
     """Return one webhook subscription (without the signing secret)."""
     subscription = _subscription_for_tenant(request, subscription_id)
     return {"schema_version": "webhook.subscription.v1", "subscription": subscription.to_public_dict()}
 
 
 @router.post("/webhooks/{subscription_id}/disable", dependencies=[_dep("config")])
-async def disable_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
+def disable_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
     """Disable a subscription without deleting it."""
     _subscription_for_tenant(request, subscription_id)
-    subscription = set_subscription_status(get_webhook_subscription_store(), subscription_id, status="disabled")
+    subscription = set_subscription_status(get_webhook_subscription_store(), subscription_id, tenant_id=_tenant(request), status="disabled")
     if subscription is None:
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
     log_action(
@@ -131,10 +141,10 @@ async def disable_webhook_subscription(request: Request, subscription_id: str) -
 
 
 @router.post("/webhooks/{subscription_id}/enable", dependencies=[_dep("config")])
-async def enable_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
+def enable_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
     """Re-enable a disabled subscription."""
     _subscription_for_tenant(request, subscription_id)
-    subscription = set_subscription_status(get_webhook_subscription_store(), subscription_id, status="active")
+    subscription = set_subscription_status(get_webhook_subscription_store(), subscription_id, tenant_id=_tenant(request), status="active")
     if subscription is None:
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
     log_action(
@@ -147,10 +157,10 @@ async def enable_webhook_subscription(request: Request, subscription_id: str) ->
 
 
 @router.delete("/webhooks/{subscription_id}", dependencies=[_dep("config")])
-async def delete_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
+def delete_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
     """Delete a webhook subscription."""
     _subscription_for_tenant(request, subscription_id)
-    deleted = get_webhook_subscription_store().delete(subscription_id)
+    deleted = get_webhook_subscription_store().delete(subscription_id, tenant_id=_tenant(request))
     if not deleted:
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
     log_action(
@@ -163,7 +173,7 @@ async def delete_webhook_subscription(request: Request, subscription_id: str) ->
 
 
 @router.post("/webhooks/{subscription_id}/test", dependencies=[_dep("config")])
-async def test_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
+def test_webhook_subscription(request: Request, subscription_id: str) -> dict[str, object]:
     """Enqueue a synthetic ``webhook.test`` event directly to this destination.
 
     Bypasses the subscription's event-type filter so an operator can verify

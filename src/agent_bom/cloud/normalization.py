@@ -6,6 +6,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+from agent_bom.core.image_ref import parse_image_ref
 from agent_bom.package_utils import normalize_package_ecosystem
 from agent_bom.security import sanitize_error, sanitize_sensitive_payload, sanitize_text
 
@@ -21,18 +22,23 @@ def resolve_env_or_value(value: str | None, env_var: str, default: str = "") -> 
     return os.environ.get(env_var) or default
 
 
-def coerce_truthy(value: Any) -> bool:
-    """Coerce a provider cell (bool / 'true'/'false' string / None) to bool.
-
-    Provider views (for example Snowflake ACCOUNT_USAGE) return mixed bool and
-    string-boolean values; a plain ``bool(value)`` would treat the string
-    ``"false"`` as truthy.
-    """
+def coerce_bool_or_none(value: Any) -> bool | None:
+    """Decode an explicit provider boolean without treating unknown as false."""
     if isinstance(value, bool):
         return value
     if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("true", "t", "yes", "y", "1"):
+        return True
+    if text in ("false", "f", "no", "n", "0"):
         return False
-    return str(value).strip().lower() in ("true", "t", "yes", "y", "1")
+    return None
+
+
+def coerce_truthy(value: Any) -> bool:
+    """Whether a provider cell explicitly establishes true; unknown is not proof."""
+    return coerce_bool_or_none(value) is True
 
 
 def coerce_int_or_none(value: Any) -> int | None:
@@ -111,23 +117,9 @@ def build_package_purl(*, ecosystem: str, name: str, version: str | None) -> str
 
 
 def parse_container_image_package(image_ref: str) -> tuple[str, str] | None:
-    """Return ``(repository, tag_or_digest_or_latest)`` from an image reference."""
-    image = (image_ref or "").strip()
-    if not image:
-        return None
-    if "@sha256:" in image:
-        name, digest = image.split("@", 1)
-        return (name, digest) if name and digest else None
-    leaf = image.rsplit("/", 1)[-1]
-    if not leaf:
-        return None
-    if ":" in leaf:
-        name, version = image.rsplit(":", 1)
-    else:
-        name, version = image, "latest"
-    if not name:
-        return None
-    return name, version
+    """Return ``(repository, digest_or_tag_or_latest)`` from an image reference."""
+    parsed = parse_image_ref(image_ref or "")
+    return (parsed.name, parsed.version) if parsed.name else None
 
 
 def normalize_cloud_lifecycle_state(
@@ -160,6 +152,7 @@ def build_cloud_origin(
     account_id: str | None = None,
     subscription_id: str | None = None,
     project_id: str | None = None,
+    cluster: str | None = None,
     raw_identity: dict[str, Any] | None = None,
     network: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -179,6 +172,9 @@ def build_cloud_origin(
         scope["subscription_id"] = subscription_id
     if project_id:
         scope["project_id"] = project_id
+    if cluster:
+        # Cluster-local ids (``namespace/pod``) are unique only inside one cluster.
+        scope["cluster"] = cluster
 
     envelope: dict[str, Any] = {
         "normalization_version": "1",
@@ -238,7 +234,12 @@ def sanitize_discovery_warning(value: Any, *, max_len: int = 500) -> str:
 
 def sanitize_discovery_warnings(values: list[Any] | tuple[Any, ...]) -> list[str]:
     """Sanitize a provider/connector warning list."""
-    return [sanitize_discovery_warning(value) for value in values if str(value or "").strip()]
+    sanitized: list[str] = []
+    for value in values:
+        if str(value or "").strip():
+            text = sanitize_discovery_warning(value)
+            sanitized.append(ServiceNotInUse(text) if isinstance(value, ServiceNotInUse) else text)
+    return sanitized
 
 
 def build_cloud_state(
@@ -419,3 +420,16 @@ def build_cloud_scope(
     if source_fields:
         envelope["source_fields"] = [field for field in source_fields if field]
     return envelope
+
+
+class ServiceNotInUse(str):
+    """A discovery gap that means the project does not use this service, not a read failure."""
+
+
+def service_discovery_gap(service: str, exc: Exception) -> str:
+    """A disabled API is recorded as not in use; every other failure stays a coverage warning."""
+    from agent_bom.cloud.aws_inv._base import classify_project_disabled_error
+
+    if classify_project_disabled_error(exc) == "service_disabled":
+        return ServiceNotInUse(f"{service} API is disabled; recorded as not in use.")
+    return sanitize_discovery_warning(f"{service} discovery error: {exc}")

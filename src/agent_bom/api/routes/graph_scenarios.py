@@ -12,8 +12,10 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
+from agent_bom.api.graph_node_alias import resolve_scenario_aliases
 from agent_bom.api.graph_scenario_store import GraphScenarioConflictError
 from agent_bom.api.neptune_graph import NeptuneGraphStore, NeptuneGraphStoreUnsupportedOperationError
+from agent_bom.api.read_models import GraphScenariosResponse, documented, governance_a
 from agent_bom.api.stores import _get_graph_scenario_store, _get_graph_store
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.graph import EntityType, RelationshipType
@@ -219,7 +221,11 @@ def _ensure_supported_graph_backend() -> Any:
 async def _snapshot_state(graph_store: Any, tenant_id: str, scan_id: str) -> tuple[bool, bool, str]:
     try:
         snapshots = await asyncio.to_thread(graph_store.list_snapshots, tenant_id=tenant_id, limit=10_000)
-        latest = await asyncio.to_thread(graph_store.latest_snapshot_id, tenant_id=tenant_id)
+        latest = await asyncio.to_thread(
+            graph_store.latest_snapshot_id,
+            tenant_id=tenant_id,
+            snapshot_kind="scan",
+        )
     except NeptuneGraphStoreUnsupportedOperationError as exc:
         raise HTTPException(status_code=501, detail=sanitize_error(exc)) from exc
     except Exception as exc:
@@ -501,7 +507,7 @@ def _observed_references(scenario: dict[str, Any]) -> set[str]:
     return references
 
 
-@router.get("/graph/scenarios", tags=["graph"])
+@router.get("/graph/scenarios", **documented(GraphScenariosResponse), tags=["graph"])
 async def list_graph_scenarios(request: Request) -> dict[str, Any]:
     _ensure_supported_graph_backend()
     scenarios = await _store_call(_get_graph_scenario_store().list, _tenant(request), limit=100)
@@ -518,14 +524,12 @@ async def create_graph_scenario(request: Request, body: GraphScenarioCreate) -> 
     if not available:
         raise HTTPException(status_code=409, detail="Base graph snapshot is unavailable")
     scenario = await _store_call(
-        _get_graph_scenario_store().create,
-        tenant_id,
-        _new_record(tenant_id, body, created_by=_created_by(request)),
+        _get_graph_scenario_store().create, tenant_id, _new_record(tenant_id, body, created_by=_created_by(request))
     )
     return {"schema": _SCENARIO_SCHEMA, "scenario": _public_scenario(scenario)}
 
 
-@router.get("/graph/scenarios/{scenario_id}", tags=["graph"])
+@router.get("/graph/scenarios/{scenario_id}", **documented(governance_a.GraphScenarioDetailResponse), tags=["graph"])
 async def get_graph_scenario(request: Request, scenario_id: str) -> dict[str, Any]:
     _ensure_supported_graph_backend()
     scenario = await _store_call(_get_graph_scenario_store().get, _tenant(request), scenario_id)
@@ -575,7 +579,7 @@ async def delete_graph_scenario(
     return Response(status_code=204)
 
 
-@router.get("/graph/scenarios/{scenario_id}/comparison", tags=["graph"])
+@router.get("/graph/scenarios/{scenario_id}/comparison", **documented(governance_a.GraphScenarioComparisonResponse), tags=["graph"])
 async def compare_graph_scenario(
     request: Request,
     scenario_id: str,
@@ -667,10 +671,9 @@ async def compare_graph_scenario(
         raise HTTPException(status_code=501, detail=sanitize_error(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=sanitize_error(exc, generic=True)) from exc
-
-    current["node_count"] = int(stats.get("total_nodes", 0))
-    current["edge_count"] = int(stats.get("total_edges", 0))
+    current.update(node_count=int(stats.get("total_nodes", 0)), edge_count=int(stats.get("total_edges", 0)))
     source_completeness = graph.completeness.to_dict()
+    scenario = await asyncio.to_thread(resolve_scenario_aliases, graph_store, tenant_id, scan_id, scenario)
     observed_refs = _observed_references(scenario)
     if observed_refs:
         try:

@@ -7,7 +7,7 @@ from agent_bom.secret_scanner import scan_secrets
 
 def test_scan_secrets_detects_real_findings_and_skips_test_fixtures(tmp_path: Path):
     (tmp_path / ".env").write_text(
-        "DB_PASSWORD=supersecret123\nCONTACT_EMAIL=alice@example.com\n",
+        "DB_PASSWORD=supersecret123\nCONTACT_EMAIL=alice@acme-widgets.net\n",
         encoding="utf-8",
     )
     (tmp_path / "app.py").write_text(
@@ -27,7 +27,7 @@ def test_scan_secrets_detects_real_findings_and_skips_test_fixtures(tmp_path: Pa
     assert all(not finding.file_path.startswith("tests/") for finding in result.findings)
     assert result.files_scanned == 2
     assert all("supersecret123" not in finding.matched_preview for finding in result.findings)
-    assert all("alice@example.com" not in finding.matched_preview for finding in result.findings)
+    assert all("alice@acme-widgets.net" not in finding.matched_preview for finding in result.findings)
     assert all("sk-proj" not in finding.matched_preview for finding in result.findings)
     assert {finding.matched_preview for finding in result.findings} == {
         "[CREDENTIAL_REDACTED]",
@@ -140,7 +140,7 @@ def test_scan_secrets_still_flags_literal_token_passed_to_a_call(tmp_path: Path)
     # The call-assignment suppression must not hide a real literal secret that
     # merely happens to be passed as a function argument.
     (tmp_path / "loader.py").write_text(
-        'aws_key = load("AKIAIOSFODNN7EXAMPLE")\n',
+        'aws_key = load("' + "AKIA" + "IOSFODNN7EXAMPLZ" + '")\n',
         encoding="utf-8",
     )
 
@@ -197,3 +197,39 @@ def test_scan_secrets_skips_agent_bom_own_reports(tmp_path: Path):
     )
     result = scan_secrets(tmp_path)
     assert result.total == 0
+
+
+def test_password_in_a_connection_string_is_a_critical_credential_not_an_email(tmp_path: Path):
+    """`user:pass@host` in a DSN is a credential; the `pass@host` tail is not an email."""
+    cursor = tmp_path / ".cursor"
+    cursor.mkdir()
+    (cursor / "mcp.json").write_text(
+        '{"mcpServers": {"pg": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres", '
+        '"postgresql://admin:SuperSecret1@db.internal:5432/prod"]}}}\n',
+        encoding="utf-8",
+    )
+
+    result = scan_secrets(tmp_path)
+
+    findings = {(f.file_path, f.secret_type, f.severity, f.category) for f in result.findings}
+    assert findings == {(".cursor/mcp.json", "Connection String", "critical", "credential")}
+    assert all("SuperSecret1" not in f.matched_preview for f in result.findings)
+
+
+def test_connection_string_schemes_and_non_credentials(tmp_path: Path):
+    (tmp_path / "config.yaml").write_text(
+        "a: mongodb+srv://svc:p4ssw0rdX@cluster0.example.net/db\n"
+        "b: rediss://default:tok3nValue@cache.internal:6380\n"
+        "c: postgres://db.internal:5432/prod\n"
+        "d: postgresql://app:${DB_PASSWORD}@db.internal/prod\n"
+        "e: ops@acme-widgets.net\n",
+        encoding="utf-8",
+    )
+
+    result = scan_secrets(tmp_path)
+
+    by_line = {(f.line_number, f.secret_type) for f in result.findings}
+    assert (1, "Connection String") in by_line
+    assert (2, "Connection String") in by_line
+    assert not any(line in (3, 4) for line, _ in by_line), by_line
+    assert (5, "Email Address") in by_line

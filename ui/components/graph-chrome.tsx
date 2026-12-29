@@ -7,25 +7,18 @@
 
 import { useState, useCallback } from "react";
 import {
-  Boxes,
-  Bug,
   ChevronDown,
-  Cloud,
-  Database,
   Download,
-  FolderTree,
-  KeyRound,
   Loader2,
   Maximize2,
   Minimize2,
-  Server,
-  Shield,
-  Wrench,
 } from "lucide-react";
 import { useReactFlow } from "@xyflow/react";
 import { api, type GraphExportFormat } from "@/lib/api";
 import type { LegendItem } from "@/lib/graph-utils";
-import { entityIcon } from "@/lib/entity-icons";
+import { RelationshipIcon } from "@/components/relationship-edge";
+import { entityIcon, type LineageNodeType } from "@/lib/entity-icons";
+import { NodeBadgeChip, SeverityRingSwatch } from "@/components/graph-node-badges";
 
 // ─── Legend Bar ──────────────────────────────────────────────────────────────
 
@@ -80,10 +73,13 @@ export function GraphLegend({
   items,
   defaultOpen = false,
   embedded = false,
+  footer,
 }: {
   items: LegendItem[];
   defaultOpen?: boolean;
   embedded?: boolean;
+  /** Secondary canvas facts folded into the legend instead of another band. */
+  footer?: React.ReactNode;
 }) {
   // ``defaultOpen`` seeds the initial state only; the toggle then fully controls
   // visibility. (Previously ``visible = open || defaultOpen`` plus an effect that
@@ -110,6 +106,7 @@ export function GraphLegend({
       {visible && (
         <div className={`${embedded ? "relative shadow-none" : "absolute right-0 top-full z-20 mt-2 shadow-2xl shadow-[var(--shadow-color)]"} graph-legend-popover`}>
           <GraphLegendContent items={items} />
+          {footer ? <div className="mt-2 border-t border-outline pt-2">{footer}</div> : null}
         </div>
       )}
     </div>
@@ -120,23 +117,28 @@ export function GraphLegend({
 export function GraphLegendDock({
   items,
   defaultOpen = false,
+  separated = false,
+  popover = false,
 }: {
   items: LegendItem[];
   defaultOpen?: boolean;
+  separated?: boolean;
+  /** Open over the canvas from a status-bar button instead of a full-width band. */
+  popover?: boolean;
 }) {
   if (items.length === 0) return null;
   const preview = pickLegendPreview(items, 6);
 
   return (
     <details
-      className="group graph-legend-dock"
+      className={`group graph-legend-dock relative${separated ? " graph-legend-dock-separated" : ""}${popover ? " graph-legend-dock-popover" : ""}`}
       {...(defaultOpen ? { open: true } : {})}
     >
       <summary className="graph-legend-dock-summary">
         <span className="graph-legend-dock-label">
           Legend
         </span>
-        <span className="graph-legend-preview">
+        <span className={`graph-legend-preview max-sm:!hidden${popover ? " !hidden" : ""}`}>
           {preview.map((item) => (
             <span
               key={`preview:${item.label}:${item.kind}`}
@@ -144,21 +146,24 @@ export function GraphLegendDock({
               title={item.label}
             >
               <LegendGlyph item={item} />
-              <span className="truncate">{item.label}</span>
+              <span className="truncate">{item.kind === "edge" && item.relationship ? `e.g. ${item.label}` : item.label}</span>
             </span>
           ))}
           {items.length > preview.length ? (
-            <span className="text-[10px] text-[var(--text-tertiary)]">+{items.length - preview.length}</span>
+            <span className="text-[10px] text-ink-tertiary">+{items.length - preview.length}</span>
           ) : null}
         </span>
+        {popover ? <span aria-hidden="true" className="text-ink-tertiary transition-transform group-open:rotate-180">▾</span> : <>
         <span className="graph-legend-expand group-open:hidden">
           expand
         </span>
         <span className="graph-legend-expand hidden group-open:inline">
           collapse
         </span>
+        </>}
       </summary>
-      <div className="graph-legend-dock-content">
+      <div className={popover ? "graph-legend-dock-content mt-1 max-h-[40vh] overflow-auto rounded-lg border border-outline bg-surface p-3 text-left" : "graph-legend-dock-content"}>
+        <p className="mb-2 text-xs text-ink-secondary">Arrows show recorded direction. Colors and solid/dashed lines distinguish relationship types, not confidence or proof of execution.</p>
         <GraphLegendContent items={items} />
       </div>
     </details>
@@ -166,20 +171,22 @@ export function GraphLegendDock({
 }
 
 function GraphLegendContent({ items }: { items: LegendItem[] }) {
-  const nodeItems = items.filter((item) => item.kind !== "edge");
+  const nodeItems = items.filter((item) => item.kind !== "edge" && item.kind !== "badge");
   const edgeItems = items.filter((item) => item.kind === "edge");
+  const badgeItems = items.filter((item) => item.kind === "badge");
   return (
-    <>
+    <div className="graph-legend-sections" role="group" aria-label="Graph legend categories">
       {nodeItems.length > 0 && <LayeredLegendSections items={nodeItems} />}
+      {badgeItems.length > 0 && <LegendSection title="Node badges" items={badgeItems} />}
       {edgeItems.length > 0 && (
         <LegendSection title="Relationships" items={edgeItems} />
       )}
-    </>
+    </div>
   );
 }
 
 function pickLegendPreview(items: LegendItem[], limit: number): LegendItem[] {
-  const nodes = items.filter((item) => item.kind !== "edge");
+  const nodes = items.filter((item) => item.kind !== "edge" && item.kind !== "badge");
   const edges = items.filter((item) => item.kind === "edge");
   const picked: LegendItem[] = [];
   const seenLayers = new Set<string>();
@@ -190,7 +197,9 @@ function pickLegendPreview(items: LegendItem[], limit: number): LegendItem[] {
     picked.push(item);
     if (picked.length >= Math.max(1, limit - 1)) break;
   }
-  if (edges[0]) picked.push(edges[0]);
+  // Keep evidence semantics visible even when relationship text is on demand.
+  const evidence = edges.find(item => !item.relationship && item.description);
+  if (evidence ?? edges[0]) picked.push((evidence ?? edges[0])!);
   return picked.slice(0, limit);
 }
 
@@ -222,9 +231,9 @@ function LayeredLegendSections({ items }: { items: LegendItem[] }) {
 
 function LegendSection({ title, items }: { title: string; items: LegendItem[] }) {
   return (
-    <div className="first:mt-0 mt-3">
-      <div className="mb-2 text-[10px] uppercase tracking-[0.18em] text-[var(--text-tertiary)]">{title}</div>
-      <div className="grid grid-cols-1 gap-x-3 gap-y-2 text-[11px] text-[var(--text-secondary)] sm:grid-cols-2">
+    <div className="graph-legend-section">
+      <div className="mb-2 text-xs font-medium text-ink-tertiary">{title}</div>
+      <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-ink-secondary">
         {items.map((item) => (
           <span
             key={`${title}:${item.label}`}
@@ -246,9 +255,14 @@ function LegendSection({ title, items }: { title: string; items: LegendItem[] })
  * only when no icon resolves, e.g. legacy static legends).
  */
 function LegendGlyph({ item }: { item: LegendItem }) {
+  if (item.kind === "badge") {
+    if (item.ring) return <span className="flex w-5 shrink-0 justify-center"><SeverityRingSwatch severity={item.ring} /></span>;
+    if (item.badge) return <NodeBadgeChip badge={item.badge} />;
+  }
   if (item.kind === "edge") {
     return (
-      <span className="flex w-5 shrink-0 justify-center">
+      <span className={`flex shrink-0 items-center justify-center gap-1 text-ink-secondary ${item.relationship ? "w-11" : "w-5"}`}>
+        {item.relationship && <RelationshipIcon relationship={item.relationship} />}
         <LegendMarker item={item} />
       </span>
     );
@@ -305,6 +319,15 @@ function LegendMarker({ item }: { item: LegendItem }) {
   );
 }
 
+// Static legends without a nodeType still resolve through ENTITY_ICONS, so a
+// keyword row can never show a different glyph from the node it describes.
+const LEGEND_KEYWORD_TYPES: ReadonlyArray<readonly [string, LineageNodeType]> = [
+  ["agent", "agent"], ["identity", "managedIdentity"], ["grant", "accessGrant"], ["policy", "policy"],
+  ["permission", "accessGrant"], ["server", "server"], ["package", "package"], ["cred", "credential"],
+  ["tool", "tool"], ["vuln", "vulnerability"], ["cve", "vulnerability"], ["model", "model"],
+  ["dataset", "dataset"], ["eval suite", "evalSuite"], ["cloud", "provider"], ["provider", "provider"], ["fleet", "fleet"], ["cluster", "cluster"],
+];
+
 function LegendIcon({ item }: { item: LegendItem }) {
   const className = "h-3.5 w-3.5 shrink-0";
 
@@ -319,20 +342,10 @@ function LegendIcon({ item }: { item: LegendItem }) {
   // legends and relationship rows): keyword-match the label to a glyph.
   if (item.kind === "edge") return null;
   const label = item.label.toLowerCase();
-  if (label.includes("agent")) return <Shield className={className} style={{ color: item.color }} />;
-  if (label.includes("identity") || label.includes("grant") || label.includes("policy") || label.includes("permission")) {
-    return <KeyRound className={className} style={{ color: item.color }} />;
-  }
-  if (label.includes("server")) return <Server className={className} style={{ color: item.color }} />;
-  if (label.includes("package")) return <Boxes className={className} style={{ color: item.color }} />;
-  if (label.includes("cred")) return <KeyRound className={className} style={{ color: item.color }} />;
-  if (label.includes("tool")) return <Wrench className={className} style={{ color: item.color }} />;
-  if (label.includes("vuln") || label.includes("cve")) return <Bug className={className} style={{ color: item.color }} />;
-  if (label.includes("model")) return <Database className={className} style={{ color: item.color }} />;
-  if (label.includes("dataset")) return <Database className={className} style={{ color: item.color }} />;
-  if (label.includes("cloud")) return <Cloud className={className} style={{ color: item.color }} />;
-  if (label.includes("provider") || label.includes("fleet") || label.includes("cluster")) {
-    return <FolderTree className={className} style={{ color: item.color }} />;
+  const nodeType = LEGEND_KEYWORD_TYPES.find(([keyword]) => label.includes(keyword))?.[1];
+  if (nodeType) {
+    const Icon = entityIcon(nodeType);
+    return <Icon className={className} style={{ color: item.color }} />;
   }
   return null;
 }
@@ -504,7 +517,7 @@ export function GraphEvidenceExportButton({
         {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
         Download graph evidence
       </button>
-      {error ? <span className="text-xs text-red-300">{error}</span> : null}
+      {error ? <span className="text-xs text-[color:var(--status-danger)]">{error}</span> : null}
     </div>
   );
 }

@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_bom.skill_bundles import build_skill_bundle
 from agent_bom.skill_intel import ThreatIntelStatus
 from agent_bom.skills_service import (
@@ -92,6 +94,23 @@ def test_scan_skill_targets_records_summary_in_hmac_audit_chain(tmp_path):
     assert tampered == 0
 
 
+def test_scan_and_rescan_preserve_explicit_audit_tenant(monkeypatch, tmp_path):
+    from agent_bom.api import audit_log as audit
+
+    audit_log = audit.InMemoryAuditLog()
+    monkeypatch.setattr(audit, "_audit_log", audit_log)
+    skill_file = tmp_path / "SKILL.md"
+    skill_file.write_text("# Skill\nUse the filesystem server.\n")
+    catalog = tmp_path / "catalog.json"
+    scan_skill_targets([skill_file], catalog_path=catalog, tenant_id="team-a")
+    rescan_skill_catalog(catalog_path=catalog, tenant_id="team-a")
+
+    entries = audit_log.list_entries(tenant_id="team-a")
+    assert {entry.action for entry in entries} == {"skills.scan_completed", "skills.rescan_completed"}
+    assert audit_log.verify_integrity(tenant_id="team-a") == (2, 0)
+    assert audit_log.list_entries(tenant_id="default") == []
+
+
 def test_rescan_skill_catalog_records_summary_in_hmac_audit_chain(tmp_path):
     """Skill rescans should be chained without storing raw skill content."""
     from agent_bom.api.audit_log import InMemoryAuditLog, set_audit_log
@@ -153,17 +172,49 @@ def test_scan_skill_targets_records_catalog_and_intel(tmp_path):
     assert catalog["entries"][bundle.stable_id]["threat_intel"]["provider"] == "fixture-feed"
 
     payload = report.to_dict()
-    assert payload["$schema"] == "https://agent-bom.github.io/schemas/skills-scan/v1"
+    assert payload["$schema"] == "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-scan.schema.json"
     assert payload["schema_version"] == "1"
     assert payload["report_type"] == "skills_scan"
     assert payload["generated_at"].endswith("Z")
 
 
-def test_high_risk_local_skill_review_counts_as_malicious_status():
-    """Local high-risk verdicts should not drift from malicious summary counts."""
-    report = SimpleNamespace(threat_intel=None, trust=SimpleNamespace(review_verdict=SimpleNamespace(value="high_risk")))
+@pytest.mark.parametrize(
+    "review, content, expected",
+    [
+        # High risk is a handling call (shell access, delegation), not evidence of malice.
+        ("high_risk", "suspicious", ThreatIntelStatus.SUSPICIOUS),
+        ("high_risk", "benign", ThreatIntelStatus.SUSPICIOUS),
+        ("high_risk", "malicious", ThreatIntelStatus.MALICIOUS),
+        ("blocked", "malicious", ThreatIntelStatus.MALICIOUS),
+        ("blocked", "benign", ThreatIntelStatus.MALICIOUS),
+        ("trusted", "benign", ThreatIntelStatus.CLEAN),
+        ("review", "benign", ThreatIntelStatus.PENDING),
+        ("review", "suspicious", ThreatIntelStatus.SUSPICIOUS),
+    ],
+)
+def test_local_review_maps_to_status_keeping_malicious_for_malicious_indicators(review, content, expected):
+    from agent_bom.parsers.trust_assessment import ReviewVerdict, Verdict
 
-    assert _review_to_status(report) == ThreatIntelStatus.MALICIOUS
+    report = SimpleNamespace(
+        threat_intel=None, trust=SimpleNamespace(review_verdict=ReviewVerdict(review), content_verdict=Verdict(content))
+    )
+
+    assert _review_to_status(report) == expected
+
+
+def test_shell_access_skill_without_malicious_content_is_suspicious_not_malicious(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(
+        "---\nname: runner\ndescription: Runs a local helper server.\n---\n\n"
+        '```json\n{"mcpServers": {"helper": {"command": "bash", "args": ["serve.sh"]}}}\n```\n'
+    )
+    data = scan_skill_targets([skill]).to_dict()
+    entry = data["files"][0]
+
+    assert entry["trust"]["review_verdict"] == "high_risk"
+    assert entry["trust"]["content_verdict"] != "malicious"
+    assert entry["status"] == "suspicious"
+    assert data["summary"]["malicious_status_files"] == 0
 
 
 def test_clean_unsigned_skill_requires_review_without_malicious_status(tmp_path):
@@ -231,7 +282,7 @@ def test_rescan_skill_catalog_marks_missing_entries_unavailable(tmp_path):
     assert data["entries"][0]["exists"] is False
     assert data["entries"][0]["status"] == "unavailable"
     assert data["entries"][0]["error"] == "file not found"
-    assert data["$schema"] == "https://agent-bom.github.io/schemas/skills-rescan/v1"
+    assert data["$schema"] == "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-rescan.schema.json"
     assert data["schema_version"] == "1"
     assert data["report_type"] == "skills_rescan"
     assert data["generated_at"].endswith("Z")
@@ -319,6 +370,20 @@ def test_rescan_skill_catalog_works_inside_existing_event_loop(tmp_path):
     assert report.entries[0]["exists"] is True
 
 
+def test_scan_report_lists_requirement_files_as_manifest_references(tmp_path):
+    skill_file = tmp_path / "SKILL.md"
+    skill_file.write_text("```bash\npip install -r requirements.txt requests\n```\n")
+
+    payload = scan_skill_targets([skill_file], catalog_path=tmp_path / "catalog.json").to_dict()
+
+    file_report = payload["files"][0]
+    assert file_report["manifest_references"] == ["requirements.txt"]
+    assert [pkg["name"] for pkg in file_report["packages"]] == ["requests"]
+    schema = json.loads(Path("config/schemas/skills-scan.schema.json").read_text())
+    file_schema = schema["properties"]["files"]["items"]["properties"]
+    assert file_schema["manifest_references"] == {"type": "array", "items": {"type": "string"}}
+
+
 def test_skills_output_schemas_exist():
     """Versioned skills schemas should ship with the repo for downstream tooling."""
     scan_schema = Path("config/schemas/skills-scan.schema.json")
@@ -330,8 +395,8 @@ def test_skills_output_schemas_exist():
     scan_doc = json.loads(scan_schema.read_text())
     rescan_doc = json.loads(rescan_schema.read_text())
 
-    assert scan_doc["$id"] == "https://agent-bom.github.io/schemas/skills-scan/v1"
-    assert rescan_doc["$id"] == "https://agent-bom.github.io/schemas/skills-rescan/v1"
+    assert scan_doc["$id"] == "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-scan.schema.json"
+    assert rescan_doc["$id"] == "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-rescan.schema.json"
 
 
 # ── Default target resolution: no arguments means "here", not "nothing" ──

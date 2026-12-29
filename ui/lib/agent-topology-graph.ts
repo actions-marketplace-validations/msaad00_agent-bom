@@ -1,21 +1,22 @@
 import type { Edge, Node } from "@xyflow/react";
 
 import type { Agent } from "@/lib/api";
+import { agentRecordDisplayName, formatEntityId } from "@/lib/display-name";
+import { credentialEnvKeys } from "@/lib/credential-key";
 
 export const MAX_TOPOLOGY_AGENTS = 75;
 export const MAX_TOPOLOGY_SERVERS = 220;
-export const MAX_PATH_AGENTS = 8;
-export const MAX_PATH_SERVERS = 12;
-
-export type TopologyLens = "path" | "full";
 export type TopologyFilter = "all" | "attention" | "credentialed" | "unlinked";
+export type TopologySelection =
+  | { kind: "agent"; name: string; agentKey?: string }
+  | { kind: "server"; serviceKey: string; label: string };
 
 type MCPServer = NonNullable<Agent["mcp_servers"]>[number];
 
 export interface TopologyServiceSummary {
   key: string;
   label: string;
-  agentNames: Set<string>;
+  agentKeys: Set<string>;
   pkgCount: number;
   toolCount: number;
   hasCredentials: boolean;
@@ -24,16 +25,9 @@ export interface TopologyServiceSummary {
   riskScore: number;
 }
 
-export interface TopologyEdgeInsight {
-  agentName: string;
-  serviceKey: string;
-  riskScore: number;
-  hasCredentials: boolean;
-  vulnCount: number;
-}
-
 export function topologyAgentTypeLabel(agentType: string): string {
   const labels: Record<string, string> = {
+    ide: "IDE",
     cursor: "Cursor IDE",
     "claude-desktop": "Claude Desktop",
     "codex-cli": "Codex CLI",
@@ -48,15 +42,21 @@ export function topologyAgentTypeLabel(agentType: string): string {
 }
 
 export function topologyAgentDisplayName(agent: Agent): string {
-  const enrollment = typeof agent.enrollment_name === "string" ? agent.enrollment_name.trim() : "";
-  if (enrollment) return enrollment;
-  return formatInventoryAgentLabel(agent.name);
+  return agentRecordDisplayName(agent);
 }
 
+/** Recorded identity wins over display labels; legacy scope is never inferred. */
+export function topologyAgentKey(agent: Agent): string {
+  if (agent.canonical_id || agent.stable_id) return agent.canonical_id || agent.stable_id!;
+  if (agent.source_id || agent.config_path) {
+    return JSON.stringify([agent.agent_type, agent.name, agent.source_id ?? "", agent.config_path ?? ""]);
+  }
+  return agent.name;
+}
+
+/** Humanize slug identifiers only; a name with spaces is already a display name. */
 export function formatInventoryAgentLabel(name: string): string {
-  return name
-    .replace(/[-_]/g, " ")
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+  return formatEntityId(name);
 }
 
 export function serverVulnerabilityCount(server: MCPServer): number {
@@ -69,7 +69,7 @@ export function serverVulnerabilityCount(server: MCPServer): number {
 export function serverHasCredentials(server: MCPServer): boolean {
   return Boolean(
     server.has_credentials ||
-      Object.keys(server.env ?? {}).length > 0 ||
+      credentialEnvKeys(server.env).length > 0 ||
       (server.credential_env_vars?.length ?? 0) > 0,
   );
 }
@@ -112,7 +112,7 @@ export function buildServiceSummaries(agents: Agent[]): Map<string, TopologyServ
       const existing = summaries.get(key) ?? {
         key,
         label: server.name,
-        agentNames: new Set<string>(),
+        agentKeys: new Set<string>(),
         pkgCount: 0,
         toolCount: 0,
         hasCredentials: false,
@@ -120,7 +120,7 @@ export function buildServiceSummaries(agents: Agent[]): Map<string, TopologyServ
         warningCount: 0,
         riskScore: 0,
       };
-      existing.agentNames.add(agent.name);
+      existing.agentKeys.add(topologyAgentKey(agent));
       existing.pkgCount += server.packages?.length ?? 0;
       existing.toolCount += server.tools?.length ?? 0;
       existing.hasCredentials = existing.hasCredentials || serverHasCredentials(server);
@@ -134,50 +134,31 @@ export function buildServiceSummaries(agents: Agent[]): Map<string, TopologyServ
   return summaries;
 }
 
-export function rankTopologyEdges(agents: Agent[]): TopologyEdgeInsight[] {
-  const edges: TopologyEdgeInsight[] = [];
-  for (const agent of agents) {
-    for (const server of agent.mcp_servers ?? []) {
-      edges.push({
-        agentName: agent.name,
-        serviceKey: serviceKey(server),
-        riskScore: edgeRiskScore(server),
-        hasCredentials: serverHasCredentials(server),
-        vulnCount: serverVulnerabilityCount(server),
-      });
-    }
-  }
-  return edges.sort(
-    (left, right) =>
-      right.riskScore - left.riskScore ||
-      right.vulnCount - left.vulnCount ||
-      left.agentName.localeCompare(right.agentName),
-  );
+export function filterTopologyAgents(agents: Agent[], filter: TopologyFilter): Agent[] {
+  if (filter === "all") return agents;
+  if (filter === "unlinked") return agents.filter((agent) => (agent.mcp_servers?.length ?? 0) === 0);
+  return agents.map((agent) => ({
+    ...agent,
+    mcp_servers: (agent.mcp_servers ?? []).filter((server) => serverMatchesFilter(server, filter)),
+  })).filter((agent) => agent.mcp_servers.length > 0);
 }
 
-export function selectAgentsForLens(agents: Agent[], lens: TopologyLens): Agent[] {
-  if (lens === "full" || agents.length <= MAX_PATH_AGENTS) return agents;
-
-  const rankedEdges = rankTopologyEdges(agents);
-  const agentNames = new Set<string>();
-  const serviceKeys = new Set<string>();
-
-  for (const edge of rankedEdges) {
-    if (agentNames.size >= MAX_PATH_AGENTS && !agentNames.has(edge.agentName)) continue;
-    agentNames.add(edge.agentName);
-    serviceKeys.add(edge.serviceKey);
-    if (agentNames.size >= MAX_PATH_AGENTS && serviceKeys.size >= Math.min(MAX_PATH_SERVERS, rankedEdges.length)) {
-      break;
-    }
+/** Bound the view without dropping a retained service's explicit memberships. */
+export function limitTopologyAgents(agents: Agent[]): Agent[] {
+  const services = new Set<string>();
+  const selected: Agent[] = [];
+  const ordered = [...agents].sort((a, b) => agentRiskScore(b) - agentRiskScore(a) || a.name.localeCompare(b.name));
+  for (const agent of ordered) {
+    if (selected.length >= MAX_TOPOLOGY_AGENTS) break;
+    const servers = (agent.mcp_servers ?? []).filter((server) => {
+      const key = serviceKey(server);
+      if (!services.has(key) && services.size >= MAX_TOPOLOGY_SERVERS) return false;
+      services.add(key);
+      return true;
+    });
+    if (servers.length > 0 || !agent.mcp_servers?.length) selected.push({ ...agent, mcp_servers: servers });
   }
-
-  return agents
-    .filter((agent) => agentNames.has(agent.name))
-    .map((agent) => ({
-      ...agent,
-      mcp_servers: (agent.mcp_servers ?? []).filter((server) => serviceKeys.has(serviceKey(server))),
-    }))
-    .filter((agent) => (agent.mcp_servers?.length ?? 0) > 0);
+  return selected;
 }
 
 export function buildTopologyGraph(agents: Agent[]): { nodes: Node[]; edges: Edge[] } {
@@ -189,7 +170,7 @@ export function buildTopologyGraph(agents: Agent[]): { nodes: Node[]; edges: Edg
     return (
       right.riskScore - left.riskScore ||
       Number(right.hasCredentials) - Number(left.hasCredentials) ||
-      right.agentNames.size - left.agentNames.size ||
+      right.agentKeys.size - left.agentKeys.size ||
       left.label.localeCompare(right.label)
     );
   });
@@ -201,13 +182,15 @@ export function buildTopologyGraph(agents: Agent[]): { nodes: Node[]; edges: Edg
     const totalVulns = servers.reduce((sum, server) => sum + serverVulnerabilityCount(server), 0);
     const credCount = servers.filter(serverHasCredentials).length;
     nodes.push({
-      id: `agent-${agent.name}`,
+      id: `agent-${topologyAgentKey(agent)}`,
       type: "agentNode",
       position: { x: 0, y: 0 },
       data: {
         label: topologyAgentDisplayName(agent),
         slug: agent.name,
+        agentKey: topologyAgentKey(agent),
         typeLabel: topologyAgentTypeLabel(agent.agent_type || "agent"),
+        agentType: agent.agent_type,
         serverCount: servers.length,
         vulnCount: totalVulns,
         credCount,
@@ -225,19 +208,19 @@ export function buildTopologyGraph(agents: Agent[]): { nodes: Node[]; edges: Edg
       data: {
         label: service.label,
         serviceKey: service.key,
-        agentCount: service.agentNames.size,
+        agentCount: service.agentKeys.size,
         pkgCount: service.pkgCount,
         toolCount: service.toolCount,
         hasCredentials: service.hasCredentials,
         vulnCount: service.vulnCount,
-        shared: service.agentNames.size > 1,
+        shared: service.agentKeys.size > 1,
         riskScore: service.riskScore,
       },
     });
   }
 
   for (const agent of agents) {
-    const agentId = `agent-${agent.name}`;
+    const agentId = `agent-${topologyAgentKey(agent)}`;
     for (const server of agent.mcp_servers ?? []) {
       const key = serviceKey(server);
       if (!visibleServiceKeys.has(key)) continue;
@@ -268,7 +251,7 @@ export function topologySummary(agents: Agent[]) {
   const attentionServers = [...serviceSummaries.values()].filter(
     (service) => service.hasCredentials || service.vulnCount > 0 || service.warningCount > 0,
   ).length;
-  const sharedServers = [...serviceSummaries.values()].filter((service) => service.agentNames.size > 1).length;
+  const sharedServers = [...serviceSummaries.values()].filter((service) => service.agentKeys.size > 1).length;
 
   return {
     agents: agents.length,
@@ -276,8 +259,8 @@ export function topologySummary(agents: Agent[]) {
     uniqueServices: serviceSummaries.size,
     packages: servers.reduce((sum, server) => sum + (server.packages?.length ?? 0), 0),
     tools: servers.reduce((sum, server) => sum + (server.tools?.length ?? 0), 0),
-    vulnerableServers: servers.filter((server) => serverVulnerabilityCount(server) > 0).length,
-    credentialedServers: servers.filter(serverHasCredentials).length,
+    vulnerableServers: [...serviceSummaries.values()].filter((service) => service.vulnCount > 0).length,
+    credentialedServers: [...serviceSummaries.values()].filter((service) => service.hasCredentials).length,
     attentionServers,
     sharedServers,
     unlinkedAgents: agents.filter((agent) => (agent.mcp_servers?.length ?? 0) === 0).length,

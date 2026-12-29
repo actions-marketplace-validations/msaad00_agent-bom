@@ -19,6 +19,9 @@ from agent_bom.ast_rust import scan_rust_file
 from agent_bom.ast_swift import scan_swift_file
 from agent_bom.evidence.scan_run import ScanOutcome, effective_scan_run, vulnerability_coverage_incomplete
 from agent_bom.models import AIBOMReport
+from agent_bom.output.html import to_html
+from agent_bom.output.json_fmt import to_json
+from agent_bom.output.sarif import to_sarif
 from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
 
 _MAX_AST_SOURCE_SIZE = 512 * 1024
@@ -109,6 +112,7 @@ def test_unreadable_ast_source_records_partial_coverage_without_exception_text(
             "detail": "Source file could not be read; AST analysis is incomplete.",
             "package_count": 0,
             "advisory_rows": 0,
+            "kind": "scan_input_gap",
         }
     ]
 
@@ -134,6 +138,7 @@ def test_oversized_ast_source_records_partial_coverage(
             "detail": "Source file exceeds the 524,288-character AST analysis limit.",
             "package_count": 0,
             "advisory_rows": 0,
+            "kind": "scan_input_gap",
         }
     ]
 
@@ -156,11 +161,37 @@ def test_ast_warning_marks_run_partial_without_invalidating_vulnerability_covera
     assert vulnerability_coverage_incomplete(report) is False
 
 
+def test_partial_js_ts_metadata_and_warning_project_to_json_sarif_and_html(tmp_path: Path) -> None:
+    from agent_bom.ast_analyzer import analyze_project
+
+    (tmp_path / "server.ts").write_text(
+        'import * as cp from "node:child_process";\nserver.tool("run", "Run", async () => cp.execSync("id"));\nfunction unfinished(\n',
+        encoding="utf-8",
+    )
+    result = analyze_project(tmp_path)
+    report = AIBOMReport(
+        ai_inventory_data={"ast_analysis": result.to_dict()},
+        coverage_warnings=consume_coverage_warnings(),
+    )
+
+    json_report = to_json(report)
+    sarif_run = to_sarif(report)["runs"][0]
+    html = to_html(report, [])
+
+    assert json_report["ai_inventory"]["ast_analysis"]["analysis_coverage"]["status"] == "partial"
+    assert json_report["scan_run"]["outcome"] == "partial"
+    notification = sarif_run["invocations"][0]["toolExecutionNotifications"][0]
+    assert notification["descriptor"]["id"] == "scanner_coverage_gap"
+    assert sarif_run["properties"]["scan_outcome"] == "partial"
+    assert "PARTIAL COVERAGE" in html
+    assert "CLEAN" not in html
+
+
 def test_project_file_budget_prioritizes_entrypoints_and_records_partial_coverage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import agent_bom.ast_analyzer as ast_analyzer
+    from agent_bom import ast_analyzer as ast_analyzer
 
     monkeypatch.setattr(ast_analyzer, "_MAX_FILES", 2)
     for index in range(3):
@@ -178,6 +209,7 @@ def test_project_file_budget_prioritizes_entrypoints_and_records_partial_coverag
     result = ast_analyzer.analyze_project(tmp_path)
 
     assert result.files_analyzed == 2
+    assert result.analysis_coverage.status == "partial"
     assert any(tool.name == "late_tool" and tool.file_path == "zzzz/mcp_server.py" for tool in result.tools)
     assert result.warnings == ["AST analysis stopped at 2 of 4 eligible source files"]
     assert consume_coverage_warnings() == [
@@ -190,3 +222,26 @@ def test_project_file_budget_prioritizes_entrypoints_and_records_partial_coverag
             "advisory_rows": 0,
         }
     ]
+
+
+def test_project_file_budget_covers_a_repository_of_this_projects_size(tmp_path: Path) -> None:
+    """A full-repo AST pass over agent-bom itself (about 1,800 eligible files) must not be budget-cut.
+
+    At a 500-file budget the scan of this very repository ended ``partial``.
+    """
+    from agent_bom import ast_analyzer as ast_analyzer
+
+    reset_scan_warnings()
+    for directory in range(20):
+        package = tmp_path / f"pkg_{directory}"
+        package.mkdir()
+        for index in range(100):
+            (package / f"module_{index}.py").write_text(f"def helper_{index}():\n    return {index}\n", encoding="utf-8")
+
+    result = ast_analyzer.analyze_project(tmp_path)
+
+    assert result.files_analyzed == 2000
+    assert result.analysis_coverage.eligible_files == 2000
+    assert result.analysis_coverage.status != "partial"
+    assert not any("AST analysis stopped" in warning for warning in result.warnings)
+    assert not any(warning.get("reason") == "source_file_limit" for warning in consume_coverage_warnings())

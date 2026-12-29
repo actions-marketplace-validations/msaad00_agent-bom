@@ -19,10 +19,21 @@ function baseNode(overrides: Partial<LineageNodeData> = {}): LineageNodeData {
 }
 
 describe("graph-entity-detail", () => {
+  it("shows recorded sources without treating collector names as execution proof", () => {
+    expect(evidenceTierLabel(baseNode({ dataSources: ["gateway_runtime", "mcp_config"] }))).toBe("recorded sources");
+    expect(evidenceTierLabel(baseNode({ attributes: { evidence_provenance: { tier: "modeled_infrastructure", sources: ["gateway_runtime"] } } }))).toBe("modeled infrastructure");
+  });
   it("maps node types to semantic layers", () => {
     expect(semanticLayerForNodeType("agent").key).toBe("orchestration");
     expect(semanticLayerForNodeType("server").key).toBe("mcp_server");
     expect(semanticLayerForNodeType("vulnerability").key).toBe("finding");
+  });
+
+  it("uses canonical types when renderers are shared", () => {
+    expect(semanticLayerForNodeType("container", "application").key).toBe("app");
+    expect(semanticLayerForNodeType("package", "external_import").key).toBe("code");
+    expect(semanticLayerForNodeType("cloudResource", "resource").key).toBe("asset");
+    expect(semanticLayerForNodeType("container", "unrecognized").key).toBe("unknown");
   });
 
   it("merges API node detail into lineage drawer fields", () => {
@@ -38,18 +49,23 @@ describe("graph-entity-detail", () => {
         last_seen: "2026-01-02T00:00:00Z",
         data_sources: ["scan"],
         compliance_tags: [],
-        attributes: { evidence_tier: "static_scan" },
+        attributes: { evidence_tier: "static_scan", summary: "Cross-host token disclosure", cvss_score: 6.5, fixed_version: "1.6.0", is_kev: false },
       },
-      edges_out: [{ id: "e1" }],
-      edges_in: [{ id: "e2" }, { id: "e3" }],
-      neighbors: ["a", "b"],
-      sources: ["scan"],
+      edges_out: [{ id: "e1", source: "vuln::cve-2024-1234", target: "b" }],
+      edges_in: [
+        { id: "e2", source: "a", target: "vuln::cve-2024-1234" },
+        { id: "e3", source: "a", target: "vuln::cve-2024-1234" },
+      ],
+      neighbors: ["b"],
+      sources: ["a", "a"],
+      completeness: { complete: true },
       impact: {
         node_id: "vuln::cve-2024-1234",
         affected_nodes: ["a", "b", "c"],
         affected_by_type: { agent: 1 },
         affected_count: 3,
         max_depth_reached: 2,
+        completeness: { status: "truncated", complete: false, truncated: true, sampled: false, returned: 3, reason: "depth_limit" },
       },
     } as unknown as GraphNodeDetailResponse;
 
@@ -58,14 +74,47 @@ describe("graph-entity-detail", () => {
     expect(merged.outgoingEdgeCount).toBe(1);
     expect(merged.neighborCount).toBe(2);
     expect(merged.impactCount).toBe(3);
+    expect(merged.impactCompleteness).toEqual(detail.impact.completeness);
+    expect(merged.description).toBe("Cross-host token disclosure");
+    expect(merged.fixedVersion).toBe("1.6.0");
+    expect(merged.cvssScore).toBe(6.5);
     expect(merged.attributes?.node_id).toBe("vuln::cve-2024-1234");
     expect(evidenceTierLabel(merged)).toBe("static scan");
   });
 
+  it("counts unique neighbors from both edge directions, not outgoing arrays", () => {
+    const detail = {
+      node: { id: "data", entity_type: "data_store", attributes: {} },
+      edges_in: [
+        { id: "contains", source: "bucket", target: "data" },
+        { id: "exposes", source: "bucket", target: "data" },
+      ],
+      edges_out: [],
+      neighbors: [], sources: ["bucket", "bucket"], impact: {},
+      completeness: { complete: true },
+    } as unknown as GraphNodeDetailResponse;
+    const merged = mergeGraphNodeDetail(baseNode(), detail);
+    expect(merged.neighborCount).toBe(1);
+    expect(merged.sourceCount).toBe(1);
+    expect(merged.incomingEdgeCount).toBe(2);
+    expect(merged.outgoingEdgeCount).toBe(0);
+  });
+
+  it.each([undefined, { complete: false, truncated: true }])("does not turn missing or partial empty context into zero neighbors", (completeness) => {
+    const detail = {
+      node: { id: "data", entity_type: "data_store", attributes: {} },
+      edges_in: [], edges_out: [], neighbors: [], sources: [], impact: {}, completeness,
+    } as unknown as GraphNodeDetailResponse;
+    const merged = mergeGraphNodeDetail(baseNode(), detail);
+    expect(merged.neighborCount).toBeUndefined();
+    expect(merged.incomingEdgeCount).toBeUndefined();
+    expect(merged.relationshipCountsPartial).toBe(true);
+    detail.completeness = { complete: true } as GraphNodeDetailResponse["completeness"];
+    expect(mergeGraphNodeDetail(baseNode(), detail).neighborCount).toBe(0);
+  });
+
   it("resolves next actions for findings and packages", () => {
-    expect(resolveInvestigationNextAction(baseNode(), { scanId: "scan-1" }).href).toContain(
-      "/vulnerabilities",
-    );
+    expect(resolveInvestigationNextAction(baseNode(), { scanId: "scan-1" }).href).toBe("/findings?scan=scan-1&cve=CVE-2024-1234");
     expect(
       resolveInvestigationNextAction(baseNode({ nodeType: "package", label: "lodash" }), {
         scanId: "scan-1",
@@ -77,4 +126,34 @@ describe("graph-entity-detail", () => {
       }).href,
     ).toBe("/remediation?id=1");
   });
+});
+
+it("replaces stale assessment metadata when authoritative legacy detail has no assessment", () => {
+  const data = mergeGraphNodeDetail({ label: "Agent", nodeType: "agent", riskScore: 5, riskAssessment: { status: "assessed", basis: "old", scope: "node" } }, {
+    node: { id: "agent", entity_type: "agent", risk_score: 0, attributes: {} }, edges_in: [], edges_out: [], neighbors: [], sources: [], impact: { affected_count: 0, affected_by_type: {}, max_depth_reached: 0 },
+  } as unknown as GraphNodeDetailResponse);
+  expect(data.riskAssessment?.status).toBe("not_assessed");
+  expect(data.riskScore).toBe(0);
+});
+
+it.each([
+  ["next@15.2.2", "15.2.2", "next"],
+  ["@scope/package@1.0.0", "1.0.0", "@scope/package"],
+  ["@scope/package", undefined, "@scope/package"],
+])("keeps the snapshot and searchable package name for %s", (label, version, name) => {
+  const action = resolveInvestigationNextAction(baseNode({ nodeType: "package", label, version }), { scanId: "scan /1" });
+  const url = new URL(action.href, "https://example.test");
+  expect(url.pathname).toBe("/findings");
+  expect(url.searchParams.get("scan")).toBe("scan /1");
+  expect(url.searchParams.get("q")).toBe(name);
+});
+
+it("hydrates retained agent context when detail includes evidence outside the loaded graph", () => {
+  const detail = {
+    node: { id: "agent:a", entity_type: "agent", attributes: { agent_type: "claude-code", agent_context: { schema_version: "agent.context.v1", agent_kind: "claude-code", execution: { items: [{ node_id: "host:a", label: "Recorded host", entity_type: "cloud_resource", relationship: "hosted_on", provider: "aws" }], recorded_count: 1 } } } },
+    edges_in: [], edges_out: [], neighbors: [], sources: [], impact: { affected_count: 0, affected_by_type: {}, max_depth_reached: 0 },
+  } as unknown as GraphNodeDetailResponse;
+  const merged = mergeGraphNodeDetail(baseNode({ nodeType: "agent", agentType: "unknown" }), detail);
+  expect(merged.agentContext).toMatchObject({ basis: "snapshot", agentKind: "claude-code", execution: { items: [{ label: "Recorded host" }] } });
+  expect(merged.agentType).toBe("claude-code");
 });

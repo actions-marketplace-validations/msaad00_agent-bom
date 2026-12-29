@@ -12,6 +12,7 @@ import pytest
 from agent_bom.api.gateway_activity_store import GatewayActivityConflictError, gateway_activity_record_from_event
 from agent_bom.api.postgres_common import _tenant_connection, reset_current_tenant, set_current_tenant
 from agent_bom.api.postgres_gateway_activity import PostgresGatewayActivityStore
+from agent_bom.api.storage.gateway_activity_window import sql_activity_window
 
 
 def _record(event_id: str, tenant_id: str, *, timestamp: str | None = None, tool: str = "read_file"):
@@ -58,7 +59,7 @@ def test_postgres_ledger_serializes_same_tenant_sequence_before_dedupe() -> None
     legacy_source = (
         __import__("pathlib").Path(__file__).parents[1] / "src" / "agent_bom" / "api" / "postgres_runtime_event.py"
     ).read_text()
-    assert 'ensure_postgres_schema_version(conn, "runtime_events", version=GATEWAY_ACTIVITY_STORAGE_VERSION)' in legacy_source
+    assert 'ensure_postgres_schema_version(conn, "runtime_events", version=RUNTIME_TRACE_STORAGE_VERSION)' in legacy_source
     assert "bootstrap_postgres_gateway_activity_schema(conn)" in legacy_source
 
 
@@ -195,3 +196,102 @@ def test_two_postgres_api_replicas_resume_one_shared_cursor_without_gaps() -> No
     finally:
         reset_current_tenant(token)
         _cleanup(first_replica, tenant_id)
+
+
+@pytest.mark.skipif(not os.environ.get("AGENT_BOM_POSTGRES_URL"), reason="requires a migrated live PostgreSQL database")
+def test_postgres_mixed_provenance_versions_preserve_replay() -> None:
+    from dataclasses import replace
+
+    from agent_bom.api.gateway_activity_store import _digest_payload
+    from agent_bom.api.proxy_provenance import GatewaySubmissionProvenance
+
+    store = PostgresGatewayActivityStore(max_events_per_tenant=100)
+    tenant_id = f"gateway-provenance-{uuid.uuid4().hex}"
+    old = _record("legacy", tenant_id)
+    new = replace(
+        _record("new", tenant_id),
+        record_schema_version="gateway.activity.record.v2",
+        submission_provenance=GatewaySubmissionProvenance(
+            submission_source_id="gateway-node-a", submission_session_id="session-a", producer_assurance="caller_asserted"
+        ),
+    )
+    new = replace(new, event_digest=_digest_payload(new))
+    token = set_current_tenant(tenant_id)
+    try:
+        store.append_batch([old, new])
+        page = store.list_activity(tenant_id)
+        assert [event["record_schema_version"] for event in page.events] == ["gateway.activity.record.v1", "gateway.activity.record.v2"]
+        assert page.events[0]["event_digest"] == old.event_digest
+        assert set(store.append_batch([old, new]).duplicate_event_ids) == {"legacy", "new"}
+        summary = store.summarize_window(tenant_id, start="2000-01-01T00:00:00+00:00", end="2099-12-31T23:59:59+00:00")
+        assert summary.producer_assurance_counts == {"unknown": 1, "caller_asserted": 1}
+        assert summary.tool_calls_authorized == 2
+    finally:
+        reset_current_tenant(token)
+        _cleanup(store, tenant_id)
+
+
+@pytest.mark.skipif(not os.environ.get("AGENT_BOM_POSTGRES_URL"), reason="requires a migrated live PostgreSQL database")
+def test_postgres_graph_window_uses_utc_keysets_and_request_tenant() -> None:
+    from dataclasses import replace
+
+    from agent_bom.api.gateway_activity_store import _digest_payload
+
+    store = PostgresGatewayActivityStore(max_events_per_tenant=100)
+    tenant_id = f"gateway-window-{uuid.uuid4().hex}"
+    token = set_current_tenant(tenant_id)
+    try:
+        rows = [
+            _record("old", tenant_id, timestamp="2026-10-01T00:00:00Z"),
+            _record("a", tenant_id, timestamp="2026-10-20T00:00:00Z"),
+            _record("b", tenant_id, timestamp="2026-10-20T00:00:00Z"),
+            _record("future", tenant_id, timestamp="2026-10-25T00:00:00Z"),
+        ]
+        rows[2] = replace(rows[2], event_timestamp="2026-10-19T20:00:00-04:00")
+        rows[2] = replace(rows[2], event_digest=_digest_payload(rows[2]))
+        store.append_batch(rows)
+        kwargs = {"window_start": "2026-10-01T00:00:00Z", "window_end": "2026-10-20T00:00:00Z", "limit": 2}
+        page = store.window_activity(tenant_id, **kwargs)
+        assert [row.event_id for row in page] == ["b", "a"]
+        next_page = store.window_activity(tenant_id, **kwargs, before=(page[-1].event_timestamp, page[-1].event_id))
+        assert [row.event_id for row in next_page] == ["old"]
+    finally:
+        reset_current_tenant(token)
+    token = set_current_tenant(f"foreign-{uuid.uuid4().hex}")
+    try:
+        assert store.window_activity(tenant_id, **kwargs) == []
+    finally:
+        reset_current_tenant(token)
+        _cleanup(store, tenant_id)
+
+
+@pytest.mark.skipif(not os.environ.get("AGENT_BOM_POSTGRES_URL"), reason="requires migrated Postgres")
+def test_graph_time_window_uses_native_timestamp_seek_index():
+    store = PostgresGatewayActivityStore()
+    tenant_id = "gateway-index-" + uuid.uuid4().hex
+    token = set_current_tenant(tenant_id)
+    try:
+        store.append_batch([_record(f"index-{i:03d}", tenant_id, timestamp="2026-10-15T00:00:00Z") for i in range(100)])
+        with _tenant_connection(store._pool) as conn:
+            conn.execute("SET LOCAL enable_seqscan=off")
+            plans = []
+
+            class ExplainConnection:
+                def execute(self, sql, params):
+                    plans.extend(row[0] for row in conn.execute("EXPLAIN " + sql, params).fetchall())
+                    return conn.execute(sql, params)
+
+            rows = sql_activity_window(
+                ExplainConnection(),
+                tenant_id,
+                window_start="2026-10-01T00:00:00Z",
+                window_end="2026-10-20T00:00:00Z",
+                limit=5,
+                postgres=True,
+            )
+            assert len(rows) == 5
+            assert any("idx_gateway_activity_window" in line for line in plans)
+            assert not any("Sort" in line for line in plans)
+    finally:
+        reset_current_tenant(token)
+        _cleanup(store, tenant_id)

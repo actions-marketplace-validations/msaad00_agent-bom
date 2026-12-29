@@ -126,12 +126,12 @@ def test_live_mcp_server_exposes_inventory_tools_read_only() -> None:
     pytest.importorskip("mcp", reason="mcp SDK not installed")
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
     for name in ("inventory_summary", "inventory_list", "inventory_asset"):
         assert name in tools, f"{name} missing from live tools/list"
         annotations = getattr(tools[name], "annotations", None)
-        assert annotations is not None and annotations.readOnlyHint is True
+        assert annotations is not None and annotations.read_only_hint is True
 
 
 # ── Summary ──────────────────────────────────────────────────────────────────
@@ -243,6 +243,33 @@ async def test_inventory_asset_detail_returns_edges(seeded_store) -> None:
 
 
 @pytest.mark.asyncio
+async def test_inventory_asset_page_matches_shared_service_and_rejects_wrong_scope(seeded_store) -> None:
+    from agent_bom.api.inventory_service import build_asset_detail
+
+    kwargs = {"asset_id": "server:mcp", "scan_id": "inv-scan-1", "limit": 1}
+    first = json.loads(await inventory_asset_impl(**kwargs, _get_graph_store=_store_factory(seeded_store)))
+    assert first == await build_asset_detail(store=seeded_store, tenant_id="default", **kwargs)
+    assert first["next_cursor"]
+    assert first["impact_status"] == "not_evaluated"
+    wrong = json.loads(
+        await inventory_asset_impl(
+            asset_id="agent:a",
+            scan_id=first["scan_id"],
+            cursor=first["next_cursor"],
+            _get_graph_store=_store_factory(seeded_store),
+        )
+    )
+    assert wrong["error"]["category"] == "validation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 101, True])
+async def test_inventory_asset_rejects_invalid_page_limits(seeded_store, limit) -> None:
+    result = json.loads(await inventory_asset_impl(asset_id="server:mcp", limit=limit, _get_graph_store=_store_factory(seeded_store)))
+    assert result["error"]["category"] == "validation"
+
+
+@pytest.mark.asyncio
 async def test_inventory_asset_unknown_id_clean_not_found(seeded_store) -> None:
     response = await inventory_asset_impl(
         asset_id="does-not-exist", _get_graph_store=_store_factory(seeded_store), _truncate_response=lambda v: v
@@ -258,3 +285,106 @@ async def test_inventory_asset_empty_id_rejected(seeded_store) -> None:
     body = json.loads(response)
     assert "error" in body
     assert body["error"]["category"] == "validation"
+
+
+@pytest.mark.asyncio
+async def test_inventory_summary_filters_match_list_receipts(seeded_store):
+    filters = {"scan_id": "inv-scan-1", "provider": "aws", "environment": "production"}
+    summary = await inventory_summary_impl(**filters, _get_graph_store=_store_factory(seeded_store), _truncate_response=lambda v: v)
+    page = await inventory_list_impl(**filters, _get_graph_store=_store_factory(seeded_store), _truncate_response=lambda v: v)
+    summary, page = json.loads(summary), json.loads(page)
+    assert summary["total_assets"] == page["pagination"]["total"] == 1
+    assert summary["filters"] == page["filters"]
+    assert summary["collection_coverage"]["status"] == "unknown"
+    assert summary["finding_count_scope"] == "selected_snapshot"
+
+
+@pytest.mark.asyncio
+async def test_mcp_inventory_summary_matches_the_http_no_snapshot_behaviour(tmp_path):
+    """Same empty-summary fallback and same pinned-scan_id error as the route."""
+    from agent_bom.api.graph_store import SQLiteGraphStore
+
+    store = SQLiteGraphStore(tmp_path / "mcp-no-snapshot.db")
+    body = json.loads(await inventory_summary_impl(_get_graph_store=_store_factory(store), _truncate_response=lambda v: v))
+    assert body["status"] == "no_snapshot"
+    assert body["total_assets"] == 0
+
+    pinned = json.loads(
+        await inventory_summary_impl(scan_id="nope", _get_graph_store=_store_factory(store), _truncate_response=lambda v: v)
+    )
+    assert "error" in pinned
+
+
+@pytest.mark.parametrize("without_api", [False, True])
+def test_fresh_mcp_process_reads_current_and_historical_persisted_estate(tmp_path, without_api):
+    import os
+    import subprocess
+    import sys
+
+    from agent_bom.api.graph_store import SQLiteGraphStore
+    from agent_bom.api.store import SQLiteJobStore
+    from tests.api.test_scan_job_sla_history import job
+
+    jobs_path = tmp_path / "jobs.db"
+    graph_path = tmp_path / "graph.db"
+    jobs = SQLiteJobStore(str(jobs_path))
+    graphs = SQLiteGraphStore(str(graph_path))
+    for month, target, labels, tenant in (
+        (7, "repo-a", ["retained-a"], "mcp-fixture"),
+        (8, "repo-b", ["retired-b"], "mcp-fixture"),
+        (9, "repo-b", [], "mcp-fixture"),
+        (10, "other-repo", ["private-other-tenant"], "other-tenant"),
+    ):
+        scan = job(month, tenant=tenant, target=target, findings=[])
+        scan.result.update(scan_id=scan.job_id, scan_run={"outcome": "complete"})
+        graph = UnifiedGraph(scan_id=scan.job_id, tenant_id=tenant, created_at=scan.completed_at)
+        for label in labels:
+            graph.add_node(_node(label, EntityType.PACKAGE, label))
+        graphs.save_graph(graph)
+        jobs.put(scan)
+    historical = job(8, tenant="mcp-fixture", target="repo-b", findings=[]).job_id
+    script = """
+import asyncio,json,sys
+if sys.argv[2] == "1":
+ import importlib.abc
+ class NoApiExtra(importlib.abc.MetaPathFinder):
+  def find_spec(self, fullname, path=None, target=None):
+   if fullname == "fastapi" or fullname.startswith("fastapi."):
+    raise ModuleNotFoundError("API extra intentionally unavailable in base MCP regression")
+ sys.meta_path.insert(0, NoApiExtra())
+from agent_bom.mcp_tools.inventory import inventory_list_impl,inventory_summary_impl
+from agent_bom.mcp_tools.graph import exposure_paths_impl,deploy_decision_impl
+async def read():
+ current=json.loads(await inventory_list_impl())
+ summary=json.loads(await inventory_summary_impl())
+ historical=json.loads(await inventory_list_impl(scan_id=sys.argv[1]))
+ paths=json.loads(await exposure_paths_impl())
+ decision=json.loads(await deploy_decision_impl(candidate="retained-a"))
+ print(json.dumps({"current":current,"summary":summary,"historical":historical,"paths":paths,"decision":decision}))
+asyncio.run(read())
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"SNOWFLAKE_ACCOUNT", "AGENT_BOM_POSTGRES_URL", "AGENT_BOM_GRAPH_BACKEND"}
+    }
+    env.update(
+        AGENT_BOM_DB=str(jobs_path),
+        AGENT_BOM_GRAPH_DB=str(graph_path),
+        AGENT_BOM_STATE_DIR=str(tmp_path),
+        AGENT_BOM_MCP_TENANT_ID="mcp-fixture",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, historical, str(int(without_api))], env=env, capture_output=True, text=True, check=True, timeout=30
+    )
+    body = json.loads(result.stdout)
+    assert [row["id"] for row in body["current"]["assets"]] == ["retained-a"]
+    assert body["current"]["evidence_scope"] == "current_estate"
+    assert body["summary"]["scan_id"] == body["current"]["scan_id"]
+    assert body["summary"]["snapshot_generation"] == body["current"]["snapshot_generation"]
+    assert [row["id"] for row in body["historical"]["assets"]] == ["retired-b"]
+
+    for graph_read in (body["paths"], body["decision"]):
+        assert graph_read["scan_id"] == body["summary"]["scan_id"]
+        assert graph_read["evidence_scope"] == "current_estate"
+        assert graph_read["snapshot_generation"] == body["summary"]["snapshot_generation"]

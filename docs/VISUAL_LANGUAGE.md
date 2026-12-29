@@ -9,7 +9,7 @@ tagline under the nav lockup — the wordmark is enough.
 | Layer | Canonical form | Where |
 |---|---|---|
 | **Product name** | `agent-bom` | CLI, packages, URLs, docs titles, UI wordmark `alt`, metadata |
-| **Mark (logo)** | **BOM** with agent HUD in the **O** | Favicon, nav icon, avatars, social icon-only |
+| **Mark (logo)** | **BOM** with agent face in the **O** | Favicon, nav icon, avatars, social icon-only |
 | **Wordmark** | `agent·bom` | Nav lockup beside the mark |
 | **Spoken nickname** | “BOM” | Optional in conversation / tight chrome — never as the sole product name in docs, CLI, or packages |
 
@@ -28,16 +28,17 @@ tagline under the nav lockup — the wordmark is enough.
 - **No lockup tagline:** Do not ship “BOM for humans & agents” (or similar) under
   the mark/wordmark. Human UI and headless/agent surfaces are both first-class;
   that is product behavior, not a subtitle.
-- **Meta / prose description:** "Open security scanner and self-hosted control
-  plane for AI, MCP, and cloud infrastructure."
-- **Positioning line (README hero):** "Open security scanner and self-hosted control
-  plane for AI, MCP, and cloud infrastructure."
+- **Meta / prose description:** "AI supply-chain BOM: supported agents, MCP servers
+  and AI packages, and what each one can reach."
+- **Positioning line (README hero):** the same sentence, followed by one audience
+  line: "For AppSec and platform engineers. Self-host free; local scans need no
+  account." and the one command `uvx agent-bom scan .`.
 - **Accent (product UI / lockup):** emerald → cyan. Light `#059669 → #0891b2`;
   dark `#34d399 → #06b6d4` / `#22d3ee`. Ink `#1f2937` (light) / `#e6edf3` (dark);
   muted `#6b7280` / `#8b949e`.
-- **Mark (locked):** **BOM** wordmark-as-icon where the **O** is an agent HUD
-  (filled head + visor slots + status bar + antenna — not an emoji smile), with
-  three materials ticks under the letters so the glyph reads as agent-in-BOM.
+- **Mark (locked):** **BOM** wordmark-as-icon where the **O** is a simple agent face
+  with an antenna, open eyes, and a subtle smile. The mark has no decorative
+  status bars; live status belongs in labeled interface controls.
   Canonical product mark — do not replace with lettermarks or clipboard
   variants. Same mark appears in the dashboard lockup and the CLI no-args
   splash (`agent_bom.output.brand_tokens`).
@@ -53,6 +54,13 @@ network refs, light + dark pairs):
 | `wordmark-{light,dark}.svg` | Wordmark only — inline headers where the mark is redundant |
 
 `docs/images/logo-{light,dark}.svg` are kept as compatibility aliases of the lockup.
+Regenerate copies, the social PNG and favicon after editing canonical SVGs:
+
+```bash
+python scripts/render_social_preview_svg.py
+node ui/scripts/render-brand-assets.mjs
+```
+
 The MkDocs site uses `site-docs/assets/brand/mark-mono.svg` (white, for the colored
 header bar) as `theme.logo` and `mark.svg` as the favicon.
 
@@ -115,7 +123,7 @@ Current PNG inventory:
 | File | What it shows | Where it lives in the README |
 |---|---|---|
 | `dashboard-live.png` | Packaged Next.js posture, unique findings, coverage, and operations overview | Product views |
-| `dashboard-paths-live.png` | Packaged Next.js exposure paths, recent scans, and activity | Product views |
+| `dashboard-frameworks-live.png` | Overview compliance and control-framework evidence | Product views |
 | `mesh-live.png` | Focused agent → MCP server → package → finding path | Product views |
 | `security-graph-live.png` | Fix-first attack-path queue with export controls and remediation handoff | Product views |
 | `lineage-graph-live.png` | Focused filtered attack-path lineage across agent, MCP, package, and finding nodes | Product views |
@@ -123,7 +131,7 @@ Current PNG inventory:
 | `inventory-live.png` | Unified cross-source asset inventory with explicit evidence coverage | Product views |
 | `fleet-state-live.png` | Fleet lifecycle review state with owner, environment, trust factors, and quarantine context | Product views |
 | `gateway-policies-live.png` | Runtime gateway posture with enforcement, firewall decisions, policy rules, and bound agents | Product views |
-| `dependency-map-live.png` | Findings queue with seeded package and fictional vulnerability evidence | Product views |
+| `findings-queue-live.png` | Findings queue with seeded package and fictional vulnerability evidence | Product views |
 | `remediation-live.png` | Fix-first remediation surface | Product views |
 
 Public README, Docker Hub, and marketplace screenshots should not duplicate the

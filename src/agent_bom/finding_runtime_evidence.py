@@ -11,58 +11,84 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from agent_bom.evidence.compliance_row_tags import compliance_tags_from_finding_row as compliance_tags_from_finding_row
+
 RUNTIME_STATE_STATIC = "static"
 RUNTIME_STATE_OBSERVED = "observed"
 RUNTIME_STATE_BLOCKED = "blocked"
 RUNTIME_STATE_REPLAY_ONLY = "replay_only"
 
-_FIELD_TO_FRAMEWORK = {
-    "owasp_tags": "owasp_llm",
-    "atlas_tags": "atlas",
-    "nist_ai_rmf_tags": "nist_ai_rmf",
-    "owasp_mcp_tags": "owasp_mcp",
-    "owasp_agentic_tags": "owasp_agentic",
-    "eu_ai_act_tags": "eu_ai_act",
-    "nist_csf_tags": "nist_csf",
-    "iso_27001_tags": "iso_27001",
-    "soc2_tags": "soc2",
-    "cis_tags": "cis",
-    "cmmc_tags": "cmmc",
-    "nist_800_53_tags": "nist_800_53",
-    "fedramp_tags": "fedramp",
-    "pci_dss_tags": "pci_dss",
-    "attack_tags": "attack",
-}
+
+@dataclass
+class _RuntimeMatches:
+    blocked_count: int = 0
+    observed_count: int = 0
+    examples: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
 
 
 @dataclass
 class RuntimeEvidenceIndex:
-    """Tenant-scoped runtime events indexed for finding correlation."""
+    """Tenant-scoped event snapshot, indexed by exact agent and tool identity.
+
+    Counts retain every event; at most eight examples per identity are retained
+    for bounded finding summaries. Build a new snapshot when evidence changes.
+    """
 
     blocked: list[dict[str, Any]] = field(default_factory=list)
     observed: list[dict[str, Any]] = field(default_factory=list)
+    _matches: dict[tuple[str, str], _RuntimeMatches] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        for ordinal, event in enumerate((*self.blocked, *self.observed)):
+            agent = str(event.get("agent") or "").strip()
+            tool = str(event.get("tool") or "").strip()
+            if not agent or not tool:
+                continue
+            match = self._matches.setdefault((agent, tool), _RuntimeMatches())
+            match.blocked_count += event.get("state") == RUNTIME_STATE_BLOCKED
+            match.observed_count += event.get("state") == RUNTIME_STATE_OBSERVED
+            if len(match.examples) < 8:
+                match.examples.append((ordinal, dict(event)))
+
+    def matching(self, agents: set[str], tools: set[str]) -> _RuntimeMatches:
+        result = _RuntimeMatches()
+        for agent in agents:
+            for tool in tools:
+                match = self._matches.get((agent, tool))
+                if match is not None:
+                    result.blocked_count += match.blocked_count
+                    result.observed_count += match.observed_count
+                    result.examples.extend(match.examples)
+        result.examples = sorted(result.examples, key=lambda item: item[0])[:8]
+        return result
+
+
+def build_incident_runtime_evidence_index(records: list[Mapping[str, Any]]) -> RuntimeEvidenceIndex:
+    """Index a scan's incidents once, retaining their original source order."""
+    return RuntimeEvidenceIndex(observed=_incident_records_to_events(records))
 
 
 def build_tenant_runtime_evidence_index(tenant_id: str) -> RuntimeEvidenceIndex:
     """Load recent proxy/gateway alerts for a tenant into a correlation index."""
     from agent_bom.api.routes.proxy import _load_proxy_alerts
 
-    index = RuntimeEvidenceIndex()
+    blocked: list[dict[str, Any]] = []
+    observed: list[dict[str, Any]] = []
     for alert in _load_proxy_alerts(tenant_id):
         if not isinstance(alert, dict):
             continue
         action = str(alert.get("action") or alert.get("event_type") or alert.get("type") or "").lower()
         effective = str(alert.get("effective_decision") or alert.get("decision") or "").lower()
         if action in {"blocked", "block", "deny", "denied"} or effective in {"block", "blocked", "deny", "denied"}:
-            index.blocked.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_BLOCKED))
+            blocked.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_BLOCKED))
         elif action in {"allowed", "allow", "permit", "authorized"} or effective in {"allow", "allowed", "permit"}:
-            index.observed.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_OBSERVED))
+            observed.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_OBSERVED))
         elif (
             str(alert.get("detector") or "").lower() in {"policy", "firewall", "dlp"}
             and str(alert.get("outcome") or "").lower() == "blocked"
         ):
-            index.blocked.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_BLOCKED))
-    return index
+            blocked.append(_normalize_runtime_event(alert, state=RUNTIME_STATE_BLOCKED))
+    return RuntimeEvidenceIndex(blocked=blocked, observed=observed)
 
 
 def _normalize_runtime_event(alert: dict[str, Any], *, state: str) -> dict[str, Any]:
@@ -116,7 +142,7 @@ def _row_agents(row: Mapping[str, Any]) -> set[str]:
     for key in ("affected_agents", "agents"):
         value = row.get(key)
         if isinstance(value, list):
-            agents.update(str(item).strip().lower() for item in value if str(item).strip())
+            agents.update(item.strip() for item in value if isinstance(item, str) and item.strip())
     return agents
 
 
@@ -125,20 +151,8 @@ def _row_tools(row: Mapping[str, Any]) -> set[str]:
     for key in ("exposed_tools", "reachable_tools", "phantom_tools"):
         value = row.get(key)
         if isinstance(value, list):
-            tools.update(str(item).strip().lower() for item in value if str(item).strip())
+            tools.update(item.strip() for item in value if isinstance(item, str) and item.strip())
     return tools
-
-
-def _event_matches_row(row: Mapping[str, Any], event: Mapping[str, Any]) -> bool:
-    agents = _row_agents(row)
-    tools = _row_tools(row)
-    event_agent = str(event.get("agent") or "").strip().lower()
-    event_tool = str(event.get("tool") or "").strip().lower()
-    if event_agent and agents and event_agent not in agents:
-        return False
-    if event_tool and tools and event_tool not in tools:
-        return False
-    return bool((event_agent and agents) or (event_tool and tools))
 
 
 def attach_runtime_evidence_to_finding(
@@ -146,17 +160,22 @@ def attach_runtime_evidence_to_finding(
     index: RuntimeEvidenceIndex | None,
     *,
     incidents: list[Mapping[str, Any]] | None = None,
+    incident_index: RuntimeEvidenceIndex | None = None,
 ) -> dict[str, Any]:
     """Attach ``runtime_evidence`` summary to a finding row (in-place)."""
+    agents, tools = _row_agents(row), _row_tools(row)
     events: list[dict[str, Any]] = []
-    if index is not None:
-        events.extend(event for event in index.blocked if _event_matches_row(row, event))
-        events.extend(event for event in index.observed if _event_matches_row(row, event))
-    if incidents:
-        events.extend(event for event in _incident_records_to_events(incidents) if _event_matches_row(row, event))
+    blocked_count = observed_count = 0
+    if incident_index is None and incidents:
+        incident_index = build_incident_runtime_evidence_index(incidents)
+    for source in (index, incident_index):
+        if source is None:
+            continue
+        match = source.matching(agents, tools)
+        blocked_count += match.blocked_count
+        observed_count += match.observed_count
+        events.extend(event for _, event in match.examples[: 8 - len(events)])
 
-    blocked_count = sum(1 for event in events if event.get("state") == RUNTIME_STATE_BLOCKED)
-    observed_count = sum(1 for event in events if event.get("state") == RUNTIME_STATE_OBSERVED)
     if blocked_count:
         state = RUNTIME_STATE_BLOCKED
     elif observed_count:
@@ -173,47 +192,6 @@ def attach_runtime_evidence_to_finding(
     return row
 
 
-def compliance_tags_from_finding_row(row: Mapping[str, Any]) -> list[str]:
-    """Flatten framework control tags already present on a finding row."""
-    tags: list[str] = []
-    seen: set[str] = set()
-
-    def add(framework: str, control: object) -> None:
-        control_text = str(control or "").strip()
-        if not control_text:
-            return
-        value = control_text if ":" in control_text else f"{framework}:{control_text}"
-        if value not in seen:
-            seen.add(value)
-            tags.append(value)
-
-    raw = row.get("compliance_tags")
-    if isinstance(raw, dict):
-        for framework, values in sorted(raw.items()):
-            if isinstance(values, str):
-                values = [values]
-            if isinstance(values, list):
-                for value in values:
-                    add(str(framework), value)
-    elif isinstance(raw, list):
-        for value in raw:
-            add("generic", value)
-
-    for tag_field, framework in _FIELD_TO_FRAMEWORK.items():
-        values = row.get(tag_field)
-        if isinstance(values, list):
-            for value in values:
-                add(framework, value)
-
-    controls = row.get("controls")
-    if isinstance(controls, list):
-        for control in controls:
-            if isinstance(control, dict):
-                add(str(control.get("framework") or "generic"), control.get("control") or control.get("id"))
-
-    return sorted(tags)
-
-
 __all__ = [
     "RUNTIME_STATE_BLOCKED",
     "RUNTIME_STATE_OBSERVED",
@@ -221,6 +199,7 @@ __all__ = [
     "RUNTIME_STATE_STATIC",
     "RuntimeEvidenceIndex",
     "attach_runtime_evidence_to_finding",
+    "build_incident_runtime_evidence_index",
     "build_tenant_runtime_evidence_index",
     "compliance_tags_from_finding_row",
 ]

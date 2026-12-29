@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
+import { test } from "./helpers/playwright-test";
 
 const scanJob = {
   job_id: "job-e2e",
@@ -126,11 +127,15 @@ test("scan flow reaches result view and exports graph JSON", async ({ page }) =>
     });
   });
 
-  await page.route(`**/v1/scan/${scanJob.job_id}`, async (route) => {
+  await page.route(`**/v1/scan/${scanJob.job_id}?view=full`, async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify(scanJob),
     });
+  });
+
+  await page.route(`**/v1/scan/${scanJob.job_id}/dashboard`, async (route) => {
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify(scanJob) });
   });
 
   await page.route(`**/v1/scan/${scanJob.job_id}/status`, async (route) => {
@@ -215,7 +220,7 @@ test("scan flow reaches result view and exports graph JSON", async ({ page }) =>
 
   await expect(page).toHaveURL(/\/scan\?id=job-e2e/);
   await expect(page.getByRole("heading", { name: "Scan Results" })).toBeVisible();
-  await expect(page.getByText("Vulnerabilities")).toBeVisible();
+  await expect(page.getByText("Vulnerabilities", { exact: true })).toBeVisible();
   await expect(page.getByText("Blast Radius (1)")).toBeVisible();
 
   const downloadPromise = page.waitForEvent("download");

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -26,9 +27,15 @@ def test_dependency_hook_scans_only_the_downstream_repository() -> None:
 
 def test_readme_exposes_zero_install_and_daily_developer_gates() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # Consumers pin a tag that exists, so the example tracks the published release.
+    published = (ROOT / "PUBLISHED_VERSION").read_text(encoding="utf-8").strip()
+    version_match = re.fullmatch(r"(\d+\.\d+\.\d+)", published)
+    assert version_match
 
     assert "uvx agent-bom scan ." in readme
     assert "uvx agent-bom check requests@2.33.0 --ecosystem pypi" in readme
-    assert "rev: v0.102.0" in readme
-    assert "- id: agent-bom-secrets" in readme
-    assert "- id: agent-bom-scan" in readme
+    assert "[pre-commit and CI setup](docs/FIRST_RUN.md#pre-commit-hook)" in readme
+    guide = (ROOT / "docs/FIRST_RUN.md").read_text(encoding="utf-8")
+    assert f"rev: v{version_match.group(1)}" in guide
+    assert "- id: agent-bom-secrets" in guide
+    assert "- id: agent-bom-scan" in guide

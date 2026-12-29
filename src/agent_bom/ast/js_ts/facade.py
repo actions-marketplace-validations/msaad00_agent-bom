@@ -19,9 +19,24 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from agent_bom.ast.js_ts.framework_imports import FRAMEWORK_HINTS as _JS_TS_FRAMEWORK_HINTS
+from agent_bom.ast.js_ts.tool_declarations import _JS_LIST_TOOLS_SELECTOR_RE as _JS_LIST_TOOLS_SELECTOR_RE
+from agent_bom.ast.js_ts.tool_declarations import _JS_NAME_KEY_RE as _JS_NAME_KEY_RE
+from agent_bom.ast.js_ts.tool_declarations import _JS_OBJECT_KEY_BEFORE_RE as _JS_OBJECT_KEY_BEFORE_RE
+from agent_bom.ast.js_ts.tool_declarations import _JS_OBJECT_KEY_LOOKBEHIND as _JS_OBJECT_KEY_LOOKBEHIND
+from agent_bom.ast.js_ts.tool_declarations import _JS_SET_REQUEST_HANDLER_START_RE as _JS_SET_REQUEST_HANDLER_START_RE
+from agent_bom.ast.js_ts.tool_declarations import _JS_STRING_ARG_RE as _JS_STRING_ARG_RE
+from agent_bom.ast.js_ts.tool_declarations import _JS_TOOLS_ARRAY_START_RE as _JS_TOOLS_ARRAY_START_RE
+from agent_bom.ast.js_ts.tool_declarations import _js_bracket_depths as _js_bracket_depths
+from agent_bom.ast.js_ts.tool_declarations import _js_first_string_argument as _js_first_string_argument
+from agent_bom.ast.js_ts.tool_declarations import _js_low_level_tool_declarations as _js_low_level_tool_declarations
+from agent_bom.ast.js_ts.tool_declarations import _js_name_property_at_depth_one as _js_name_property_at_depth_one
+from agent_bom.ast.js_ts.tool_declarations import _js_named_option_argument as _js_named_option_argument
+from agent_bom.ast.js_ts.tool_declarations import _js_object_key_before as _js_object_key_before
+from agent_bom.ast.js_ts.tool_declarations import _js_object_literals_at_depth as _js_object_literals_at_depth
 from agent_bom.ast.source_reader import read_source_for_analysis
 from agent_bom.ast_models import CallEdge, DependencySymbolReach, DetectedGuardrail, ExtractedPrompt, FlowFinding, ToolSignature
-from agent_bom.ast_signal_utils import _GUARDRAIL_CALL_PATTERNS, _balanced_segment, check_prompt_risks, classify_prompt_type
+from agent_bom.ast_signal_utils import _GUARDRAIL_CALL_PATTERNS, check_prompt_risks, classify_prompt_type
 from agent_bom.ast_source_mask import mask_line_comments_and_strings
 
 if TYPE_CHECKING:
@@ -30,30 +45,20 @@ if TYPE_CHECKING:
     from agent_bom.ast.js_ts.engine import JSTSAstAnalysis, JSTSFunction, JSTSToolRegistration
 
 _MAX_FILE_SIZE = 512 * 1024  # 512KB
+__all__ = ["_JS_LIST_TOOLS_SELECTOR_RE", "_JS_NAME_KEY_RE", "_JS_OBJECT_KEY_BEFORE_RE", "_JS_OBJECT_KEY_LOOKBEHIND",
+    "_JS_SET_REQUEST_HANDLER_START_RE", "_JS_STRING_ARG_RE", "_JS_TOOLS_ARRAY_START_RE", "_JS_TS_EXTS", "_js_bracket_depths",
+    "_js_first_string_argument", "_js_low_level_tool_declarations", "_js_name_property_at_depth_one",
+    "_js_named_option_argument", "_js_object_key_before", "_js_object_literals_at_depth"]  # fmt: skip
 _JS_TS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx"})
-# ``registerTool`` is the current registration API of @modelcontextprotocol/sdk;
-# ``tool`` is the earlier one that thousands of published servers still use.
-# Only the call head is matched here -- the name is read from the real source at
-# the same offset, so the scan can run over comment/string-masked text.
+# ``registerTool`` is the current registration API of @modelcontextprotocol/sdk; ``tool`` is the earlier one that thousands of published
+# servers still use. Only the call head is matched here -- the name is read from the real source at the same offset, so the scan can run
+# over comment/string-masked text.
 _JS_TOOL_CALL_START_RE = re.compile(
     r"""\b(?:[A-Za-z_$][\w$]*\.)?(?:registerTool|tool)\s*\(""",
     re.IGNORECASE,
 )
-_JS_STRING_ARG_RE = re.compile(r"""\s*(?P<quote>["'`])(?P<name>[^"'`]*)(?P=quote)""")
-# Servers built on the low-level ``Server`` class rather than the ``McpServer``
-# wrapper declare their tools in the ListTools response. The v1 SDK passes the
-# schema object and the v2 SDK the method string -- the SDK's own v1->v2 codemod
-# rewrites ``ListToolsRequestSchema`` to ``'tools/list'`` -- so both are matched.
-_JS_SET_REQUEST_HANDLER_START_RE = re.compile(r"""\bsetRequestHandler\s*\(""")
-_JS_LIST_TOOLS_SELECTOR_RE = re.compile(r"""\(\s*(?:ListToolsRequestSchema\b|(?P<quote>["'`])tools/list(?P=quote))""")
-_JS_TOOLS_ARRAY_START_RE = re.compile(r"""\btools\s*:\s*\[""")
-_JS_NAME_KEY_RE = re.compile(r"""\bname\s*:""")
-# The Vercel AI SDK and Mastra pass a tools MAP whose KEY is the tool name:
-#   tools: { weather: tool({ description, inputSchema, execute }) }
-# Requiring ``{``, ``,`` or a newline before the key keeps ``cond ? a : tool(x)``
-# and ``case foo: tool()`` from being read as a registration.
-_JS_OBJECT_KEY_BEFORE_RE = re.compile(r"""[{,\n]\s*(?P<key>[A-Za-z_$][\w$]*)\s*:\s*$""")
-_JS_OBJECT_KEY_LOOKBEHIND = 120
+
+
 _JS_IMPORT_MODULE_RE = re.compile(
     r"""\bimport\s+(?:[\s\S]{0,200}?\s+from\s+)?["'`](?P<module>[^"'`]+)["'`]""",
     re.IGNORECASE,
@@ -109,132 +114,6 @@ _JS_TS_UNTRUSTED_DATA_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_TS_DYNAMIC_STRING_RE = re.compile(r"\$\{|(?:^|[^=])[+]\s*|\.concat\s*\(", re.IGNORECASE)
-_JS_TS_FRAMEWORK_HINTS: dict[str, str] = {
-    "@modelcontextprotocol/sdk": "MCP",
-    "@anthropic-ai/sdk": "Anthropic",
-    "anthropic": "Anthropic",
-    "@langchain": "LangChain",
-    "langchain": "LangChain",
-    "@openai/agents": "OpenAI Agents",
-    "openai": "OpenAI",
-    "@mastra/core": "Mastra",
-    "mastra": "Mastra",
-    "@vercel/ai": "Vercel AI SDK",
-}
-
-
-def _js_first_string_argument(source: str, open_paren_index: int) -> str:
-    """Return the leading string-literal argument of the call at ``open_paren_index``."""
-    if open_paren_index < 0 or open_paren_index >= len(source) or source[open_paren_index] != "(":
-        return ""
-    match = _JS_STRING_ARG_RE.match(source, open_paren_index + 1)
-    return match.group("name").strip() if match else ""
-
-
-def _js_bracket_depths(masked: str) -> list[int]:
-    """Return the bracket depth at every offset of *masked*.
-
-    An opening bracket reports the depth it opens and a closing bracket the
-    depth it closes, so the contents of a literal that starts at offset 0 all
-    read as depth 1. Only comment/string-masked text may be passed: a bracket
-    inside a string literal would otherwise skew every following depth.
-    """
-    depths: list[int] = []
-    depth = 0
-    for char in masked:
-        if char in "{[(":
-            depth += 1
-            depths.append(depth)
-        elif char in "}])":
-            depths.append(depth)
-            depth -= 1
-        else:
-            depths.append(depth)
-    return depths
-
-
-def _js_name_property_at_depth_one(masked_literal: str, source_literal: str) -> str:
-    """Return the ``name: "…"`` value declared directly on a masked object literal."""
-    depths = _js_bracket_depths(masked_literal)
-    for key_match in _JS_NAME_KEY_RE.finditer(masked_literal):
-        if depths[key_match.start()] != 1:
-            continue
-        value_match = _JS_STRING_ARG_RE.match(source_literal, key_match.end())
-        return value_match.group("name").strip() if value_match else ""
-    return ""
-
-
-def _js_object_literals_at_depth(masked: str, source: str, *, depth: int) -> list[tuple[int, str, str]]:
-    """Return ``(offset, masked, real)`` for each ``{…}`` opening at *depth* in *masked*."""
-    literals: list[tuple[int, str, str]] = []
-    depths = _js_bracket_depths(masked)
-    index = 0
-    while index < len(masked):
-        if masked[index] != "{" or depths[index] != depth:
-            index += 1
-            continue
-        segment = _balanced_segment(masked, index, open_char="{", close_char="}")
-        if segment is None:
-            break
-        masked_literal, end = segment
-        literals.append((index, masked_literal, source[index : index + len(masked_literal)]))
-        index = end
-    return literals
-
-
-def _js_named_option_argument(source: str, masked_source: str, open_paren_index: int) -> str:
-    """Return a ``name:`` declared on an options object passed to a tool call.
-
-    LangChain JS puts the name there rather than in a leading string argument:
-    ``tool(fn, { name: 'search_database', description, schema })``.
-    """
-    segment = _balanced_segment(masked_source, open_paren_index, open_char="(", close_char=")")
-    if segment is None:
-        return ""
-    masked_args, _ = segment
-    source_args = source[open_paren_index : open_paren_index + len(masked_args)]
-    for _offset, masked_literal, source_literal in _js_object_literals_at_depth(masked_args, source_args, depth=2):
-        name = _js_name_property_at_depth_one(masked_literal, source_literal)
-        if name:
-            return name
-    return ""
-
-
-def _js_object_key_before(masked_source: str, index: int) -> str:
-    """Return the object key a tool call is assigned to, as in ``{ weather: tool(…) }``."""
-    window = masked_source[max(0, index - _JS_OBJECT_KEY_LOOKBEHIND) : index]
-    match = _JS_OBJECT_KEY_BEFORE_RE.search(window)
-    return match.group("key") if match else ""
-
-
-def _js_low_level_tool_declarations(source: str, masked_source: str) -> list[tuple[str, int]]:
-    """Return ``(tool_name, line_number)`` declared by low-level ListTools handlers."""
-    declarations: list[tuple[str, int]] = []
-    for match in _JS_SET_REQUEST_HANDLER_START_RE.finditer(masked_source):
-        open_index = match.end() - 1
-        # The schema identifier survives masking; the ``'tools/list'`` method
-        # string does not, so the selector is read from the real source.
-        if _JS_LIST_TOOLS_SELECTOR_RE.match(source, open_index) is None:
-            continue
-        call_segment = _balanced_segment(masked_source, open_index, open_char="(", close_char=")")
-        if call_segment is None:
-            continue
-        masked_call, _ = call_segment
-        array_match = _JS_TOOLS_ARRAY_START_RE.search(masked_call)
-        if array_match is None:
-            continue
-        array_index = open_index + array_match.end() - 1
-        array_segment = _balanced_segment(masked_source, array_index, open_char="[", close_char="]")
-        if array_segment is None:
-            continue
-        masked_array, _ = array_segment
-        source_array = source[array_index : array_index + len(masked_array)]
-        for offset, masked_literal, source_literal in _js_object_literals_at_depth(masked_array, source_array, depth=2):
-            name = _js_name_property_at_depth_one(masked_literal, source_literal)
-            if not name:
-                continue
-            declarations.append((name, source[: array_index + offset].count("\n") + 1))
-    return declarations
 
 
 def _first_match_line(source: str, pattern: str) -> int:
@@ -709,15 +588,13 @@ def scan_js_ts_file(
         )
 
     seen_tool_names: set[tuple[str, int]] = set()
-    # Match on masked source so a registration quoted inside a comment, a string,
-    # or a prompt template is never reported as a live tool. Masking preserves
-    # offsets, so the tool name is still read from the real source.
+    # Match on masked source so a registration quoted inside a comment, a string, or a prompt template is never reported as a live tool.
+    # Masking preserves offsets, so the tool name is still read from the real source.
     masked_source = mask_line_comments_and_strings(source, backtick_strings=True, single_line_quotes=True)
     for match in _JS_TOOL_CALL_START_RE.finditer(masked_source):
         open_paren_index = match.end() - 1
-        # Three name-bearing shapes, most explicit first: the leading string
-        # argument of the MCP SDK, the ``name:`` of a LangChain JS options
-        # object, and finally the ``tools`` map key of the Vercel AI SDK.
+        # Three name-bearing shapes, most explicit first: the leading string argument of the MCP SDK, the ``name:`` of a LangChain JS
+        # options object, and finally the ``tools`` map key of the Vercel AI SDK.
         tool_name = _js_first_string_argument(source, open_paren_index)
         if not tool_name:
             tool_name = _js_named_option_argument(source, masked_source, open_paren_index)
@@ -741,9 +618,8 @@ def scan_js_ts_file(
             )
         )
 
-    # Low-level ``Server`` tools have no per-tool handler function to bind -- the
-    # CallTool handler dispatches on the name -- so they contribute inventory
-    # only, never a tool_registration that would fake a resolved entrypoint.
+    # Low-level ``Server`` tools have no per-tool handler function to bind -- the CallTool handler dispatches on the name -- so they
+    # contribute inventory only, never a tool_registration that would fake a resolved entrypoint.
     for tool_name, line_num in _js_low_level_tool_declarations(source, masked_source):
         dedup_key = (tool_name, line_num)
         if dedup_key in seen_tool_names:
@@ -835,7 +711,7 @@ def scan_js_ts_file(
             )
         analysis.tool_registrations = resolved_registrations
         analysis_result = analysis
-        dangerous_call_names.update(analysis.call_names)
+        dangerous_call_names.update(name for name in analysis.call_names if _is_js_ts_dangerous_call_name(name))
         frameworks = sorted(set(frameworks) | set(_frameworks_from_js_modules(analysis.imported_modules)))
 
         seen_tool_signatures = {(tool.name, tool.line_number) for tool in tools}
@@ -858,6 +734,14 @@ def scan_js_ts_file(
             )
 
     except (ImportError, unavailable_error_type):
+        from agent_bom.coverage import record_scan_input_warning
+
+        record_scan_input_warning(
+            scanner="ast-js-ts",
+            path=rel_path,
+            reason="ast_engine_unavailable",
+            detail="Structured JS/TS analysis did not complete; regex fallback coverage is partial.",
+        )
         for call_name, pattern in _JS_FALLBACK_DANGEROUS_PATTERNS:
             if pattern.search(source):
                 dangerous_call_names.add(call_name)

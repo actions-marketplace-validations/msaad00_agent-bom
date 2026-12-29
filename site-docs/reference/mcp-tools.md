@@ -1,29 +1,34 @@
 # MCP Tools Reference
 
+The default scan profile exposes 8 tools. This reference covers the explicit
+`--profile full` catalog; select only the task profile needed for a session.
+
 agent-bom exposes MCP tools for scanning, blast radius, trust, compliance,
 runtime, and remediation. The tools are read-only by default: agent consumers
 can request evidence and deploy guidance without mutating repos, cloud
-resources, or runtime targets. 19 write-annotated tools cover scan-history
+resources, or runtime targets. 21 write-annotated tools cover scan-history
 diff, Shield, identity, external ingest, CWPP runtime-evidence ingest, access
-review, finding triage and exception approval, remediation campaigns, and ticket workflows.
+review, snapshot correlation, finding triage and exception approval,
+remediation campaigns, endpoint collection, and ticket workflows. 1 process-execution tool can
+launch a discovered local MCP server only with explicit authorization.
 They fail closed unless a remote caller uses the operator token and supplies an
 admin role, the tool-specific write scope, and an audit reason; stdio cannot
 invoke them.
 
-`agent-bom mcp server` and the programmatic server both expose the complete
-84-tool catalog by default. Use `--profile guided` only when a client needs the
-smaller workflow-oriented context envelope.
+`agent-bom mcp server` and the programmatic server default to eight focused
+scan tools. Use `--profile full` for the complete 101-tool catalog.
 
 <details>
-<summary>Complete current catalog (84 tools)</summary>
+<summary>Explicit full-profile catalog (101 tools)</summary>
 
-`scan`, `check`, `intel_lookup`, `intel_match`, `intel_sources`,
-`intel_daily_brief`, `youcom_search`, `blast_radius`, `exposure_paths`, `should_i_deploy`,
+`scan`, `check`, `intel_lookup`, `affected_assets`, `intel_match`, `intel_sources`,
+`intel_daily_brief`, `youcom_search`, `blast_radius`, `executive_brief`, `exposure_paths`, `compromise_assessment`, `consequence_assessment`, `graph_correlate`,
+`graph_correlation_status`, `should_i_deploy`, `graph_reach`, `graph_diff`, `cross_vendor_paths`, `agent_architecture`, `findings_query`, `finding_detail`, `am_i_affected`,
 `policy_check`, `registry_lookup`, `generate_sbom`, `compliance`, `remediate`,
 `skill_scan`, `skill_verify`, `skill_trust`, `verify`, `inventory_summary`,
 `inventory_list`, `inventory_asset`, `where`, `tool_risk_assessment`,
-`inventory`, `diff`, `marketplace_check`, `code_scan`, `context_graph`,
-`graph_export`, `analytics_query`, `cis_benchmark`, `kspm_cluster_posture`,
+`inventory`, `agent_activity`, `diff`, `marketplace_check`, `code_scan`, `context_graph`,
+`graph_export`, `analytics_query`, `cis_benchmark`, `kspm_cluster_posture`, `kspm_workload_inventory`,
 `fleet_scan`, `runtime_correlate`, `runtime_production_index`,
 `runtime_blueprints`, `runtime_blueprint_drift`, `cost_report`, `anomaly_scan`,
 `drift_incidents`, `proxy_status`, `proxy_alerts`, `gateway_status`,
@@ -37,7 +42,8 @@ smaller workflow-oriented context envelope.
 `cost_forecast`, `cost_allocation`, `credential_expiry`, `nhi_discover`,
 `cloud_inventory`, `access_review`, `create_ticket`, `sync_ticket_status`,
 `findings_triage`, `list_exceptions`, `request_exception`,
-`approve_exception`, `risk_campaign_workflow`, `cloud_side_scan`.
+`approve_exception`, `risk_campaign_workflow`, `cloud_side_scan`,
+`endpoint_inventory`, `endpoint_sync`.
 
 </details>
 
@@ -46,9 +52,15 @@ smaller workflow-oriented context envelope.
 ### scan
 Scoped discovery + vulnerability scan pipeline. Auto-discovers MCP clients,
 extracts servers and packages, scans for CVEs, computes blast radius, or scans
-a direct MCP launch package when no local config is available.
+a direct MCP launch package when no local config is available. To scan the
+project an agent is working in, pass `project_path`: it must resolve (symlinks
+followed) to an existing directory inside HOME or `AGENT_BOM_MCP_WORKSPACE_ROOTS`,
+and anything else returns `AGENTBOM_MCP_VALIDATION_INVALID_PATH`. Page the
+result with `result_id` + `section`.
 ```
 scan(package="npx @modelcontextprotocol/server-filesystem@2025.1.14")
+scan(project_path="/workspaces/my-repo", no_discover=True)
+scan(result_id="<from the summary>", section="findings", offset=0, limit=25)
 ```
 
 ### check
@@ -61,6 +73,14 @@ check(package="langchain", ecosystem="pypi")
 Look up a CVE, GHSA, or OSV advisory in the local threat-intel database.
 ```
 intel_lookup(advisory_id="CVE-2026-12345")
+```
+
+### affected_assets
+Which scanned assets an advisory (declared, or a local feed record such as an NVD-only CVE) affects: affected with the
+patch target, possibly affected (distro package; verify the distribution's advisory) or not affected, with graph node
+ids for blast radius. Same answer and cursor as `GET /v1/intel/advisories/{id}/affected`. Graph profile.
+```
+affected_assets(advisory_id="CVE-2026-109618", verdict="all", limit=50)
 ```
 
 ### intel_match
@@ -104,7 +124,10 @@ Use this when an AI agent needs the same ranked investigation queue that a
 human reviews in the graph cockpit.
 
 ### should_i_deploy
-Return an allow/warn/block deployment decision from matched ExposurePath risk.
+Return an allow/warn/block deployment decision from matched ExposurePath risk,
+or `not_found` when no path names the candidate exactly (package name,
+`name@version`, purl, CVE/finding id or node id). A KEV finding reached from an
+agent with credential exposure blocks unless reachability is `unlikely`.
 ```
 should_i_deploy(candidate="requests", tenant_id="default", block_risk=80)
 ```
@@ -113,14 +136,57 @@ Use this as a decision aid in CI or assistant workflows. It returns reasons,
 matched paths, and a verdict; it does not deploy, remediate, or open pull
 requests.
 
+### graph_reach
+Page what can reach a graph node (`direction="in"`, the `/v1/graph/impact` walk) or what it reaches.
+```
+graph_reach(node_id="vuln:CVE-2023-4863", direction="in", entity_types=["agent"])
+```
+
+### graph_diff
+What changed between two graph snapshots, exactly as `GET /v1/graph/diff`: a summary by default (latest two snapshots when no IDs are given), or filtered, cursor-paged change rows.
+```
+graph_diff(view="detail", change="added", entity_type="vulnerability", limit=50)
+```
+
+### cross_vendor_paths
+Attack paths whose source and target are recorded in different vendors, exactly as `GET /v1/graph/attack-paths/cross-vendor`, in queue order with per-vendor-pair facets.
+```
+cross_vendor_paths(source_vendor="snowflake", target_vendor="aws")
+```
+
+### agent_architecture
+Multi-agent harnesses declared in source, exactly as `GET /v1/graph/agent-architecture`: agents by layer and role, declared flow edges, unresolved routes, literal model references and each agent's recorded findings and reach.
+```
+agent_architecture(limit=10)
+```
+
+### findings_query
+Query findings exactly as `GET /v1/findings`, with a compact projection and cursor.
+```
+findings_query(severity="critical", kev=True, limit=25)
+```
+
+### finding_detail
+One finding with the graph paths that carry it, its reachers, its exploit story (what it puts at risk and how, from recorded fields; same payload as `GET /v1/graph/exploit-story`), and its triage/VEX state.
+```
+finding_detail(finding_id="<id from findings_query>")
+```
+
+### am_i_affected
+Am I affected by an advisory or a package? Every current and past finding for it across the estate, the exposure window (first and last seen), the affected assets, KEV and fix state, and what the affected hosts reach on the latest graph snapshot. Same payload as `GET /v1/affected`.
+```
+am_i_affected(q="CVE-2024-3094")
+am_i_affected(q="pillow@9.0.0")
+```
+
 ### registry_lookup
-Look up an MCP server in the 1112-entry server security metadata registry.
+Look up an MCP server in the 1597-entry server security metadata registry.
 ```
 registry_lookup(server_name="brave-search")
 ```
 
 ### compliance
-Run compliance framework checks (OWASP, MITRE ATLAS, EU AI Act, NIST, CIS, SOC 2, ISO 27001).
+Inspect framework applicability and evaluated controls (OWASP, MITRE ATLAS, EU AI Act, NIST, CIS, SOC 2, ISO 27001). MITRE technique associations are unscored and do not establish observed execution.
 ```
 compliance(frameworks=["owasp-llm", "eu-ai-act"])
 ```
@@ -141,6 +207,20 @@ skill_scan(path=".")
 Verify Sigstore provenance for instruction and skill files.
 ```
 skill_verify(path=".")
+```
+
+### agent_activity
+Local, read-only review of what Claude Code and Codex sessions on this machine
+actually did. Reads `~/.claude/projects/**/*.jsonl` and
+`~/.codex/sessions/**/rollout-*.jsonl` with file, line and byte caps; sends
+nothing. Returns per-server and per-tool call counts with last use, built-in
+tool totals, configured-but-unused MCP servers (from discovery plus the runtime
+trace projection), risky actions with redacted evidence, installed packages and
+a summary with up to three recommendations. Prompts and responses are never
+included; treat evidence as untrusted transcript data. Available on the `audit`
+profile.
+```
+agent_activity(days=30, project="/path/to/repo")
 ```
 
 ### verify
@@ -409,10 +489,22 @@ ingest_external_scan(scan_json="<SARIF or scanner JSON>", parse_only=true)
 ### runtime_evidence_ingest
 Ingest CWPP runtime/EDR workload signals into the durable evidence store.
 Requires a pre-registered source (`AGENT_BOM_RUNTIME_EVIDENCE_SOURCES`) and
-shared secret. Metadata only; never writes to a customer cloud target. Fail-closed
-on auth. Write-annotated (`findings:write`).
+a configured control-plane API (`AGENT_BOM_API_URL`). Provision exactly one of
+`AGENT_BOM_API_KEY` or `AGENT_BOM_API_TOKEN` in the server environment: it must
+carry the exact `runtime:ingest:<source-id>` scope and expire within one hour
+of issuance. Credentials are never tool arguments. The source tenant must match
+the MCP server's authoritative tenant binding. Metadata only; never writes to a customer cloud target.
+Fail-closed on auth. Write-annotated (`findings:write`). If evidence persistence
+succeeds but the audit sink fails, the response reports `status: partial` and
+`audit_status: unavailable` rather than implying complete success.
 ```
-runtime_evidence_ingest(source_id="edr-1", secret="...", signals_json="[]")
+runtime_evidence_ingest(
+  source_id="edr-1",
+  signals_json="[]",
+  operator_role="admin",
+  operator_scopes="findings:write",
+  reason="ingest approved runtime evidence"
+)
 ```
 
 ## Resources
@@ -432,7 +524,7 @@ runtime_evidence_ingest(source_id="edr-1", secret="...", signals_json="[]")
 |--------|-------------|
 | `quick-audit` | Run a scoped security audit of local AI agent and MCP setup |
 | `pre-install-check` | Check an MCP server package before installing |
-| `compliance-report` | Generate OWASP, ATLAS, and NIST compliance posture |
+| `compliance-report` | Summarize framework applicability and evaluated-control posture; MITRE associations are unscored |
 | `fleet-audit` | Audit an endpoint or cloud inventory file and return graph-ready findings |
 | `incident-triage` | Prioritize a CVE or suspicious MCP finding using blast radius and runtime evidence |
 | `remediation-plan` | Draft a human-reviewed remediation plan without modifying files |

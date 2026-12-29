@@ -18,8 +18,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_bom.core.severity import SEVERITY_RANK
+from agent_bom.graph.applicability import SUPPRESSING_VEX_STATUSES
 from agent_bom.graph.ocsf import FINDING_ENTITY_TYPES
-from agent_bom.graph.severity import SEVERITY_RANK
 
 #: Entity types a severity floor is allowed to filter on. Everything else is
 #: topology and survives any floor.
@@ -65,3 +66,72 @@ def severity_floor_sql(
     placeholders = ",".join(placeholder for _ in FINDING_ENTITY_VALUES)
     sql = f"({column} >= {placeholder} OR {entity_column} NOT IN ({placeholders}))"
     return sql, [min_severity_rank, *FINDING_ENTITY_VALUES]
+
+
+#: Node-id prefixes of finding-typed overlays that restate findings counted
+#: elsewhere. Legacy toxic-combination nodes (``toxic:*``) annotate CVE findings
+#: already in the unified stream; the COMBINATION findings come from the graph
+#: evaluator. Counting both would report one risk twice.
+FINDING_COUNT_EXCLUDED_ID_PREFIXES: tuple[str, ...] = ("toxic:",)
+
+
+def is_vex_suppressed_node_attributes(attributes: Any) -> bool:
+    """Whether a finding node is suppressed by VEX the operator asserted.
+
+    Same judgement as :attr:`Applicability.vex_excluded`: a ``not_affected`` /
+    ``fixed`` status suppresses unless it was merely discovered in an artifact.
+    """
+    if not isinstance(attributes, dict):
+        return False
+    return attributes.get("vex_status") in SUPPRESSING_VEX_STATUSES and attributes.get("vex_source") != "discovered"
+
+
+def counts_as_finding(*, entity_type: Any, node_id: str, attributes: Any = None) -> bool:
+    """Whether a node contributes to finding severity counts.
+
+    Agents and assets carry a rolled-up risk severity; counting it would
+    double-count the findings beneath them. A VEX-suppressed finding is kept in
+    the graph as evidence but is not an active finding, matching
+    ``finding_summary``.
+    """
+    value = entity_type.value if hasattr(entity_type, "value") else str(entity_type)
+    if value not in FINDING_ENTITY_VALUES or str(node_id).startswith(FINDING_COUNT_EXCLUDED_ID_PREFIXES):
+        return False
+    return not is_vex_suppressed_node_attributes(attributes)
+
+
+def counts_as_finding_node(node: Any) -> bool:
+    return counts_as_finding(
+        entity_type=getattr(node, "entity_type", ""),
+        node_id=str(getattr(node, "id", "")),
+        attributes=getattr(node, "attributes", None),
+    )
+
+
+def _json_text_sql(key: str, *, placeholder: str) -> str:
+    if placeholder == "%s":
+        return f"(attributes::jsonb ->> '{key}')"
+    return f"json_extract(attributes, '$.{key}')"
+
+
+def finding_severity_count_sql(*, placeholder: str = "?") -> tuple[str, list[Any]]:
+    """WHERE fragment: a rated node that :func:`counts_as_finding`, for either driver.
+
+    ``?`` selects SQLite JSON functions, ``%s`` Postgres ``jsonb`` operators.
+    """
+    types = ",".join(placeholder for _ in FINDING_ENTITY_VALUES)
+    excluded = " AND ".join(f"id NOT LIKE {placeholder}" for _ in FINDING_COUNT_EXCLUDED_ID_PREFIXES)
+    excluded_params = [f"{prefix}%" for prefix in FINDING_COUNT_EXCLUDED_ID_PREFIXES]
+    statuses = sorted(SUPPRESSING_VEX_STATUSES)
+    status_placeholders = ",".join(placeholder for _ in statuses)
+    vex_status = _json_text_sql("vex_status", placeholder=placeholder)
+    vex_source = _json_text_sql("vex_source", placeholder=placeholder)
+    not_suppressed = f"NOT (COALESCE({vex_status}, '') IN ({status_placeholders}) AND COALESCE({vex_source}, '') <> 'discovered')"
+    return (
+        f"(severity <> '' AND entity_type IN ({types}) AND {excluded} AND {not_suppressed})",
+        [*FINDING_ENTITY_VALUES, *excluded_params, *statuses],
+    )
+
+
+#: :func:`finding_severity_count_sql` for SQLite's ``?`` placeholder.
+FINDING_SEVERITY_SQLITE: tuple[str, list[Any]] = finding_severity_count_sql()

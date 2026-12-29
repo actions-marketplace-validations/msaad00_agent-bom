@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent_bom.graph.severity import SEVERITY_THRESHOLD_LABELS, severity_worst_first_rank
+from agent_bom.core.severity import SEVERITY_THRESHOLD_LABELS, severity_worst_first_rank
+from agent_bom.evidence.cloud_posture import cloud_posture
+from agent_bom.evidence.scan_run import has_unresolved_advisories
 
 #: A control only counts as evaluated when it produced a real verdict.
 #: ``not_applicable`` and ``skipped`` checks are evidence of nothing.
@@ -72,3 +74,25 @@ def cis_pass_rate(bundle: dict[str, Any], checks: list[dict[str, Any]]) -> float
     tally = cis_check_tally(checks)
     evaluated = len(tally["evaluated"])
     return (len(tally["passed"]) / evaluated * 100) if evaluated else 0.0
+
+
+def finding_free_posture(report: Any) -> tuple[str, str]:
+    """Zero findings earn no clean verdict without package or evaluated-control evidence."""
+    if has_unresolved_advisories(report):
+        return "#d97706", "REVIEW REQUIRED"
+    cloud = cloud_posture(report)
+    if cloud.partial and cloud.evaluated:
+        return "#d97706", "PARTIAL COVERAGE"
+    bundles = (
+        getattr(report, name, None) or {}
+        for name in (
+            "cis_benchmark_data",
+            "azure_cis_benchmark_data",
+            "gcp_cis_benchmark_data",
+            "snowflake_cis_benchmark_data",
+            "databricks_security_data",
+            "aisvs_benchmark_data",
+        )
+    )
+    evaluated = any(cis_check_tally(bundle.get("checks") or [])["evaluated"] for bundle in bundles)
+    return ("#16a34a", "CLEAN") if report.total_packages or evaluated else ("#d97706", "NO ASSESSMENT EVIDENCE")

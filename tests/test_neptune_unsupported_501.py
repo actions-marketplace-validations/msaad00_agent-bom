@@ -35,6 +35,15 @@ class _EmptyGremlinClient:
         return []
 
 
+@pytest.fixture(autouse=True)
+def isolated_graph_stores(monkeypatch):
+    from agent_bom.api import stores
+    from agent_bom.api.store import InMemoryJobStore
+
+    monkeypatch.setattr(stores, "_store", InMemoryJobStore())
+    monkeypatch.setattr(stores, "_graph_store", None)
+
+
 @pytest.fixture
 def neptune_client(monkeypatch):
     # The adapter is fail-closed: it refuses to construct unless the operator has
@@ -64,8 +73,8 @@ def sqlite_client():
 _UNSUPPORTED_ENDPOINTS = [
     ("GET", "/v1/inventory/assets", "query_inventory"),
     ("GET", "/v1/inventory/summary", "query_inventory"),
-    ("GET", "/v1/inventory/assets/agent:a", "node_context"),
-    ("GET", "/v1/graph/attack-paths?limit=5", "attack_paths"),
+    ("GET", "/v1/inventory/assets/agent:a", "incident_edges_page"),
+    ("GET", "/v1/graph/attack-paths?limit=5", "Generation-pinned"),
     ("GET", "/v1/graph/impact?node=agent:a", "impact_of"),
     ("GET", "/v1/graph/search?q=agent", "search_nodes"),
     ("GET", "/v1/graph/node/agent:a/neighbors", "node_context"),

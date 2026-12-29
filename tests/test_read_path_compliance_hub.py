@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from starlette.testclient import TestClient
 
-from agent_bom.api.compliance_hub_store import reset_compliance_hub_store
+from agent_bom.api.compliance_hub_store import InMemoryComplianceHubStore, reset_compliance_hub_store, set_compliance_hub_store
 from agent_bom.api.server import app
 from tests.auth_helpers import disable_trusted_proxy_env, enable_trusted_proxy_env, proxy_headers
 
@@ -55,6 +55,7 @@ def _reset(monkeypatch):
     monkeypatch.setenv("AGENT_BOM_OVERVIEW_CACHE_TTL_SECONDS", "0")
     monkeypatch.setenv("AGENT_BOM_HUB_OVERVIEW_CACHE_TTL_SECONDS", "0")
     reset_compliance_hub_store()
+    set_compliance_hub_store(InMemoryComplianceHubStore())
     set_job_store(InMemoryJobStore())
     hub_overview_cache.reset_hub_overview_cache()
     overview_routes._reset_overview_cache()
@@ -387,6 +388,38 @@ class TestFrameworkSlugCountsSql:
         assert store.framework_slug_counts("t2") == {"pci-dss": 1}
 
 
+class TestCurrentFailingFrameworkSlugCounts:
+    def test_matches_live_bulk_window_and_deduplicates_aliases(self, store) -> None:
+        """Overview compliance uses the same live/window/origin basis as findings."""
+        now = _now()
+        recent = (now - timedelta(days=1)).isoformat()
+        stale = (now - timedelta(days=400)).isoformat()
+        rows = [
+            {"id": "live-a", "severity": "critical", "origin": "bulk_ingest", "applicable_frameworks": ["soc2", "iso_27001"]},
+            {"id": "live-b", "severity": "high", "origin": "bulk_ingest", "applicable_frameworks": ["ISO-27001"]},
+            {"id": "low", "severity": "low", "origin": "bulk_ingest", "applicable_frameworks": ["pci-dss"]},
+            {"id": "other", "severity": "critical", "origin": "scan", "applicable_frameworks": ["cmmc"]},
+            {"id": "resolved", "severity": "critical", "origin": "bulk_ingest", "applicable_frameworks": ["fedramp"]},
+        ]
+        for row in rows:
+            _seed_ledger(store, "t1", [row])
+            _seed_current(store, "t1", row, observed_at=recent)
+        stale_row = {"id": "stale", "severity": "critical", "origin": "bulk_ingest", "applicable_frameworks": ["fedramp"]}
+        _seed_ledger(store, "t1", [stale_row])
+        _seed_current(store, "t1", stale_row, observed_at=stale)
+        store.reconcile_current_absent(
+            "t1",
+            present_canonical_ids={"live-a", "live-b", "low", "other", "stale"},
+            observed_at=recent,
+        )
+
+        from agent_bom.api import time_window
+
+        since = time_window.window_since_iso(90, now=now)
+        counts = store.current_failing_framework_slug_counts("t1", origin="bulk_ingest", since=since, status="open")
+        assert counts == {"iso-27001": 2, "soc2": 1}
+
+
 class TestCurrentSeverityBreakdown:
     def test_matches_list_current_page_count_by_construction(self, store) -> None:
         """The exec breakdown counts exactly what /v1/findings counts.
@@ -463,6 +496,23 @@ class TestCurrentKevCount:
         assert store.current_kev_count("t1", origin="bulk_ingest", since=since) == 1
         assert store.current_kev_count("t3", origin="bulk_ingest", since=since) == 0
 
+    def test_resolved_kev_does_not_inflate_open_exec_count(self, store) -> None:
+        now = _now()
+        recent = (now - timedelta(days=1)).isoformat()
+        kev = {"id": "resolved-kev", "severity": "critical", "origin": "bulk_ingest", "is_kev": True}
+        store.add("t1", [kev])
+        store.upsert_current_batch("t1", [kev], observed_at=recent, batch_id="b1", source="test")
+        store.reconcile_current_absent(
+            "t1",
+            present_canonical_ids=set(),
+            observed_at=recent,
+        )
+
+        from agent_bom.api import time_window
+
+        since = time_window.window_since_iso(90, now=now)
+        assert store.current_kev_count("t1", origin="bulk_ingest", since=since, status="open") == 0
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # P3 — ordinal keyset does not dup/drop
@@ -520,6 +570,7 @@ class TestOrdinalKeyset:
 
         from agent_bom.api import postgres_compliance_hub as postgres_module
         from agent_bom.api.finding_cursor import encode_finding_cursor
+        from agent_bom.api.storage import sql as storage_sql
 
         class _Cursor:
             def __init__(self, rows):
@@ -535,6 +586,9 @@ class TestOrdinalKeyset:
             def __init__(self):
                 self.executed: list[tuple[str, object]] = []
 
+            def rollback(self):
+                pass
+
             def execute(self, sql, params=None):
                 self.executed.append((sql, params))
                 normalized = " ".join(sql.split()).lower()
@@ -547,10 +601,11 @@ class TestOrdinalKeyset:
         conn = _Conn()
 
         @contextmanager
-        def _connection(_pool):
+        def _connection(_pool, *, repeatable_read=False):
+            assert repeatable_read
             yield conn
 
-        monkeypatch.setattr(postgres_module, "_tenant_connection", _connection)
+        monkeypatch.setattr(storage_sql, "_tenant_connection", _connection)
         store = postgres_module.PostgresComplianceHubStore.__new__(postgres_module.PostgresComplianceHubStore)
         store._pool = object()
         cursor = encode_finding_cursor(
@@ -567,7 +622,7 @@ class TestOrdinalKeyset:
             (sql, params) for sql, params in conn.executed if "SELECT canonical_id" in sql and "FROM hub_findings_current" in sql
         )
         normalized = " ".join(page_sql.split())
-        assert "ledger_ordinal > %s" in normalized
-        assert "ORDER BY ledger_ordinal ASC, first_seen ASC, canonical_id ASC" in normalized
+        assert '(ledger_ordinal, first_seen COLLATE "C", canonical_id COLLATE "C") > (%s, %s, %s)' in normalized
+        assert 'ORDER BY ledger_ordinal ASC, first_seen COLLATE "C" ASC, canonical_id COLLATE "C" ASC' in normalized
         assert "OFFSET" not in normalized.upper()
-        assert page_params == ("tenant-pg", 25, 25, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "finding-25", 11)
+        assert page_params == ("tenant-pg", 25, "2026-01-01T00:00:00Z", "finding-25", 11)

@@ -5,75 +5,50 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import ipaddress
 import logging
-import math
 import os
 import re
-from collections import Counter
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import ParseResult, unquote, urlparse, urlsplit, urlunsplit
+
+from agent_bom.constants import is_blank_env_value
+from agent_bom.core.security_validation import (
+    _CLOUD_METADATA_HOSTS as _CLOUD_METADATA_HOSTS,
+)
+from agent_bom.core.security_validation import (
+    _IMAGE_REF_RE as _IMAGE_REF_RE,
+)
+from agent_bom.core.security_validation import (
+    DANGEROUS_ENV_VARS,
+    KNOWN_MCP_LAUNCHERS,
+    SHELL_METACHARACTERS,
+    SecurityError,
+    create_safe_subprocess_env,
+    require_recognized_launcher,
+    validate_arguments,
+    validate_environment,
+    validate_file_size,
+    validate_image_ref,
+    validate_json_file,
+    validate_package_name,
+    validate_path,
+)
+from agent_bom.core.security_validation import (
+    _is_non_public_ip as _is_non_public_ip,
+)
+from agent_bom.core.security_validation import (
+    _unwrap_ip as _unwrap_ip,
+)
+from agent_bom.redaction.emails import _contains_email, mask_email
+from agent_bom.redaction.entropy import shannon_entropy as _shannon_entropy
+from agent_bom.redaction.env_values import container_has_secret
+from agent_bom.redaction.field_policy import _REPORT_AUTH_MODES, _REPORT_COORDINATE_KEYS, path_receipt_label
+from agent_bom.redaction.image_coordinates import is_digest_image_coordinate
+from agent_bom.redaction.text_memo import memoized_text, sanitize_text_memo
 
 logger = logging.getLogger(__name__)
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-
-# Recognized MCP server launcher binaries (package managers, runtimes, and
-# container tools commonly used to launch MCP servers).
-#
-# This list is a misconfiguration/typo guard for the stdio proxy spawn path —
-# it is NOT a sandbox and NOT an isolation boundary. Every binary here can
-# execute arbitrary code with the proxy's full host privileges; membership
-# only means the command *shape* looks like a plausible MCP launcher. The
-# actual execution control is container isolation via
-# ``agent_bom.proxy_sandbox`` (``--isolate`` / AGENT_BOM_MCP_SANDBOX).
-KNOWN_MCP_LAUNCHERS = {
-    # JavaScript/TypeScript runtimes & package managers
-    "npx",
-    "npm",
-    "node",
-    "deno",
-    "bun",
-    "tsx",
-    # Python runtimes & package managers
-    "python",
-    "python3",
-    "uvx",
-    "uv",
-    "pipx",
-    # Go
-    "go",
-    # Java/JVM
-    "java",
-    "mvn",
-    "gradle",
-    # .NET
-    "dotnet",
-    # Ruby
-    "ruby",
-    "bundle",
-    # Rust
-    "cargo",
-    # Container tools (MCP servers often run in containers)
-    "docker",
-    "podman",
-    # Common MCP server launchers
-    "mcp",
-    "mcp-server",
-}
-
-# Dangerous environment variables that should never be set
-DANGEROUS_ENV_VARS = {
-    "LD_PRELOAD",
-    "DYLD_INSERT_LIBRARIES",
-    "PYTHONPATH",  # Can be used for code injection
-    "NODE_OPTIONS",  # Can inject malicious code
-}
-
-# Shell metacharacters rejected by validate_arguments. agent-bom itself spawns
-# MCP servers via an exec array (never a shell), so these characters are not
-# interpreted on our spawn path; the check flags configs that appear to expect
-# shell interpolation. Config hygiene, not an execution control.
-SHELL_METACHARACTERS = {";", "|", "&", "$", "`", "<", ">", "\n", "\r"}
 
 # Patterns for sensitive data (for redaction)
 SENSITIVE_PATTERNS = [
@@ -86,143 +61,43 @@ SENSITIVE_PATTERNS = [
     r"bearer",
     r"jwt",
 ]
+_SENSITIVE_KEY_RE = re.compile("|".join(f"(?:{pattern})" for pattern in SENSITIVE_PATTERNS))
+
+# CR/LF/TAB become spaces; every other C0 control and DEL is dropped.
+_LOG_LABEL_CONTROL_TABLE: dict[int, str | None] = {code_point: None for code_point in range(0x20)}
+_LOG_LABEL_CONTROL_TABLE.update({0x09: " ", 0x0A: " ", 0x0D: " ", 0x7F: None})
+_MULTI_SPACE_RE = re.compile(r" {2,}")
 
 
 def sanitize_log_label(value: object, max_len: int = 500) -> str:
     """Return a single-line, ANSI-free label for logs and terminal output."""
-    text = ANSI_ESCAPE_RE.sub("", str(value))
-    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    text = "".join(ch for ch in text if ch >= " " and ch != "\x7f")
-    return re.sub(r" {2,}", " ", text).strip()[:max_len]
-
-
-class SecurityError(Exception):
-    """Raised when a security validation fails."""
-
-    pass
-
-
-def require_recognized_launcher(command: str) -> None:
-    """
-    Require that *command* is a recognized MCP launcher binary.
-
-    This is a launch-hygiene check that catches typos and obviously
-    misconfigured server commands before the proxy spawns them. It provides
-    NO isolation: every recognized launcher (``python``, ``node``,
-    ``docker``, …) can still execute arbitrary code as the host user.
-    Passing this check must never be read as "the server is sandboxed" —
-    the real execution control is container isolation via
-    ``agent_bom.proxy_sandbox`` (``--isolate``).
-
-    Args:
-        command: The launcher command to check
-
-    Raises:
-        SecurityError: If command is not a recognized MCP launcher
-    """
-    if command not in KNOWN_MCP_LAUNCHERS:
-        raise SecurityError(
-            f"Command '{command}' is not a recognized MCP launcher. Recognized launchers: "
-            f"{', '.join(sorted(KNOWN_MCP_LAUNCHERS))}. This check guards against misconfigured "
-            "server commands only — it is not a sandbox. Use container isolation (--isolate) "
-            "to restrict what a server can do."
-        )
-    logger.debug(f"Command '{command}' is a recognized MCP launcher")
-
-
-def validate_arguments(args: list[str]) -> None:
-    """
-    Reject command arguments containing shell metacharacters.
-
-    Config-hygiene check: agent-bom spawns MCP servers via an exec array
-    (never through a shell), so these characters are not interpreted on our
-    spawn path. An argument that contains them was almost certainly written
-    for shell interpolation and indicates a misconfigured server entry.
-    This is not an execution control and confers no isolation.
-
-    Args:
-        args: List of command arguments
-
-    Raises:
-        SecurityError: If shell metacharacters found
-    """
-    for arg in args:
-        for char in SHELL_METACHARACTERS:
-            if char in arg:
-                raise SecurityError(f"Dangerous character '{char}' found in argument: {arg}")
-    logger.debug(f"Validated {len(args)} argument(s) successfully")
-
-
-def validate_environment(env: dict[str, str]) -> None:
-    """
-    Validate environment variables for dangerous settings.
-
-    Args:
-        env: Dictionary of environment variables
-
-    Raises:
-        SecurityError: If dangerous environment variable found
-    """
-    for var in env:
-        if var in DANGEROUS_ENV_VARS:
-            raise SecurityError(f"Dangerous environment variable '{var}' not allowed")
-    logger.debug(f"Validated {len(env)} environment variable(s)")
-
-
-def validate_path(
-    path: str | Path,
-    must_exist: bool = False,
-    restrict_to_home: bool = False,
-) -> Path:
-    """
-    Validate and normalize a file path.
-
-    Args:
-        path: Path to validate
-        must_exist: If True, path must exist
-        restrict_to_home: If True, path must resolve inside the user's home directory
-
-    Returns:
-        Validated and normalized Path object
-
-    Raises:
-        SecurityError: If path is invalid or contains path traversal
-    """
-    path = Path(path).expanduser()
-
-    # Resolve to absolute path (prevents path traversal)
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError) as e:
-        raise SecurityError(f"Invalid path '{path}': {e}")
-
-    # Restrict to home directory (used by MCP server for user-provided paths)
-    if restrict_to_home and not resolved.is_relative_to(Path.home()):
-        raise SecurityError(f"Path resolves outside home directory: {path}")
-
-    # Check for path traversal attempts (on unresolved path)
-    if ".." in path.parts:
-        logger.warning(f"Path traversal attempt detected: {path}")
-        raise SecurityError(f"Path traversal not allowed: {path}")
-
-    # Check if path must exist
-    if must_exist and not resolved.exists():
-        raise SecurityError(f"Path does not exist: {resolved}")
-
-    logger.debug(f"Validated path: {resolved}")
-    return resolved
+    text = str(value)
+    # ``isprintable`` is False for ESC, every C0 control and DEL, so a printable
+    # string has no ANSI sequence or control character to remove.
+    if not text.isprintable():
+        text = ANSI_ESCAPE_RE.sub("", text).translate(_LOG_LABEL_CONTROL_TABLE)
+    if "  " in text:
+        text = _MULTI_SPACE_RE.sub(" ", text)
+    return text.strip()[:max_len]
 
 
 _VALUE_CREDENTIAL_PATTERNS = [
+    re.compile(r"(?<![A-Za-z0-9_-])abom_[A-Za-z0-9_-]{43,}(?![A-Za-z0-9_-])"),  # Generated control-plane API keys
     re.compile(r"(?:sk|pk|rk)[-_](?:live|test|prod)[-_]\w{10,}", re.I),  # Stripe/service keys
+    # Require a token boundary so ordinary identifiers containing ``risk-``
+    # are not truncated from the embedded ``sk-`` onward.
+    re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-api03-)?[A-Za-z0-9_-]{20,}"),  # OpenAI/Anthropic-style keys
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),  # Hugging Face tokens
+    re.compile(r"AIza[A-Za-z0-9_-]{30,}"),  # Google API keys
     re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,}"),  # GitHub tokens
+    re.compile(r"(?:glpat|glcbt|gldt|glrt|glptt|glagent)-[A-Za-z0-9_-]{20,}"),  # GitLab tokens
     re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}"),  # AWS access key IDs
-    # Any PEM private-key label, not an enumerated few: `OPENSSH` (ssh-keygen's
-    # default since OpenSSH 7.8), `ENCRYPTED` and `PGP … BLOCK` were all missing,
-    # so those keys reached reports verbatim. Requiring the literal `PRIVATE KEY`
-    # keeps public material (`-----BEGIN CERTIFICATE-----`, `PUBLIC KEY`) out.
+    # Any PEM private-key label (`OPENSSH`, `ENCRYPTED`, `PGP … BLOCK` once leaked verbatim). Requiring
+    # the literal `PRIVATE KEY` keeps public material (`-----BEGIN CERTIFICATE-----`, `PUBLIC KEY`) out.
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),  # Private keys
-    re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}"),  # JWTs
+    # RFC 6750 bearer values; only the scheme's own vocabulary ("bearer token") is prose.
+    re.compile(r"(?i:\bbearer[ \t]+)(?!(?i:tokens?|auth(?:entication|orization)?|schemes?|credentials?)(?![\w.~+/=-]))[\w.~+/-]+=*"),
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?"),  # JWTs, including short claims
     re.compile(r"xox[bpsar]-[A-Za-z0-9-]{10,}"),  # Slack tokens
 ]
 
@@ -231,12 +106,82 @@ _VALUE_CREDENTIAL_PATTERNS = [
 # makes regex search backtrack from every character of a non-URL model payload,
 # turning a linear redaction pass into minutes of CPU time.
 _CONNECTION_CREDENTIAL_RE = re.compile(r"://[^:\s/@]+:[^@\s/]+@")
+_REFERENCE_SAFE_PREFIXES = (
+    "arn:",
+    "vault://",
+    "keyvault://",
+    "aws-secretsmanager://",
+    "gcp-secretmanager://",
+    "secret-manager://",
+    "workload-identity/",
+)
+_REFERENCE_ENCODED_OCTET_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
 def _contains_value_credential(value: str) -> bool:
     return any(pattern.search(value) for pattern in _VALUE_CREDENTIAL_PATTERNS) or (
         "://" in value and _CONNECTION_CREDENTIAL_RE.search(value) is not None
     )
+
+
+def _decode_reference_component(value: str) -> str:
+    """Decode bounded nested percent-encoding before classifying a reference."""
+    decoded = value
+    for _ in range(3):
+        next_value = unquote(decoded)
+        if next_value == decoded:
+            break
+        decoded = next_value
+    return decoded
+
+
+def value_looks_like_secret(value: object) -> bool:
+    """Return whether an external reference is actually credential material.
+
+    Credential-reference APIs accept names, role ARNs, and secret-manager
+    *paths*, never their values. Known credential patterns are authoritative;
+    a bounded entropy fallback catches opaque pasted tokens while allowlisting
+    the explicit reference shapes the product documents.
+    """
+
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if _contains_value_credential(text):
+        return True
+    lowered = text.lower()
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return True
+        # Query strings and fragments frequently carry bearer material. A
+        # credential reference has no reason to preserve either.
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            return True
+        # A reference-shaped URL can still carry an opaque credential in its
+        # host or path (for example ``vault://team/<pasted token>``). Apply the
+        # same bounded entropy classifier to individual decoded components;
+        # checking the whole URL would skip entropy because it contains ``://``.
+        components = [_decode_reference_component(parsed.hostname or "")]
+        decoded_path = _decode_reference_component(parsed.path)
+        components.extend(part for part in decoded_path.split("/") if part)
+        # Decoding is intentionally capped. If a syntactically valid encoded
+        # octet remains after that budget, accepting it would let another
+        # consumer reveal a credential through one more decode pass. Reject
+        # the ambiguous reference instead of making decoding unbounded.
+        if any(_REFERENCE_ENCODED_OCTET_RE.search(component) for component in components):
+            return True
+        return any(_looks_sensitive_value(component) for component in components)
+    if lowered.startswith(_REFERENCE_SAFE_PREFIXES):
+        # Non-URL reference forms (ARNs and workload-identity names) receive
+        # the same segment-level check instead of bypassing entropy wholesale.
+        decoded_reference = _decode_reference_component(text)
+        if _REFERENCE_ENCODED_OCTET_RE.search(decoded_reference):
+            return True
+        components = [part for part in re.split(r"[/:]", decoded_reference) if part]
+        return any(_looks_sensitive_value(component) for component in components)
+    return _looks_sensitive_value(text)
 
 
 # Base64 alphabet (standard + URL-safe)
@@ -254,15 +199,25 @@ _HIGH_ENTROPY_MIN_LEN = 24
 _HIGH_ENTROPY_SHORT_THRESHOLD = 5.0  # stricter for shorter strings (24-39 chars)
 
 _STRUCTURED_EDGE_ID_RE = re.compile(r"^[^\s>]+->[A-Za-z][A-Za-z0-9_.:-]*->[^\s>]+$")
+# Directory-traversal coverage receipt (``traversal.py``): a root digest and a reason code.
+_COVERAGE_RECEIPT_RE = re.compile(r"^filesystem-discovery:[0-9a-f]{16}:[a-z_]{1,64}$")
 
 
-def _shannon_entropy(s: str) -> float:
-    """Return Shannon entropy (bits per character) of a string."""
-    if not s:
-        return 0.0
-    counts = Counter(s)
-    length = len(s)
-    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+def _coordinate_label(key_text: str, value: str, max_str_len: int) -> str | None:
+    """Export form of a deterministic id that would trip the entropy detector (edge ids, coverage receipts); else ``None``."""
+    if key_text == "release":
+        if _COVERAGE_RECEIPT_RE.fullmatch(value) is not None:
+            return sanitize_text(value, max_len=max_str_len)
+        return path_receipt_label(value, is_path=_looks_like_path_value, label=sanitize_path_label)
+    edge_parts = value.split("->")
+    is_edge_id = (
+        key_text in {"id", "canonical_id"}
+        and _STRUCTURED_EDGE_ID_RE.fullmatch(value) is not None
+        and len(edge_parts) == 3
+        and not _looks_sensitive_value(edge_parts[0])
+        and not _looks_sensitive_value(edge_parts[2])
+    )
+    return sanitize_text(value, max_len=max_str_len) if is_edge_id else None
 
 
 def _is_obfuscated_credential(value: str) -> bool:
@@ -286,7 +241,7 @@ def _is_obfuscated_credential(value: str) -> bool:
             decoded = base64.b64decode(stripped + "==").decode("utf-8", errors="strict")
             decoded_lower = decoded.lower()
             # Decoded text contains a sensitive keyword
-            if any(re.search(p, decoded_lower) for p in SENSITIVE_PATTERNS):
+            if _SENSITIVE_KEY_RE.search(decoded_lower):
                 return True
             # Decoded text matches a known credential value pattern
             if _contains_value_credential(decoded):
@@ -321,8 +276,7 @@ def env_key_is_credential(key: str) -> bool:
     """
     from agent_bom.constants import is_credential_key
 
-    low = key.lower()
-    return is_credential_key(key) or any(re.search(pattern, low) for pattern in SENSITIVE_PATTERNS)
+    return _SENSITIVE_KEY_RE.search(key.lower()) is not None or is_credential_key(key)
 
 
 def sanitize_env_vars(env: dict[str, Any]) -> dict[str, str]:
@@ -342,49 +296,16 @@ def sanitize_env_vars(env: dict[str, Any]) -> dict[str, str]:
     sanitized = {}
     for key, value in env.items():
         if env_key_is_credential(key):
-            sanitized[key] = "***REDACTED***"
+            # A blanked variable has no secret to hide; redacting it would invent a credential.
+            sanitized[key] = "" if is_blank_env_value(value) else "***REDACTED***"
+        elif isinstance(value, dict | list | tuple | set):
+            secret = container_has_secret(value, _looks_sensitive_value, env_key_is_credential)
+            sanitized[key] = "***REDACTED***" if secret else str(value)
         else:
-            str_value = str(value)
-            # Scan values for plaintext credential patterns (catches custom-named vars)
-            if _contains_value_credential(str_value):
-                sanitized[key] = "***REDACTED***"
-            # Detect obfuscated secrets: base64-encoded values and high-entropy strings
-            elif _is_obfuscated_credential(str_value):
-                sanitized[key] = "***REDACTED***"
-            else:
-                sanitized[key] = str_value
+            # Plaintext credential patterns, then base64 / high-entropy values.
+            sanitized[key] = "***REDACTED***" if _looks_sensitive_value(str(value)) else str(value)
 
     return sanitized
-
-
-# Email is sensitive PII. We mask the local part and the domain label while
-# preserving enough shape to keep records correlatable (first char + TLD).
-# Conservative on purpose: only well-formed addresses are masked so legitimate
-# non-PII fields (versions, identifiers containing "@" such as scoped npm
-# package names like "@scope/pkg") are left untouched.
-_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+)\.([A-Za-z]{2,})\b")
-
-
-def _mask_email_match(local: str, domain: str, tld: str) -> str:
-    """Mask one parsed email address into ``a***@e***.com`` shape."""
-    local_masked = f"{local[0]}***" if local else "***"
-    domain_masked = f"{domain[0]}***" if domain else "***"
-    return f"{local_masked}@{domain_masked}.{tld}"
-
-
-def mask_email(value: object) -> str:
-    """Mask every email address in *value*, preserving non-email text.
-
-    ``alice@example.com`` → ``a***@e***.com``. Strings without a well-formed
-    address pass through unchanged, so scoped package names (``@scope/pkg``)
-    and version specifiers are not corrupted.
-    """
-    text = str(value)
-    return _EMAIL_RE.sub(lambda m: _mask_email_match(m.group(1), m.group(2), m.group(3)), text)
-
-
-def _contains_email(value: str) -> bool:
-    return bool(_EMAIL_RE.search(value))
 
 
 # Field names whose values are email addresses and must always be masked in
@@ -419,8 +340,14 @@ def sanitize_url(value: str | None) -> str | None:
     if not parsed.scheme or not parsed.netloc:
         return value
     host = parsed.hostname or parsed.netloc.rsplit("@", 1)[-1]
-    if parsed.port:
-        host = f"{host}:{parsed.port}"
+    try:
+        port = parsed.port
+    except ValueError:
+        # A non-numeric or out-of-range port only raises on access; free text
+        # such as ``http://host:PORT/`` must not abort a whole report export.
+        return "<redacted-url>"
+    if port:
+        host = f"{host}:{port}"
     return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
 
 
@@ -495,11 +422,32 @@ _CREDENTIAL_IDENTIFIER_VALUE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 # Below this a value is an enum or a flag, not authentication material.
 _MIN_SECRET_VALUE_LEN = 4
 
+# A key that *describes* a credential rather than holding one: `secret_type`,
+# `token_type`, `secret_name`. Its value is a category or a reference name, and
+# redacting it makes findings unreadable while protecting nothing.
+_CREDENTIAL_METADATA_KEY_WORDS = frozenset({"type", "kind", "name", "label", "category", "class", "title", "pattern", "rule", "format"})
+
+# `Hardcoded credential: Stripe Key` is a finding title, not `key: value`. A bare
+# `: ` followed by a run of capitalised words is prose; anything with digits or
+# symbols, or written with `=` or quotes, is still treated as an assignment.
+_TITLE_CASE_WORD_RE = re.compile(r"^[A-Z][A-Za-z]+$")
+_TITLE_CASE_CONTINUATION_RE = re.compile(r"[ \t]{1,8}[A-Z][A-Za-z]{0,64}\b")
+
+
+_HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
 
 def sanitize_text(value: object, max_len: int = 1000) -> str:
     """Redact credential-shaped substrings, credential-bearing URLs, and emails in text."""
+    return memoized_text(value, max_len, _sanitize_text)
+
+
+def _sanitize_text(value: object, max_len: int = 1000) -> str:
     text = sanitize_log_label(value, max_len=max_len)
-    text = re.sub(r"https?://[^\s\"'<>]+", lambda match: str(sanitize_url(match.group(0)) or ""), text)
+    # A substitution is skipped only when its pattern cannot match: URLs need
+    # ``://``, a keyed value needs ``=`` or ``:``, an email needs ``@``.
+    if "://" in text:
+        text = _HTTP_URL_RE.sub(lambda match: str(sanitize_url(match.group(0)) or ""), text)
     for pattern in _VALUE_CREDENTIAL_PATTERNS:
         text = pattern.sub("<redacted>", text)
     if "://" in text:
@@ -508,9 +456,11 @@ def sanitize_text(value: object, max_len: int = 1000) -> str:
     # secret access key, so the harmless half was redacted while the dangerous
     # half was printed verbatim. Anything the shapes above miss is caught by the
     # variable *name* it is written under, using the product-wide predicate.
-    text = _TEXT_KEY_VALUE_RE.sub(_redact_keyed_value, text)
+    if "=" in text or ":" in text:
+        text = _TEXT_KEY_VALUE_RE.sub(_redact_keyed_value, text)
     # Email is sensitive PII — mask any addresses left in free text.
-    text = mask_email(text)
+    if "@" in text:
+        text = mask_email(text)
     return text[:max_len]
 
 
@@ -530,7 +480,7 @@ def _redact_keyed_value(match: re.Match[str]) -> str:
     waiting for the value to look secret is what let it through.
     """
     value = match.group("value")
-    if not env_key_is_credential(match.group("key")) or not _is_credential_material(value):
+    if not _keyed_value_is_secret(match):
         return match.group(0)
     prefix = f"{match.group('key')}{match.group('sep')}{match.group('quote')}"
     # A connection URL is evidence: the host says which system was reached. Keep
@@ -540,8 +490,29 @@ def _redact_keyed_value(match: re.Match[str]) -> str:
     return f"{prefix}<redacted>"
 
 
+def _keyed_value_is_secret(match: re.Match[str]) -> bool:
+    key = match.group("key")
+    if not env_key_is_credential(key) or not _is_credential_material(match.group("value")):
+        return False
+    return not (_is_credential_metadata_key(key) or _is_title_prose(match))
+
+
+def _is_credential_metadata_key(key: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).casefold())
+    return any(token in _CREDENTIAL_METADATA_KEY_WORDS for token in tokens)
+
+
+def _is_title_prose(match: re.Match[str]) -> bool:
+    if match.group("quote") or "=" in match.group("sep") or not match.group("sep").strip().startswith(":"):
+        return False
+    if match.group("sep").lstrip().startswith(("'", '"')) or not _TITLE_CASE_WORD_RE.match(match.group("value")):
+        return False
+    return bool(_TITLE_CASE_CONTINUATION_RE.match(match.string, match.end()))
+
+
 def _is_credential_material(value: str) -> bool:
-    """Whether a value under a credential-named key could be the credential."""
+    """Whether a value under a credential-named key could be the credential (prose punctuation aside)."""
+    value = value.rstrip(".,;:!?)")
     if len(value) < _MIN_SECRET_VALUE_LEN or _NON_SECRET_VALUE_RE.match(value):
         return False
     return not (_CREDENTIAL_IDENTIFIER_VALUE_RE.match(value) and env_key_is_credential(value))
@@ -557,21 +528,31 @@ def text_requires_redaction(value: object) -> bool:
     text = str(value)
     if "http://" in text.lower() or "https://" in text.lower():
         return True
-    if _EMAIL_RE.search(text) or _contains_value_credential(text):
+    if _contains_email(text) or _contains_value_credential(text):
         return True
     # The keyed-value grammar cannot match without an assignment delimiter.
     # Avoid starting its bounded-key regex at every character of large plain
     # model/output strings.
     if "=" not in text and ":" not in text:
         return False
-    return any(
-        env_key_is_credential(match.group("key")) and _is_credential_material(match.group("value"))
-        for match in _TEXT_KEY_VALUE_RE.finditer(text)
-    )
+    return any(_keyed_value_is_secret(match) for match in _TEXT_KEY_VALUE_RE.finditer(text))
 
 
 def _looks_sensitive_value(value: str) -> bool:
-    return sanitize_env_vars({"ARG": value}).get("ARG") == "***REDACTED***"
+    """Whether ``sanitize_env_vars`` would redact ``value`` under a neutral name.
+
+    The placeholder name ``ARG`` is not credential-named, so only the value
+    checks apply; calling them directly skips re-classifying a constant name.
+    """
+    text = str(value)
+    if _contains_value_credential(text):
+        return True
+    # A valid content digest adds entropy to an ordinary image coordinate.
+    # Still inspect its repository/tag for encoded secrets; credential-named
+    # fields are independently redacted by the caller.
+    if is_digest_image_coordinate(text):
+        return _is_obfuscated_credential(text.partition("@sha256:")[0])
+    return _is_obfuscated_credential(text)
 
 
 def sanitize_command_args(args: list[Any] | tuple[Any, ...]) -> list[str]:
@@ -630,7 +611,7 @@ def sanitize_security_warnings(values: list[Any] | tuple[Any, ...]) -> list[str]
 
 
 def _key_looks_sensitive(key: object) -> bool:
-    return any(re.search(pattern, str(key).lower()) for pattern in SENSITIVE_PATTERNS)
+    return _SENSITIVE_KEY_RE.search(str(key).lower()) is not None
 
 
 # Fields whose string members are credential *env-var names* — identifiers such
@@ -645,6 +626,7 @@ _CREDENTIAL_IDENTIFIER_KEYS = frozenset(
         "credential_env_vars",
         "credential_env_var",
         "credential_names",
+        "embedded_credential_names",
         "credential_refs",
         "credentials_exposed",
         "exposed_credentials",
@@ -655,6 +637,12 @@ _CREDENTIAL_IDENTIFIER_KEYS = frozenset(
 
 def _key_is_credential_identifier(key: object) -> bool:
     return str(key or "").strip().lower().replace("-", "_") in _CREDENTIAL_IDENTIFIER_KEYS
+
+
+def _credential_label_allowed(key: object, value: str) -> bool:
+    return _key_is_credential_identifier(key) or bool(
+        str(key or "").strip().lower() == "credential" and _CREDENTIAL_IDENTIFIER_VALUE_RE.fullmatch(value) and env_key_is_credential(value)
+    )
 
 
 def _key_looks_like_url(key: object) -> bool:
@@ -703,22 +691,46 @@ def sanitize_path_label(value: object) -> str:
     if re.fullmatch(r"<path:[^<>]+>", text):
         return text
     basename = re.split(r"[\\/]+", text.rstrip("/\\"))[-1] if text else ""
+    if "(" not in basename:
+        basename = basename.rstrip(")")
     basename = sanitize_text(basename or "path", max_len=80)
     if not basename or _key_looks_sensitive(basename) or _looks_sensitive_value(basename):
         basename = "path"
     return f"<path:{basename}>"
 
 
-_SANITIZE_PAYLOAD_CACHE_LIMIT = 262_144
-_SANITIZE_PAYLOAD_CACHE_MISS = object()
+# ``\s`` on a str pattern is the same predicate as ``str.isspace``.
+_WHITESPACE_RE = re.compile(r"\s")
+_WHITESPACE_OR_C0_RE = re.compile(r"[\s\x00-\x1f]")
+
+
+def _safe_report_coordinate(value: str) -> bool:
+    """Check coordinate components, not the entropy of combined namespaces.
+
+    Preserve coordinates while checking credential patterns and component entropy;
+    a field named node_id is not permission to export an embedded token.
+    """
+    if ":" not in value or "://" in value or _looks_like_path_value(value) or _WHITESPACE_OR_C0_RE.search(value):
+        return False
+    if text_requires_redaction(value):
+        return False
+    components = [_decode_reference_component(part) for part in re.split(r"[/:@|?&#><]", value) if part]
+    return bool(components) and all(
+        not _REFERENCE_ENCODED_OCTET_RE.search(part) and not _looks_sensitive_value(part) for part in components
+    )
 
 
 def _sanitize_sensitive_string(value: str, *, key: object | None, max_str_len: int) -> object:
     """Redact one string while preserving the caller's field-sensitive rules."""
+    key_text = str(key or "").strip().lower().replace("-", "_")
+    if key_text == "auth_mode" and value in _REPORT_AUTH_MODES:
+        return value
+    if key_text in _REPORT_COORDINATE_KEYS and _safe_report_coordinate(value):
+        return sanitize_text(value, max_len=max_str_len)
     # A credential env-var NAME is an identifier, not a secret value.  Keep
     # it intact so distinct credentials stay distinct graph nodes; still
     # redact defensively if the string itself looks like a leaked secret.
-    if _key_is_credential_identifier(key) and not _looks_sensitive_value(value):
+    if _credential_label_allowed(key, value) and not _looks_sensitive_value(value):
         return sanitize_text(value, max_len=max_str_len)
     if key is not None and _key_looks_sensitive(key):
         return "***REDACTED***"
@@ -730,30 +742,16 @@ def _sanitize_sensitive_string(value: str, *, key: object | None, max_str_len: i
         if _looks_sensitive_value(value):
             return "***REDACTED***"
         return sanitize_text(value, max_len=max_str_len)
-    # Graph edge identifiers are deterministic relationship coordinates,
-    # not opaque credentials.  Their punctuation and length can otherwise
-    # trip the entropy detector.  Keep the exception deliberately narrow:
-    # only ID fields with the canonical ``source->relation->target`` shape,
-    # and never values matching a known credential pattern.
-    key_text = str(key or "").strip().lower().replace("-", "_")
-    edge_parts = value.split("->")
-    if (
-        key_text in {"id", "canonical_id"}
-        and _STRUCTURED_EDGE_ID_RE.fullmatch(value)
-        and len(edge_parts) == 3
-        and not _looks_sensitive_value(edge_parts[0])
-        and not _looks_sensitive_value(edge_parts[2])
-    ):
-        return sanitize_text(value, max_len=max_str_len)
+    # Graph edge ids and coverage receipts are coordinates, not opaque credentials.
+    if (coordinate := _coordinate_label(key_text, value, max_str_len)) is not None:
+        return coordinate
     if "://" in value:
         return sanitize_text(value, max_len=max_str_len)
     if key is not None and _key_looks_like_path(key) and _looks_like_path_value(value):
         return sanitize_path_label(value)
     if _looks_like_path_value(value):
         return sanitize_path_label(value)
-    if not text_requires_redaction(value) and (
-        len(value.strip()) < _HIGH_ENTROPY_MIN_LEN or any(character.isspace() for character in value)
-    ):
+    if not text_requires_redaction(value) and (len(value.strip()) < _HIGH_ENTROPY_MIN_LEN or _WHITESPACE_RE.search(value)):
         return sanitize_log_label(value, max_len=max_str_len)
     if _looks_sensitive_value(value):
         return "***REDACTED***"
@@ -771,112 +769,41 @@ def sanitize_sensitive_payload(
 ) -> object:
     """Recursively redact sensitive runtime/audit payloads before persistence/export.
 
-    One report repeats the same immutable package fields across its inventory,
-    agent, and AI-BOM contract views. Keep bounded caches for the duration of a
-    single traversal so those values are redacted once, without retaining
-    potentially sensitive strings globally between exports.
+    Caches are bounded and live for a single traversal, so repeated package
+    fields are redacted once without retaining sensitive strings globally.
     """
-    if _string_cache is None:
-        _string_cache = {}
-    if _key_cache is None:
-        _key_cache = {}
-    if depth >= 24:
-        return "[truncated]"
-    if value is None or isinstance(value, bool | int | float):
-        return value
-    if isinstance(value, str):
-        cache_key = (str(key) if key is not None else None, value, max_str_len)
-        cached = _string_cache.get(cache_key, _SANITIZE_PAYLOAD_CACHE_MISS)
-        if cached is not _SANITIZE_PAYLOAD_CACHE_MISS:
-            return cached
-        sanitized_value = _sanitize_sensitive_string(value, key=key, max_str_len=max_str_len)
-        if len(_string_cache) < _SANITIZE_PAYLOAD_CACHE_LIMIT:
-            _string_cache[cache_key] = sanitized_value
-        return sanitized_value
-    if isinstance(value, dict):
-        sanitized: dict[str, object] = {}
-        for raw_key, raw_value in value.items():
-            raw_key_text = str(raw_key)
-            clean_key = _key_cache.get(raw_key_text)
-            if clean_key is None:
-                clean_key = sanitize_text(raw_key, max_len=200)
-                if len(_key_cache) < _SANITIZE_PAYLOAD_CACHE_LIMIT:
-                    _key_cache[raw_key_text] = clean_key
-            sanitized[clean_key] = sanitize_sensitive_payload(
-                raw_value,
-                key=clean_key,
-                max_str_len=max_str_len,
-                depth=depth + 1,
-                _string_cache=_string_cache,
-                _key_cache=_key_cache,
-            )
-        return sanitized
-    if isinstance(value, list | tuple | set):
-        return [
-            sanitize_sensitive_payload(
-                item,
-                key=key,
-                max_str_len=max_str_len,
-                depth=depth + 1,
-                _string_cache=_string_cache,
-                _key_cache=_key_cache,
-            )
-            for item in list(value)
-        ]
-    return sanitize_text(value, max_len=max_str_len)
+    from agent_bom.redaction.payload import redact_payload
+
+    string_cache = {} if _string_cache is None else _string_cache
+    return redact_payload(value, key, max_str_len, depth, string_cache, {} if _key_cache is None else _key_cache)
 
 
-def validate_file_size(path: Path, max_size_bytes: int = 10 * 1024 * 1024) -> None:
+def url_port(netloc: str) -> int | None:
+    """Port named in *netloc*, or ``None`` when it names none.
+
+    Raises ``ValueError`` unless the port is ASCII digits within 1-65535, the
+    only form every HTTP client accepts.
     """
-    Validate that a file is not too large (DoS prevention).
+    hostinfo = netloc.rpartition("@")[2]
+    _, bracket, after_ipv6 = hostinfo.partition("]")
+    _, colon, port = (after_ipv6 if bracket else hostinfo).rpartition(":")
+    if not colon or not port:
+        return None
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError("URL port must be a number from 1 to 65535")
+    return int(port)
 
-    Args:
-        path: Path to file
-        max_size_bytes: Maximum allowed file size (default 10MB)
 
-    Raises:
-        SecurityError: If file is too large
-    """
+def _parse_outbound_url(url: str) -> ParseResult:
     try:
-        size = os.path.getsize(path)
-        if size > max_size_bytes:
-            raise SecurityError(f"File too large: {size} bytes (max: {max_size_bytes} bytes)")
-        logger.debug(f"File size OK: {size} bytes")
-    except OSError as e:
-        raise SecurityError(f"Cannot check file size: {e}")
-
-
-def validate_json_file(path: Path) -> dict:
-    """
-    Safely load and validate a JSON file.
-
-    Args:
-        path: Path to JSON file
-
-    Returns:
-        Parsed JSON data
-
-    Raises:
-        SecurityError: If file is invalid or too large
-    """
-    import json
-
-    # Validate path
-    path = validate_path(path, must_exist=True)
-
-    # Check file size (DoS prevention)
-    validate_file_size(path)
-
-    # Load JSON safely (json.load is safe, doesn't execute code)
+        parsed = urlparse(url)
+    except Exception as e:
+        raise SecurityError(f"Invalid URL '{url}': {e}")
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        logger.debug(f"Successfully loaded JSON from {path}")
-        return data
-    except json.JSONDecodeError as e:
-        raise SecurityError(f"Invalid JSON in {path}: {e}")
-    except (OSError, UnicodeDecodeError) as e:
-        raise SecurityError(f"Cannot read file {path}: {e}")
+        url_port(parsed.netloc)
+    except ValueError as exc:
+        raise SecurityError(str(exc)) from None
+    return parsed
 
 
 def validate_url(url: str, *, allowed_schemes: tuple[str, ...] = ("https",), allow_private: bool = False) -> None:
@@ -894,14 +821,7 @@ def validate_url(url: str, *, allowed_schemes: tuple[str, ...] = ("https",), all
     Raises:
         SecurityError: If URL is invalid or uses insecure protocol
     """
-    import ipaddress
-    import socket
-    from urllib.parse import urlparse
-
-    try:
-        parsed = urlparse(url)
-    except Exception as e:
-        raise SecurityError(f"Invalid URL '{url}': {e}")
+    parsed = _parse_outbound_url(url)
 
     allow_private = allow_private or os.environ.get("AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS", "").strip().lower() in {
         "1",
@@ -927,14 +847,16 @@ def validate_url(url: str, *, allowed_schemes: tuple[str, ...] = ("https",), all
         logger.warning("Private egress URL allowed by operator override")
         return
 
-    # Block cloud metadata endpoints (AWS/GCP/Azure)
-    if hostname in ("169.254.169.254", "metadata.google.internal"):
+    # Block cloud metadata endpoints (AWS/GCP/Azure/Alibaba)
+    if hostname in _CLOUD_METADATA_HOSTS:
         raise SecurityError(f"Cannot connect to cloud metadata endpoint: {hostname}")
 
     # Check if hostname is already an IP literal
     try:
-        addr = ipaddress.ip_address(hostname)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+        addr = _unwrap_ip(ipaddress.ip_address(hostname))
+        if str(addr) in _CLOUD_METADATA_HOSTS:
+            raise SecurityError(f"Cannot connect to cloud metadata endpoint: {hostname}")
+        if _is_non_public_ip(addr):
             if not allow_private:
                 raise SecurityError(f"Cannot connect to private/reserved IP: {hostname}")
             logger.warning("Private egress URL allowed by operator override")
@@ -943,16 +865,17 @@ def validate_url(url: str, *, allowed_schemes: tuple[str, ...] = ("https",), all
         pass  # hostname is a domain name — resolve below
 
     # DNS rebinding protection: resolve hostname and validate all resolved IPs
-    try:
-        addrinfos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    except socket.gaierror:
-        raise SecurityError(f"Cannot resolve hostname: {hostname}")
+    from agent_bom.core.egress_resolution import resolve_egress_hostname
+
+    addrinfos = resolve_egress_hostname(hostname, SecurityError)
 
     for family, _type, _proto, _canonname, sockaddr in addrinfos:
         resolved_ip = sockaddr[0]
         try:
-            addr = ipaddress.ip_address(resolved_ip)
-            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+            addr = _unwrap_ip(ipaddress.ip_address(resolved_ip))
+            if str(addr) in _CLOUD_METADATA_HOSTS:
+                raise SecurityError(f"Hostname '{hostname}' resolves to cloud metadata endpoint: {resolved_ip}")
+            if _is_non_public_ip(addr):
                 if not allow_private:
                     raise SecurityError(f"Hostname '{hostname}' resolves to private/reserved IP: {resolved_ip}")
                 logger.warning("Private egress URL allowed by operator override")
@@ -967,65 +890,6 @@ def validate_url(url: str, *, allowed_schemes: tuple[str, ...] = ("https",), all
     # credential logging and log injection (CodeQL py/clear-text-logging,
     # py/log-injection).
     logger.debug("URL validated successfully")
-
-
-def validate_package_name(name: str, ecosystem: str) -> None:
-    """
-    Validate package name follows ecosystem conventions.
-
-    Args:
-        name: Package name
-        ecosystem: Package ecosystem (npm, pypi, go, cargo)
-
-    Raises:
-        SecurityError: If package name is invalid
-    """
-    if not name or not isinstance(name, str):
-        raise SecurityError(f"Invalid package name: {name}")
-
-    # Ecosystem-specific validation
-    if ecosystem == "npm":
-        # npm: lowercase, alphanumeric, hyphens, underscores, @ for scoped
-        if not re.match(r"^(@[a-z0-9-_]+/)?[a-z0-9-_]+$", name.lower()):
-            raise SecurityError(f"Invalid npm package name: {name}")
-
-    elif ecosystem == "pypi":
-        # PyPI: alphanumeric, hyphens, underscores, dots
-        if not re.match(r"^[a-zA-Z0-9-_.]+$", name):
-            raise SecurityError(f"Invalid PyPI package name: {name}")
-
-    elif ecosystem == "go":
-        # Go: domain/path format
-        if not re.match(r"^[a-zA-Z0-9-_.\/]+$", name):
-            raise SecurityError(f"Invalid Go package name: {name}")
-
-    elif ecosystem == "cargo":
-        # Rust: alphanumeric, hyphens, underscores
-        if not re.match(r"^[a-zA-Z0-9-_]+$", name):
-            raise SecurityError(f"Invalid Cargo package name: {name}")
-
-    logger.debug(f"Package name validated: {name} ({ecosystem})")
-
-
-def create_safe_subprocess_env() -> dict[str, str]:
-    """
-    Create a minimal, safe environment for subprocess execution.
-
-    Returns:
-        Dictionary with minimal safe environment variables
-    """
-    # Only include essential environment variables
-    safe_env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),  # nosec B108 - safe fallback for subprocess when HOME not set
-        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
-    }
-
-    # Add npm/node specific vars if present
-    if "NPM_CONFIG_REGISTRY" in os.environ:
-        safe_env["NPM_CONFIG_REGISTRY"] = os.environ["NPM_CONFIG_REGISTRY"]
-
-    return safe_env
 
 
 def validate_mcp_server_config(server_config: dict) -> None:
@@ -1064,39 +928,12 @@ def validate_mcp_server_config(server_config: dict) -> None:
     logger.info("MCP server config validated: %s", sanitize_text(command or server_config.get("url", "unknown")))
 
 
-# Docker/OCI image reference pattern — must start with alphanum, no shell metacharacters
-_IMAGE_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-/:@]+$")
-
-
-def validate_image_ref(ref: str) -> str:
-    """Validate a Docker/OCI image reference.
-
-    Rejects references starting with ``-`` (argument injection) and those
-    containing shell metacharacters.
-
-    Returns:
-        The validated reference string.
-
-    Raises:
-        SecurityError: If the reference is invalid.
-    """
-    if not ref or not _IMAGE_REF_RE.match(ref):
-        raise SecurityError(f"Invalid image reference: {ref!r}")
-    return ref
-
-
 def sanitize_error(exc: Exception | str, generic: bool = False, *, max_length: int = 200) -> str:
-    """Return a safe error message suitable for API consumers.
+    """Redact credentials, PII, paths and URLs from API error messages.
 
-    Strips sensitive data (file paths, URLs) from exception messages while
-    preserving safe, actionable text.  Set ``generic=True`` to always return
-    a fixed non-diagnostic string regardless of the exception content.
-
-    ``max_length`` caps arbitrary SDK/exception text so a pathological message
-    cannot flood a response or a terminal. Callers passing text this codebase
-    *authored* (curated remediation guidance, which is bounded by construction)
-    may raise the cap so multi-sentence guidance is not chopped mid-word — the
-    redaction above always still applies.
+    ``generic=True`` returns a fixed non-diagnostic message. ``max_length``
+    bounds the response; callers with authored remediation text may raise
+    this cap without disabling redaction.
     """
     if generic:
         return "An internal error occurred. Please contact support."
@@ -1104,6 +941,9 @@ def sanitize_error(exc: Exception | str, generic: bool = False, *, max_length: i
     msg = str(exc)
     # Strip URLs first (before path regex matches the path portion)
     msg = re.sub(r"https?://[^\s\"']+", "<url>", msg)
+    # Apply the same recognizable credential rules used for logs before the
+    # path scrubber can split a bearer token containing a slash.
+    msg = sanitize_text(msg, max_len=len(msg))
     # Strip inline credential assignments commonly included in SDK error strings.
     msg = re.sub(
         r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|session[_-]?token)\s*=\s*[^\s,;]+",
@@ -1116,27 +956,9 @@ def sanitize_error(exc: Exception | str, generic: bool = False, *, max_length: i
 
 
 # Export all validation functions
-__all__ = [
-    "SecurityError",
-    "require_recognized_launcher",
-    "validate_arguments",
-    "validate_environment",
-    "validate_path",
-    "sanitize_env_vars",
-    "sanitize_command_args",
-    "sanitize_launch_command",
-    "sanitize_security_warnings",
-    "sanitize_sensitive_payload",
-    "sanitize_path_label",
-    "sanitize_text",
-    "sanitize_url",
-    "mask_email",
-    "validate_file_size",
-    "validate_json_file",
-    "validate_url",
-    "validate_package_name",
-    "create_safe_subprocess_env",
-    "validate_mcp_server_config",
-    "validate_image_ref",
-    "sanitize_error",
-]
+__all__ = ["SecurityError", "require_recognized_launcher", "validate_arguments", "validate_environment", "validate_path",
+    "sanitize_env_vars", "sanitize_command_args", "sanitize_launch_command", "sanitize_security_warnings",
+    "sanitize_sensitive_payload", "sanitize_path_label", "sanitize_text", "sanitize_url", "mask_email",
+    "validate_file_size", "validate_json_file", "validate_url", "validate_package_name", "create_safe_subprocess_env",
+    "validate_mcp_server_config", "validate_image_ref", "sanitize_error", "DANGEROUS_ENV_VARS", "KNOWN_MCP_LAUNCHERS",
+    "SHELL_METACHARACTERS", "sanitize_text_memo"]  # fmt: skip

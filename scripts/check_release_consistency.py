@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -12,27 +13,92 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_version_alignment as cva  # noqa: E402
+from check_mcp_registry_identity import check_local_identity  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
-PYPI_README = ROOT / "PYPI_README.md"
+PYPI_README = ROOT / "docs" / "registry" / "PYPI_README.md"
 CHANGELOG = ROOT / "CHANGELOG.md"
 DEMO_TAPE = ROOT / "docs" / "demo.tape"
 DEMO_LATEST = ROOT / "docs" / "images" / "demo-latest.gif"
 PRODUCT_SCREENSHOTS = ROOT / "docs" / "images" / "product-screenshots.json"
+REFERENCE_LAB_DIGEST = ROOT / "examples" / "reference-evidence-lab" / "generated" / "correlation-proof.sha256"
+# Rendering source, build configuration, and normalized dependency inputs.
+# Keep the Python and JavaScript digest algorithms identical.
+PRODUCT_SCREENSHOT_INPUTS = (
+    "ui/app",
+    "ui/components",
+    "ui/hooks",
+    "ui/lib",
+    "ui/public",
+    "ui/server",
+    "ui/fixtures",
+    "ui/next.config.ts",
+    "ui/tsconfig.json",
+    "ui/postcss.config.mjs",
+    "ui/scripts/capture-product-proof.mjs",
+    "ui/scripts/product-proof-scope.mjs",
+    "ui/scripts/product-proof-scope-showcase.mjs",
+    "ui/scripts/product-proof-server.mjs",
+    "ui/scripts/product-proof-provenance.mjs",
+    "examples/reference-evidence-lab",
+    "scripts/generate_reference_evidence_lab.py",
+    "src/agent_bom/graph",
+    "src/agent_bom/canonical_ids.py",
+    "src/agent_bom/core/packages.py",
+    "src/agent_bom/core/cloud_identity.py",
+    "src/agent_bom/core/cloud_scope.py",
+)
+# Defensive: none of the directories above currently contain colocated tests,
+# but a future one must not silently start counting toward the digest.
+_PRODUCT_SCREENSHOT_TEST_FILE = re.compile(r"(?:^|/)(?:tests|e2e)/|\.(?:test|spec)\.[jt]sx?$")
 GLAMA_SERVER = ROOT / "integrations" / "glama" / "server.json"
-DOCKER_README = ROOT / "DOCKER_HUB_README.md"
+DOCKER_README = ROOT / "docs" / "registry" / "DOCKER_HUB_README.md"
 SITE_INDEX = ROOT / "site-docs" / "index.md"
 TOP_DOCKERFILE = ROOT / "Dockerfile"
 PYPROJECT = ROOT / "pyproject.toml"
 MCP_REGISTRY = ROOT / "src" / "agent_bom" / "mcp_registry.json"
-CANONICAL_TAGLINE = "Open security scanner and self-hosted control plane for AI, MCP, and cloud infrastructure."
+CANONICAL_TAGLINE = "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach."
 CANONICAL_TAGLINE_SURFACES: list[Path] = [
     README,
     PYPI_README,
     DOCKER_README,
     SITE_INDEX,
-    ROOT / "docs" / "PRODUCT_BRIEF.md",
+    ROOT / "docs" / "ARCHITECTURE.md",
+    TOP_DOCKERFILE,
+    ROOT / "action.yml",
+    ROOT / "deploy" / "helm" / "agent-bom" / "Chart.yaml",
+    ROOT / "integrations" / "cortex-code" / "SKILL.md",
+    ROOT / "integrations" / "openclaw" / "SKILL.md",
+    ROOT / "integrations" / "docker-mcp-registry" / "server.yaml",
+    ROOT / "integrations" / "smithery.yaml",
+    GLAMA_SERVER,
+    ROOT / "src" / "agent_bom" / "output" / "brand_tokens.py",
+    ROOT / "docs" / "AGENT_CAPABILITY.md",
+    ROOT / "docs" / "images" / "social-preview.source.svg",
+    ROOT / "ui" / "app" / "layout.tsx",
+    ROOT / ".github" / "workflows" / "release.yml",
+    ROOT / ".github" / "workflows" / "refresh-latest-container.yml",
 ]
+# Pre-rebrand copy that must not reappear on any public surface (regex, case-insensitive).
+STALE_TAGLINE_RE = re.compile(
+    r"open security scanner|security scanner (?:and graph )?for (?:AI|agentic) infrastructure|Discover\. Scan\. Correlate\. Act"
+    r"|every agent, MCP server and AI package",
+    re.IGNORECASE,
+)
+STALE_TAGLINE_SURFACES: list[Path] = [
+    *CANONICAL_TAGLINE_SURFACES,
+    ROOT / "src" / "agent_bom" / "__main__.py",
+    ROOT / "src" / "agent_bom" / "cli" / "__init__.py",
+    ROOT / "integrations" / "mcp-registry" / "server.json",
+    ROOT / "docs" / "images" / "social-preview.source.svg",
+    ROOT / "deploy" / "docker" / "Dockerfile.sse",
+    ROOT / "deploy" / "docker" / "Dockerfile.mcp",
+]
+# registry.modelcontextprotocol.io rejects server.json descriptions over 100 chars (HTTP 422).
+MCP_REGISTRY_DESCRIPTION_MAX = 100
 MANAGED_IMAGE_REFS: list[tuple[Path, re.Pattern[str]]] = [
     (ROOT / "deploy" / "docker-compose.pilot.yml", re.compile(r"agentbom/agent-bom(?:-ui)?:([0-9]+\.[0-9]+\.[0-9]+)")),
     (ROOT / "deploy" / "docker-compose.runtime-example.yml", re.compile(r"agentbom/agent-bom(?:-ui)?:([0-9]+\.[0-9]+\.[0-9]+)")),
@@ -40,7 +106,7 @@ MANAGED_IMAGE_REFS: list[tuple[Path, re.Pattern[str]]] = [
     (ROOT / "deploy" / "docker-compose.platform.yml", re.compile(r"agentbom/agent-bom(?:-ui)?:([0-9]+\.[0-9]+\.[0-9]+)")),
     (ROOT / "deploy" / "k8s" / "daemonset.yaml", re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)")),
     (ROOT / "site-docs" / "deployment" / "docker.md", re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)")),
-    (ROOT / "docs" / "RUNTIME_MONITORING.md", re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)")),
+    (ROOT / "docs" / "RUNTIME_REFERENCE.md", re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)")),
 ]
 MANAGED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
     (
@@ -71,6 +137,11 @@ MANAGED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
         "MCP Dockerfile ARG",
     ),
     (
+        ROOT / "deploy" / "docker" / "Dockerfile.public-mcp",
+        re.compile(r"^ARG VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", re.M),
+        "public lookup MCP Dockerfile ARG",
+    ),
+    (
         ROOT / "deploy" / "docker" / "Dockerfile.snowpark",
         re.compile(r"^ARG VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", re.M),
         "Snowpark Dockerfile ARG",
@@ -81,6 +152,26 @@ MANAGED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
         "collector Dockerfile ARG",
     ),
     (
+        ROOT / "integrations" / "mcp-registry" / "server.json",
+        re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'),
+        "MCP Registry manifest version",
+    ),
+    (ROOT / "integrations" / "glama" / "server.json", re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'), "Glama manifest version"),
+    (
+        ROOT / "docs" / "RELEASE_VERIFICATION.md",
+        re.compile(r"(?:--version \"|git tag v|git push origin v)([0-9]+\.[0-9]+\.[0-9]+)"),
+        "publishing example version",
+    ),
+    (
+        ROOT / "site-docs" / "reference" / "remediate-output.md",
+        re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'),
+        "remediate output example version",
+    ),
+]
+# Copy-paste commands that pull a released artifact. They must name the latest
+# PUBLISHED release (PUBLISHED_VERSION), never the unreleased source version.
+PUBLISHED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
+    (
         ROOT / "deploy" / "k8s" / "sidecar-example.yaml",
         re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)"),
         "K8s sidecar image",
@@ -89,18 +180,6 @@ MANAGED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
         ROOT / "deploy" / "k8s" / "proxy-sidecar-pilot.yaml",
         re.compile(r"agentbom/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)"),
         "K8s proxy sidecar image",
-    ),
-    (
-        ROOT / "integrations" / "mcp-registry" / "server.json",
-        re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'),
-        "MCP Registry manifest version",
-    ),
-    (ROOT / "integrations" / "glama" / "server.json", re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'), "Glama manifest version"),
-    (ROOT / "docs" / "RELEASE_VERIFICATION.md", re.compile(r"^TAG=v([0-9]+\.[0-9]+\.[0-9]+)$", re.M), "release verification tag"),
-    (
-        ROOT / "docs" / "PUBLISHING.md",
-        re.compile(r"(?:--version \"|git tag v|git push origin v)([0-9]+\.[0-9]+\.[0-9]+)"),
-        "publishing example version",
     ),
     (
         ROOT / "site-docs" / "deployment" / "airgapped-image-bundle.md",
@@ -115,16 +194,14 @@ MANAGED_VERSION_REFS: list[tuple[Path, re.Pattern[str], str]] = [
         re.compile(r"(?:--version |refs/tags/v)([0-9]+\.[0-9]+\.[0-9]+)"),
         "AWS company rollout release example",
     ),
-    (
-        ROOT / "site-docs" / "reference" / "remediate-output.md",
-        re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'),
-        "remediate output example version",
-    ),
+    (ROOT / "docs" / "RELEASE_VERIFICATION.md", re.compile(r"^TAG=v([0-9]+\.[0-9]+\.[0-9]+)$", re.M), "release verification tag"),
 ]
+# GitHub Action refs must name a tag that exists: PUBLISHED_VERSION.
+OPENCLAW_DOCKER_PIN = re.compile(r"ghcr\.io/(?:koda-ai-studio|msaad00)/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)")
 MANAGED_ACTION_REFS: list[Path] = [
     ROOT / "README.md",
     ROOT / "docs" / "AI_INFRASTRUCTURE_SCANNING.md",
-    ROOT / "docs" / "ENTERPRISE_DEPLOYMENT.md",
+    ROOT / "docs" / "DEPLOY_PLATFORM.md",
     ROOT / "docs" / "MCP_SECURITY_MODEL.md",
     ROOT / "site-docs" / "features" / "policy.md",
 ]
@@ -161,7 +238,12 @@ VERSION_SWEEP: list[tuple[str, re.Pattern[str], str]] = [
     # the engine two ways to consume the same character and backtracking becomes
     # exponential (CodeQL ReDoS, HIGH). We ship a scanner that flags this shape.
     ("sdks/*/package.json", re.compile(r'\A\{[^{}]*?"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'), "SDK package version"),
-    ("deploy/docker-compose*.yml", re.compile(r"agentbom/agent-bom(?:-ui)?:([0-9]+\.[0-9]+\.[0-9]+)"), "compose image tag"),
+    # `(?:\$\{VAR:-)?` also reads the default of a checkout override, `:${AGENT_BOM_IMAGE_TAG:-X}`.
+    (
+        "deploy/docker-compose*.yml",
+        re.compile(r"agentbom/agent-bom(?:-ui)?:(?:\$\{[A-Z_]+:-)?([0-9]+\.[0-9]+\.[0-9]+)"),
+        "compose image tag",
+    ),
     ("deploy/k8s/*.yaml", re.compile(r"agentbom/agent-bom(?:-ui)?:([0-9]+\.[0-9]+\.[0-9]+)"), "k8s image tag"),
     ("deploy/docker/Dockerfile*", re.compile(r"^ARG VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", re.M), "Dockerfile ARG VERSION"),
     ("integrations/*/server.json", re.compile(r'"version":\s*"([0-9]+\.[0-9]+\.[0-9]+)"'), "integration manifest version"),
@@ -230,7 +312,7 @@ def _server_card_list(variable_name: str) -> list[dict[str, object]]:
         value = ast.literal_eval(node.value)
         if isinstance(value, list):
             return value
-    _fail(f"{metadata.relative_to(ROOT)} is missing {variable_name}")
+    return _fail(f"{metadata.relative_to(ROOT)} is missing {variable_name}")
 
 
 def _server_card_catalog() -> tuple[list[str], list[str], list[str]]:
@@ -254,9 +336,25 @@ def _assert_versions(path: Path, pattern: re.Pattern[str], expected: str, label:
 def _assert_canonical_tagline(description: str) -> None:
     if description != CANONICAL_TAGLINE:
         _fail(f"pyproject.toml description must match the canonical tagline: {CANONICAL_TAGLINE!r}")
+    # Python constants and YAML folded scalars carry the tagline without the trailing period.
+    tagline_body = CANONICAL_TAGLINE.rstrip(".")
     for path in CANONICAL_TAGLINE_SURFACES:
-        if CANONICAL_TAGLINE not in path.read_text():
+        if tagline_body not in path.read_text():
             _fail(f"{path.relative_to(ROOT)} is missing the canonical tagline: {CANONICAL_TAGLINE!r}")
+    for path in STALE_TAGLINE_SURFACES:
+        match = STALE_TAGLINE_RE.search(path.read_text())
+        if match:
+            _fail(f"{path.relative_to(ROOT)} carries pre-rebrand copy {match.group(0)!r}; use the canonical tagline")
+
+
+def _assert_mcp_registry_description_length() -> None:
+    manifest = json.loads((ROOT / "integrations" / "mcp-registry" / "server.json").read_text())
+    length = len(str(manifest.get("description", "")))
+    if length > MCP_REGISTRY_DESCRIPTION_MAX:
+        _fail(
+            f"integrations/mcp-registry/server.json description is {length} chars; "
+            f"the MCP registry rejects more than {MCP_REGISTRY_DESCRIPTION_MAX}"
+        )
 
 
 def _requires_published_storefront(_version: str, environment: dict[str, str] | None = None) -> bool:
@@ -284,7 +382,50 @@ def _assert_docker_storefront_state(version: str) -> None:
         _fail(f"DOCKER_HUB_README.md must describe {version} with lifecycle-neutral availability wording")
 
 
-def _assert_product_screenshots_current(expected_version: str) -> None:
+def _compute_product_screenshot_inputs_digest() -> str:
+    """Hash every path that can affect a rendered/screenshotted pixel.
+
+    Mirrored byte-for-byte in ui/scripts/product-proof-provenance.mjs
+    (computeCaptureInputsDigest) — keep both in sync on any change here.
+    """
+    tracked = subprocess.run(
+        # A container may mount the checkout with a different host UID. Trust
+        # only this guard's known root for this read, never global Git config.
+        ["git", "-c", f"safe.directory={ROOT}", "ls-files", "-z", "--", *PRODUCT_SCREENSHOT_INPUTS],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+    )
+    if tracked.returncode != 0:
+        _fail("unable to enumerate release product screenshot inputs")
+    digest = hashlib.sha256()
+    tracked_paths = sorted(
+        relative_path
+        for relative_path in (encoded_path.decode("utf-8") for encoded_path in filter(None, tracked.stdout.split(b"\0")))
+        if not _PRODUCT_SCREENSHOT_TEST_FILE.search(relative_path)
+    )
+    for relative_path in tracked_paths:
+        digest.update(relative_path.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((ROOT / relative_path).read_bytes())
+        digest.update(b"\0")
+    # Ignore only the Node type package: preserve CSS/build dependencies,
+    # overrides, and resolved transitive versions even without range changes.
+    for filename in ("package.json", "package-lock.json"):
+        data = json.loads((ROOT / "ui" / filename).read_text(encoding="utf-8"))
+        data.get("devDependencies", {}).pop("@types/node", None)
+        packages = data.get("packages", {})
+        packages.pop("node_modules/@types/node", None)
+        packages.get("", {}).get("devDependencies", {}).pop("@types/node", None)
+        content = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        digest.update(f"ui/{filename}#render-inputs".encode())
+        digest.update(b"\0")
+        digest.update(content.encode("utf-8"))
+        digest.update(b"\0")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _assert_product_screenshots_current(expected_version: str, *, check_capture_inputs: bool = True) -> None:
     if not PRODUCT_SCREENSHOTS.exists():
         _fail("docs/images/product-screenshots.json is missing from release surface")
     try:
@@ -295,13 +436,21 @@ def _assert_product_screenshots_current(expected_version: str) -> None:
     if manifest.get("release_version") != expected_version:
         _fail(f"docs/images/product-screenshots.json has stale release_version: {manifest.get('release_version')!r} != {expected_version}")
 
+    source_commit = manifest.get("source_commit")
+    if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+        _fail("docs/images/product-screenshots.json source_commit must be a full lowercase Git SHA")
+    if check_capture_inputs and manifest.get("capture_inputs_sha256") != _compute_product_screenshot_inputs_digest():
+        _fail("docs/images/product-screenshots.json capture inputs changed after the recorded product proof")
+
     required = {
         "dashboard-live.png",
-        "dashboard-paths-live.png",
+        "dashboard-frameworks-live.png",
         "mesh-live.png",
         "security-graph-live.png",
+        "correlation-receipts-live.png",
+        "correlation-path-live.png",
         "lineage-graph-live.png",
-        "dependency-map-live.png",
+        "findings-queue-live.png",
         "remediation-live.png",
     }
     screenshots = manifest.get("screenshots")
@@ -312,6 +461,18 @@ def _assert_product_screenshots_current(expected_version: str) -> None:
     if missing:
         _fail(f"docs/images/product-screenshots.json is missing screenshot entries: {missing}")
 
+    lab_digest = REFERENCE_LAB_DIGEST.read_text(encoding="utf-8").strip()
+    by_path = {entry.get("path"): entry for entry in screenshots if isinstance(entry, dict)}
+    for lab_path in ("correlation-receipts-live.png", "correlation-path-live.png"):
+        entry = by_path[lab_path]
+        # Lab-bound screenshots are recaptured with the rest at release time.
+        if check_capture_inputs and entry.get("evidence_sha256") != lab_digest:
+            _fail(f"docs/images/{lab_path} is not bound to the current reference lab artifact")
+        manifest_hash = entry.get("correlation_manifest_sha256")
+        if not isinstance(manifest_hash, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_hash) is None:
+            _fail(f"docs/images/{lab_path} is missing the correlation manifest hash")
+
+    expected_parts = tuple(int(part) for part in expected_version.split("."))
     for entry in screenshots:
         if not isinstance(entry, dict):
             _fail("docs/images/product-screenshots.json screenshots entries must be objects")
@@ -327,17 +488,31 @@ def _assert_product_screenshots_current(expected_version: str) -> None:
         image = ROOT / "docs" / "images" / rel_path
         if not image.exists():
             _fail(f"docs/images/product-screenshots.json references missing image: docs/images/{rel_path}")
-        if entry.get("visible_version") != expected_version:
-            _fail(f"docs/images/{rel_path} manifest visible_version is stale: {entry.get('visible_version')!r} != {expected_version}")
+        visible_version = entry.get("visible_version")
+        if not isinstance(visible_version, str) or re.fullmatch(r"\d+\.\d+\.\d+", visible_version) is None:
+            _fail(f"docs/images/{rel_path} manifest visible_version is not semantic version text: {visible_version!r}")
+        # A screenshot is immutable evidence bound by its recorded SHA-256. Its
+        # visible version describes what is actually in those bytes and must not
+        # be rewritten during a later release bump. It may therefore trail the
+        # release that still embeds it, but it can never claim a future version.
+        visible_parts = tuple(int(part) for part in visible_version.split("."))
+        if visible_parts > expected_parts:
+            _fail(f"docs/images/{rel_path} manifest visible_version is newer than the release: {visible_version!r} > {expected_version}")
 
 
-def sweep_version_drift(expected: str) -> list[str]:
+# Sweep entries whose image pins follow the source/published split owned by
+# scripts/check_version_alignment.py (pull-only pins name the published release).
+_IMAGE_SWEEP_LABELS = frozenset({"compose image tag", "k8s image tag"})
+
+
+def sweep_version_drift(expected: str, published: str | None = None) -> list[str]:
     """Return every self-referential version that disagrees with the release.
 
     Discovery is structural, so an artifact nobody remembered to register still
     gets checked. Declared-independent files are skipped by exact relative path
     — a glob there would re-open the hole this closes.
     """
+    published = cva.published_version() if published is None else published
     problems: list[str] = []
     for glob, pattern, label in VERSION_SWEEP:
         for path in sorted(ROOT.glob(glob)):
@@ -346,10 +521,11 @@ def sweep_version_drift(expected: str) -> list[str]:
             relative = path.relative_to(ROOT).as_posix()
             if relative in INDEPENDENTLY_VERSIONED:
                 continue
+            want = cva.expected_version(relative, "image", expected, published) if label in _IMAGE_SWEEP_LABELS else expected
             found = {match.group(1) for match in pattern.finditer(path.read_text(encoding="utf-8"))}
-            stale = sorted(found - {expected})
+            stale = sorted(found - {want})
             if stale:
-                problems.append(f"{relative} has stale {label}: {stale} != {expected}")
+                problems.append(f"{relative} has stale {label}: {stale} != {want}")
     return problems
 
 
@@ -365,8 +541,27 @@ def _assert_no_unmanaged_version_drift(version: str) -> None:
         )
 
 
+def _assert_openclaw_versions(version: str, published: str) -> None:
+    for skill in sorted((ROOT / "integrations" / "openclaw").rglob("SKILL.md")):
+        _assert_versions(skill, re.compile(r"^version:\s*([0-9]+\.[0-9]+\.[0-9]+)$", re.M), version, "OpenClaw skill frontmatter version")
+        text = skill.read_text()
+        docker_versions = set(OPENCLAW_DOCKER_PIN.findall(text))
+        verify_versions = set(re.findall(r"agent-bom verify agent-bom@([0-9]+\.[0-9]+\.[0-9]+)", text))
+        if docker_versions and docker_versions != {published}:
+            _fail(f"{skill.relative_to(ROOT)} has stale OpenClaw Docker pin(s): {sorted(docker_versions)} != published {published}")
+        if verify_versions and verify_versions != {published}:
+            _fail(f"{skill.relative_to(ROOT)} has stale OpenClaw verify pin(s): {sorted(verify_versions)} != published {published}")
+
+
 def main() -> int:
+    try:
+        registry_manifest = check_local_identity(ROOT)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _fail(f"official MCP Registry identity is inconsistent: {exc}")
     version = _load_version()
+    published = cva.published_version()
+    if cva.parse_semver(published) > cva.parse_semver(version):
+        _fail(f"PUBLISHED_VERSION {published} is ahead of the source version {version}")
     description = _load_description()
     readme = README.read_text()
     pypi_readme = PYPI_README.read_text()
@@ -374,6 +569,7 @@ def main() -> int:
     demo_tape = DEMO_TAPE.read_text()
 
     _assert_canonical_tagline(description)
+    _assert_mcp_registry_description_length()
 
     required_github_markers = [
         "img.shields.io/github/actions/workflow/status",
@@ -385,7 +581,7 @@ def main() -> int:
             _fail(f"README is missing required storefront marker: {marker}")
 
     required_pypi_markers = [
-        "mcp-name: io.github.msaad00/agent-bom",
+        f"mcp-name: {registry_manifest['name']}",
         "docs/images/demo-latest.gif",
         "docs/images/scan-pipeline-light.svg",
         "docs/images/blast-radius-light.svg",
@@ -419,7 +615,9 @@ def main() -> int:
         _fail("docs/demo.tape must render to docs/images/demo-latest.gif")
     if not DEMO_LATEST.exists():
         _fail("docs/images/demo-latest.gif is missing")
-    _assert_product_screenshots_current(version)
+    # PR and main CI defer the capture-input digest: screenshots are recaptured
+    # once at release time, and the release workflows always enforce it.
+    _assert_product_screenshots_current(version, check_capture_inputs=os.environ.get("AGENT_BOM_DEFER_PRODUCT_PROOF") != "1")
     stale_path_markers = [
         "npx @mcp/server-filesystem /tmp",
         "npx -y @modelcontextprotocol/server-filesystem /tmp",
@@ -428,7 +626,6 @@ def main() -> int:
     ]
     release_path_roots = [
         ROOT / "README.md",
-        ROOT / "PYPI_README.md",
         ROOT / "docs",
         ROOT / "site-docs",
         ROOT / "integrations",
@@ -451,9 +648,9 @@ def main() -> int:
     ]
     public_surface_roots = [
         ROOT / "README.md",
-        ROOT / "PYPI_README.md",
+        ROOT / "docs" / "registry" / "PYPI_README.md",
         ROOT / "site-docs",
-        ROOT / "docs" / "PRODUCT_BRIEF.md",
+        ROOT / "docs" / "ARCHITECTURE.md",
         ROOT / "docs" / "MCP_SECURITY_MODEL.md",
     ]
     for root in public_surface_roots:
@@ -483,14 +680,14 @@ def main() -> int:
 
     if f"## [{version}]" not in changelog:
         _fail(f"CHANGELOG.md must include a {version} release entry before tagging")
-    if f"[Unreleased]: https://github.com/msaad00/agent-bom/compare/v{version}...HEAD" not in changelog:
+    if f"[Unreleased]: https://github.com/koda-ai-studio/agent-bom/compare/v{version}...HEAD" not in changelog:
         _fail(f"CHANGELOG.md Unreleased compare link must start at v{version}")
 
     leaked_patterns = [
         r"/Users/[A-Za-z0-9._-]+",
         r"[A-Za-z]:\\Users\\[^\\\s]+",
     ]
-    scan_roots = [ROOT / "README.md", ROOT / "PYPI_README.md", ROOT / "docs"]
+    scan_roots = [ROOT / "README.md", ROOT / "docs"]
     for path in scan_roots:
         files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
         for file in files:
@@ -517,47 +714,47 @@ def main() -> int:
         _fail(f"Dockerfile ARG VERSION must be {version}")
     for path, image_pattern in MANAGED_IMAGE_REFS:
         text = path.read_text()
+        want = cva.expected_version(path.relative_to(ROOT).as_posix(), "image", version, published)
         versions = {match.group(1) for match in image_pattern.finditer(text)}
-        if versions and versions != {version}:
-            _fail(f"{path.relative_to(ROOT)} contains stale managed image version(s): {sorted(versions)} != {version}")
+        if versions and versions != {want}:
+            _fail(f"{path.relative_to(ROOT)} contains stale managed image version(s): {sorted(versions)} != {want}")
     for path, version_pattern, label in MANAGED_VERSION_REFS:
         _assert_versions(path, version_pattern, version, label)
+    for path, version_pattern, label in PUBLISHED_VERSION_REFS:
+        _assert_versions(path, version_pattern, published, label)
+    if f"Source version: **v{version}**" not in readme:
+        _fail(f"README.md must carry the source version marker the Glama listing gate reads: Source version: **v{version}**")
+    if f"Latest release: **v{published}**" not in readme:
+        _fail(f"README.md must state the latest published release: Latest release: **v{published}**")
     _assert_no_unmanaged_version_drift(version)
     ui_lock = json.loads((ROOT / "ui" / "package-lock.json").read_text())
     ui_lock_versions = {ui_lock.get("version"), ui_lock.get("packages", {}).get("", {}).get("version")}
     if ui_lock_versions != {version}:
         _fail(f"ui/package-lock.json has stale root package version(s): {sorted(ui_lock_versions)} != {version}")
-    for skill in sorted((ROOT / "integrations" / "openclaw").rglob("SKILL.md")):
-        _assert_versions(skill, re.compile(r"^version:\s*([0-9]+\.[0-9]+\.[0-9]+)$", re.M), version, "OpenClaw skill frontmatter version")
-        text = skill.read_text()
-        docker_versions = set(re.findall(r"ghcr\.io/msaad00/agent-bom:([0-9]+\.[0-9]+\.[0-9]+)", text))
-        verify_versions = set(re.findall(r"agent-bom verify agent-bom@([0-9]+\.[0-9]+\.[0-9]+)", text))
-        if docker_versions and docker_versions != {version}:
-            _fail(f"{skill.relative_to(ROOT)} has stale OpenClaw Docker pin(s): {sorted(docker_versions)} != {version}")
-        if verify_versions and verify_versions != {version}:
-            _fail(f"{skill.relative_to(ROOT)} has stale OpenClaw verify pin(s): {sorted(verify_versions)} != {version}")
+    _assert_openclaw_versions(version, published)
     for path in MANAGED_ACTION_REFS:
         text = path.read_text()
-        action_versions = set(re.findall(r"msaad00/agent-bom@v([0-9]+\.[0-9]+\.[0-9]+)", text))
-        if action_versions and action_versions != {version}:
-            _fail(f"{path.relative_to(ROOT)} has stale GitHub Action ref(s): {sorted(action_versions)} != {version}")
+        action_versions = set(re.findall(r"(?:msaad00|koda-ai-studio)/agent-bom@v([0-9]+\.[0-9]+\.[0-9]+)", text))
+        if action_versions and action_versions != {published}:
+            _fail(f"{path.relative_to(ROOT)} has stale GitHub Action ref(s): {sorted(action_versions)} != published {published}")
 
     tool_names, resource_uris, prompt_names = _server_card_catalog()
     tools = len(tool_names)
     resources = len(resource_uris)
     prompts = len(prompt_names)
-    if (tools, resources, prompts) != (84, 6, 8):
+    if (tools, resources, prompts) != (101, 7, 8):
         _fail(f"MCP server card count changed unexpectedly: tools={tools}, resources={resources}, prompts={prompts}")
+    default_tool_names = [str(name) for name in _server_card_list("_DEFAULT_PROFILE_TOOL_NAMES")]
     docker_mcp_tool_names = [str(tool["name"]) for tool in json.loads(DOCKER_MCP_TOOLS.read_text())]
-    if docker_mcp_tool_names != tool_names:
-        missing = sorted(set(tool_names) - set(docker_mcp_tool_names))
-        extra = sorted(set(docker_mcp_tool_names) - set(tool_names))
+    if set(docker_mcp_tool_names) != set(default_tool_names) or len(docker_mcp_tool_names) != len(default_tool_names):
+        missing = sorted(set(default_tool_names) - set(docker_mcp_tool_names))
+        extra = sorted(set(docker_mcp_tool_names) - set(default_tool_names))
         _fail(f"integrations/docker-mcp-registry/tools.json is out of sync with MCP server-card tools: missing={missing}, extra={extra}")
     for path in MCP_COUNT_DOCS:
         text = path.read_text()
-        readme_count_phrase = f"{tools} MCP tools, {resources} resources, and {prompts} workflow prompts"
-        if path.name == "README.md" and readme_count_phrase not in text:
-            _fail("README.md must advertise current MCP tool/resource/prompt counts")
+        readme_catalog_link = "[Choose an MCP profile](docs/MCP_SERVER.md)"
+        if path.name == "README.md" and readme_catalog_link not in text:
+            _fail("README.md must link the owning MCP profile and catalog reference")
         if path.name == "MCP_SERVER.md" and f"Tool Categories ({tools} tools)" not in text:
             _fail("docs/MCP_SERVER.md must advertise current MCP tool count")
         if path.name == "mcp-server.md" and f"{resources} resources and {prompts} workflow prompts" not in text:

@@ -32,9 +32,11 @@ This gives Cortex CoCo access to agent-bom's MCP security and analysis tools via
 
 ## Install as a Cortex Code Skill
 
-Copy the skill to your Cortex Code skills directory:
+From an agent-bom repository checkout, copy the skill to your Cortex Code skills
+directory. The Python distribution does not include these repository skill files:
 
 ```bash
+mkdir -p ~/.snowflake/cortex/skills/agent-bom
 cp integrations/cortex-code/SKILL.md ~/.snowflake/cortex/skills/agent-bom/SKILL.md
 ```
 
@@ -57,7 +59,7 @@ All agent-bom MCP tools become available in Cortex Code:
 | `check` | Pre-install CVE check for a package |
 | `blast_radius` | Map CVE impact across agents and credentials |
 | `policy_check` | Evaluate security policy against findings |
-| `registry_lookup` | Query 1112 MCP server security metadata records |
+| `registry_lookup` | Query 1597 MCP server security metadata records |
 | `generate_sbom` | Generate CycloneDX or SPDX SBOM |
 | `compliance` | Map findings to OWASP, NIST, MITRE, EU AI Act, and related frameworks |
 | `remediate` | Prioritized remediation plan |
@@ -102,7 +104,7 @@ agent-bom proxy "npx @modelcontextprotocol/server-filesystem /workspace"
 Or auto-wrap eligible JSON MCP configs:
 
 ```bash
-agent-bom proxy-configure --log-dir ~/.agent-bom/logs --detect-credentials --apply
+agent-bom runtime configure --log-dir ~/.agent-bom/logs --detect-credentials --apply
 ```
 
 For Cortex, agent-bom also audits:

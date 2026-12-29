@@ -1,22 +1,11 @@
+import { ASSET_BASE } from "@/lib/asset-base";
 /**
  * Vendor brand marks shipped under `public/logos/`. `vendorLogo(provider)`
  * resolves a provider/account string to its SVG path (served from the app
- * root) or `null` when there is no known mark. Rendering is intentionally left
- * to follow-up PRs — this only exposes the assets + a normalizing lookup so
- * callers don't hand-roll provider→logo mapping.
+ * root) or null. Do not derive an asset URL from untrusted provider text.
  */
 
 export type VendorId = "aws" | "gcp" | "azure" | "snowflake" | "github" | "claude" | "cursor";
-
-const LOGO_PATH: Record<VendorId, string> = {
-  aws: "/logos/aws.svg",
-  gcp: "/logos/gcp.svg",
-  azure: "/logos/azure.svg",
-  snowflake: "/logos/snowflake.svg",
-  github: "/logos/github.svg",
-  claude: "/logos/claude.svg",
-  cursor: "/logos/cursor.svg",
-};
 
 /** Common provider aliases normalize onto a canonical VendorId. */
 const ALIASES: Record<string, VendorId> = {
@@ -42,6 +31,6 @@ const ALIASES: Record<string, VendorId> = {
 export function vendorLogo(provider: string | null | undefined): string | null {
   if (!provider) return null;
   const key = provider.trim().toLowerCase();
-  const id = (ALIASES[key] ?? (key in LOGO_PATH ? (key as VendorId) : undefined));
-  return id ? LOGO_PATH[id] : null;
+  const id = Object.hasOwn(ALIASES, key) && ALIASES[key];
+  return id ? `${ASSET_BASE}/logos/${id}.svg` : null;
 }

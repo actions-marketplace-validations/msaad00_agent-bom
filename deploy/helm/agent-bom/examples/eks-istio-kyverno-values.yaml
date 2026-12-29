@@ -29,11 +29,23 @@ controlPlane:
       background: true
       requireControlPlanePodHardening: true
   api:
+    # Replace with the subnets the ingress connects to the API from. Without
+    # this, every client behind the ingress shares one authentication failure budget.
+    trustedProxy:
+      hops: 1
+      cidrs:
+        - 10.0.0.0/16
     envFrom:
       - secretRef:
           name: agent-bom-control-plane-auth
+    # Delegated mTLS still needs trusted-proxy attestation: the auth Secret
+    # supplies AGENT_BOM_TRUST_PROXY_AUTH_SECRET and _ISSUER.
+    listenerAttestation:
+      fromSecret: true
     env:
       - name: AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT
+        value: "1"
+      - name: AGENT_BOM_TRUST_PROXY_AUTH
         value: "1"
       - name: AGENT_BOM_PROXY_CONTROL_PLANE_MTLS_MODE
         value: delegated

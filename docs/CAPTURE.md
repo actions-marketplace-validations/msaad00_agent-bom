@@ -1,9 +1,10 @@
 # Screenshot capture protocol
 
 Published screenshots in `docs/images/` must come from packaged Next.js
-product routes using the deterministic, explicitly synthetic capture fixture,
-with the agent and scope chosen so the resulting graph is informative. The
-fixture validates UI contracts; it is not evidence from a buyer estate.
+product routes. The README correlation views consume the committed,
+hash-pinned reference evidence lab output; broader gallery routes retain
+deterministic, explicitly synthetic fixtures for UI regression coverage. None
+is evidence from a buyer estate.
 PR #1445 regressed `mesh-live.png` to a near-empty graph because the captured agent
 had no servers in the local data — this protocol exists so that does not
 happen again.
@@ -18,11 +19,12 @@ before replacing any published product image.
 
 ## Canonical capture environment
 
-1. Use a clean checkout on the release tag.
+1. Use a clean checkout of the intended release commit before tagging.
 2. Install the pinned UI toolchain, build the production dashboard, and run
    the deterministic capture harness:
 
    ```bash
+   uv run --extra api python scripts/generate_reference_evidence_lab.py --check
    cd ui
    npm ci
    npm run build
@@ -35,8 +37,17 @@ before replacing any published product image.
    never uses the Next.js development server, so transient compilation state
    cannot enter published assets.
 
-3. Inspect all 24 PNGs and the manifest at the final README display size. The
+   The harness independently hashes
+   `examples/reference-evidence-lab/generated/correlation-proof.json`, compares
+   it with `correlation-proof.sha256`, then verifies every repository, SBOM,
+   Kubernetes, MCP, and identity source receipt before opening a browser. A
+   stale, hand-edited, or source-divergent artifact stops capture.
+
+3. Inspect all 60 PNGs and the manifest at the final README display size. The
    harness stages files and publishes them only after every page passes.
+   README desktop captures use 1440×900; mobile captures use 390×844.
+   Capture the application viewport directly. Do not crop, edit, or enlarge
+   the viewport to conceal layout defects.
 
 Backend-connected release evidence is a separate end-to-end smoke. For that
 check, start `agent-bom serve` with a fresh SQLite database, generate the
@@ -75,21 +86,30 @@ deterministic public screenshot set.
 
 | Asset | Page | Required scope | Rationale |
 |---|---|---|---|
-| `dashboard-live.png` | `/?capture=1` (Overview) | Posture grade, unique findings breakdown, scan coverage, operational lanes | Command-center top frame |
-| `dashboard-paths-live.png` | `/?capture=1` (Overview) | Unique exposure paths, recent scans, activity | Lower overview frame |
+| `dashboard-live.png` | `/?capture=1` (Overview) | Posture grade, unique findings breakdown, scope and freshness; secondary sections collapsed | Compact command-center frame |
+| `dashboard-frameworks-live.png` | `/?capture=1` (Overview) | Expanded Compliance & frameworks and Findings by security area | Readable framework evidence frame |
 | `cloud-accounts-live.png` | `/connections?capture=1` | Connections header and provider gallery across cloud, code, AI, and data | Onboarding surface |
 | `new-scan-live.png` | `/scan?capture=1` | New Scan modes — connected account, ad-hoc, public repo URL | Scan scope clarity |
 | `mesh-live.png` | `/mesh?capture=1` | Capture-mode scopes developer-copilot + sre-runbook-agent on shared filesystem MCP with path focus off and labeled edges | README mesh proof must differ from lineage: multi-agent shared server, not the same single CVE chain |
 | `gateway-policies-live.png` | `/runtime?tab=gateway&capture=1` | KPI rollup, enforcement posture, and recent tool-call evidence | Proves runtime gateway observability without a live proxy session during capture |
-| `security-graph-live.png` | `/security-graph?lens=attack-path&capture=1` | Capture a prioritized attack path with graph evidence export and remediation handoff | Keeps the legacy proof pinned to the attack-path lens now that the estate canvas is the default surface |
+| `security-graph-live.png` | `/security-graph?lens=attack-path&scan=scan-proof-ai-platform&capture=1` | Capture a prioritized synthetic attack path with graph evidence export and remediation handoff | Keeps the gallery fixture pinned to its own scan instead of inheriting a newer correlation snapshot |
+| `correlation-receipts-live.png` | `/security-graph?lens=attack-path&scan=reference-evidence-correlation-v1&correlation=1&capture=1` | Latest completed correlation selected automatically, leading with affected assets, path priority, real advisory, runtime state, and remediation action; receipt details and custom creation stay collapsed | Outcome proof generated from the reference lab rather than the synthetic graph fixture |
+| `graph-{cloud,repository,environment}-{dark,light}-live.png` | `/graph?lens=estate&rollup=0&capture=1`, then the named scope preset | Eleven or twelve entities from `ui/scripts/product-proof-scope-showcase.mjs`: published advisories, attack paths and severities derived from the fixture's own edges, true header counts, both themes | Fictional estate exercising each shipped preset; the harness checks advisories and path hops before capture; no live-cloud or execution claim |
+| `graph-relationship-{dark,light}-live.png` | `/graph?scan=reference-evidence-correlation-v1&layers=sourceFile,container,package,vulnerability&capture=1` | Five recorded entities: a repository pin, an image SBOM and a modeled workload resolving to `pillow@9.0.0` and KEV-listed CVE-2023-4863, with the advisory receipt open as structured fields | Real-parser correlation evidence in both themes; modeled infrastructure is labeled |
+| `correlation-graph-live.png` | `/graph?scan=reference-evidence-correlation-v1&path=top&capture=1`, with all eight path entity layers | Interactive reference-lab graph with the real advisory, modeled service and data asset, and remediation context | README graph proof; captured from the application, not an illustrated diagram |
+| `correlation-path-live.png` | `/graph?capture=1&scan=reference-evidence-correlation-v1&layers=cloudResource,server,agent,container,package,vulnerability,tool,serviceAccount,dataStore,sourceFile` | All eleven recorded reference-lab entities and twelve relationships fitted on one canvas, from the public Service entry and the pinned Pillow dependency to KEV-listed CVE-2023-4863 and the modeled data store | Primary README path proof; modeled local infrastructure, never customer evidence |
+| `correlation-receipts-light-live.png` | `/security-graph?lens=attack-path&scan=reference-evidence-correlation-v1&correlation=1&capture=1` | Same reference-lab outcome-first decision surface in the light theme | Theme readability contract; not a separate evidence run |
+| `correlation-path-light-live.png` | `/graph?capture=1&scan=reference-evidence-correlation-v1&layers=cloudResource,server,agent,container,package,vulnerability,tool,serviceAccount,dataStore,sourceFile` | Same eleven-entity reference-lab graph in the light theme | Theme readability contract; not a separate evidence run |
+| `correlation-receipts-mobile-live.png` | `/security-graph?lens=attack-path&scan=reference-evidence-correlation-v1&correlation=1&capture=1` | Reference-lab outcome and actions at 390 by 844 without horizontal overflow | Mobile readability contract; not a separate evidence run |
+| `correlation-path-mobile-live.png` | `/graph?capture=1&scan=reference-evidence-correlation-v1&layers=cloudResource,server,agent,container,package,vulnerability,tool,serviceAccount,dataStore,sourceFile` | The phone first frame: reference-lab paths as readable sequential hops, each hop opening its evidence, at 390 by 844 without horizontal overflow; Graph shows the canvas | Mobile readability contract; not a separate evidence run |
 | `investigation-canvas-current-1512x811.png` | `/security-graph?lens=estate&rollup=1&capture=1` | Observed current-state estate roll-up at 1512x811 | Locks the audited desktop viewport to the canonical graph snapshot and explicit completeness |
 | `investigation-canvas-proposed-1568x780.png` | `/security-graph?lens=estate&rollup=1&scenario=...&state=proposed&capture=1` | Modeled proposed-state comparison at 1568x780 | Keeps scenario evidence visibly distinct from observed or deployed truth |
-| `lineage-graph-live.png` | `/graph?capture=1&agent=developer-copilot&vulnOnly=1` | URL-pinned developer-copilot vulnerable paths through GitHub MCP, explicit `next@` package node, and DEMO-VULN | Keeps the package-hop lineage story shareable without scripting secondary controls |
-| `context-map-live.png` | `/context?capture=1` | developer-copilot scope with capture path focus off — create_pull_request, GITHUB credential, MCP servers | Proof text must not require DEMO-VULN; lateral tools/creds topology is the hero |
+| `lineage-graph-live.png` | `/graph?capture=1&scan=scan-proof-ai-platform&path=top&layers=user,serviceAccount,role,agent,server,package,vulnerability` | Highest-risk directed sample path through identity, agent, GitHub MCP, explicit `next@` package, and DEMO-VULN | Keeps the seven-node path, six directed relationship labels, risk, freshness, and remediation action readable without mixing in the 31-node topology; gallery-only synthetic proof |
+| `context-map-live.png` | `/graph?lens=context&scan=scan-proof-ai-platform&root=agent%3Adeveloper-copilot&capture=1`, then View & layers: inventory relationships, depth 2, one Show more connections | developer-copilot with both MCP servers, the tool, credential and package github-enterprise exposes, filesystem's tool, and the agent sharing filesystem MCP | Recorded neighborhood with explicit historical scope; Show more connections stays available |
 | `inventory-live.png` | `/inventory?capture=1` | Unified asset-kind roll-up with coverage language and non-empty package, MCP, agent, identity, container, and code cards | The Discover journey must show the cross-source inventory rather than one narrow collector |
 | `fleet-state-live.png` | `/fleet?capture=1` | Expanded quarantined agent row with owner, environment, and enforcement state | Shows environment and lifecycle state as control-plane evidence instead of implying the local scan alone owns review state |
 | `identity-audit-live.png` | `/audit?capture=1` | Identity-resource posture summary with auth, key, and tenant-quota panels | Shows the visible IAM posture frame from the deterministic capture fixture |
-| `dependency-map-live.png` | `/findings?capture=1` | Capture findings queue with seeded package and CVE evidence | Proves package/CVE posture from the same seeded demo estate |
+| `findings-queue-live.png` | `/findings?capture=1` | Capture findings queue with seeded package and CVE evidence | Proves package/CVE posture from the same seeded demo estate |
 | `remediation-live.png` | `/remediation` | All frameworks tab | Shows the full prioritized fix list |
 
 ### Dashboard layout (current)
@@ -99,32 +119,31 @@ the older single-column attack-path layout. The published media now ships
 as two dashboard frames rather than one stitched full-page export:
 
 1. `dashboard-live.png`
-   Overview command center — posture grade, unique findings, scan coverage, and operational lanes
-2. `dashboard-paths-live.png`
-   Unique exposure paths, recent scans, and activity
+   Compact Overview — posture grade, unique findings, scope, and freshness
+2. `dashboard-frameworks-live.png`
+   Expanded Compliance & frameworks and Findings by security area
 3. `cloud-accounts-live.png`
    Connected evidence sources with provider catalog
 4. `new-scan-live.png`
    New Scan form with scope chips and public repo URL mode
 
 A capture set that misses either frame is incomplete. Re-shoot from the
-packaged UI and crop deliberately; do not publish another full-page stitched
-dashboard asset unless the layout materially changes again.
+packaged UI at the standard viewport; use scrolling and disclosure controls
+to show another section without cropping or stitching the image.
 
-Use `developer-copilot` as the public graph proof scope. The seeded path links
-that agent to GitHub MCP, a package, and `DEMO-VULN-21441` without implying
-whole-estate density. Use `/mesh?capture=1` for the product graph, then frame it
-so the title, graph controls, legend, nodes, and dependency/finding edges remain
-visible without the left navigation or a large empty canvas. Do not publish duplicate
+Use the reference lab correlation views as the public README proof. Use
+`developer-copilot` only for the explicitly synthetic gallery scope. Its seeded
+path links the agent to GitHub MCP, a package, and `DEMO-VULN-21441` without
+implying whole-estate density. Use `/mesh?capture=1` for that gallery graph, retain the application navigation and
+verify that the title, graph controls, legend, nodes, and dependency/finding
+edges remain readable at the declared viewport. Do not publish duplicate
 dark/light theme copies in the public README or Docker Hub description unless
 the section is specifically proving a theme bug fix. Do not publish a docs-only
 slide or card view in place of the graph screenshot.
 
-The README graph proof should show more than the mesh path. Keep
-`security-graph-live.png`, `lineage-graph-live.png`, and `context-map-live.png`
-in the open graph gallery so readers can see fix-first paths, a filtered
-lineage drilldown, and focused lateral context without expanding every details
-block.
+Retain `security-graph-live.png`, `lineage-graph-live.png`, and
+`context-map-live.png` as synthetic UI regression captures. The public scenario
+guide selects evidence from the reproducible reference lab instead.
 
 For repeatable docs refreshes, use the deterministic Playwright harness from
 the UI package after the graph schema and UI build are current:
@@ -149,16 +168,22 @@ npm run capture:product-proof
 # Inspect docs/images/security-graph-live.png (and lineage/mesh if chrome changed).
 ```
 
-Do not commit a replacement `security-graph-live.png` until the separate
-backend demo-estate findings smoke is green. That smoke validates API/storage
-behavior; it is not an alternate screenshot source.
+Do not commit replacement correlation hero views unless the lab generator check,
+reference-lab tests, and screenshot metadata checks are green. The separate
+backend demo-estate smoke continues to validate API/storage behavior for the
+synthetic gallery; it is not an alternate source for the correlation hero.
+
+The harness exercises overview → selected path → browser Back, checks remediation
+context, and opens the full container identifier before restoring the default
+disclosure state. Desktop hero captures also enforce readability at README width.
 
 The harness rejects `CAPTURE_BASE_URL` and starts the current local standalone
-production build. It routes deterministic scan, fleet, gateway, IAM,
-environment, runtime, and package responses into the shipped Next.js pages,
-fails on browser/network/API contract errors, and publishes the full set only
-after every capture succeeds. It is suitable for README UI proof, not for
-claiming those exact entities came from the backend or a buyer environment.
+production build. It routes the committed reference-lab artifact into the two
+correlation views and deterministic scan, fleet, gateway, IAM, environment,
+runtime, and package fixtures into the broader gallery. It fails on stale lab
+hashes, browser/network/API contract errors, or stale screenshot metadata and
+publishes the full set only after every capture succeeds. It is suitable for
+modeled local product proof, not for claiming buyer or live-cloud evidence.
 
 The capture harness must refresh every asset listed in
 `docs/images/product-screenshots.json`; adding a new manifest entry without a
@@ -227,3 +252,38 @@ curl -X POST http://127.0.0.1:8422/v1/gateway/evaluate \
 If a future change to `src/agent_bom/demo.py` would publish a screenshot
 claiming CVEs against a clean version, that test fails before the change
 can land.
+
+## Public scenario selection
+
+The README embeds `correlation-graph-live.png` for the investigation graph;
+the scenario guide embeds `correlation-path-live.png` for its evidence drilldown.
+Do not repeat those images across both pages. Broader mesh, lineage, context,
+and synthetic vulnerability captures remain UI regression fixtures. Keep them
+in the generated set, but do not present their synthetic identifiers as real
+advisory or customer evidence. New public scenarios need reproducible source
+artifacts before they become product proof.
+
+## CLI recording
+
+The visible README GIF pages three labeled excerpts of one real
+`agent-bom scan --demo --offline -f console` run. The bundled synthetic scan
+must return security-gate exit `1` and include every required output section.
+Upgrade and verification commands are displayed, never executed.
+
+Use a separate environment so the recording cannot silently switch to the
+editable checkout. Install the published version being demonstrated, plus Pillow,
+and put that environment first in PATH. Resolve the version from PyPI so this
+command cannot silently select an unreleased checkout version:
+
+```bash
+uv venv /tmp/agent-bom-cli-recording
+recording_version=$(curl -fsSL https://pypi.org/pypi/agent-bom/json | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')
+uv pip install --python /tmp/agent-bom-cli-recording/bin/python "agent-bom==$recording_version" pillow
+/tmp/agent-bom-cli-recording/bin/agent-bom --version
+PATH="/tmp/agent-bom-cli-recording/bin:$PATH" bash scripts/render_demo_gif.sh
+```
+
+VHS, ffmpeg and ttyd must be installed; gifsicle is optional. The renderer keeps
+the previous GIF if the scan or playback fails. Review all three scenes before
+committing `docs/images/demo-latest.gif`: complete rows and actions, readable
+text, the public command, and the synthetic-sample label must remain visible.

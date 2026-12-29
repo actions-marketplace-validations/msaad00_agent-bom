@@ -55,11 +55,14 @@ The quickest path is:
 claude mcp add agent-bom -- uvx agent-bom mcp server
 ```
 
-`agent-bom` also discovers Claude Code project MCP servers from `~/.claude.json`.
+`agent-bom` also discovers Claude Code project MCP servers from `~/.claude.json`, and the MCP
+servers of plugins enabled in `~/.claude/settings.json` (from each plugin's `.mcp.json` and
+`.claude-plugin/plugin.json` under `~/.claude/plugins`).
 
 ## What users get inside Claude
 
-`agent-bom mcp server` exposes 84 MCP tools for:
+`agent-bom mcp server` starts with 8 focused tools. Use `--profile graph`, `cloud`, `runtime`, or `audit`
+for specialized work. The explicit `--profile full` compatibility catalog contains 101 MCP tools for:
 
 - agent and MCP discovery
 - package and registry checks
@@ -95,7 +98,7 @@ agent-bom proxy "npx @modelcontextprotocol/server-filesystem /workspace"
 For JSON-based configs, auto-wrap all eligible stdio servers:
 
 ```bash
-agent-bom proxy-configure --log-dir ~/.agent-bom/logs --detect-credentials --apply
+agent-bom runtime configure --log-dir ~/.agent-bom/logs --detect-credentials --apply
 ```
 
 For enterprise-managed endpoint rollout, generate a packaged bootstrap bundle instead:
@@ -123,10 +126,10 @@ For cross-agent correlation across sessions, use the broader runtime protection 
 
 - Use `agent-bom mcp server` when you want Claude to call the scanner directly.
 - Use `agent-bom proxy` when Claude should keep talking to a third-party MCP server, but you want inline runtime inspection and policy enforcement around that traffic.
-- Use `agent-bom proxy-configure --apply` when you want to auto-wrap JSON-configured stdio servers in supported Claude config files.
+- Use `agent-bom runtime configure --apply` when you want to auto-wrap JSON-configured stdio servers in supported Claude config files.
 
 ## Notes
 
 - `agent-bom` is read-only in MCP server mode.
 - Proxy mode is opt-in and wraps the target server command; it does not modify the server itself.
-- Use [MCP_CLIENT_GUIDES.md](MCP_CLIENT_GUIDES.md) for the broader MCP client matrix, [MCP_SERVER.md](MCP_SERVER.md) for the full MCP tool catalog, and [RUNTIME_MONITORING.md](RUNTIME_MONITORING.md) for deployment and policy details.
+- Use [MCP_SERVER.md](MCP_SERVER.md) for the broader MCP client matrix, [MCP_SERVER.md](MCP_SERVER.md) for the full MCP tool catalog, and [RUNTIME_REFERENCE.md](RUNTIME_REFERENCE.md) for deployment and policy details.

@@ -41,6 +41,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from agent_bom.core.versions.distro import OS_DISTRO_COMPARATOR_FAMILIES
+
 # ── distro os-release ID sets ────────────────────────────────────────────────
 # Values are the lowercased ``/etc/os-release`` ``ID`` fields we route on.
 
@@ -54,17 +56,6 @@ _OPENSUSE_LEAP_IDS = frozenset({"opensuse-leap", "opensuse", "opensuse-leap-micr
 _WOLFI_IDS = frozenset({"wolfi"})
 _CHAINGUARD_IDS = frozenset({"chainguard"})
 
-# Base ecosystem family (the part before the first ``:``, lowercased) → the
-# version comparator key. Consumed by ``db.lookup._ECO_FAMILY_TO_COMPARATOR``.
-OS_DISTRO_COMPARATOR_FAMILIES: dict[str, str] = {
-    "red hat": "rpm",
-    "rocky linux": "rpm",
-    "almalinux": "rpm",
-    "opensuse": "rpm",
-    "suse": "rpm",
-    "wolfi": "apk",
-    "chainguard": "apk",
-}
 
 # Base ecosystem family → human coverage label, in display order. Includes the
 # pre-existing Alpine/Debian/Ubuntu families so a single call reports the full
@@ -161,6 +152,24 @@ def rpm_advisory_ecosystems(
         if release:
             return [f"openSUSE:Leap {release}", f"openSUSE:Leap {release} NonFree"]
     return []
+
+
+def scope_rpm_advisory(vuln_data: dict, distro_name: str | None, distro_version: str | None) -> dict | None:
+    """Filter a live advisory to the observed RPM distro/product release.
+
+    The API accepts bare Red Hat, but returned records include other products
+    and releases. Canonicalize baseos/appstream keys without collapsing EUS,
+    OpenShift, or other product streams into Enterprise Linux.
+    """
+    expected = {value.lower() for value in rpm_advisory_ecosystems(distro_name, distro_version, for_local_db=True)}
+    if not expected:
+        return vuln_data
+    entries = [
+        entry
+        for entry in vuln_data.get("affected", [])
+        if normalize_redhat_ecosystem(str(entry.get("package", {}).get("ecosystem", ""))).lower() in expected
+    ]
+    return {**vuln_data, "affected": entries} if entries else None
 
 
 def apk_advisory_ecosystems(distro_name: str | None) -> list[str]:

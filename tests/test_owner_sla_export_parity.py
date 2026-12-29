@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 
 from agent_bom.api.exception_store import ExceptionStatus, InMemoryExceptionStore, SQLiteExceptionStore, VulnException
 from agent_bom.api.routes import enterprise
+from agent_bom.api.routes.enterprise_routes import findings as enterprise_findings
+from agent_bom.api.routes.enterprise_routes import governance as enterprise_governance
 from agent_bom.finding import Finding, blast_radius_to_finding
 from agent_bom.models import Agent, AgentType, AIBOMReport, BlastRadius, MCPServer, Package, Severity, Vulnerability
 
@@ -138,7 +140,8 @@ def test_triage_owner_lookup_is_bounded_after_one_tenant_read(monkeypatch) -> No
             assert tenant_id == "tenant-a"
             return entries
 
-    monkeypatch.setattr(enterprise, "_get_exception_store", lambda: _Store())
+    for _owner in (enterprise, enterprise_findings, enterprise_governance):
+        monkeypatch.setattr(_owner, "_get_exception_store", lambda: _Store())
     monkeypatch.setattr(VulnException, "matches", _counted_matches)
 
     index = enterprise.build_tenant_triage_owner_index("tenant-a")
@@ -177,7 +180,8 @@ def test_flat_and_human_exports_preserve_owner_sla_and_workflow_status() -> None
         "pdf": to_pdf(report).decode("latin-1", "replace"),
     }.items():
         assert "payments-security" in rendered, f"owner dropped by {name}"
-        assert "2026-08-08T00:00:00+00:00" in rendered, f"SLA dropped by {name}"
+        # The executive PDF prints the SLA day; the other human exports keep the full timestamp.
+        assert ("2026-08-08" if name == "pdf" else "2026-08-08T00:00:00+00:00") in rendered, f"SLA dropped by {name}"
         assert "in_progress" in rendered, f"workflow status dropped by {name}"
 
 
@@ -222,9 +226,11 @@ def test_tenant_assignment_is_joined_before_rescan_document_export(monkeypatch) 
             approved_by="security-lead",
             status=ExceptionStatus.ACTIVE,
             tenant_id="tenant-a",
-        )
+        ),
+        tenant_id="tenant-a",
     )
-    monkeypatch.setattr(enterprise, "_get_exception_store", lambda: store)
+    for _owner in (enterprise, enterprise_findings, enterprise_governance):
+        monkeypatch.setattr(_owner, "_get_exception_store", lambda: store)
     report = _owned_report()
     finding = report.findings[0]
     finding.owner = None
@@ -269,18 +275,24 @@ def test_cyclonedx_scopes_shared_cve_workflow_to_each_affected_component() -> No
         "affects_ref": component_refs["payments-lib"],
         "owner": "payments-security",
         "sla_due_at": "2026-08-08T00:00:00+00:00",
+        "sla_due_at_source": "explicit",
         "workflow_status": "in_progress",
     }
     assert workflow_by_ref[component_refs["identity-lib"]] == {
         "affects_ref": component_refs["identity-lib"],
         "owner": "identity-security",
         "sla_due_at": "2026-08-15T00:00:00+00:00",
+        "sla_due_at_source": "explicit",
         "workflow_status": "in_progress",
     }
     property_names = [prop["name"] for prop in vulnerability.get("properties", [])]
     assert "agent-bom:owner" not in property_names
     assert "agent-bom:workflow_status" not in property_names
     assert property_names.count("agent-bom:sla_due_at") == 1
+    # The vulnerability-level deadline is the earliest affected component's, not a scan-time recompute.
+    flat = {prop["name"]: prop["value"] for prop in vulnerability["properties"]}
+    assert flat["agent-bom:sla_due_at"] == "2026-08-08T00:00:00+00:00"
+    assert flat["agent-bom:sla_due_at_source"] == "explicit"
     rendered = json.dumps(cdx)
-    assert rendered.count("2026-08-08T00:00:00+00:00") == 1
+    assert rendered.count("2026-08-08T00:00:00+00:00") == 2
     assert rendered.count("2026-08-15T00:00:00+00:00") == 1

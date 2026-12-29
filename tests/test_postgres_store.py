@@ -7,6 +7,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -105,6 +106,8 @@ class MockConnection:
                     table = "trend_history"
                 elif "scan_schedules" in sql:
                     table = "scan_schedules"
+                elif "credential_refs" in sql:
+                    table = "credential_refs"
                 elif "control_plane_schema_versions" in sql:
                     table = "control_plane_schema_versions"
                 elif "osv_cache" in sql:
@@ -121,7 +124,12 @@ class MockConnection:
                     table = "interaction_risks"
                 if table not in self._store:
                     self._store[table] = {}
-                self._store[table][params[0]] = params
+                if table == "scan_jobs" and "on conflict (team_id, job_id) do nothing" in sql_lower and params[0] in self._store[table]:
+                    cursor.rowcount = 0
+                    self._cursors.append(cursor)
+                    return cursor
+                key = (params[16], params[15], params[19]) if "insert into attack_paths" in sql_lower and len(params) >= 20 else params[0]
+                self._store[table][key] = params
         elif sql_lower.startswith("with recursive chain") and "audit_log" in sql_lower:
             # Model the chain-ordered walk (`_list_entries_chronological`): follow
             # prev_signature -> hmac_signature links from the genesis row instead
@@ -142,7 +150,19 @@ class MockConnection:
                 ordered = ordered[: int(limit)]
             cursor.rows = [(r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8]) for r in ordered]
         elif sql_lower.startswith("select"):
-            if "select distinct on (team_id) team_id, hmac_signature" in sql_lower:
+            if "from teams" in sql_lower and "team_id = %s" in sql_lower:
+                cursor.rows = [(params[0],)] if params[0] in self._store.get("teams", {}) else []
+            elif "from scan_jobs" in sql_lower and "concat_ws(chr(31)" in sql_lower:
+                # Versioned payload read: (team_id, version token, payload or NULL).
+                held, *filters = params
+                rows = list(self._store.get("scan_jobs", {}).values())
+                if "job_id = %s" in sql_lower:
+                    rows = [row for row in rows if row[0] == filters.pop(0)]
+                if filters:
+                    rows = [row for row in rows if row[1] == filters[0]]
+                tokens = [f"{row[1]}\x1f{row[0]}\x1f1\x1f{len(row[-1])}" for row in rows]
+                cursor.rows = [(row[1], token, None if token in held else row[-1]) for row, token in zip(rows, tokens)]
+            elif "select distinct on (team_id) team_id, hmac_signature" in sql_lower:
                 rows = list(self._store.get("audit_log", {}).values())
                 latest_by_tenant: dict[str, tuple] = {}
                 for row in rows:
@@ -205,7 +225,7 @@ class MockConnection:
                         rows = [r for r in rows if r[12] == params[0]]
                         if len(params) > 1:
                             rows = [r for r in rows if r[7] == params[1]]
-                cursor.rows = [tuple(r[:13]) for r in rows]
+                cursor.rows = [tuple(r[:18]) for r in rows]
             elif "from gateway_policies" in sql_lower:
                 rows = list(self._store.get("gateway_policies", {}).values())
                 if "where policy_id" in sql_lower and params:
@@ -248,7 +268,7 @@ class MockConnection:
                         rows = [r for r in rows if r[0] == params[0]]
                     elif "tenant_id = %s" in sql_lower:
                         rows = [r for r in rows if r[3] == params[0]]
-                cursor.rows = [(r[-1],) for r in rows]
+                cursor.rows = [(r[3], r[-1]) for r in rows] if "tenant_id, data" in sql_lower else [(r[-1],) for r in rows]
             elif "from fleet_agents" in sql_lower and "select data" in sql_lower:
                 rows = list(self._store.get("fleet_agents", {}).values())
                 cursor.rows = [(r[-1],) for r in rows]
@@ -297,10 +317,12 @@ class MockConnection:
                     scan_id = params[1] if len(params) > 1 else ""
                     requested_sources = set(params[2:])
                     rows = [
-                        r for r in rows if r[14] == tenant_id and r[13] == scan_id and (not requested_sources or r[0] in requested_sources)
+                        r for r in rows if r[16] == tenant_id and r[15] == scan_id and (not requested_sources or r[0] in requested_sources)
                     ]
-                rows.sort(key=lambda r: (-float(r[3]), str(r[0]), str(r[1])))
-                cursor.rows = [(r[0], r[1], r[5], r[6], r[3], r[4], r[7], r[8], r[9], r[10], r[11], r[12]) for r in rows]
+                rows.sort(key=lambda r: (-float(r[3]), str(r[19])))
+                cursor.rows = [
+                    (r[0], r[1], r[5], r[6], r[3], r[4], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[18]) for r in rows
+                ]
             elif params:
                 for table_data in self._store.values():
                     for pk, row in table_data.items():
@@ -447,6 +469,80 @@ def test_job_store_persists_triggered_by(mock_pool):
     assert insert_params[12] == "analyst@example.com"
 
 
+def test_job_store_atomic_repair_insert_preserves_first_writer(mock_pool, mock_maintenance_pool):
+    from agent_bom.api.postgres_store import PostgresJobStore
+    from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
+
+    store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
+    winner = ScanJob(
+        job_id="repair-child",
+        tenant_id="tenant-alpha",
+        target_index=1,
+        status=JobStatus.PENDING,
+        created_at="2026-01-01T00:00:00Z",
+        request=ScanRequest(),
+    )
+    loser = winner.model_copy(update={"target_index": 99})
+
+    assert store.put_many_if_absent_atomic([winner]) == ["repair-child"]
+    assert store.put_many_if_absent_atomic([loser]) == []
+
+    scan_job_writes = [params for sql, params in mock_pool._conn.executed if "INSERT INTO scan_jobs" in sql]
+    assert scan_job_writes[-1][9] == 99
+    assert mock_pool._conn._store["scan_jobs"]["repair-child"][9] == 1
+
+
+def test_job_store_atomic_batch_commits_dispatch_handoff_with_jobs(mock_pool, mock_maintenance_pool):
+    from agent_bom.api.postgres_store import PostgresJobStore
+    from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
+
+    store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
+    parent = ScanJob(
+        job_id="parent",
+        tenant_id="tenant-alpha",
+        status=JobStatus.RUNNING,
+        created_at="2026-01-01T00:00:00Z",
+        request=ScanRequest(),
+    )
+    child = ScanJob(
+        job_id="child",
+        tenant_id="tenant-alpha",
+        parent_job_id="parent",
+        status=JobStatus.PENDING,
+        created_at="2026-01-01T00:00:00Z",
+        request=ScanRequest(images=["redis:7"]),
+    )
+    mock_pool._conn.transaction_events.clear()
+
+    store.put_many_and_enqueue_atomic([parent, child], [child])
+
+    writes = [(sql, params) for sql, params in mock_pool._conn.executed if "INSERT INTO scan_" in sql]
+    assert sum("INSERT INTO scan_jobs" in sql for sql, _params in writes) == 2
+    assert sum("INSERT INTO scan_dispatch_queue" in sql for sql, _params in writes) == 1
+    assert mock_pool._conn.transaction_events == ["commit"]
+
+
+def test_job_store_atomic_repair_enqueues_only_the_insert_winner(mock_pool, mock_maintenance_pool):
+    from agent_bom.api.postgres_store import PostgresJobStore
+    from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
+
+    store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
+    child = ScanJob(
+        job_id="repair-dispatch-child",
+        tenant_id="tenant-alpha",
+        status=JobStatus.PENDING,
+        created_at="2026-01-01T00:00:00Z",
+        request=ScanRequest(images=["redis:7"]),
+    )
+
+    assert store.put_many_if_absent_and_enqueue_atomic([child]) == [child.job_id]
+    queue_writes_before = sum("INSERT INTO scan_dispatch_queue" in sql for sql, _params in mock_pool._conn.executed)
+    assert store.put_many_if_absent_and_enqueue_atomic([child]) == []
+    queue_writes_after = sum("INSERT INTO scan_dispatch_queue" in sql for sql, _params in mock_pool._conn.executed)
+
+    assert queue_writes_after == queue_writes_before == 1
+
+
 def test_job_store_get_nonexistent(mock_pool, mock_maintenance_pool):
     from agent_bom.api.postgres_store import PostgresJobStore
 
@@ -459,14 +555,16 @@ def test_job_store_delete(mock_pool, mock_maintenance_pool):
 
     store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
     mock_pool._conn._store.setdefault("scan_jobs", {})["j-1"] = ("j-1", "done", "", None, "{}")
-    assert store.delete("j-1", all_tenants=True) is True
+    deleted = store.delete("j-1", all_tenants=True)
+    assert deleted is True
 
 
 def test_job_store_delete_nonexistent(mock_pool, mock_maintenance_pool):
     from agent_bom.api.postgres_store import PostgresJobStore
 
     store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
-    assert store.delete("nonexistent", all_tenants=True) is False
+    deleted = store.delete("nonexistent", all_tenants=True)
+    assert deleted is False
 
 
 def test_job_store_list_summary(mock_pool, mock_maintenance_pool):
@@ -506,19 +604,20 @@ def test_job_store_list_summary_includes_tenant(mock_pool, mock_maintenance_pool
     assert result[0]["schedule_id"] == "sched-alpha"
 
 
-def test_job_store_cleanup(mock_pool, mock_maintenance_pool):
+@pytest.mark.parametrize("ttl_seconds", [None, 7200])
+def test_job_store_cleanup(mock_pool, mock_maintenance_pool, ttl_seconds):
     from agent_bom.api.postgres_store import PostgresJobStore
     from agent_bom.api.store import DEMO_ESTATE_TRIGGERED_BY
 
     store = PostgresJobStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
-    count = store.cleanup_expired(ttl_seconds=7200)
+    count = store.cleanup_expired() if ttl_seconds is None else store.cleanup_expired(ttl_seconds=ttl_seconds)
     delete_sql, delete_params = next(
         (sql, params) for sql, params in reversed(mock_pool._conn.executed) if sql.strip().lower().startswith("delete from scan_jobs")
     )
     assert isinstance(count, int)
     assert "INTERVAL '1 second'" in delete_sql
     assert "triggered_by" in delete_sql
-    assert delete_params == (DEMO_ESTATE_TRIGGERED_BY, 7200)
+    assert delete_params == (DEMO_ESTATE_TRIGGERED_BY, 90 * 24 * 60 * 60 if ttl_seconds is None else ttl_seconds)
 
 
 def test_job_store_global_paths_use_scoped_maintenance_connection(mock_pool, mock_maintenance_pool):
@@ -701,7 +800,8 @@ def test_fleet_store_delete(mock_pool):
 
     store = PostgresFleetStore(pool=mock_pool)
     mock_pool._conn._store.setdefault("fleet_agents", {})["a-1"] = ("a-1",)
-    assert store.delete("a-1", tenant_id="default") is True
+    deleted = store.delete("a-1", tenant_id="default")
+    assert deleted is True
 
 
 def test_fleet_store_list_all(mock_pool):
@@ -798,6 +898,7 @@ def test_key_store_add_get_list_verify_remove(monkeypatch, mock_pool, mock_maint
 
     store = PostgresKeyStore(pool=mock_pool, maintenance_pool=mock_maintenance_pool)
     raw_key, api_key = create_api_key("alpha-admin", Role.ADMIN, tenant_id="tenant-alpha")
+    mock_pool._conn._store["teams"] = {"tenant-alpha": ("tenant-alpha",)}
     store.add(api_key)
 
     mock_pool._conn._store.setdefault("api_keys", {})[api_key.key_id] = (
@@ -837,7 +938,8 @@ def test_key_store_add_get_list_verify_remove(monkeypatch, mock_pool, mock_maint
     assert verified.key_id == api_key.key_id
     assert store.verify(raw_key) is not None
 
-    assert store.remove(api_key.key_id) is True
+    removed = store.remove(api_key.key_id)
+    assert removed is True
 
 
 def test_key_store_provisions_tenant_and_first_key_in_one_rls_scope(mock_pool):
@@ -874,6 +976,7 @@ def test_key_store_mark_rotating_updates_overlap_metadata(mock_pool):
 
     store = PostgresKeyStore(pool=mock_pool)
     _, api_key = create_api_key("alpha-admin", Role.ADMIN, tenant_id="tenant-alpha")
+    mock_pool._conn._store["teams"] = {"tenant-alpha": ("tenant-alpha",)}
     store.add(api_key)
 
     mock_pool._conn._store.setdefault("api_keys", {})[api_key.key_id] = (
@@ -912,9 +1015,14 @@ def test_exception_store_put_get_list_delete(mock_pool):
         vuln_id="CVE-1",
         package_name="requests",
         status=ExceptionStatus.ACTIVE,
+        approval_version=1,
+        approved_by="admin",
+        approved_at="2026-01-01T00:00:00Z",
+        expires_at="2099-01-01T00:00:00Z",
         tenant_id="tenant-alpha",
+        decided_by="decider",
     )
-    store.put(exc)
+    store.put(exc, tenant_id=exc.tenant_id)
 
     mock_pool._conn._store.setdefault("exceptions", {})[exc.exception_id] = (
         exc.exception_id,
@@ -930,10 +1038,17 @@ def test_exception_store_put_get_list_delete(mock_pool):
         exc.approved_at,
         exc.revoked_at,
         exc.tenant_id,
+        exc.approval_version,
+        exc.decided_by,
+        "",
+        "",
+        "",
     )
 
-    loaded = store.get(exc.exception_id)
+    loaded = store.get(exc.exception_id, tenant_id=exc.tenant_id)
     assert loaded is not None
+    assert loaded.decided_by == "decider"
+    assert (loaded.iac_rule_id, loaded.iac_path, loaded.iac_resource) == ("", "", {})
     assert loaded.tenant_id == "tenant-alpha"
 
     listed = store.list_all(tenant_id="tenant-alpha")
@@ -944,7 +1059,31 @@ def test_exception_store_put_get_list_delete(mock_pool):
     assert match is not None
     assert match.exception_id == exc.exception_id
 
-    assert store.delete(exc.exception_id) is True
+    deleted = store.delete(exc.exception_id, tenant_id=exc.tenant_id)
+    assert deleted is True
+
+
+def test_exception_store_round_trips_iac_scope(mock_pool):
+    from agent_bom.api.exception_store import VulnException
+    from agent_bom.api.postgres_store import PostgresExceptionStore
+
+    store = PostgresExceptionStore(pool=mock_pool)
+    exc = VulnException(
+        exception_id="exc-iac",
+        iac_rule_id="K8S-001",
+        iac_path="deploy/*",
+        iac_resource={"kind": "Pod", "labels": {"team": "sre"}},
+        reason="node debugger",
+        tenant_id="tenant-alpha",
+    )
+    store.put(exc, tenant_id=exc.tenant_id)
+    insert_sql, insert_params = next((sql, params) for sql, params in mock_pool._conn.executed if "INSERT INTO exceptions" in sql)
+    assert "iac_rule_id, iac_path, iac_resource" in insert_sql
+    assert insert_params[-3:] == ("K8S-001", "deploy/*", '{"kind": "Pod", "labels": {"team": "sre"}}')
+
+    loaded = store.get(exc.exception_id, tenant_id="tenant-alpha")
+    assert loaded is not None
+    assert (loaded.iac_rule_id, loaded.iac_path, loaded.iac_resource) == ("K8S-001", "deploy/*", {"kind": "Pod", "labels": {"team": "sre"}})
 
 
 # ─── PostgresPolicyStore ──────────────────────────────────────────────────────
@@ -1228,12 +1367,20 @@ def test_get_pool_uses_tuned_pool_sizes_and_connect_timeout(monkeypatch):
     captured: dict[str, object] = {}
 
     class CapturePool:
-        def __init__(self, conninfo, min_size, max_size, kwargs=None, open=None):
+        def __init__(self, conninfo, min_size, max_size, kwargs=None, open=None, timeout=None):
             captured["url"] = conninfo
             captured["min_size"] = min_size
             captured["max_size"] = max_size
             captured["kwargs"] = kwargs or {}
             captured["open"] = open
+            captured["timeout"] = timeout
+
+        def connection(self):
+            from unittest.mock import MagicMock
+
+            connection = MagicMock()
+            connection.__enter__.return_value.execute.return_value.fetchone.return_value = (False, False, "app")
+            return connection
 
     reset = postgres_common.reset_pool
     reset()
@@ -1267,8 +1414,15 @@ def test_get_pool_uses_tuned_pool_sizes_and_connect_timeout(monkeypatch):
             "url": "postgresql://localhost/test",
             "min_size": 7,
             "max_size": 21,
-            "kwargs": {"connect_timeout": 9},
+            "kwargs": {
+                "connect_timeout": 9,
+                "keepalives_idle": 10,
+                "keepalives_interval": 3,
+                "keepalives_count": 3,
+                "tcp_user_timeout": 15000,
+            },
             "open": True,
+            "timeout": 10.0,
         }
     finally:
         reset()
@@ -1390,15 +1544,79 @@ def test_ensure_tenant_rls_forces_policy_through_session_helpers():
 # ─── Server lifespan integration ─────────────────────────────────────────────
 
 
-def test_server_lifespan_postgres_env_var():
-    """AGENT_BOM_POSTGRES_URL env var is checked in server lifespan."""
-    # Just verify the env var key is referenced in server.py
-    import inspect
+@pytest.fixture(params=["AGENT_BOM_POSTGRES_URL", "AGENT_BOM_DB"])
+def initialized_postgres_lifespan(request, monkeypatch):
+    """Exercise actual lifespan wiring without opening external connections."""
+    import asyncio
 
-    from agent_bom.api import server
+    from agent_bom.api import audit_log, auth, cost_store, postgres_store, server, skills_scan_store, stores
 
-    source = inspect.getsource(server._lifespan)
-    assert "AGENT_BOM_POSTGRES_URL" in source
+    for name in ("SNOWFLAKE_ACCOUNT", "AGENT_BOM_POSTGRES_URL", "AGENT_BOM_DB", "AGENT_BOM_GRAPH_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(request.param, "postgresql://unused.example/agent_bom")
+    monkeypatch.setenv("AGENT_BOM_ANALYTICS_BACKEND", "disabled")
+    monkeypatch.setattr(skills_scan_store, "get_skills_scan_store", object)
+
+    bindings = {
+        "PostgresFleetStore": (stores, "_fleet_store"),
+        "PostgresPolicyStore": (stores, "_policy_store"),
+        "PostgresSourceStore": (stores, "_source_store"),
+        "PostgresCredentialRefStore": (stores, "_credential_ref_store"),
+        "PostgresExceptionStore": (stores, "_exception_store"),
+        "PostgresTrendStore": (stores, "_trend_store"),
+        "PostgresGraphStore": (stores, "_graph_store"),
+        "PostgresScheduleStore": (stores, "_schedule_store"),
+        "PostgresKeyStore": (auth, "_key_store"),
+        "PostgresAuditLog": (audit_log, "_audit_log"),
+        "PostgresCostStore": (cost_store, "_COST_STORE"),
+    }
+    expected = {name: object() for name in bindings}
+    for name, (module, attribute) in bindings.items():
+        monkeypatch.setattr(module, attribute, None)
+        monkeypatch.setattr(postgres_store, name, lambda value=expected[name]: value)
+    # An injected job store must survive startup unchanged.
+    job_store = object()
+    monkeypatch.setattr(stores, "_store", job_store)
+
+    for name in (
+        "preflight_storage_backends",
+        "_log_control_plane_auth_posture",
+        "warn_if_ephemeral_hmac_key",
+        "_apply_worker_thread_limit",
+        "configure_otel_tracing",
+        "_preflight_postgres_tenant_isolation",
+        "_validate_configured_registries",
+    ):
+        monkeypatch.setattr(server, name, lambda: None)
+    monkeypatch.setattr(server._state_home, "activate_demo_state_dir", lambda: None)
+    monkeypatch.setattr(server._host_guard, "log_host_policy", lambda: None)
+
+    class StorageInitializedError(Exception):
+        pass
+
+    initialize = server.initialize_storage
+
+    def stop_after_storage():
+        initialize()
+        raise StorageInitializedError
+
+    monkeypatch.setattr(server, "initialize_storage", stop_after_storage)
+
+    async def start():
+        with pytest.raises(StorageInitializedError):
+            async with server._lifespan(server.app):
+                pytest.fail("startup probe must stop before background workers")
+
+    asyncio.run(start())
+    assert stores._store is job_store
+    actual = {name: getattr(module, attribute) for name, (module, attribute) in bindings.items()}
+    return actual, expected
+
+
+def test_server_lifespan_postgres_env_var(initialized_postgres_lifespan):
+    """Both documented Postgres settings initialize every control-plane store."""
+    actual, expected = initialized_postgres_lifespan
+    assert actual == expected
 
 
 # ─── PostgresScheduleStore ───────────────────────────────────────────────────
@@ -1426,16 +1644,17 @@ def test_schedule_store_put_get(mock_pool):
         created_at="2025-01-01T00:00:00+00:00",
         updated_at="2025-01-01T00:00:00+00:00",
     )
-    store.put(schedule)
+    store.put(schedule, tenant_id="default")
 
     mock_pool._conn._store.setdefault("scan_schedules", {})["sched-1"] = (
         "sched-1",
         1,
         "2025-01-01T00:00:00+00:00",
+        "default",
         schedule.model_dump_json(),
     )
 
-    retrieved = store.get("sched-1")
+    retrieved = store.get("sched-1", tenant_id="default")
     assert retrieved is not None
     assert retrieved.schedule_id == "sched-1"
     assert retrieved.name == "nightly-scan"
@@ -1445,29 +1664,31 @@ def test_schedule_store_get_nonexistent(mock_pool):
     from agent_bom.api.postgres_store import PostgresScheduleStore
 
     store = PostgresScheduleStore(pool=mock_pool)
-    assert store.get("nonexistent") is None
+    assert store.get("nonexistent", tenant_id="default") is None
 
 
 def test_schedule_store_delete(mock_pool):
     from agent_bom.api.postgres_store import PostgresScheduleStore
 
     store = PostgresScheduleStore(pool=mock_pool)
-    mock_pool._conn._store.setdefault("scan_schedules", {})["sched-1"] = ("sched-1", 1, None, "{}")
-    assert store.delete("sched-1") is True
+    mock_pool._conn._store.setdefault("scan_schedules", {})["sched-1"] = ("sched-1", 1, None, "default", "{}")
+    deleted = store.delete("sched-1", tenant_id="default")
+    assert deleted is True
 
 
 def test_schedule_store_delete_nonexistent(mock_pool):
     from agent_bom.api.postgres_store import PostgresScheduleStore
 
     store = PostgresScheduleStore(pool=mock_pool)
-    assert store.delete("nonexistent") is False
+    deleted = store.delete("nonexistent", tenant_id="default")
+    assert deleted is False
 
 
 def test_schedule_store_list_all(mock_pool):
     from agent_bom.api.postgres_store import PostgresScheduleStore
 
     store = PostgresScheduleStore(pool=mock_pool)
-    result = store.list_all()
+    result = store.list_all(tenant_id="default")
     assert isinstance(result, list)
 
 
@@ -1501,7 +1722,7 @@ def test_source_store_put_get_list_delete(mock_pool):
         created_at="2026-04-20T00:00:00+00:00",
         updated_at="2026-04-20T00:00:00+00:00",
     )
-    store.put(source)
+    store.put(source, tenant_id=source.tenant_id)
 
     mock_pool._conn._store.setdefault("control_plane_sources", {})["source-1"] = (
         "source-1",
@@ -1511,14 +1732,15 @@ def test_source_store_put_get_list_delete(mock_pool):
         source.model_dump_json(),
     )
 
-    loaded = store.get("source-1")
+    loaded = store.get("source-1", tenant_id="tenant-alpha")
     assert loaded is not None
     assert loaded.source_id == "source-1"
 
     listed = store.list_all(tenant_id="tenant-alpha")
     assert isinstance(listed, list)
 
-    assert store.delete("source-1") is True
+    deleted = store.delete("source-1", tenant_id="tenant-alpha")
+    assert deleted is True
 
 
 def test_credential_ref_store_put_get_list_delete(mock_pool):
@@ -1536,7 +1758,7 @@ def test_credential_ref_store_put_get_list_delete(mock_pool):
         created_at="2026-04-20T00:00:00+00:00",
         updated_at="2026-04-20T00:00:00+00:00",
     )
-    store.put(credential)
+    store.put(credential, tenant_id="tenant-alpha")
 
     mock_pool._conn._store.setdefault("credential_refs", {})["cred-1"] = (
         "cred-1",
@@ -1553,7 +1775,67 @@ def test_credential_ref_store_put_get_list_delete(mock_pool):
     listed = store.list_all(tenant_id="tenant-alpha")
     assert isinstance(listed, list)
 
-    assert store.delete("cred-1", tenant_id="tenant-alpha") is True
+    deleted = store.delete("cred-1", tenant_id="tenant-alpha")
+    assert deleted is True
+
+
+def test_retired_legacy_credential_purge_audits_once_with_postgres_store(mock_pool):
+    from agent_bom.api import stores
+    from agent_bom.api.audit_log import InMemoryAuditLog, get_audit_log, set_audit_log
+    from agent_bom.api.models import CredentialRefRecord, CredentialRefStatus
+    from agent_bom.api.postgres_store import PostgresCredentialRefStore
+    from agent_bom.api.routes.credentials import delete_credential_ref
+
+    credential_store = PostgresCredentialRefStore(pool=mock_pool)
+    secret = "ghp_" + "abcdefghijklmnopqrstuvwxyz1234567890"
+    credential_store.put(
+        CredentialRefRecord(
+            credential_ref_id="legacy-secret-already-retired",
+            tenant_id="tenant-alpha",
+            display_name="Legacy retired credential",
+            provider="github",
+            external_ref=secret,
+            enabled=False,
+            status=CredentialRefStatus.RETIRED,
+            created_at="2026-08-27T00:00:00+00:00",
+            updated_at="2026-08-27T00:00:00+00:00",
+        ),
+        tenant_id="tenant-alpha",
+    )
+    original_credential_store = stores._credential_ref_store
+    original_audit_log = get_audit_log()
+    audit_log = InMemoryAuditLog()
+    stores.set_credential_ref_store(credential_store)
+    set_audit_log(audit_log)
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            tenant_id="tenant-alpha",
+            api_key_name="postgres-admin",
+        )
+    )
+
+    try:
+        delete_credential_ref(request, "legacy-secret-already-retired")
+        delete_credential_ref(request, "legacy-secret-already-retired")
+
+        persisted = credential_store.get("legacy-secret-already-retired", tenant_id="tenant-alpha")
+        assert persisted is not None
+        assert persisted.external_ref is None
+        entries = audit_log.list_entries(
+            action="credential_ref.retired_legacy_secret_purge",
+            tenant_id="tenant-alpha",
+        )
+        assert len(entries) == 1
+        assert entries[0].actor == "postgres-admin"
+        assert entries[0].resource == "credential/legacy-secret-already-retired"
+        assert entries[0].details == {
+            "provider": "github",
+            "tenant_id": "tenant-alpha",
+        }
+        assert secret not in json.dumps(entries[0].to_dict())
+    finally:
+        stores._credential_ref_store = original_credential_store
+        set_audit_log(original_audit_log)
 
 
 def test_tenant_context_is_applied_to_postgres_session(mock_pool):
@@ -1598,14 +1880,15 @@ def test_graph_store_init_adds_query_indexes(mock_pool, mock_maintenance_pool):
     assert store is not None
     assert any("idx_pg_graph_nodes_scan_order" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_graph_nodes_scan_id_cover" in sql for sql, _ in mock_pool._conn.executed)
-    assert any("idx_pg_graph_edges_scan_source" in sql for sql, _ in mock_pool._conn.executed)
+    # Leading-prefix copies of idx_pg_graph_edges_snapshot_key are no longer created (20261113_01 drops them).
+    assert not any("idx_pg_graph_edges_scan ON" in sql or "idx_pg_graph_edges_scan_source ON" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_graph_edges_snapshot_key" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_graph_edges_scan_target" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_graph_edges_scan_source_traversable" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_attack_paths_scan_risk" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_attack_paths_source_risk" in sql for sql, _ in mock_pool._conn.executed)
     assert any("idx_pg_graph_node_search_trgm" in sql for sql, _ in mock_pool._conn.executed)
-    assert any("idx_pg_graph_node_search_lower_trgm" in sql for sql, _ in mock_pool._conn.executed)
+    assert not any("idx_pg_graph_node_search_lower_trgm" in sql for sql, _ in mock_pool._conn.executed)
 
 
 def test_graph_snapshot_stats_uses_bounded_unfiltered_edge_aggregation():
@@ -1642,6 +1925,7 @@ def test_graph_store_init_tolerates_restricted_pg_trgm_extension():
 
     class RestrictedPgTrgmPool(MockPool):
         def __init__(self):
+            super().__init__()
             self._conn = RestrictedPgTrgmConnection()
 
     pool = RestrictedPgTrgmPool()
@@ -1829,8 +2113,18 @@ def test_graph_walk_marks_query_limit_omissions_truncated(monkeypatch):
                 return MockCursor([("agent:a",)])
             raise AssertionError(sql)
 
+    from agent_bom.graph import RelationshipType, UnifiedEdge
+
     store = object.__new__(PostgresGraphStore)
-    monkeypatch.setattr(store, "_filtered_edge_rows", lambda *_args, **_kwargs: ([], True))
+    # 150 recorded edges out of agent:a against a 100-edge budget: every read is
+    # ordered and LIMIT-ed, so the query itself is what cuts the walk short.
+    recorded = [("agent:a", f"tool:{index:03d}", "uses", "directed") for index in range(150)]
+
+    def limited_rows(*_args, limit, **_kwargs):
+        return recorded[:limit], len(recorded) > limit
+
+    monkeypatch.setattr(store, "_filtered_edge_rows", limited_rows)
+    monkeypatch.setattr(store, "_edge_from_row", lambda row: UnifiedEdge(source=row[0], target=row[1], relationship=RelationshipType.USES))
 
     *_, truncated, depth_limited = store._walk_graph(
         WalkConnection(),
@@ -1934,6 +2228,8 @@ def test_graph_store_attack_paths_for_sources_uses_materialized_table(mock_pool,
             credential_exposure=["API_KEY"],
             tool_exposure=["run_shell"],
             vuln_ids=["CVE-2026-0001"],
+            hop_evidence=[{"relationship": "vulnerable_to", "source_snapshot_ids": ["scan-source"]}],
+            analysis={"complete": True, "truncated": False},
         )
     )
     store.save_graph(graph)
@@ -1949,6 +2245,8 @@ def test_graph_store_attack_paths_for_sources_uses_materialized_table(mock_pool,
     assert paths[0].summary == "agent-a reaches CVE-2026-0001"
     assert paths[0].credential_exposure == ["API_KEY"]
     assert paths[0].tool_exposure == ["run_shell"]
+    assert paths[0].hop_evidence == [{"relationship": "vulnerable_to", "source_snapshot_ids": ["scan-source"]}]
+    assert paths[0].analysis == {"complete": True, "truncated": False}
     select_sql = "\n".join(sql for sql, _params in mock_pool._conn.executed if "FROM attack_paths" in sql)
     assert "source_node IN" in select_sql
 
@@ -2015,7 +2313,7 @@ def test_scan_cache_put_get(mock_pool):
     # Set up mock data for retrieval — (key, vulns_json, cached_at)
     import time
 
-    key = "pypi:requests@2.31.0"
+    key = cache._key("pypi", "requests", "2.31.0")
     mock_pool._conn._store.setdefault("osv_cache", {})[key] = (
         key,
         json.dumps(vulns),
@@ -2040,7 +2338,7 @@ def test_scan_cache_get_expired(mock_pool):
 
     cache = PostgresScanCache(pool=mock_pool, ttl_seconds=1)
 
-    key = "pypi:old@1.0.0"
+    key = cache._key("pypi", "old", "1.0.0")
     mock_pool._conn._store.setdefault("osv_cache", {})[key] = (
         key,
         json.dumps([]),
@@ -2076,43 +2374,29 @@ def test_scan_cache_size(mock_pool):
 def test_scan_cache_key():
     from agent_bom.api.postgres_store import PostgresScanCache
 
-    assert PostgresScanCache._key("pypi", "requests", "2.31.0") == "pypi:requests@2.31.0"
+    assert PostgresScanCache._key("pypi", "requests", "2.31.0") == "osv-complete-v3:pypi:requests@2.31.0"
 
 
 # ─── Lifespan schedule store Postgres path ───────────────────────────────────
 
 
-def test_server_lifespan_postgres_schedule_store():
-    """PostgresScheduleStore is referenced in server lifespan."""
-    import inspect
-
-    from agent_bom.api import server
-
-    source = inspect.getsource(server._lifespan)
-    assert "PostgresScheduleStore" in source
+def test_server_lifespan_postgres_schedule_store(initialized_postgres_lifespan):
+    """Startup installs the durable schedule store used by the scheduler."""
+    actual, expected = initialized_postgres_lifespan
+    assert actual["PostgresScheduleStore"] is expected["PostgresScheduleStore"]
 
 
-def test_server_lifespan_postgres_enterprise_stores():
-    """Postgres-backed enterprise stores are referenced in server lifespan."""
-    import inspect
-
-    from agent_bom.api import server
-
-    source = inspect.getsource(server._lifespan)
-    assert "PostgresKeyStore" in source
-    assert "PostgresExceptionStore" in source
-    assert "PostgresAuditLog" in source
-    assert "PostgresTrendStore" in source
+def test_server_lifespan_postgres_enterprise_stores(initialized_postgres_lifespan):
+    """Startup installs Postgres auth, audit, exception, and trend stores."""
+    actual, expected = initialized_postgres_lifespan
+    for name in ("PostgresKeyStore", "PostgresExceptionStore", "PostgresAuditLog", "PostgresTrendStore"):
+        assert actual[name] is expected[name]
 
 
-def test_server_lifespan_postgres_source_store():
-    """PostgresSourceStore is referenced in server lifespan."""
-    import inspect
-
-    from agent_bom.api import server
-
-    source = inspect.getsource(server._lifespan)
-    assert "PostgresSourceStore" in source
+def test_server_lifespan_postgres_source_store(initialized_postgres_lifespan):
+    """Startup installs the tenant-scoped source store."""
+    actual, expected = initialized_postgres_lifespan
+    assert actual["PostgresSourceStore"] is expected["PostgresSourceStore"]
 
 
 # ─── Audit append tenant alignment (#4276) ────────────────────────────────────

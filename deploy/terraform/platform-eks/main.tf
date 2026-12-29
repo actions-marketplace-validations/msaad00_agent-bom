@@ -51,13 +51,19 @@ module "eks" {
   count = var.create_cluster ? 1 : 0
 
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 20.8"
+  version = "~> 20.37"
 
   cluster_name    = var.cluster_name
   cluster_version = var.cluster_version
 
   cluster_endpoint_public_access = true
   enable_irsa                    = true
+
+  # This platform uses managed node groups, not EKS Auto Mode.
+  enable_auto_mode_custom_tags = false
+  # The key is dedicated to this cluster. Keep its permission on the role
+  # rather than requiring a reusable, standalone IAM managed policy.
+  attach_cluster_encryption_policy = false
 
   vpc_id     = module.vpc[0].vpc_id
   subnet_ids = module.vpc[0].private_subnets
@@ -70,6 +76,21 @@ module "eks" {
       max_size       = var.node_max_size
     }
   }
+}
+
+resource "aws_iam_role_policy" "cluster_encryption" {
+  count = var.create_cluster ? 1 : 0
+
+  name = "${var.cluster_name}-encryption"
+  role = module.eks[0].cluster_iam_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["kms:Encrypt", "kms:Decrypt", "kms:ListGrants", "kms:DescribeKey"]
+      Resource = module.eks[0].kms_key_arn
+    }]
+  })
 }
 
 ###############################################################################
@@ -116,9 +137,22 @@ locals {
 
   effective_image_tag = var.image_tag
 
+  # The load balancer connects from inside the VPC this module creates. A referenced
+  # cluster's networks are unknown here, so they must be supplied.
+  ingress_trusted_proxy_cidrs = (
+    length(var.ingress_trusted_proxy_cidrs) > 0 ? var.ingress_trusted_proxy_cidrs :
+    var.create_cluster ? [var.cluster_vpc_cidr] : []
+  )
+
   # Ingress values block, emitted only when a domain is supplied.
   ingress_values = var.domain == "" ? {} : {
     controlPlane = {
+      api = {
+        trustedProxy = {
+          hops  = var.ingress_trusted_proxy_hops
+          cidrs = local.ingress_trusted_proxy_cidrs
+        }
+      }
       ingress = {
         enabled     = true
         className   = var.ingress_class_name
@@ -338,14 +372,14 @@ locals {
           {
             secretKey = "username"
             remoteRef = {
-              key      = module.baseline.db_secret_name
+              key      = module.baseline.db_secret_arn
               property = "username"
             }
           },
           {
             secretKey = "password"
             remoteRef = {
-              key      = module.baseline.db_secret_name
+              key      = module.baseline.db_secret_arn
               property = "password"
             }
           },
@@ -448,8 +482,9 @@ resource "helm_release" "control_plane_secrets" {
   name      = "${var.name}-secret-sync"
   namespace = kubernetes_namespace.this.metadata[0].name
 
-  chart   = var.chart_path
-  version = var.chart_version != "" ? var.chart_version : null
+  repository = var.chart_repository != "" ? var.chart_repository : null
+  chart      = var.chart_path
+  version    = var.chart_version != "" ? var.chart_version : null
 
   timeout       = var.helm_timeout_seconds
   wait          = true
@@ -464,7 +499,7 @@ resource "helm_release" "control_plane_secrets" {
         var.app_db_secret_name,
         var.maintenance_db_secret_name,
         var.auth_secret_name,
-        module.baseline.db_secret_name,
+        module.baseline.db_secret_arn,
       ])) == 4
       error_message = "app, maintenance, auth, and RDS master Secrets Manager names must be distinct."
     }
@@ -520,8 +555,9 @@ resource "helm_release" "control_plane" {
   name      = var.name
   namespace = kubernetes_namespace.this.metadata[0].name
 
-  chart   = var.chart_path
-  version = var.chart_version != "" ? var.chart_version : null
+  repository = var.chart_repository != "" ? var.chart_repository : null
+  chart      = var.chart_path
+  version    = var.chart_version != "" ? var.chart_version : null
 
   timeout       = var.helm_timeout_seconds
   wait          = true

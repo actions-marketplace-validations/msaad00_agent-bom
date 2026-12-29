@@ -1,0 +1,887 @@
+#!/usr/bin/env python3
+"""Generate the credential-free correlated evidence reference lab proof."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import yaml
+from starlette.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_bom.api.graph_store import SQLiteGraphStore  # noqa: E402
+from agent_bom.discovery import parse_mcp_config  # noqa: E402
+from agent_bom.gateway_server import GatewaySettings, create_gateway_app  # noqa: E402
+from agent_bom.gateway_upstreams import UpstreamConfig, UpstreamRegistry  # noqa: E402
+from agent_bom.graph import EntityType, RelationshipType, UnifiedEdge, UnifiedGraph, UnifiedNode  # noqa: E402
+from agent_bom.graph.attack_path_counts import index_attack_paths  # noqa: E402
+from agent_bom.graph.correlation_service import CorrelationRequest, GraphCorrelationService  # noqa: E402
+from agent_bom.graph.edge_evidence import edge_evidence  # noqa: E402
+from agent_bom.graph.semantic_layer import node_payload  # noqa: E402
+from agent_bom.iac import scan_iac_with_context  # noqa: E402
+from agent_bom.parsers import scan_project_directory  # noqa: E402
+from agent_bom.sbom import load_sbom  # noqa: E402
+from agent_bom.scanners.package_scan import default_scan_options, scan_packages  # noqa: E402
+
+LAB = ROOT / "examples" / "reference-evidence-lab"
+OUTPUT = LAB / "generated" / "correlation-proof.json"
+OUTPUT_DIGEST = LAB / "generated" / "correlation-proof.sha256"
+PINNED_PACKAGE_INPUT = LAB / "pinned-package.txt"
+SBOM_INPUT = LAB / "sbom.cdx.json"
+KUBERNETES_INPUT = LAB / "deployment.yaml"
+MCP_INPUT = LAB / "mcp.json"
+IDENTITY_INPUT = LAB / "identity-model.json"
+TENANT = "reference-lab"
+CORRELATION_ID = "reference-evidence-correlation-v1"
+CREATED = datetime(2026, 8, 30, 4, 0, tzinfo=timezone.utc)
+IMAGE_DIGEST = "sha256:7d3e21c47d244111d7502503e9868ce01f2dfd77f0d71d876a3a8da1f477d58a"
+PURL = "pkg:pypi/pillow@9.0.0"
+ADVISORY = "CVE-2023-4863"
+RUNTIME_ID = "reference-evidence-workload"
+TOOL_ID = "mcp-tool:reference-lab:render-untrusted-image"
+SERVER_ID = "mcp-server:reference-lab:document-review"
+TOOL_NAME = "render_untrusted_image"
+_RUNTIME_FACTS_KEY = b"reference-lab-runtime-facts-key-32-bytes"
+
+
+def _served_graph(graph: Any, attack_paths: dict[str, Any]) -> dict[str, Any]:
+    """The graph as the API serves it: layered nodes and the receipt's one attack-path count."""
+    body = graph.to_dict()
+    body["nodes"] = [node_payload(graph.nodes[item["id"]]) for item in body["nodes"]]
+    summary, rows = index_attack_paths(graph)
+    if summary["retained_count"] != attack_paths["retained_count"]:
+        raise SystemExit(f"path index retains {summary['retained_count']} paths but the receipt says {attack_paths['retained_count']}")
+    body["attack_paths"] = [row.path.to_dict() for row in sorted(rows, key=lambda row: row.rank_index)]
+    body["stats"]["attack_paths"] = dict(attack_paths)
+    body["stats"]["attack_path_count"] = attack_paths["retained_count"]
+    return body
+
+
+def _timestamp(index: int) -> str:
+    return (CREATED + timedelta(minutes=index)).isoformat()
+
+
+def _artifact_receipt(path: Path, parser: str) -> dict[str, str]:
+    return {
+        "path": str(path.relative_to(ROOT)),
+        "sha256": f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}",
+        "parser": parser,
+    }
+
+
+def _node(
+    node_id: str,
+    entity_type: EntityType,
+    label: str,
+    *,
+    source: str,
+    attributes: dict[str, Any],
+    index: int,
+    severity: str = "",
+    risk_score: float = 0.0,
+) -> UnifiedNode:
+    observed = _timestamp(index)
+    return UnifiedNode(
+        id=node_id,
+        entity_type=entity_type,
+        label=label,
+        attributes=attributes,
+        data_sources=[source],
+        severity=severity,
+        risk_score=risk_score,
+        first_seen=observed,
+        last_seen=observed,
+    )
+
+
+def _edge(
+    source: str,
+    target: str,
+    relationship: RelationshipType,
+    *,
+    scan_id: str,
+    source_kind: str,
+    evidence_tier: str,
+    index: int,
+    runtime_state: str = "not_observed",
+) -> UnifiedEdge:
+    observed = _timestamp(index)
+    evidence = edge_evidence(source_kind, evidence_tier, source_kind=source_kind, evidence_tier=evidence_tier)
+    if evidence_tier == "modeled_infrastructure":
+        evidence["modeled"] = True
+    if runtime_state != "not_observed":
+        evidence["runtime_observed"] = True
+        evidence["runtime_observed_state"] = runtime_state
+    return UnifiedEdge(
+        source=source,
+        target=target,
+        relationship=relationship,
+        source_scan_id=scan_id,
+        source_run_id=scan_id,
+        first_seen=observed,
+        last_seen=observed,
+        valid_from=observed,
+        evidence=evidence,
+        provenance={"source": source_kind, "artifact": str(LAB.relative_to(ROOT))},
+        confidence=1.0,
+        traversable=True,
+    )
+
+
+def _graph(scan_id: str, index: int) -> UnifiedGraph:
+    return UnifiedGraph(scan_id=scan_id, tenant_id=TENANT, created_at=_timestamp(index))
+
+
+async def _scanner_evidence() -> dict[str, Any]:
+    # Materialize the intentionally vulnerable fixture only inside an isolated
+    # scanner workspace. Keeping it out of a repository requirements.txt makes
+    # clear that Pillow 9.0.0 is evidence input, not an installable dependency.
+    with tempfile.TemporaryDirectory(prefix="agent-bom-reference-scanner-") as temp_dir:
+        scanner_root = Path(temp_dir)
+        (scanner_root / "requirements.txt").write_text(PINNED_PACKAGE_INPUT.read_text(encoding="utf-8"), encoding="utf-8")
+        discovered = scan_project_directory(scanner_root, max_depth=1)
+        packages = [package for directory in sorted(discovered, key=str) for package in discovered[directory]]
+        pillow = next(
+            (package for package in packages if package.name.lower() == "pillow" and package.version == "9.0.0"),
+            None,
+        )
+        if pillow is None:
+            raise RuntimeError("reference lab parser did not discover Pillow 9.0.0")
+        await scan_packages(
+            packages,
+            options=default_scan_options(
+                offline=True,
+                demo_advisories=True,
+                project_dir=str(scanner_root),
+            ),
+        )
+    vulnerability = next((item for item in pillow.vulnerabilities if item.id == ADVISORY), None)
+    if vulnerability is None:
+        raise RuntimeError("reference lab scanner did not match the pinned CVE-2023-4863 advisory")
+    return {
+        "parser": "agent_bom.parsers.scan_project_directory",
+        "scanner": "agent_bom.scanners.package_scan.scan_packages",
+        "mode": "offline_bundled_pinned_advisory",
+        "evidence_input": "examples/reference-evidence-lab/pinned-package.txt",
+        "scanner_manifest": "isolated temporary requirements.txt",
+        "package": PURL,
+        "advisory": vulnerability.id,
+        "severity": vulnerability.severity.value,
+        "cvss_score": vulnerability.cvss_score,
+        "is_kev": vulnerability.is_kev,
+    }
+
+
+def _source_evidence() -> tuple[dict[str, dict[str, str]], dict[str, Any]]:
+    sbom_packages, sbom_format, sbom_name = load_sbom(str(SBOM_INPUT))
+    sbom_package = next((package for package in sbom_packages if package.purl == PURL), None)
+    if sbom_format != "cyclonedx" or sbom_package is None:
+        raise RuntimeError("reference lab SBOM parser did not discover the exact Pillow PURL")
+    sbom_document = json.loads(SBOM_INPUT.read_text(encoding="utf-8"))
+    sbom_component = sbom_document.get("metadata", {}).get("component", {})
+    image_digest = str(sbom_component.get("version") or "")
+    if image_digest != IMAGE_DIGEST or sbom_name != "reference-evidence-api":
+        raise RuntimeError("reference lab SBOM container identity does not match the pinned digest")
+
+    iac_result = scan_iac_with_context(KUBERNETES_INPUT)
+    kubernetes_verdict = next((verdict for verdict in iac_result.verdicts if verdict.scanner_id == "kubernetes"), None)
+    if kubernetes_verdict is None or kubernetes_verdict.status != "ran":
+        raise RuntimeError("reference lab Kubernetes scanner did not execute")
+    resources = [item for item in yaml.safe_load_all(KUBERNETES_INPUT.read_text(encoding="utf-8")) if isinstance(item, dict)]
+    service = next((item for item in resources if item.get("kind") == "Service"), None)
+    deployment = next((item for item in resources if item.get("kind") == "Deployment"), None)
+    if service is None or deployment is None:
+        raise RuntimeError("reference lab Kubernetes input must contain one Service and one Deployment")
+    container = deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0]
+    image = str(container.get("image") or "")
+    if "@" not in image or image.rsplit("@", 1)[-1] != image_digest:
+        raise RuntimeError("reference lab Kubernetes image must bind the SBOM digest")
+
+    mcp_document = json.loads(MCP_INPUT.read_text(encoding="utf-8"))
+    mcp_servers = parse_mcp_config(mcp_document, str(MCP_INPUT.relative_to(ROOT)))
+    server = next((item for item in mcp_servers if item.name == "document-review" and not item.security_blocked), None)
+    raw_server = mcp_document.get("mcpServers", {}).get("document-review", {})
+    raw_tool = next((item for item in raw_server.get("tools", []) if item.get("name") == TOOL_NAME), None)
+    if server is None or raw_tool is None or raw_tool.get("stable_id") != TOOL_ID:
+        raise RuntimeError("reference lab MCP parser did not bind the expected server and tool")
+    if raw_server.get("stable_id") != SERVER_ID or raw_server.get("image") != f"ghcr.io/example/reference-evidence-api@{image_digest}":
+        raise RuntimeError("reference lab MCP server must run from the SBOM-pinned image digest")
+
+    identity = json.loads(IDENTITY_INPUT.read_text(encoding="utf-8"))
+    identity_record = identity.get("workload_identity", {})
+    permissions = identity.get("permissions")
+    if (
+        identity.get("schema_version") != "agent-bom.reference-identity-model/v1"
+        or identity_record.get("runtime_id") != RUNTIME_ID
+        or not isinstance(permissions, list)
+        or len(permissions) != 1
+    ):
+        raise RuntimeError("reference lab identity model is invalid")
+    permission = permissions[0]
+    if permission.get("relationship") != RelationshipType.HAS_PERMISSION.value or not isinstance(permission.get("target"), dict):
+        raise RuntimeError("reference lab identity model must contain one bounded permission")
+
+    receipts = {
+        "dependency": _artifact_receipt(PINNED_PACKAGE_INPUT, "agent_bom.parsers.scan_project_directory"),
+        "sbom": _artifact_receipt(SBOM_INPUT, "agent_bom.sbom.load_sbom"),
+        "kubernetes": _artifact_receipt(KUBERNETES_INPUT, "agent_bom.iac.scan_iac_with_context + yaml.safe_load_all"),
+        "mcp": _artifact_receipt(MCP_INPUT, "agent_bom.discovery.parse_mcp_config"),
+        "identity": _artifact_receipt(IDENTITY_INPUT, "strict local identity model parser"),
+    }
+    return receipts, {
+        "sbom": {"package": sbom_package, "image_digest": image_digest},
+        "kubernetes": {
+            "service_name": str(service.get("metadata", {}).get("name") or ""),
+            "service_uid": str(service.get("metadata", {}).get("uid") or ""),
+            "internet_exposed": service.get("spec", {}).get("type") == "LoadBalancer",
+            "workload_name": str(deployment.get("metadata", {}).get("name") or ""),
+            "workload_uid": str(deployment.get("metadata", {}).get("uid") or ""),
+            "service_account": str(deployment.get("spec", {}).get("template", {}).get("spec", {}).get("serviceAccountName") or ""),
+            "image_digest": image_digest,
+        },
+        "mcp": {"server": server, "server_id": SERVER_ID, "tool_name": str(raw_tool["name"]), "tool_id": str(raw_tool["stable_id"])},
+        "identity": {"identity": identity_record, "permission": permission},
+    }
+
+
+def _gateway_call() -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": "reference-lab-call",
+        "method": "tools/call",
+        "params": {"name": TOOL_NAME, "arguments": {}, "_meta": {"agent_identity": "reference-token"}},
+    }
+
+
+def _gateway_settings(*, mode: str, caller: Any, audit_sink: Any = None) -> GatewaySettings:
+    return GatewaySettings(
+        registry=UpstreamRegistry([UpstreamConfig(name="reference", url="http://reference.invalid/mcp")]),
+        policy={"agent_tokens": {"reference-token": RUNTIME_ID}},
+        upstream_caller=caller,
+        audit_sink=audit_sink,
+        bearer_token="reference-gateway-token",
+        bearer_token_expires_at=(datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat(),
+        graph_reachability_enforcement_mode=mode,
+        graph_reachability_failure_mode="deny",
+    )
+
+
+def _runtime_observation() -> dict[str, str]:
+    calls: list[str] = []
+
+    async def caller(_upstream: Any, message: dict[str, Any], _headers: dict[str, str]) -> dict[str, Any]:
+        calls.append(str(message.get("params", {}).get("name") or ""))
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
+
+    async def sink(_event: dict[str, Any]) -> None:
+        return None
+
+    with patch.dict(
+        os.environ,
+        {"AGENT_BOM_EPHEMERAL_STORE": "1", "AGENT_BOM_TENANT_ID": TENANT},
+        clear=False,
+    ):
+        with TestClient(create_gateway_app(_gateway_settings(mode="off", caller=caller, audit_sink=sink))) as client:
+            response = client.post(
+                "/mcp/reference",
+                headers={"Authorization": "Bearer reference-gateway-token"},
+                json=_gateway_call(),
+            )
+    if response.status_code != 200 or response.json().get("result") != {"ok": True} or calls != [TOOL_NAME]:
+        raise RuntimeError("reference lab gateway observation smoke failed")
+    return {
+        "observed_event": "live-jsonrpc-allow",
+        "allow_result": "upstream_called",
+        "runtime_id": RUNTIME_ID,
+        "tool_id": TOOL_ID,
+    }
+
+
+def _runtime_control(observation: dict[str, str]) -> dict[str, Any]:
+    audit: list[dict[str, Any]] = []
+    upstream_calls: list[str] = []
+
+    async def caller(_upstream: Any, message: dict[str, Any], _headers: dict[str, str]) -> dict[str, Any]:
+        upstream_calls.append(str(message.get("params", {}).get("name") or ""))
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
+
+    async def sink(event: dict[str, Any]) -> None:
+        audit.append(event)
+
+    settings = _gateway_settings(mode="off", caller=caller, audit_sink=sink)
+    settings.policy = {
+        "agent_tokens": {"reference-token": RUNTIME_ID},
+        "rules": [{"id": "restrict-image-decoding", "action": "block", "block_tools": [TOOL_NAME]}],
+    }
+    with patch.dict(os.environ, {"AGENT_BOM_EPHEMERAL_STORE": "1", "AGENT_BOM_TENANT_ID": TENANT}, clear=False):
+        with TestClient(create_gateway_app(settings)) as client:
+            response = client.post("/mcp/reference", headers={"Authorization": "Bearer reference-gateway-token"}, json=_gateway_call())
+    body = response.json()
+    error = body.get("error") if isinstance(body, dict) else None
+    blocked = next((event for event in audit if event.get("action") == "gateway.policy_blocked"), None)
+    if response.status_code != 200 or not isinstance(error, dict) or error.get("code") != -32001 or upstream_calls or blocked is None:
+        raise RuntimeError("reference lab explicit policy gateway smoke failed")
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    return {
+        **observation,
+        "verification": "live_jsonrpc_gateway_smoke",
+        "strict_block": "verified",
+        "blocked_event": str(blocked.get("action")),
+        "blocked_error_code": int(error["code"]),
+        "policy_id": "restrict-image-decoding",
+        "policy_source": str(data.get("policy_source") or ""),
+        "policy_condition": "explicit tool-name block",
+        "failure_mode": "deny",
+        "global_default": "off",
+        "evidence_boundary": "Local policy enforcement; no exploitability or cloud-resource activity inferred.",
+    }
+
+
+def _snapshots(
+    scanner_evidence: dict[str, Any],
+    sources: dict[str, Any],
+    runtime_observation: dict[str, str],
+) -> list[UnifiedGraph]:
+    purl = str(scanner_evidence["package"])
+    advisory = str(scanner_evidence["advisory"])
+    image_digest = str(sources["sbom"]["image_digest"])
+    kubernetes = sources["kubernetes"]
+    mcp_evidence = sources["mcp"]
+    identity_evidence = sources["identity"]
+    identity = identity_evidence["identity"]
+    permission = identity_evidence["permission"]
+    target = permission["target"]
+    repo = _graph("reference-repository-scan", 0)
+    repo.add_node(
+        _node(
+            "source:pinned-package",
+            EntityType.SOURCE_FILE,
+            "pinned-package.txt",
+            source="repository_parser",
+            attributes={
+                "repository_path": "examples/reference-evidence-lab/pinned-package.txt",
+                "content_sha256": _artifact_receipt(PINNED_PACKAGE_INPUT, "")["sha256"],
+            },
+            index=0,
+        )
+    )
+    repo.add_node(
+        _node(
+            "package:repo:pillow",
+            EntityType.PACKAGE,
+            "pillow@9.0.0",
+            source="repository_parser",
+            attributes={"purl": purl, "canonical_id": purl},
+            index=0,
+        )
+    )
+    repo.add_edge(
+        _edge(
+            "source:pinned-package",
+            "package:repo:pillow",
+            RelationshipType.DEPENDS_ON,
+            scan_id=repo.scan_id,
+            source_kind="repository_parser",
+            evidence_tier="static_scan",
+            index=0,
+        )
+    )
+
+    sbom = _graph("reference-image-sbom-scan", 1)
+    sbom.add_node(
+        _node(
+            "container:sbom:reference-api",
+            EntityType.CONTAINER,
+            f"reference-evidence-api@{image_digest}",
+            source="cyclonedx_sbom",
+            attributes={"image_digest": image_digest, "sbom": str(SBOM_INPUT.relative_to(ROOT))},
+            index=1,
+        )
+    )
+    sbom.add_node(
+        _node(
+            "package:sbom:pillow",
+            EntityType.PACKAGE,
+            "pillow@9.0.0",
+            source="cyclonedx_sbom",
+            attributes={"purl": purl, "canonical_id": purl},
+            index=1,
+            severity="high",
+            risk_score=8.8,
+        )
+    )
+    sbom.add_node(
+        _node(
+            "vulnerability:sbom:cve-2023-4863",
+            EntityType.VULNERABILITY,
+            advisory,
+            source="bundled_advisory_scanner",
+            attributes={
+                "canonical_id": advisory,
+                "finding_id": "reference-finding-cve-2023-4863",
+                "is_kev": bool(scanner_evidence["is_kev"]),
+            },
+            index=1,
+            severity="high",
+            risk_score=8.8,
+        )
+    )
+    sbom.add_edge(
+        _edge(
+            "container:sbom:reference-api",
+            "package:sbom:pillow",
+            RelationshipType.CONTAINS,
+            scan_id=sbom.scan_id,
+            source_kind="cyclonedx_sbom",
+            evidence_tier="static_scan",
+            index=1,
+        )
+    )
+    sbom.add_edge(
+        _edge(
+            "package:sbom:pillow",
+            "vulnerability:sbom:cve-2023-4863",
+            RelationshipType.VULNERABLE_TO,
+            scan_id=sbom.scan_id,
+            source_kind="bundled_advisory_scanner",
+            evidence_tier="static_scan",
+            index=1,
+        )
+    )
+
+    iac = _graph("reference-kubernetes-iac-scan", 2)
+    iac.add_node(
+        _node(
+            "service:reference-api",
+            EntityType.CLOUD_RESOURCE,
+            str(kubernetes["service_name"]),
+            source="kubernetes_iac",
+            attributes={
+                "canonical_id": f"kubernetes-uid:{kubernetes['service_uid']}",
+                "internet_exposed": bool(kubernetes["internet_exposed"]),
+                "kubernetes_kind": "Service",
+                "modeled": True,
+            },
+            index=2,
+            severity="high",
+            risk_score=8.0,
+        )
+    )
+    iac.add_node(
+        _node(
+            "workload:reference-api",
+            EntityType.AGENT,
+            f"{kubernetes['workload_name']} workload",
+            source="kubernetes_iac",
+            attributes={
+                "canonical_id": f"kubernetes-uid:{kubernetes['workload_uid']}",
+                "runtime_id": str(identity["runtime_id"]),
+                "service_account": str(kubernetes["service_account"]),
+                "modeled": True,
+            },
+            index=2,
+        )
+    )
+    iac.add_node(
+        _node(
+            "container:iac:reference-api",
+            EntityType.CONTAINER,
+            f"reference-evidence-api@{image_digest}",
+            source="kubernetes_iac",
+            attributes={"image_digest": image_digest, "modeled": True},
+            index=2,
+        )
+    )
+    # The parsed deployment pins this exact SBOM image (validated above).
+    # Correlation joins it to the SBOM image with a digest-proven ``runs``
+    # edge; the packages stay under the image and are never copied here, and
+    # the image never merges with this permission-bearing deployment.
+    iac.add_edge(
+        _edge(
+            # The Service fronts the deployment's container, which runs the agent.
+            "service:reference-api",
+            "container:iac:reference-api",
+            RelationshipType.EXPOSED_TO,
+            scan_id=iac.scan_id,
+            source_kind="kubernetes_iac",
+            evidence_tier="modeled_infrastructure",
+            index=2,
+        )
+    )
+    # The agent runs on the container, the shape Kubernetes hosting projection
+    # records; attack paths step from a compute host to what it hosts.
+    iac.add_edge(
+        _edge(
+            "workload:reference-api",
+            "container:iac:reference-api",
+            RelationshipType.HOSTED_ON,
+            scan_id=iac.scan_id,
+            source_kind="kubernetes_iac",
+            evidence_tier="modeled_infrastructure",
+            index=2,
+        )
+    )
+
+    mcp = _graph("reference-mcp-config-scan", 3)
+    mcp.add_node(
+        _node(
+            "tool:mcp:render-untrusted-image",
+            EntityType.TOOL,
+            str(mcp_evidence["tool_name"]),
+            source="mcp_config",
+            attributes={
+                "canonical_id": str(mcp_evidence["tool_id"]),
+                "stable_id": str(mcp_evidence["tool_id"]),
+                "capabilities": ["file_read", "image_decode"],
+            },
+            index=3,
+        )
+    )
+    # The workload's MCP config declares the document-review server and the
+    # image it runs from; that image is the SBOM-pinned digest that ships
+    # pillow. Model the server's package dependency from that binding only.
+    mcp.add_node(
+        _node(
+            "agent:mcp:reference-workload",
+            EntityType.AGENT,
+            str(identity["runtime_id"]),
+            source="mcp_config",
+            attributes={"canonical_id": f"runtime-agent:{identity['runtime_id']}", "runtime_id": identity["runtime_id"]},
+            index=3,
+        )
+    )
+    mcp.add_node(
+        _node(
+            "server:mcp:document-review",
+            EntityType.SERVER,
+            "document-review MCP",
+            source="mcp_config",
+            attributes={
+                "canonical_id": str(mcp_evidence["server_id"]),
+                "stable_id": str(mcp_evidence["server_id"]),
+                "image_digest": image_digest,
+            },
+            index=3,
+        )
+    )
+    mcp.add_node(
+        _node(
+            "package:mcp:pillow",
+            EntityType.PACKAGE,
+            "pillow@9.0.0",
+            source="mcp_config_image_projection",
+            attributes={"purl": purl, "canonical_id": purl, "modeled": True},
+            index=3,
+        )
+    )
+    image_projection = ("mcp_config_image_projection", "modeled_infrastructure")
+    for source_id, target_id, relationship, source_kind, tier in (
+        ("agent:mcp:reference-workload", "server:mcp:document-review", RelationshipType.USES, "mcp_config", "static_scan"),
+        ("server:mcp:document-review", "tool:mcp:render-untrusted-image", RelationshipType.PROVIDES_TOOL, "mcp_config", "static_scan"),
+        ("server:mcp:document-review", "package:mcp:pillow", RelationshipType.DEPENDS_ON, *image_projection),
+    ):
+        mcp_edge = _edge(source_id, target_id, relationship, scan_id=mcp.scan_id, source_kind=source_kind, evidence_tier=tier, index=3)
+        if relationship == RelationshipType.DEPENDS_ON:
+            mcp_edge.evidence.update({"image_digest": image_digest, "sbom_artifact": str(SBOM_INPUT.relative_to(ROOT))})
+        mcp.add_edge(mcp_edge)
+
+    runtime = _graph("reference-runtime-observation", 4)
+    runtime.add_node(
+        _node(
+            "tool:runtime:render-untrusted-image",
+            EntityType.TOOL,
+            str(mcp_evidence["tool_name"]),
+            source="gateway_runtime",
+            attributes={
+                "canonical_id": str(runtime_observation["tool_id"]),
+                "stable_id": str(runtime_observation["tool_id"]),
+                "observation": str(runtime_observation["observed_event"]),
+            },
+            index=4,
+        )
+    )
+    runtime.add_node(
+        _node(
+            "agent:runtime:reference-workload",
+            EntityType.AGENT,
+            str(identity["runtime_id"]),
+            source="gateway_runtime",
+            attributes={
+                "canonical_id": f"runtime-agent:{runtime_observation['runtime_id']}",
+                "runtime_id": str(runtime_observation["runtime_id"]),
+            },
+            index=4,
+        )
+    )
+    runtime.add_edge(
+        _edge(
+            "agent:runtime:reference-workload",
+            "tool:runtime:render-untrusted-image",
+            RelationshipType.INVOKED,
+            scan_id=runtime.scan_id,
+            source_kind="gateway_runtime",
+            evidence_tier="runtime_observed",
+            index=4,
+            runtime_state="observed",
+        )
+    )
+
+    identity_graph = _graph("reference-identity-permission-scan", 5)
+    identity_graph.add_node(
+        _node(
+            "identity:model:reference-workload",
+            EntityType.SERVICE_ACCOUNT,
+            str(identity["runtime_id"]),
+            source="identity_model",
+            attributes={
+                "canonical_id": f"provider-identity:{identity['provider_identity_id']}",
+                "provider_identity_id": str(identity["provider_identity_id"]),
+                "modeled": True,
+            },
+            index=5,
+        )
+    )
+    identity_graph.add_node(
+        _node(
+            "agent:model:reference-workload",
+            EntityType.AGENT,
+            str(identity["runtime_id"]),
+            source="identity_model",
+            attributes={"canonical_id": f"runtime-agent:{identity['runtime_id']}", "runtime_id": identity["runtime_id"], "modeled": True},
+            index=5,
+        )
+    )
+    identity_graph.add_edge(
+        _edge(
+            "agent:model:reference-workload",
+            "identity:model:reference-workload",
+            RelationshipType.AUTHENTICATES_AS,
+            scan_id=identity_graph.scan_id,
+            source_kind="identity_model",
+            evidence_tier="modeled_infrastructure",
+            index=5,
+        )
+    )
+    identity_graph.add_node(
+        _node(
+            "data-store:reference-customer-records",
+            EntityType.DATA_STORE,
+            str(target["label"]),
+            source="identity_model",
+            attributes={
+                "canonical_id": f"cloud-resource:{target['resource_id']}",
+                "cloud_resource_id": str(target["resource_id"]),
+                "data_sensitivity": str(target["data_sensitivity"]),
+                "data_classification_tier": str(target["data_classification_tier"]),
+                "data_classification": str(target["data_sensitivity"]),
+                "modeled": True,
+            },
+            index=5,
+        )
+    )
+    identity_graph.add_edge(
+        _edge(
+            "identity:model:reference-workload",
+            "data-store:reference-customer-records",
+            RelationshipType.HAS_PERMISSION,
+            scan_id=identity_graph.scan_id,
+            source_kind="identity_model",
+            evidence_tier="modeled_infrastructure",
+            index=5,
+        )
+    )
+    return [repo, sbom, iac, mcp, runtime, identity_graph]
+
+
+def _capture_rollup(graph: Any) -> dict[str, Any]:
+    """The roll-up and node aggregates the API computes for the correlated snapshot."""
+    from agent_bom.graph.rollup import containment_descendants, rollup_view
+    from agent_bom.graph.rollup_node import node_aggregate, scope_findings
+    from agent_bom.graph.semantic_layer import semantic_layer
+
+    aggregates = {}
+    for node_id in sorted(graph.nodes):
+        aggregate = node_aggregate(graph, node_id)
+        if aggregate is not None:
+            aggregates[node_id] = {"semantic_layer": semantic_layer(graph.nodes[node_id]), "aggregate": aggregate.to_dict()}
+    return {
+        "rollup": rollup_view(graph),
+        "node_aggregates": aggregates,
+        "scope_descendants": {node_id: containment_descendants(graph, node_id) for node_id in sorted(graph.nodes)},
+        "scope_findings": {node_id: scope_findings(graph, node_id) for node_id in sorted(graph.nodes)},
+    }
+
+
+async def _build_payload() -> dict[str, Any]:
+    scanner_evidence = await _scanner_evidence()
+    source_artifacts, sources = _source_evidence()
+    runtime_observation = _runtime_observation()
+    with tempfile.TemporaryDirectory(prefix="agent-bom-reference-evidence-") as temp_dir:
+        store = SQLiteGraphStore(Path(temp_dir) / "graph.db")
+        graphs = _snapshots(scanner_evidence, sources, runtime_observation)
+        for graph in graphs:
+            store.save_graph(graph)
+        service = GraphCorrelationService(
+            store,
+            now=lambda: CREATED + timedelta(minutes=6),
+            receipt_signing_key=_RUNTIME_FACTS_KEY,
+            receipt_signing_key_id="reference-lab-v1",
+        )
+        await service.start(tenants=[TENANT])
+        try:
+            await service.submit(
+                CorrelationRequest(
+                    correlation_id=CORRELATION_ID,
+                    tenant_id=TENANT,
+                    idempotency_key="reference-evidence-lab-v1",
+                    name="Reference evidence lab",
+                    scan_ids=tuple(graph.scan_id for graph in graphs),
+                    max_age_hours=168,
+                    allow_stale=False,
+                )
+            )
+            completed = await service.wait(TENANT, CORRELATION_ID, timeout_seconds=10)
+        finally:
+            await service.stop()
+        if completed.status.value != "complete":
+            raise RuntimeError(f"reference correlation failed: {completed.failure_code}")
+        output = store.load_graph(tenant_id=TENANT, scan_id=CORRELATION_ID)
+        runtime_control = _runtime_control(runtime_observation)
+        from agent_bom.api.routes.graph import _fix_first_graph_view_payload
+
+        fix_first = _fix_first_graph_view_payload(output, cve="", package="", agent="", limit=10)
+
+        purl = str(scanner_evidence["package"])
+        image_digest = str(sources["sbom"]["image_digest"])
+        tool_id = str(sources["mcp"]["tool_id"])
+
+        return {
+            "schema_version": "agent-bom.reference-evidence-lab/v1",
+            "label": "Reference evidence lab — modeled local infrastructure",
+            "generated_at": _timestamp(6),
+            "container_digest": image_digest,
+            "scanner_evidence": scanner_evidence,
+            "source_artifacts": source_artifacts,
+            "artifact_bindings": [
+                {
+                    "image_digest": image_digest,
+                    "package_purl": purl,
+                    "basis": "modeled_pinned_image_composition",
+                    "source_snapshots": ["reference-image-sbom-scan", "reference-kubernetes-iac-scan"],
+                }
+            ],
+            "join_receipts": [
+                {
+                    "entity_type": "package",
+                    "canonical_id": purl,
+                    "basis": "exact_purl",
+                    "source_snapshots": ["reference-repository-scan", "reference-image-sbom-scan"],
+                },
+                {
+                    "entity_type": "tool",
+                    "canonical_id": tool_id,
+                    "basis": "stable_runtime_id",
+                    "source_snapshots": ["reference-mcp-config-scan", "reference-runtime-observation"],
+                },
+                {
+                    "entity_type": "agent",
+                    "canonical_id": f"runtime-agent:{RUNTIME_ID}",
+                    "basis": "stable_runtime_id",
+                    "source_snapshots": [
+                        "reference-mcp-config-scan",
+                        "reference-runtime-observation",
+                        "reference-identity-permission-scan",
+                    ],
+                },
+            ],
+            "runtime_control": runtime_control,
+            "correlation": completed.to_dict(),
+            "proof_path": output.attack_paths[0].to_dict() if output.attack_paths else None,
+            "evidence_matrix": {
+                "dependency_advisory": {"status": "matched", "basis": "pinned offline advisory"},
+                "tool_invocation": {"status": "observed", "basis": "local authenticated gateway call"},
+                "granted_access": {"status": "modeled", "basis": "local identity model"},
+                "resource_activity": {"status": "not_observed"},
+                "exploitability": {"status": "not_established"},
+            },
+            "capture_fixture": {
+                "graph": _served_graph(output, completed.result_manifest["output"]["attack_paths"]),
+                "fix_first": fix_first,
+                "rollup": _capture_rollup(output),
+                "snapshots": [
+                    {
+                        "scan_id": graph.scan_id,
+                        "created_at": graph.created_at,
+                        "node_count": len(graph.nodes),
+                        "edge_count": len(graph.edges),
+                        "risk_summary": graph.stats()["severity_counts"],
+                        "snapshot_kind": "scan",
+                    }
+                    for graph in graphs
+                ],
+            },
+            "output_counts": {
+                "nodes": len(output.nodes),
+                "edges": len(output.edges),
+                # The receipt's retained count: what the queue and /v1/graph serve.
+                "attack_paths": completed.result_manifest["output"]["attack_paths"]["retained_count"],
+                "persisted_fusion_paths": len(output.attack_paths),
+            },
+        }
+
+
+def _render(payload: dict[str, Any]) -> str:
+    material = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    payload_hash = hashlib.sha256(material.encode("utf-8")).hexdigest()
+    payload["artifact_sha256"] = f"sha256:{payload_hash}"
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true", help="Fail when the committed generated proof is stale.")
+    parser.add_argument("--output-dir", type=Path, help="Create a preserved local before/after scan session in a new directory.")
+    args = parser.parse_args()
+    if args.check and args.output_dir:
+        parser.error("--check cannot write a local session")
+    payload = asyncio.run(_build_payload())
+    if args.output_dir:
+        from reference_lab_session import write_session
+
+        graphs = _snapshots(payload["scanner_evidence"], _source_evidence()[1], payload["runtime_control"])
+        asyncio.run(write_session(args.output_dir, payload, [graph.to_dict() for graph in graphs]))
+        # A local session leaves the committed proof alone; only a plain run regenerates it.
+        return 0
+    rendered = _render(payload)
+    rendered_digest = f"sha256:{hashlib.sha256(rendered.encode('utf-8')).hexdigest()}\n"
+    if args.check:
+        if (
+            not OUTPUT.exists()
+            or OUTPUT.read_text(encoding="utf-8") != rendered
+            or not OUTPUT_DIGEST.exists()
+            or OUTPUT_DIGEST.read_text(encoding="utf-8") != rendered_digest
+        ):
+            print(f"stale generated reference evidence: run {Path(__file__).relative_to(ROOT)}")
+            return 1
+        return 0
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT.write_text(rendered, encoding="utf-8")
+    OUTPUT_DIGEST.write_text(rendered_digest, encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

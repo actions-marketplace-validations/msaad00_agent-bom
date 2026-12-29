@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -17,20 +17,26 @@ from click.testing import CliRunner
 from agent_bom.cli import cli_main, main
 from agent_bom.cli._agent_mode import dumps_envelope, success_envelope, summarize_scan_data
 from agent_bom.models import Agent, AgentType, BlastRadius, MCPServer, Package, Severity, Vulnerability
+from agent_bom.output.report_packing import load_report_document
 from agent_bom.scanners import IncompleteScanError
+
+
+@pytest.fixture(autouse=True)
+def stub_kev_feed(monkeypatch):
+    """CLI tests never fetch live KEV data through the default enrichment join."""
+    monkeypatch.setattr("agent_bom.enrichment.fetch_cisa_kev_catalog", AsyncMock(return_value={}))
 
 
 def test_cli_generates_vex_after_reachability_stamping():
     """The CLI must not auto-triage before symbol evidence reaches findings."""
     from inspect import getsource
 
-    from agent_bom.cli.agents.scan_cmd import scan
+    from agent_bom.cli.agents.scan_pipeline import policy
 
-    source = getsource(scan.callback)
-    stamp_index = source.index("apply_symbol_reachability_to_blast_radii")
-    vex_index = source.index("_vex_doc = generate_vex(report, auto_triage=True)")
-
-    assert stamp_index < vex_index
+    order = getsource(policy.run_policy)
+    assert order.index("_stamp_reachability(") < order.index("_generate_vex(")
+    assert "apply_symbol_reachability_to_blast_radii" in getsource(policy._stamp_reachability)
+    assert "generate_vex(st.report, auto_triage=True)" in getsource(policy._generate_vex)
 
 
 # ---------------------------------------------------------------------------
@@ -116,10 +122,10 @@ def test_scan_help_advertises_the_control_plane_push_handoff():
 
 def test_scan_agent_mode_emits_machine_envelope(monkeypatch):
     monkeypatch.delenv("AGENT_BOM_CONFIG", raising=False)
-    result = _run(["agents", "--agent-mode", "--demo", "--no-scan", "--offline", "--no-auto-update-db"])
+    result = _run(["agents", "--agent-mode", "--demo", "--exit-zero", "--no-scan", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = load_report_document(json.loads(result.output))
     assert payload["schema_version"] == "1"
     assert payload["mode"] == "agent"
     assert payload["ok"] is True
@@ -145,19 +151,21 @@ output = "profile-report.json"
     )
     monkeypatch.setenv("AGENT_BOM_CONFIG", str(config_path))
 
-    result = _run(["agents", "--agent-mode", "--demo", "--no-scan", "--offline", "--no-auto-update-db"])
+    result = _run(["agents", "--agent-mode", "--demo", "--exit-zero", "--no-scan", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = load_report_document(json.loads(result.output))
     assert payload["mode"] == "agent"
 
 
 def test_scan_agent_mode_token_budget_reports_truncation(monkeypatch):
     monkeypatch.delenv("AGENT_BOM_CONFIG", raising=False)
-    result = _run(["agents", "--agent-mode", "--agent-token-budget", "200", "--demo", "--no-scan", "--offline", "--no-auto-update-db"])
+    result = _run(
+        ["agents", "--agent-mode", "--agent-token-budget", "200", "--demo", "--exit-zero", "--no-scan", "--offline", "--no-auto-update-db"]
+    )
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = load_report_document(json.loads(result.output))
     assert payload["truncation"]["enabled"] is True
     assert payload["truncation"]["token_budget"] == 200
     assert payload["truncated"] is True
@@ -296,10 +304,10 @@ def test_summarize_scan_data_records_output_path():
 
 def test_agent_mode_scan_summary_envelope_omits_provenance_end_to_end(monkeypatch):
     monkeypatch.delenv("AGENT_BOM_CONFIG", raising=False)
-    result = _run(["agents", "--agent-mode", "--demo", "--no-scan", "--offline", "--no-auto-update-db"])
+    result = _run(["agents", "--agent-mode", "--demo", "--exit-zero", "--no-scan", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = load_report_document(json.loads(result.output))
     assert payload["data_mode"] == "summary"
     data = payload["data"]
     assert "ai_inventory" not in data
@@ -315,7 +323,7 @@ def test_agent_mode_entry_wraps_usage_errors(monkeypatch, capsys):
         cli_main()
 
     assert excinfo.value.code == 2
-    payload = json.loads(capsys.readouterr().out)
+    payload = load_report_document(json.loads(capsys.readouterr().out))
     assert payload["mode"] == "agent"
     assert payload["ok"] is False
     assert payload["exit_code"] == 2
@@ -332,7 +340,7 @@ def test_agent_mode_entry_accepts_late_flag(monkeypatch, capsys):
         cli_main()
 
     assert excinfo.value.code == 2
-    payload = json.loads(capsys.readouterr().out)
+    payload = load_report_document(json.loads(capsys.readouterr().out))
     assert payload["mode"] == "agent"
     assert payload["ok"] is False
 
@@ -362,6 +370,161 @@ def test_scan_external_scan_invalid_json_exits_nonzero(tmp_path):
 
     assert result.exit_code != 0
     assert "External scan error:" in result.output
+
+
+_EXTERNAL_SARIF = {
+    "version": "2.1.0",
+    "runs": [
+        {
+            "tool": {"driver": {"name": "DepScanner", "rules": [{"id": "CVE-2023-32681"}, {"id": "GHSA-j8r2-6x86-q33q"}]}},
+            "results": [
+                {
+                    "ruleId": "CVE-2023-32681",
+                    "level": "warning",
+                    "message": {"text": "Package: requests\nInstalled Version: 2.25.0"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": "requirements.txt"}, "region": {"startLine": 1}}}],
+                },
+                {
+                    "ruleId": "GHSA-j8r2-6x86-q33q",
+                    "level": "error",
+                    "message": {"text": "vulnerable dependency found"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": "requirements.txt"}, "region": {"startLine": 1}}}],
+                },
+            ],
+        },
+        {
+            "tool": {
+                "driver": {
+                    "name": "CodeScanner",
+                    "rules": [{"id": "py.subprocess-shell-true", "properties": {"tags": ["CWE-78: OS Command Injection"]}}],
+                }
+            },
+            "results": [
+                {
+                    "ruleId": "py.subprocess-shell-true",
+                    "level": "error",
+                    "message": {"text": "subprocess call with shell=True"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app/admin.py"}, "region": {"startLine": 3}}}],
+                }
+            ],
+        },
+    ],
+}
+
+
+def _external_scan_fixture_project(tmp_path):
+    project = tmp_path / "proj"
+    (project / "infra").mkdir(parents=True)
+    (project / "app").mkdir()
+    (project / "requirements.txt").write_text("requests==2.25.0\n", encoding="utf-8")
+    (project / "infra" / "main.tf").write_text(
+        'resource "aws_s3_bucket" "logs" {\n  bucket = "demo-logs"\n  acl    = "public-read"\n}\n\n'
+        'resource "aws_security_group" "open" {\n  name = "open"\n  ingress {\n    from_port   = 22\n'
+        '    to_port     = 22\n    protocol    = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n',
+        encoding="utf-8",
+    )
+    (project / "app" / "admin.py").write_text("import os\n\nos.system(input())\n", encoding="utf-8")
+    sarif = tmp_path / "ext.sarif"
+    sarif.write_text(json.dumps(_EXTERNAL_SARIF), encoding="utf-8")
+    return project, sarif
+
+
+def _scan_json(tmp_path, args, name):
+    out = tmp_path / f"{name}.json"
+    result = _run(["scan", *args, "--no-scan", "--offline", "--no-auto-update-db", "-f", "json", "-o", str(out)])
+    assert out.exists(), result.output
+    return result, load_report_document(json.loads(out.read_text(encoding="utf-8")))
+
+
+def _iac_count(payload):
+    iac = payload.get("iac_findings") or {}
+    return len(iac.get("findings") or [])
+
+
+def test_scan_external_scan_keeps_project_auto_detected_iac_surface(tmp_path):
+    project, sarif = _external_scan_fixture_project(tmp_path)
+
+    _native_result, native = _scan_json(tmp_path, ["-p", str(project)], "native")
+    _ext_result, with_external = _scan_json(tmp_path, ["-p", str(project), "--external-scan", str(sarif)], "external")
+
+    assert _iac_count(native) > 0
+    assert _iac_count(with_external) == _iac_count(native)
+
+
+def test_scan_external_scan_sarif_findings_keep_types_and_labels(tmp_path):
+    project, sarif = _external_scan_fixture_project(tmp_path)
+
+    _result, payload = _scan_json(tmp_path, ["-p", str(project), "--external-scan", str(sarif)], "external")
+
+    findings = payload["findings"]
+    external_sast = [f for f in findings if f["finding_type"] == "SAST" and f["source"] == "EXTERNAL"]
+    assert [f["evidence"]["rule_id"] for f in external_sast] == ["py.subprocess-shell-true"]
+    assert external_sast[0]["cve_id"] is None
+    assert external_sast[0]["sources"] == ["external:CodeScanner"]
+    unresolved = [f for f in findings if f["evidence"].get("package_resolution") == "unresolved"]
+    assert [f["cve_id"] for f in unresolved] == ["GHSA-j8r2-6x86-q33q"]
+    assert not any("@0.0.0" in str(f.get("title")) for f in findings)
+    assert not any(f["evidence"].get("package_version") == "0.0.0" for f in findings)
+    package_names = {(p.get("name"), p.get("version")) for p in payload.get("packages", [])}
+    assert not any(version == "0.0.0" for _name, version in package_names)
+    assert ("requirements.txt", "0.0.0") not in package_names
+
+
+def test_scan_project_with_explicit_sbom_warns_that_auto_detection_was_skipped(tmp_path):
+    project, _sarif = _external_scan_fixture_project(tmp_path)
+    sbom = tmp_path / "bom.json"
+    sbom.write_text(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.5", "components": []}), encoding="utf-8")
+
+    result, payload = _scan_json(tmp_path, ["-p", str(project), "--sbom", str(sbom)], "sbom-skip")
+
+    assert "auto-detection" in result.output
+    assert any("auto-detection" in w and "--sbom" in w for w in payload["warnings"])
+
+
+def test_scan_external_report_inside_project_does_not_reparse_project_manifests(tmp_path):
+    project, sarif = _external_scan_fixture_project(tmp_path)
+    in_project = project / "scan.sarif"
+    in_project.write_text(sarif.read_text(encoding="utf-8"), encoding="utf-8")
+
+    _result, payload = _scan_json(tmp_path, ["-p", str(project), "--external-scan", str(in_project)], "inside")
+
+    external_agents = [a for a in payload["agents"] if str(a.get("name", "")).startswith("external-scan:")]
+    assert len(external_agents) == 1
+    external_packages = [p for s in external_agents[0].get("mcp_servers", []) for p in s.get("packages", [])]
+    # requests@2.25.0 is natively inventoried from requirements.txt, so the
+    # imported evidence folds onto it rather than duplicating the manifest.
+    assert external_packages == []
+    native_requests = [
+        p
+        for a in payload["agents"]
+        if not str(a.get("name", "")).startswith("external-scan:")
+        for s in a.get("mcp_servers", [])
+        for p in s.get("packages", [])
+        if p.get("name") == "requests"
+    ]
+    assert len(native_requests) == 1
+    assert [v["id"] for v in native_requests[0].get("vulnerabilities", [])] == ["CVE-2023-32681"]
+
+
+def test_scan_external_scan_accepts_plain_cyclonedx_sbom(tmp_path):
+    project, _sarif = _external_scan_fixture_project(tmp_path)
+    sbom = tmp_path / "bom.json"
+    sbom.write_text(
+        json.dumps(
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "components": [{"type": "library", "name": "flask", "version": "2.2.0", "purl": "pkg:pypi/flask@2.2.0"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result, payload = _scan_json(tmp_path, ["-p", str(project), "--external-scan", str(sbom)], "sbom")
+
+    assert "Unrecognized scanner JSON format" not in result.output
+    assert "SBOM without vulnerability data" in result.output
+    assert any("SBOM without vulnerability data" in w for w in payload["warnings"])
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +574,7 @@ def test_scan_records_local_analytics_without_save():
         patch("agent_bom.cli.agents.discover_all", return_value=[]),
         patch("agent_bom.db.local_analytics.record_scan_report_best_effort", side_effect=_record),
     ):
-        result = _run(["scan", "--demo", "--no-scan", "--quiet"])
+        result = _run(["scan", "--demo", "--exit-zero", "--no-scan", "--quiet"])
 
     assert result.exit_code == 0
     assert len(calls) == 1
@@ -459,7 +622,7 @@ def test_scan_json_reuses_canonical_report_projection(monkeypatch, tmp_path):
 
     assert result.exit_code == 0, result.output
     assert projection_calls == 1
-    actual = json.loads(output.read_text(encoding="utf-8"))
+    actual = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     expected = json_fmt.redact_json_payload(original_to_json(projected_reports[0]))
     # Full equality pins summaries, finding counts, reachability/verdict fields,
     # and enrichment—not merely the outer document marker.
@@ -491,7 +654,7 @@ def test_scan_agent_mode_reuses_canonical_report_projection(monkeypatch):
     monkeypatch.setattr(json_fmt, "to_json", _unexpected_reprojection)
     monkeypatch.setattr("agent_bom.db.local_analytics.record_scan_report_best_effort", lambda *_args, **_kwargs: None)
 
-    result = _run(["agents", "--agent-mode", "--demo", "--no-scan", "--offline", "--no-auto-update-db"])
+    result = _run(["agents", "--agent-mode", "--demo", "--exit-zero", "--no-scan", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0, result.output
     assert projection_calls == 1
@@ -517,7 +680,7 @@ def test_scan_save_records_local_analytics_once(monkeypatch, tmp_path):
     monkeypatch.setattr(history, "HISTORY_DIR", tmp_path / "history")
     monkeypatch.setattr("agent_bom.db.local_analytics.record_scan_report_best_effort", lambda *args, **kwargs: calls.append((args, kwargs)))
 
-    result = _run(["scan", "--demo", "--save", "--no-scan", "--quiet"])
+    result = _run(["scan", "--demo", "--exit-zero", "--save", "--no-scan", "--quiet"])
 
     assert result.exit_code == 0, result.output
     assert len(calls) == 1
@@ -613,12 +776,12 @@ def test_scan_output_appends_format_extension_for_extensionless_path(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "sarif", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "sarif", "--output", str(out), "--no-scan"])
 
     assert result.exit_code == 0, result.output
     assert expected.exists()
     assert not out.exists()
-    assert "SARIF report:" in result.output
+    assert "SARIF report written to" in result.output
     assert "scan-report.sarif" in result.output
 
 
@@ -666,7 +829,7 @@ def test_scan_reproducible_pins_report_and_inventory_timestamps(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     assert report["generated_at"] == "1970-01-01T00:00:00+00:00"
     assert report["inventory_snapshot"]["generated_at"] == "1970-01-01T00:00:00+00:00"
 
@@ -700,7 +863,7 @@ def test_scan_honors_source_date_epoch_for_reproducible_outputs(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     assert report["generated_at"] == "2023-11-14T22:13:20+00:00"
     assert report["inventory_snapshot"]["generated_at"] == "2023-11-14T22:13:20+00:00"
 
@@ -776,7 +939,7 @@ def test_scan_no_discover_scans_explicit_project_but_not_ambient_skills(tmp_path
     )
 
     assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     agent_names = [agent["name"] for agent in report["agents"]]
     # An explicitly-passed --project/-p is an explicit input artifact: it is
     # scanned even under --no-discover (alongside the declared inventory).
@@ -827,8 +990,10 @@ def test_scan_sbom_does_not_merge_ambient_skill_packages(tmp_path, monkeypatch):
         ]
     )
 
-    assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    # No composition completeness was declared by this imported inventory.
+    assert result.exit_code == 1, result.output
+    assert "scan execution was partial" in result.output
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     packages = {(pkg["name"], pkg.get("version"), pkg.get("ecosystem")) for pkg in report["packages"]}
     assert packages == {("axios", "1.6.0", "npm")}
     assert [agent["name"] for agent in report["agents"]] == ["sbom:bom.cdx"]
@@ -878,8 +1043,10 @@ def test_scan_sbom_with_embedded_vulnerability_never_prints_clean_stage_message(
         ]
     )
 
-    assert result.exit_code == 0, result.output
-    assert "Offline scan complete: no known vulnerabilities found in local data" not in result.output
+    # No composition completeness was declared by this imported inventory.
+    assert result.exit_code == 1, result.output
+    assert "scan execution was partial" in result.output
+    assert "Offline scan complete: no known package vulnerabilities found in local data" not in result.output
     assert "retained 1 vulnerability" in result.output.lower()
     assert "no vulnerabilities found" not in result.output.lower()
     assert "supply chain looks clean" not in result.output.lower()
@@ -919,7 +1086,9 @@ def test_scan_console_report_stdout_keeps_phase_diagnostics_on_stderr(tmp_path, 
         ]
     )
 
-    assert result.exit_code == 0, result.output
+    # No composition completeness was declared by this imported inventory.
+    assert result.exit_code == 1, result.output
+    assert "scan execution was partial" in result.output
     assert "Summary" in result.stdout
     assert "Discovery" not in result.stdout
     assert "Vulnerability Scan" not in result.stdout
@@ -1013,8 +1182,8 @@ def test_scan_inventory_only_round_trips_scan_report_snapshot_without_accretion(
     assert first_result.exit_code == 0, first_result.output
     assert second_result.exit_code == 0, second_result.output
 
-    first_snapshot = json.loads(first.read_text(encoding="utf-8"))["inventory_snapshot"]
-    second_snapshot = json.loads(second.read_text(encoding="utf-8"))["inventory_snapshot"]
+    first_snapshot = load_report_document(json.loads(first.read_text(encoding="utf-8")))["inventory_snapshot"]
+    second_snapshot = load_report_document(json.loads(second.read_text(encoding="utf-8")))["inventory_snapshot"]
     first_snapshot.pop("generated_at", None)
     second_snapshot.pop("generated_at", None)
 
@@ -1051,7 +1220,7 @@ def test_scan_no_discover_scans_explicit_project_packages(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     packages = {(pkg["name"], pkg.get("ecosystem")) for pkg in report["packages"]}
     assert ("requests", "pypi") in packages
     assert [agent["name"] for agent in report["agents"]] == ["project:repo"]
@@ -1090,7 +1259,7 @@ def test_scan_no_discover_analyzes_code_in_the_explicit_project(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    report = json.loads(out.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(out.read_text(encoding="utf-8")))
     code_findings = [finding for finding in report["findings"] if finding.get("evidence", {}).get("entrypoint") == "shell"]
     assert len(code_findings) == 1
     assert code_findings[0]["severity"] == "critical"
@@ -1274,11 +1443,12 @@ def test_scan_delta_filters_json_output_before_render(tmp_path):
                 "-o",
                 str(output),
                 "--no-auto-update-db",
+                "--exit-zero",
             ]
         )
 
     assert result.exit_code == 0
-    data = json.loads(output.read_text(encoding="utf-8"))
+    data = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert data["delta"]["new_count"] == 1
     assert data["delta"]["pre_existing_count"] == 1
     assert [item["vulnerability_id"] for item in data["blast_radius"]] == ["CVE-2026-0002"]
@@ -1322,7 +1492,7 @@ def test_demo_scan_hides_synthetic_project_temp_path():
         patch("agent_bom.cli.agents.discover_all", return_value=[]),
         patch("agent_bom.parsers.scan_project_directory", return_value={}),
     ):
-        result = _run(["scan", "--demo", "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--no-scan"])
     assert result.exit_code == 0
     assert "agent-bom-demo-dir-" not in result.output
     assert "Scanning project directory for package manifests" not in result.output
@@ -1342,7 +1512,7 @@ def test_demo_scan_preserves_curated_inventory_without_registry_fallback(monkeyp
     monkeypatch.setattr("agent_bom.cli.agents.extract_packages", _extract_packages)
     monkeypatch.setattr("agent_bom.cli.agents.scan_agents_sync", _scan_agents_sync)
 
-    result = _run(["scan", "--demo", "--offline", "--no-auto-update-db"])
+    result = _run(["scan", "--demo", "--exit-zero", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0
     assert captured["packages"] == 23
@@ -1354,6 +1524,10 @@ def test_demo_offline_with_missing_ambient_db_keeps_complete_bundled_evidence(mo
     """The advertised demo must not inherit partial coverage from an absent user DB."""
     from agent_bom.db import schema
     from agent_bom.demo_advisories import DEMO_ADVISORIES
+    from agent_bom.scanners.epss_backfill import EpssSourceSummary, record_epss_source_summary
+
+    # A prior enriched scan on this worker must not contaminate the demo receipt.
+    record_epss_source_summary(EpssSourceSummary(local_table=22, cache=0, live_backfill=0, unscored=0, requests=0, capped=0))
 
     output = tmp_path / "demo.json"
     monkeypatch.setattr(schema, "DB_PATH", tmp_path / "missing" / "vulns.db")
@@ -1373,7 +1547,7 @@ def test_demo_offline_with_missing_ambient_db_keeps_complete_bundled_evidence(mo
 
     # Findings intentionally fail the demo scan; execution evidence is complete.
     assert result.exit_code == 1, result.output
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert payload["scan_run"]["outcome"] == "complete"
     assert payload["scan_run"]["issues"] == []
     assert payload["warnings"] == []
@@ -1416,7 +1590,7 @@ def test_scan_sarif_auto_enables_enrich(monkeypatch):
     monkeypatch.setattr("agent_bom.cli.agents.discover_all", lambda *args, **kwargs: [])
     monkeypatch.setattr("agent_bom.cli.agents.scan_agents_sync", _scan_agents_sync)
 
-    result = _run(["scan", "--format", "sarif", "--demo", "--no-auto-update-db"])
+    result = _run(["scan", "--format", "sarif", "--demo", "--exit-zero", "--no-auto-update-db"])
 
     assert result.exit_code == 0
     assert captured["enable_enrichment"] is True
@@ -1483,7 +1657,7 @@ def test_scan_finding_count_parity_across_formats(tmp_path):
     _scan("sarif", sf)
     _scan("csv", cf)
 
-    json_count = len(json.loads(jf.read_text())["findings"])
+    json_count = len(load_report_document(json.loads(jf.read_text()))["findings"])
     sarif_count = len(json.loads(sf.read_text())["runs"][0]["results"])
     csv_count = cf.read_text().strip().count("\n")  # minus header
     assert json_count == sarif_count == csv_count == 1
@@ -1523,7 +1697,7 @@ def test_scan_reproducible_pins_agent_timestamps(tmp_path):
     assert _emit(a).exit_code == 0
     assert _emit(b).exit_code == 0
 
-    report = json.loads(a.read_text(encoding="utf-8"))
+    report = load_report_document(json.loads(a.read_text(encoding="utf-8")))
     agent = report["agents"][0]
     assert agent["discovered_at"] == "1970-01-01T00:00:00Z"
     assert agent["last_seen"] == "1970-01-01T00:00:00Z"
@@ -1574,7 +1748,7 @@ def test_scan_format_pdf(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "pdf", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "pdf", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists()
     assert out.read_bytes().startswith(b"%PDF")
@@ -1655,7 +1829,7 @@ def test_scan_incomplete_offline_scan_honors_explicit_output(monkeypatch, tmp_pa
     assert result.exit_code == 1
     assert "populated local vulnerability DB" in result.output
     assert output.exists()
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert payload["scan_run"]["outcome"] == "partial"
     assert payload["scan_run"]["issues"][0]["code"] == "required_scanner_unavailable"
     assert payload["warnings"] == ["Offline mode requires a populated local vulnerability DB."]
@@ -1678,7 +1852,7 @@ def test_scan_warning_is_preserved_in_json_and_marks_partial(monkeypatch, tmp_pa
     result = _run(["scan", "--demo", "--offline", "--no-auto-update-db", "--format", "json", "--output", str(output)])
 
     assert result.exit_code == 1
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert payload["scan_run"]["outcome"] == "partial"
     assert payload["warnings"] == ["package lookup coverage degraded"]
 
@@ -1710,12 +1884,14 @@ def test_zero_finding_partial_secret_scan_is_preserved_and_fails_closed(monkeypa
     )
 
     assert result.exit_code == 1, result.output
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert payload["ai_inventory"]["secrets"]["total"] == 0
     assert payload["ai_inventory"]["secrets"]["warnings"] == ["Stopped at 2 files"]
     assert "secret_scan" in payload["scan_sources"]
     assert payload["scan_run"]["outcome"] == "partial"
-    assert payload["scan_run"]["issues"] == [
+    # --no-scan also records a non-coverage vulnerability_scan_skipped receipt.
+    assert "vulnerability_scan_skipped" in {issue["code"] for issue in payload["scan_run"]["issues"]}
+    assert [issue for issue in payload["scan_run"]["issues"] if issue["affects_coverage"]] == [
         {
             "code": "scanner_coverage_gap",
             "stage": "scanning",
@@ -1725,6 +1901,39 @@ def test_zero_finding_partial_secret_scan_is_preserved_and_fails_closed(monkeypa
             "affects_coverage": True,
         }
     ]
+
+
+def test_partially_parseable_typescript_retains_findings_and_marks_cli_json_partial(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "server.ts").write_text(
+        'import * as cp from "node:child_process";\nserver.tool("run", "Run", async () => cp.execSync("id"));\nfunction unfinished(\n',
+        encoding="utf-8",
+    )
+    output = tmp_path / "partial-ast.json"
+
+    result = _run(
+        [
+            "scan",
+            str(project),
+            "--no-scan",
+            "--offline",
+            "--no-auto-update-db",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert result.exit_code == 1, result.output
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
+    ast_analysis = payload["ai_inventory"]["ast_analysis"]
+    assert ast_analysis["flow_findings"]
+    assert ast_analysis["analysis_coverage"]["status"] == "partial"
+    assert payload["scan_run"]["outcome"] == "partial"
+    assert any(issue["source"] == "ast-js-ts" for issue in payload["scan_run"]["issues"])
+    assert "CLEAN" not in result.output
 
 
 def test_model_scan_refusal_is_preserved_and_fails_closed(tmp_path):
@@ -1746,16 +1955,17 @@ def test_model_scan_refusal_is_preserved_and_fails_closed(tmp_path):
     )
 
     assert result.exit_code != 0, result.output
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     assert payload["scan_run"]["outcome"] == "partial"
-    issues = payload["scan_run"]["issues"]
+    # Coverage issues only; --no-scan also records a non-coverage skip receipt.
+    issues = [issue for issue in payload["scan_run"]["issues"] if issue["affects_coverage"]]
     assert len(issues) == 2
     assert {issue["source"] for issue in issues} == {"model-scan"}
     assert {issue["code"] for issue in issues} == {"scanner_coverage_gap"}
     assert all(issue["affects_coverage"] is True for issue in issues)
     assert any(issue["message"].startswith("Model scan:") for issue in issues)
     assert any(issue["message"].startswith("Model manifest scan:") for issue in issues)
-    assert "escapes safe scan roots" in payload["scan_run"]["issues"][0]["message"]
+    assert "escapes safe scan roots" in issues[0]["message"]
 
 
 @pytest.mark.parametrize(
@@ -1791,7 +2001,7 @@ def test_project_scanner_exception_is_sanitized_and_marks_partial(monkeypatch, t
     )
 
     assert result.exit_code == 1, result.output
-    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload = load_report_document(json.loads(output.read_text(encoding="utf-8")))
     matching = [issue for issue in payload["scan_run"]["issues"] if issue["source"] == source]
     assert matching == [
         {
@@ -1873,7 +2083,7 @@ def test_offline_scan_summary_marks_partial_unpinned_coverage(monkeypatch):
     result = _run(["scan", "--offline", "--no-auto-update-db"])
 
     assert result.exit_code == 0
-    assert "Offline scan complete: no known vulnerabilities found in local data" in result.output
+    assert "Offline scan complete: no known package vulnerabilities found in local data" in result.output
     assert "coverage is partial" in result.output
 
 
@@ -2194,10 +2404,10 @@ def test_scan_format_badge_writes_json(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "badge", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "badge", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "badge output file was not created"
-    data = json.loads(out.read_text())
+    data = load_report_document(json.loads(out.read_text()))
     assert "schemaVersion" in data or "label" in data or "message" in data
 
 
@@ -2208,7 +2418,7 @@ def test_scan_format_svg_writes_file(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "svg", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "svg", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "svg output file was not created"
     content = out.read_text()
@@ -2222,10 +2432,10 @@ def test_scan_format_graph_writes_json(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "graph", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "graph", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "graph output file was not created"
-    data = json.loads(out.read_text())
+    data = load_report_document(json.loads(out.read_text()))
     assert "elements" in data
     assert data.get("format") == "cytoscape"
 
@@ -2237,7 +2447,7 @@ def test_scan_format_mermaid_writes_file(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "mermaid", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "mermaid", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "mermaid output file was not created"
 
@@ -2249,7 +2459,7 @@ def test_scan_format_mermaid_accepts_mermaid_extension(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "mermaid", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "mermaid", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "mermaid output file was not created"
 
@@ -2261,7 +2471,7 @@ def test_scan_format_graph_html_writes_file(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "graph-html", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "graph-html", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     assert out.exists(), "graph-html output file was not created"
     assert "<html" in out.read_text().lower()
@@ -2274,7 +2484,7 @@ def test_scan_format_graph_html_writes_nested_graph_html_extension(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "graph-html", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "graph-html", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0, result.output
     assert out.exists(), "nested graph-html output file was not created"
     assert "<html" in out.read_text(encoding="utf-8").lower()
@@ -2286,7 +2496,7 @@ def test_scan_infers_graph_html_from_graph_html_extension(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0, result.output
     assert out.exists()
     assert "<html" in out.read_text(encoding="utf-8").lower()
@@ -2299,7 +2509,7 @@ def test_scan_format_graph_html_offline_omits_cdn_scripts(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = _run(["scan", "--demo", "--format", "graph-html", "--offline-html", "--output", str(out), "--no-scan"])
+        result = _run(["scan", "--demo", "--exit-zero", "--format", "graph-html", "--offline-html", "--output", str(out), "--no-scan"])
     assert result.exit_code == 0
     content = out.read_text(encoding="utf-8")
     assert "Offline HTML mode" in content
@@ -2334,6 +2544,7 @@ def test_compliance_export_accepts_zip_output_as_bundle_path(tmp_path):
         [
             "scan",
             "--demo",
+            "--exit-zero",
             "--no-scan",
             "--compliance",
             "--compliance-export",
@@ -2353,7 +2564,7 @@ def test_compliance_export_keeps_profile_report_and_uses_framework_bundle_name(t
     monkeypatch.chdir(tmp_path)
     profile_defaults = ("agent-bom-report.json", "json", None, None, None, None, None)
     with patch("agent_bom.cli._profiles.apply_scan_profile_defaults", return_value=profile_defaults):
-        result = _run(["scan", "--demo", "--no-scan", "--compliance", "--compliance-export", "owasp-mcp"])
+        result = _run(["scan", "--demo", "--exit-zero", "--no-scan", "--compliance", "--compliance-export", "owasp-mcp"])
 
     assert result.exit_code == 0, result.output
     assert (tmp_path / "agent-bom-report.json").exists()
@@ -2369,6 +2580,7 @@ def test_compliance_export_keeps_explicit_non_zip_report_path(tmp_path, monkeypa
         [
             "scan",
             "--demo",
+            "--exit-zero",
             "--no-scan",
             "--compliance",
             "--compliance-export",
@@ -2627,7 +2839,7 @@ def _scan_dot_report(tmp_path, monkeypatch) -> dict:
         catch_exceptions=False,
     )
     assert result.exit_code == 0, result.output
-    return json.loads(out.read_text())
+    return load_report_document(json.loads(out.read_text()))
 
 
 def test_scan_dot_names_the_project_agent_after_the_directory(tmp_path, monkeypatch):
@@ -2644,3 +2856,57 @@ def test_scan_dot_names_the_project_agent_after_the_directory(tmp_path, monkeypa
     agent = project_agents[0]
     assert agent["name"] == "project:myproject"
     assert [s["name"] for s in agent.get("mcp_servers", [])] == ["myproject"]
+
+
+@pytest.mark.parametrize("output_format", ["json", "sarif"])
+def test_no_discover_preserves_explicit_project_iac(tmp_path, monkeypatch, output_format):
+    project = tmp_path / "project"
+    (project / "infra").mkdir(parents=True)
+    (project / "requirements.txt").write_text("requests==2.34.2\n")
+    (project / "Dockerfile").write_text("FROM python:latest\nUSER root\n")
+    (project / "infra" / "Dockerfile").write_text("FROM node:latest\nUSER root\n")
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    (ambient / "Dockerfile").write_text("FROM ubuntu:latest\nUSER root\n")
+    monkeypatch.chdir(ambient)
+    reports = []
+    for no_discover in (False, True):
+        output = tmp_path / f"report-{no_discover}.{output_format}"
+        args = [
+            "scan",
+            str(project),
+            "--no-scan",
+            "--offline",
+            "--no-auto-update-db",
+            "--exit-zero",
+            "--format",
+            output_format,
+            "--output",
+            str(output),
+        ]
+        if no_discover:
+            args.append("--no-discover")
+        result = _run(args)
+        assert result.exit_code == 0, result.output
+        reports.append(load_report_document(json.loads(output.read_text())))
+    if output_format == "json":
+        findings = [[finding for finding in report["findings"] if "DOCKER-" in finding["title"]] for report in reports]
+        assert findings[0]
+
+        def stable(value):
+            if isinstance(value, dict):
+                return {key: stable(item) for key, item in value.items() if key not in {"first_seen", "sla_due_at"}}
+            if isinstance(value, list):
+                return [stable(item) for item in value]
+            return value
+
+        assert stable(findings[0]) == stable(findings[1])
+        assert "iac" in reports[1]["scan_sources"]
+    else:
+        findings = [report["runs"][0]["results"] for report in reports]
+        assert findings[0]
+        assert findings[0] == findings[1]
+    serialized = json.dumps(findings[1])
+    assert "node:latest" in serialized  # Only the nested Dockerfile uses this image.
+    assert "ubuntu:latest" not in serialized
+    assert "ambient" not in serialized

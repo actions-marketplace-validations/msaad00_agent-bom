@@ -18,6 +18,9 @@
 
 import type { Edge, Node } from "@xyflow/react";
 
+import { accessEvidenceQualifier } from "@/lib/graph-access-evidence";
+import { relationshipLegendItem } from "@/lib/graph-utils";
+
 import type {
   LineageNodeData,
   LineageNodeType,
@@ -37,6 +40,8 @@ export type ClusterPillData = LineageNodeData & {
   childType: LineageNodeType;
   /** Edge kind shared by every collapsed parent→child link (for restore). */
   edgeKey: string;
+  /** Original incoming edges, including their evidence, retained for inspection. */
+  memberEdges: Edge[];
   /** True when xyflow should render this as a pulsing "click to expand" pill. */
   isCluster: true;
 };
@@ -44,8 +49,12 @@ export type ClusterPillData = LineageNodeData & {
 export interface SiblingAggregateOptions {
   /** Minimum sibling count before a fan-out collapses. Defaults to 5. */
   thresholdN?: number;
+  /** Keep representative inventory peers visible before grouping the remainder. */
+  visibleSiblingCount?: number;
   /** IDs that must remain expanded (e.g. user clicked-through clusters). */
   expandedClusterIds?: ReadonlySet<string>;
+  /** Assets whose recorded finding count discloses their findings; never pill-collapsed here. */
+  findingOwners?: ReadonlySet<string> | undefined;
 }
 
 export interface SiblingAggregateResult {
@@ -75,9 +84,10 @@ export const FOCUSED_AGGREGATION_THRESHOLD = 5;
 
 /**
  * Threshold for the "expanded" filter preset — topology review view.
- * Twenty visible siblings is plenty before the canvas gets unreadable.
+ * Eight peers already exceed a readable desktop fan-out. Expansion preserves
+ * every loaded member; only leaf siblings with the same relationship group.
  */
-export const EXPANDED_AGGREGATION_THRESHOLD = 20;
+export const EXPANDED_AGGREGATION_THRESHOLD = 8;
 
 interface SiblingGroupKey {
   parentId: string;
@@ -105,6 +115,9 @@ function clusterId(
  * threshold is read per-call so callers can swap it on filter-preset change
  * without rebuilding the function.
  */
+const FINDING_TYPES = new Set<string>(["vulnerability", "misconfiguration"]);
+const hasFindingCount = (node: Node<LineageNodeData>) => typeof (node.data.findingAggregate ?? node.data.rollup?.aggregate)?.issue_count === "number";
+
 export function aggregateSiblings(
   nodes: Node<LineageNodeData>[],
   edges: Edge[],
@@ -138,6 +151,8 @@ export function aggregateSiblings(
     if (!parent || !child) continue;
     const childType = (child.data as LineageNodeData).nodeType;
     if (!childType) continue;
+    // An asset with a recorded finding count discloses its findings itself, as one group that expands in a frame.
+    if (FINDING_TYPES.has(childType) && (hasFindingCount(parent) || options.findingOwners?.has(parent.id))) continue;
     const edgeKind = readEdgeKind(edge);
     const key = siblingGroupKey({ parentId: parent.id, edgeKind, childType });
     const bucket = groups.get(key);
@@ -155,17 +170,32 @@ export function aggregateSiblings(
     }
   }
 
-  // Track which children + parent→child edges to drop, plus the cluster
-  // nodes/edges to add. A child is only collapsed when it has exactly one
-  // parent in the visible graph — multi-parent children would lose context
-  // if hidden under one cluster, so we leave them on the canvas.
-  const childParentCount = new Map<string, number>();
+  // Only leaf nodes can be hidden: an outgoing relationship would otherwise
+  // point from an absent node or falsely become a traversable group path.
+  const incoming = new Map<string, Edge[]>();
+  const outgoing = new Set(edges.map((edge) => edge.source));
   for (const edge of edges) {
-    if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) continue;
-    childParentCount.set(
-      edge.target,
-      (childParentCount.get(edge.target) ?? 0) + 1,
-    );
+    const entries = incoming.get(edge.target) ?? [];
+    entries.push(edge);
+    incoming.set(edge.target, entries);
+  }
+
+  // A finding may be attached to both its affected package and the SBOM
+  // source file. The package is the one authoritative grouping anchor; source
+  // membership remains visible on separate, non-traversable summary links.
+  // Multi-package or other secondary parents stay explicit on the canvas.
+  const packageGroupByChild = new Map<string, string>();
+  for (const node of nodes) {
+    if (!["vulnerability", "misconfiguration"].includes(node.data.nodeType) || outgoing.has(node.id)) continue;
+    const parents = incoming.get(node.id) ?? [];
+    if (parents.length < 2) continue;
+    const packageEdges = parents.filter((edge) => nodeById.get(edge.source)?.data.nodeType === "package");
+    const packageIds = new Set(packageEdges.map((edge) => edge.source));
+    if (packageIds.size !== 1) continue;
+    const anchor = packageEdges[0]!;
+    if (!parents.every((edge) => edge.source === anchor.source || nodeById.get(edge.source)?.data.nodeType === "sourceFile")) continue;
+    if (!packageEdges.every((edge) => readEdgeKind(edge) === readEdgeKind(anchor))) continue;
+    packageGroupByChild.set(node.id, siblingGroupKey({ parentId: anchor.source, edgeKind: readEdgeKind(anchor), childType: node.data.nodeType }));
   }
 
   const dropNodeIds = new Set<string>();
@@ -174,14 +204,13 @@ export function aggregateSiblings(
   const addEdges: Edge[] = [];
   const clusters: SiblingAggregateResult["clusters"] = new Map();
 
-  for (const group of groups.values()) {
-    if (group.childIds.length < thresholdN) continue;
+  for (const [key, group] of groups) {
+    const uniqueChildren = [...new Set(group.childIds)];
+    if (uniqueChildren.length < thresholdN) continue;
 
-    // Skip children that have multiple parents — collapsing them under one
-    // cluster would silently drop edges to other parents, which is exactly
-    // the kind of context loss the focus / readability features must avoid.
-    const collapsible = group.childIds.filter(
-      (id) => (childParentCount.get(id) ?? 0) === 1,
+    let collapsible = uniqueChildren.filter((id) =>
+      !outgoing.has(id) && !dropNodeIds.has(id) &&
+      ((incoming.get(id)?.length ?? 0) === 1 || packageGroupByChild.get(id) === key),
     );
     if (collapsible.length < thresholdN) continue;
 
@@ -192,26 +221,27 @@ export function aggregateSiblings(
     // pure function so the consumer can re-aggregate without losing state.
     if (expanded.has(id)) continue;
 
-    for (const childId of collapsible) dropNodeIds.add(childId);
-    // Drop every visible parent→child edge that touched a collapsed child.
-    for (const edge of edges) {
-      if (
-        edge.source === group.parentId &&
-        dropNodeIds.has(edge.target) &&
-        readEdgeKind(edge) === group.edgeKind
-      ) {
-        dropEdgeIds.add(edge.id);
-      }
+    const visibleCount = ["vulnerability", "misconfiguration"].includes(group.childType) ? 0 : Math.max(0, options.visibleSiblingCount ?? 0);
+    if (visibleCount) {
+      collapsible = collapsible.sort((a, b) =>
+        String(nodeById.get(a)?.data.label ?? a).localeCompare(String(nodeById.get(b)?.data.label ?? b)) || a.localeCompare(b)).slice(visibleCount);
+      if (collapsible.length < 2) continue;
     }
 
+    for (const childId of collapsible) dropNodeIds.add(childId);
+    const members = new Set(collapsible);
+    const memberEdges = edges.filter((edge) => members.has(edge.target));
+    for (const edge of memberEdges) dropEdgeIds.add(edge.id);
+
     const data: ClusterPillData = {
-      label: clusterLabel(group.childType, collapsible.length),
+      label: clusterLabel(group.childType, collapsible.length).replace(" ", visibleCount ? " more " : " "),
       nodeType: group.childType,
       count: collapsible.length,
       members: collapsible,
       parentId: group.parentId,
       childType: group.childType,
       edgeKey: group.edgeKind,
+      memberEdges,
       isCluster: true,
     };
 
@@ -225,18 +255,35 @@ export function aggregateSiblings(
       data: data as unknown as LineageNodeData,
     });
 
-    addEdges.push({
-      id: `${id}=>edge`,
-      source: group.parentId,
-      target: id,
-      type: "smoothstep",
-      // Carry the original relationship so colour mapping / legend stays
-      // consistent — the cluster pill represents the same edge kind as the
-      // ones it absorbed.
-      data: { relationship: group.edgeKind, isClusterEdge: true },
-      style: { strokeDasharray: "4 4", opacity: 0.85 },
-      markerEnd: { type: "arrowclosed" as never },
-    });
+    // Each summary edge retains its exact parent, relationship and member
+    // subset. It is a presentation aggregate, never an attack-path receipt.
+    const parentLinks = new Map<string, Edge[]>();
+    for (const edge of memberEdges) {
+      const linkKey = JSON.stringify([edge.source, readEdgeKind(edge)]);
+      const links = parentLinks.get(linkKey) ?? [];
+      links.push(edge);
+      parentLinks.set(linkKey, links);
+    }
+    for (const [linkKey, links] of parentLinks) {
+      const first = links[0]!;
+      const linkedMembers = [...new Set(links.map((edge) => edge.target))];
+      addEdges.push({
+        id: `${id}=>edge:${linkKey}`,
+        source: first.source,
+        target: id,
+        type: "smoothstep",
+        label: clusterLinkLabel(readEdgeKind(first), links),
+        data: {
+          relationship: readEdgeKind(first),
+          isClusterEdge: true,
+          traversable: false,
+          members: linkedMembers,
+          originalEdgeIds: links.map((edge) => edge.id),
+        },
+        style: { strokeDasharray: "4 4", opacity: 0.85 },
+        markerEnd: { type: "arrowclosed" as never },
+      });
+    }
 
     clusters.set(id, {
       parentId: group.parentId,
@@ -253,6 +300,18 @@ export function aggregateSiblings(
     edges: [...filteredEdges, ...addEdges],
     clusters,
   };
+}
+
+/**
+ * The verb and evidence the grouped links share, with their count:
+ * "Can Access ×6 · configured". Differing evidence is named, never hidden.
+ */
+function clusterLinkLabel(relationship: string, links: Edge[]): string {
+  const members = new Set(links.map((edge) => edge.target)).size;
+  const qualifiers = new Set(links.map((edge) => accessEvidenceQualifier(relationship, edge.data as Record<string, unknown> | undefined) ?? ""));
+  const qualifier = qualifiers.size > 1 ? "mixed evidence" : [...qualifiers][0];
+  const verb = relationship ? relationshipLegendItem(relationship).label : `${members === 1 ? "member" : "members"}`;
+  return `${verb} ×${members}${qualifier ? ` · ${qualifier}` : ""}`;
 }
 
 /** Operator-friendly cluster pill copy. Singular vs plural matters here. */
@@ -272,6 +331,7 @@ const CHILD_TYPE_NOUNS: Partial<Record<LineageNodeType, string>> = {
   model: "model",
   framework: "framework",
   dataset: "dataset",
+  evalSuite: "eval suite",
   container: "container",
   cloudResource: "cloud resource",
   user: "user",

@@ -25,7 +25,11 @@ README = ROOT / "README.md"
 # `examples/` was outside this guard, so its README taught `--no-update-db` — a
 # flag that has never existed (the real one is `--no-auto-update-db`) — and the
 # documented first-run command died at argument parsing.
-FIRST_RUN_DOCS: tuple[Path, ...] = (README, *sorted((ROOT / "examples").rglob("*.md")))
+FIRST_RUN_DOCS: tuple[Path, ...] = (
+    README,
+    ROOT / "site-docs" / "getting-started" / "start-by-role.md",
+    *sorted((ROOT / "examples").rglob("*.md")),
+)
 
 # Documentation placeholders, not literal paths.
 _PLACEHOLDER = re.compile(r"^[<$]|[<>{}*]|^\.\.\.$")
@@ -170,5 +174,10 @@ def test_readme_gateway_lane_starts_from_control_plane_discovery() -> None:
     """
     readme = README.read_text(encoding="utf-8")
 
-    assert "gateway serve --from-control-plane" in readme
+    assert "[Proxy, gateway and fleet](site-docs/deployment/proxy-vs-gateway-vs-fleet.md)" in readme
+    guide = (ROOT / "site-docs/deployment/proxy-vs-gateway-vs-fleet.md").read_text()
+    gateway = guide.split("### Gateway", 1)[1].split("What `gateway` gives", 1)[0]
+    assert "agent-bom gateway serve" in gateway
+    assert "--from-control-plane" in gateway
+    assert "--upstreams" not in gateway
     assert "gateway serve --upstreams" not in readme

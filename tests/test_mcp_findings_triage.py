@@ -7,6 +7,8 @@ import pytest
 
 import agent_bom.api.routes.enterprise as enterprise
 from agent_bom.api.exception_store import InMemoryExceptionStore
+from agent_bom.api.routes.enterprise_routes import findings as enterprise_findings
+from agent_bom.api.routes.enterprise_routes import governance as enterprise_governance
 from agent_bom.mcp_tools.triage import findings_triage_impl
 
 
@@ -17,7 +19,8 @@ def _truncate(text: str) -> str:
 @pytest.fixture
 def isolated_store(monkeypatch) -> InMemoryExceptionStore:
     store = InMemoryExceptionStore()
-    monkeypatch.setattr(enterprise, "_get_exception_store", lambda: store)
+    for _owner in (enterprise, enterprise_findings, enterprise_governance):
+        monkeypatch.setattr(_owner, "_get_exception_store", lambda: store)
     return store
 
 
@@ -55,7 +58,7 @@ def test_findings_triage_not_affected_requires_justification(isolated_store, mon
     assert isolated_store.list_all(tenant_id="tenant-a") == []
 
 
-def test_findings_triage_not_affected_with_justification_is_vex_eligible(isolated_store, monkeypatch) -> None:
+def test_findings_triage_not_affected_with_justification_requires_approval(isolated_store, monkeypatch) -> None:
     monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-a")
     result = _run(
         vulnerability_id="CVE-2024-9",
@@ -63,7 +66,8 @@ def test_findings_triage_not_affected_with_justification_is_vex_eligible(isolate
         justification="vulnerable_code_not_present",
     )
     assert result["decision"] == "not_affected"
-    assert result["vex_eligible"] is True
+    assert result["vex_eligible"] is False
+    assert result["approval_required"] is True
     assert result["queue_state"] == "decided"
 
 

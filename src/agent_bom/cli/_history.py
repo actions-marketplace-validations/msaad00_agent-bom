@@ -7,19 +7,21 @@ import logging
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import click
 from rich.console import Console
 
+from agent_bom.cli._history_reload import blast_radius_cwe_ids, finding_cwe_index, finding_ownership_index, saved_coverage_receipts
 from agent_bom.compliance_coverage import blast_radius_tag_kwargs
 from agent_bom.output import print_diff
 from agent_bom.output.compliance_narrative import ACCEPTED_FRAMEWORK_SLUGS
+from agent_bom.output.report_packing import load_report_document
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from agent_bom.models import Agent, AIBOMReport, BlastRadius
+    from agent_bom.models import Agent, AIBOMReport
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +31,21 @@ class _NarrativeReport:
     """Lightweight report shim for compliance narratives loaded from saved JSON."""
 
     agents: list["Agent"]
-    blast_radii: list["BlastRadius"]
+    # Package advisories as BlastRadius, plus non-advisory findings (secrets,
+    # personal data, code flaws) projected by blast_radii_from_finding_rows.
+    blast_radii: list[Any]
     summary_total_agents: int
     summary_total_packages: int
     # When the saved scan actually ran. Detective controls are scored from
     # evidence freshness, so a narrative regenerated from an old artifact must
     # report them stale rather than inheriting today's date.
     generated_at: "datetime | None" = None
+    non_advisory_findings: int = 0
+    # The saved run's coverage receipts, so a partial vulnerability lane in the
+    # artifact keeps its detective controls unpassed on reload.
+    scan_run: Any = None
+    scan_performance_data: Any = None
+    coverage_warnings: Any = None
 
     @property
     def total_agents(self) -> int:
@@ -45,7 +55,13 @@ class _NarrativeReport:
     def total_packages(self) -> int:
         if self.summary_total_packages > 0:
             return self.summary_total_packages
-        return len({(br.package.ecosystem, br.package.name, br.package.version) for br in self.blast_radii})
+        return len(
+            {
+                (br.package.ecosystem, br.package.name, br.package.version)
+                for br in self.blast_radii
+                if getattr(br, "finding_type", "CVE") == "CVE"
+            }
+        )
 
 
 def _report_from_json(data: dict) -> "_NarrativeReport":
@@ -59,6 +75,11 @@ def _report_from_json(data: dict) -> "_NarrativeReport":
     package_server_links: set[tuple[str, tuple[str, str, str]]] = set()
     agent_server_links: set[tuple[str, str]] = set()
 
+    raw_findings = [row for row in data.get("findings") or [] if isinstance(row, dict)]
+    # Reports saved before package rows carried ``cwe_ids`` still have them on
+    # the unified finding stream.
+    finding_cwes = finding_cwe_index(raw_findings)
+
     for br in data.get("blast_radius", []):
         pkg_spec = str(br.get("package", ""))
         if "@" in pkg_spec:
@@ -67,12 +88,14 @@ def _report_from_json(data: dict) -> "_NarrativeReport":
             pkg_name, pkg_version = pkg_spec, "unknown"
         ecosystem = str(br.get("ecosystem") or "pypi")
 
+        vuln_id = str(br.get("id") or br.get("vulnerability_id") or "UNKNOWN")
         vuln = Vulnerability(
-            id=str(br.get("id") or br.get("vulnerability_id") or "UNKNOWN"),
+            id=vuln_id,
             summary=str(br.get("summary") or "No description available"),
             severity=Severity(str(br.get("severity") or "unknown").lower()),
             fixed_version=br.get("fixed_version"),
             is_kev=bool(br.get("is_kev")),
+            cwe_ids=blast_radius_cwe_ids(br, (vuln_id, pkg_spec), finding_cwes),
         )
         package_key = (ecosystem, pkg_name, pkg_version)
         package = package_index.get(package_key)
@@ -125,13 +148,29 @@ def _report_from_json(data: dict) -> "_NarrativeReport":
             setattr(blast_radius, tag_field, tags)
         blast_radii.append(blast_radius)
 
+    # The package block has no owner/SLA; the unified finding stream does. Join
+    # on (advisory, package@version) so the headline never invents either.
+    ownership = finding_ownership_index(raw_findings)
+    narrative_rows: list[Any] = list(blast_radii)
+    for blast_radius in blast_radii:
+        slot = ownership.get((blast_radius.vulnerability.id, f"{blast_radius.package.name}@{blast_radius.package.version}"), {})
+        setattr(blast_radius, "owner", slot.get("owner"))
+        setattr(blast_radius, "sla_due_at", slot.get("sla_due_at"))
+
+    from agent_bom.output.compliance_narrative import blast_radii_from_finding_rows
+
+    non_advisory = blast_radii_from_finding_rows([row for row in raw_findings if str(row.get("finding_type") or "CVE") != "CVE"])
+    narrative_rows.extend(non_advisory)
+
     summary = data.get("summary") or {}
     return _NarrativeReport(
+        **saved_coverage_receipts(data),
         agents=[agents_by_name[name] for name in sorted(agents_by_name)],
-        blast_radii=blast_radii,
+        blast_radii=narrative_rows,
         summary_total_agents=int(summary.get("total_agents") or 0),
         summary_total_packages=int(summary.get("total_packages") or 0),
         generated_at=_parse_generated_at(data.get("generated_at")),
+        non_advisory_findings=len(non_advisory),
     )
 
 
@@ -171,8 +210,8 @@ def _write_cli_output(payload: dict, output_path: str | None) -> None:
 @click.option("--output", "-o", type=str, default=None, help="Write JSON output to a file (use '-' for stdout).")
 @click.option("--quiet", "-q", is_flag=True, help="Suppress headings and footer metadata in console output.")
 def history_cmd(limit: int, output_format: str, output: str | None, quiet: bool):
-    """List saved scan reports from ~/.agent-bom/history/."""
-    from agent_bom.history import list_reports, load_report
+    """List saved scan reports from the history directory (~/.agent-bom/history by default)."""
+    from agent_bom.history import history_dir, list_reports, load_report
 
     if output and output_format != "json":
         raise click.ClickException("`report history --output` requires `--format json`.")
@@ -184,7 +223,7 @@ def history_cmd(limit: int, output_format: str, output: str | None, quiet: bool)
         if output_format == "json":
             _write_cli_output(
                 {
-                    "history_dir": str(Path.home() / ".agent-bom" / "history"),
+                    "history_dir": str(history_dir(create=False)),
                     "total_reports": 0,
                     "reports": [],
                 },
@@ -292,8 +331,8 @@ def diff_cmd(baseline: str, current: Optional[str], output_format: str, output: 
 
     \b
     Exit codes:
-      0  No new findings
-      1  New vulnerability findings detected
+      0  Comparable scans with no new findings
+      1  New findings or insufficient evidence for a complete comparison
     """
     from agent_bom.history import diff_reports, latest_report, load_report_or_sbom
 
@@ -326,273 +365,42 @@ def diff_cmd(baseline: str, current: Optional[str], output_format: str, output: 
             output,
         )
     else:
-        print_diff(diff, quiet=quiet)
+        print_diff(diff, quiet=quiet, console=console)
 
-    if diff["summary"]["new_findings"] > 0:
+    if diff["summary"]["new_findings"] > 0 or diff.get("comparison", {}).get("status") == "unavailable":
         sys.exit(1)
 
 
 @click.command("rescan")
 @click.argument("baseline", type=click.Path(exists=True))
-@click.option(
-    "--output",
-    "-o",
-    type=str,
-    default=None,
-    help="Write verification report to this JSON file",
-)
+@click.option("--output", "-o", type=str, default=None, help="Write advisory recheck evidence to this JSON file")
 @click.option(
     "--md",
     type=str,
     default=None,
-    help="Write human-readable verification report to this Markdown file",
+    help="Write advisory recheck evidence to this Markdown file",
 )
 @click.option("--enrich", is_flag=True, default=False, help="Enrich re-scan with NVD/EPSS/CISA KEV data")
 def rescan_command(baseline: str, output: Optional[str], md: Optional[str], enrich: bool):
-    """Re-scan previously vulnerable packages to verify remediation.
+    """Recheck current advisories for the baseline's package versions.
 
-    Loads a prior scan result, extracts all vulnerable packages, forces a fresh
-    OSV query (bypassing cache), and shows what was resolved vs what remains.
+    This does not inspect installed state or verify remediation. To verify an
+    installation change, run a new project scan or use verify-remediation.
 
     \b
-    Typical remediation verification workflow:
-      agent-bom scan --format json --output before.json
-      # ... apply fixes: agent-bom policy apply before.json  OR  pip install -U ...
+    Examples:
       agent-bom report rescan before.json
-      agent-bom report rescan before.json --output verification.json --md verification.md
+      agent-bom report rescan before.json -o recheck.json --md recheck.md
 
     \b
     Exit codes:
-      0  All vulnerabilities resolved
-      1  Vulnerabilities remain
-      2  Error loading baseline
+      0  No advisories remain for the queried baseline versions
+      1  Remaining or newly reported advisories
+      2  Incomplete lookup evidence or invalid baseline
     """
-    import asyncio
-    import json as _json
+    from agent_bom.cli._advisory_recheck import run_recheck
 
-    from rich.console import Console
-    from rich.table import Table
-
-    from agent_bom.scan_cache import ScanCache
-    from agent_bom.scanners import build_vulnerabilities, query_osv_batch
-
-    con = Console(stderr=True)
-    con.print(f"\n  [bold blue]Remediation Verification[/bold blue]  —  baseline: [bold]{baseline}[/bold]\n")
-
-    # ── Load baseline ─────────────────────────────────────────────────────────
-    try:
-        baseline_data = _json.loads(Path(baseline).read_text())
-    except Exception as exc:
-        con.print(f"  [red]Error loading baseline: {exc}[/red]")
-        sys.exit(2)
-
-    blast_radii = baseline_data.get("blast_radius", [])
-    if not blast_radii:
-        con.print("  [green]✓[/green] Baseline has no vulnerabilities — nothing to verify.")
-        sys.exit(0)
-
-    # ── Extract unique vulnerable packages from baseline ──────────────────────
-    seen: set[tuple[str, str, str]] = set()
-    vuln_packages: list[tuple[str, str, str]] = []  # (ecosystem, name, version)
-    for br in blast_radii:
-        pkg_str = br.get("package", "")  # "name@version"
-        eco = br.get("ecosystem", "pypi").lower()
-        if "@" in pkg_str:
-            name, ver = pkg_str.rsplit("@", 1)
-        else:
-            name, ver = pkg_str, ""
-        if ver and (eco, name, ver) not in seen:
-            seen.add((eco, name, ver))
-            vuln_packages.append((eco, name, ver))
-
-    if not vuln_packages:
-        con.print("  [yellow]Could not extract package versions from baseline.[/yellow]")
-        sys.exit(2)
-
-    con.print(f"  Re-scanning [bold]{len(vuln_packages)}[/bold] previously vulnerable package(s)...\n")
-
-    # ── Evict cached results so we get fresh OSV data ─────────────────────────
-    try:
-        cache = ScanCache()
-        evicted = cache.evict_many([(eco, name, ver) for eco, name, ver in vuln_packages])
-        if evicted:
-            con.print(f"  [dim]Cache cleared for {evicted} package(s)[/dim]")
-    except Exception as exc:
-        # Cache eviction failure is non-fatal
-        logger.debug("Cache eviction failed: %s", exc, exc_info=True)
-
-    # ── Re-scan via OSV ───────────────────────────────────────────────────────
-    from agent_bom.models import Package
-
-    packages = [Package(name=name, version=ver, ecosystem=eco) for eco, name, ver in vuln_packages]
-    try:
-        fresh_results = asyncio.run(query_osv_batch(packages))
-    except Exception as exc:
-        con.print(f"  [red]OSV query failed: {exc}[/red]")
-        sys.exit(2)
-
-    from agent_bom.package_utils import normalize_package_name
-
-    # ── Optional NVD/EPSS/KEV enrichment ─────────────────────────────────────
-    if enrich:
-        try:
-            from agent_bom.enrichment import enrich_vulnerabilities
-
-            for pkg in packages:
-                key = f"{pkg.ecosystem.lower()}:{normalize_package_name(pkg.name, pkg.ecosystem)}@{pkg.version}"
-                vulns = [build_vulnerabilities([v], pkg) for v in fresh_results.get(key, [])]
-                flat = [v for sub in vulns for v in sub]
-                asyncio.run(enrich_vulnerabilities(flat))
-        except Exception as exc:
-            logger.debug("Re-scan enrichment failed: %s", exc, exc_info=True)
-
-    # ── Compare before vs after ───────────────────────────────────────────────
-    # Build vuln-id sets from baseline
-    baseline_vuln_ids: dict[str, set[str]] = {}  # pkg_key → set of vuln IDs
-    for br in blast_radii:
-        pkg_str = br.get("package", "")
-        eco = br.get("ecosystem", "pypi").lower()
-        pkg_key = f"{eco}:{pkg_str}"
-        vid = br.get("vulnerability_id", "")
-        baseline_vuln_ids.setdefault(pkg_key, set()).add(vid)
-
-    resolved: list[dict] = []
-    remaining: list[dict] = []
-    newly_found: list[dict] = []
-
-    for pkg in packages:
-        key = f"{pkg.ecosystem.lower()}:{normalize_package_name(pkg.name, pkg.ecosystem)}@{pkg.version}"
-        baseline_key = f"{pkg.ecosystem.lower()}:{normalize_package_name(pkg.name, pkg.ecosystem)}@{pkg.version}"
-        old_ids = baseline_vuln_ids.get(baseline_key, set())
-        fresh_vulns = build_vulnerabilities(fresh_results.get(key, []), pkg)
-        new_ids = {v.id for v in fresh_vulns}
-
-        for vid in old_ids - new_ids:
-            resolved.append({"id": vid, "package": f"{pkg.name}@{pkg.version}", "ecosystem": pkg.ecosystem})
-        for vid in old_ids & new_ids:
-            v = next((x for x in fresh_vulns if x.id == vid), None)
-            remaining.append(
-                {
-                    "id": vid,
-                    "package": f"{pkg.name}@{pkg.version}",
-                    "ecosystem": pkg.ecosystem,
-                    "severity": v.severity.value if v else "unknown",
-                    "fixed_version": v.fixed_version if v else None,
-                }
-            )
-        for vid in new_ids - old_ids:
-            v = next((x for x in fresh_vulns if x.id == vid), None)
-            newly_found.append(
-                {
-                    "id": vid,
-                    "package": f"{pkg.name}@{pkg.version}",
-                    "ecosystem": pkg.ecosystem,
-                    "severity": v.severity.value if v else "unknown",
-                }
-            )
-
-    # ── Print results ─────────────────────────────────────────────────────────
-    if resolved:
-        con.print(f"  [green bold]✓ Resolved ({len(resolved)}):[/green bold]")
-        for r in resolved:
-            con.print(f"    [green]✓[/green]  {r['id']}  {r['package']} ({r['ecosystem']})")
-
-    if remaining:
-        con.print(f"\n  [red bold]✗ Still vulnerable ({len(remaining)}):[/red bold]")
-        tbl = Table(show_header=True, header_style="bold red", box=None, padding=(0, 2))
-        tbl.add_column("CVE / Advisory")
-        tbl.add_column("Package")
-        tbl.add_column("Severity")
-        tbl.add_column("Fix available")
-        for r in remaining:
-            fix = r.get("fixed_version") or "[red dim]none[/red dim]"
-            sev = r["severity"].upper()
-            sev_style = "red" if sev in ("CRITICAL", "HIGH") else "yellow"
-            tbl.add_row(r["id"], f"{r['package']} ({r['ecosystem']})", f"[{sev_style}]{sev}[/{sev_style}]", fix)
-        con.print(tbl)
-        for r in remaining:
-            if r.get("fixed_version"):
-                eco = r["ecosystem"].lower()
-                name = r["package"].split("@")[0]
-                fix = r["fixed_version"]
-                if eco == "pypi":
-                    con.print(f"    [cyan]pip install '{name}>={fix}'[/cyan]")
-                elif eco == "npm":
-                    con.print(f"    [cyan]npm install {name}@{fix}[/cyan]")
-                elif eco == "go":
-                    con.print(f"    [cyan]go get {name}@v{fix}[/cyan]")
-                elif eco == "cargo":
-                    con.print(f"    [cyan]cargo update -p {name}[/cyan]")
-
-    if newly_found:
-        con.print(f"\n  [yellow bold]⚠ New findings ({len(newly_found)}) — not in baseline:[/yellow bold]")
-        for r in newly_found:
-            con.print(f"    [yellow]![/yellow]  {r['id']}  {r['package']}  [{r['severity']}]")
-
-    # ── Summary ───────────────────────────────────────────────────────────────
-    con.print()
-    con.print(
-        f"  Resolved: [green]{len(resolved)}[/green]  "
-        f"Remaining: [{'red' if remaining else 'green'}]{len(remaining)}[/{'red' if remaining else 'green'}]  "
-        f"New: [{'yellow' if newly_found else 'dim'}]{len(newly_found)}[/{'yellow' if newly_found else 'dim'}]"
-    )
-
-    # ── Write outputs ─────────────────────────────────────────────────────────
-    from datetime import datetime, timezone
-
-    verification = {
-        "type": "remediation_verification",
-        "baseline": str(baseline),
-        "verified_at": datetime.now(timezone.utc).isoformat(),
-        "summary": {
-            "resolved": len(resolved),
-            "remaining": len(remaining),
-            "newly_found": len(newly_found),
-            "packages_rescanned": len(vuln_packages),
-        },
-        "resolved": resolved,
-        "remaining": remaining,
-        "newly_found": newly_found,
-    }
-
-    if output:
-        Path(output).write_text(_json.dumps(verification, indent=2))
-        con.print(f"\n  [green]✓[/green] Verification report: {output}")
-
-    if md:
-        lines = [
-            "# Remediation Verification Report\n",
-            f"**Baseline:** `{baseline}`  \n",
-            f"**Verified at:** {verification['verified_at']}  \n",
-            f"**Packages re-scanned:** {len(vuln_packages)}\n\n",
-            "## Summary\n\n",
-            "| Status | Count |\n|--------|-------|\n",
-            f"| ✅ Resolved | {len(resolved)} |\n",
-            f"| ❌ Remaining | {len(remaining)} |\n",
-            f"| ⚠️ Newly found | {len(newly_found)} |\n\n",
-        ]
-        if resolved:
-            lines.append("## Resolved\n\n")
-            for r in resolved:
-                lines.append(f"- ✅ `{r['id']}` — {r['package']} ({r['ecosystem']})\n")
-            lines.append("\n")
-        if remaining:
-            lines.append("## Still Vulnerable\n\n")
-            lines.append("| CVE / Advisory | Package | Severity | Fix |\n|---|---|---|---|\n")
-            for r in remaining:
-                fix = r.get("fixed_version") or "none"
-                lines.append(f"| `{r['id']}` | {r['package']} | {r['severity']} | {fix} |\n")
-            lines.append("\n")
-        if newly_found:
-            lines.append("## New Findings (not in baseline)\n\n")
-            for r in newly_found:
-                lines.append(f"- ⚠️ `{r['id']}` — {r['package']} [{r['severity']}]\n")
-            lines.append("\n")
-        Path(md).write_text("".join(lines))
-        con.print(f"  [green]✓[/green] Verification report (Markdown): {md}")
-
-    con.print()
-    sys.exit(1 if remaining else 0)
+    run_recheck(baseline, output, md, enrich)
 
 
 _MAX_RENDERED_FAILING_CONTROLS = 20
@@ -621,6 +429,25 @@ def _render_failing_controls_markdown(lines: list, failing_controls: list) -> No
     lines.append("")
 
 
+def _render_executive_headline_markdown(lines: list, headline: dict) -> None:
+    """Render the leadership paragraph and its top-risk table (owner/SLA as recorded)."""
+    if not headline:
+        return
+    lines.extend(["## Executive headline", "", str(headline.get("summary", "")), ""])
+    risks = headline.get("top_risks") or []
+    if risks:
+        lines.append("| Risk | Severity | Agent / asset context | Owner | SLA target |")
+        lines.append("|---|---|---|---|---|")
+        for risk in risks:
+            agents = ", ".join(risk.get("affected_agents") or []) or "none recorded"
+            lines.append(
+                f"| {risk.get('title')} | {risk.get('severity')} | {agents} | "
+                f"{risk.get('owner') or 'unassigned'} | {risk.get('sla_due_at') or 'no SLA set'} |"
+            )
+        lines.append("")
+    lines.extend([f"> {headline.get('claim_boundary', '')}", ""])
+
+
 def _render_nist_catalog_markdown(lines: list, catalog: dict) -> None:
     """Render the catalog-backed NIST 800-53 line + per-control drill.
 
@@ -632,7 +459,7 @@ def _render_nist_catalog_markdown(lines: list, catalog: dict) -> None:
         return
     summary = catalog.get("summary", {})
     label = catalog.get("framework_label", "NIST SP 800-53")
-    lines.extend([f"## {label} (vendor-asserted)", ""])
+    lines.extend([f"### {label} (vendor-asserted)", ""])
     if catalog.get("status") == "no_data":
         lines.extend(
             [
@@ -689,15 +516,20 @@ def compliance_narrative_cmd(scan_file: str, framework: Optional[str], output_fo
     from agent_bom.output.compliance_narrative import generate_compliance_narrative
 
     console = Console()
+    saved = _report_from_json(load_report_document(_json.loads(Path(scan_file).read_text(encoding="utf-8"))))
+    report: AIBOMReport = cast("AIBOMReport", saved)
     narrative = generate_compliance_narrative(
-        cast("AIBOMReport", _report_from_json(_json.loads(Path(scan_file).read_text()))),
+        report,
         framework=framework,
+        # Secrets and code flaws are not vulnerabilities; name the mix honestly.
+        finding_label="security finding" if saved.non_advisory_findings else "vulnerability",
     )
 
     if output_format == "json":
         rendered = _json.dumps(asdict(narrative), indent=2)
     else:
         lines = ["# Compliance Narrative", "", f"> {narrative.claim_boundary}", "", narrative.executive_summary, ""]
+        _render_executive_headline_markdown(lines, narrative.executive_headline)
         for fw in narrative.framework_narratives:
             lines.extend(
                 [
@@ -715,7 +547,10 @@ def compliance_narrative_cmd(scan_file: str, framework: Optional[str], output_fo
                 for recommendation in fw.recommendations:
                     lines.append(f"- {recommendation}")
                 lines.append("")
-        _render_nist_catalog_markdown(lines, narrative.nist_800_53_catalog)
+            if fw.slug == "nist-800-53":
+                # A second view of the same framework, so it is nested here
+                # rather than counted as another framework section.
+                _render_nist_catalog_markdown(lines, narrative.nist_800_53_catalog)
         if narrative.remediation_impact:
             lines.extend(["## Remediation Impact", ""])
             for impact in narrative.remediation_impact:
@@ -723,7 +558,7 @@ def compliance_narrative_cmd(scan_file: str, framework: Optional[str], output_fo
         rendered = "\n".join(lines).rstrip() + "\n"
 
     if output:
-        Path(output).write_text(rendered)
-        console.print(f"[green]✓[/green] Compliance narrative: {output}")
+        Path(output).write_text(rendered, encoding="utf-8")
+        console.print(f"[green]✓[/green] Compliance narrative: {output}", soft_wrap=True)
     else:
         click.echo(rendered)

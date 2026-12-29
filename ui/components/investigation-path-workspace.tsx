@@ -1,7 +1,7 @@
 "use client";
 
 import { SlidersHorizontal } from "lucide-react";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { RankedPathList, type RankedPathRow } from "@/components/ranked-path-list";
 
@@ -9,20 +9,20 @@ const DETAIL_REGION_ID = "selected-investigation-path";
 
 export function InvestigationFilterDrawer({ children }: { children: React.ReactNode }) {
   return (
-    <details className="group rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)]/70">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 text-xs font-medium text-[color:var(--foreground)] [&::-webkit-details-marker]:hidden">
+    <details className="group rounded-xl border border-outline bg-surface-elevated/70">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 text-xs font-medium text-foreground [&::-webkit-details-marker]:hidden">
         <span className="inline-flex items-center gap-2">
-          <SlidersHorizontal className="h-3.5 w-3.5 text-[color:var(--text-tertiary)]" aria-hidden="true" />
-          Filters &amp; presets
+          <SlidersHorizontal className="h-3.5 w-3.5 text-ink-tertiary" aria-hidden="true" />
+          Filters
         </span>
-        <span className="text-[10px] uppercase tracking-[0.14em] text-[color:var(--text-tertiary)] group-open:hidden">
+        <span className="text-xs uppercase tracking-[0.14em] text-ink-tertiary group-open:hidden">
           Show
         </span>
-        <span className="hidden text-[10px] uppercase tracking-[0.14em] text-[color:var(--text-tertiary)] group-open:inline">
+        <span className="hidden text-xs uppercase tracking-[0.14em] text-ink-tertiary group-open:inline">
           Hide
         </span>
       </summary>
-      <div className="space-y-3 border-t border-[color:var(--border-subtle)] p-3">{children}</div>
+      <div className="space-y-3 border-t border-outline p-3">{children}</div>
     </details>
   );
 }
@@ -39,34 +39,58 @@ export function InvestigationPathWorkspace({
   onSelect,
   title,
   subtitle,
+  coverageNotice,
   filters,
   detail,
   queueFooter,
+  queueHeader,
+  analysisNotice,
   sideRail,
+  scope,
+  queueInitiallyOpen = false,
+  compactQueue = false,
 }: {
   rows: RankedPathRow[];
   selectedKey: string | null;
   onSelect: (key: string) => void;
   title: string;
   subtitle: string;
+  coverageNotice?: React.ReactNode;
   filters: React.ReactNode;
   detail: React.ReactNode;
   queueFooter?: React.ReactNode | undefined;
+  queueHeader?: React.ReactNode | undefined;
+  /** Shown above the whole workspace, open or collapsed: a partial analysis must stay visible with any path. */
+  analysisNotice?: React.ReactNode | undefined;
   sideRail?: React.ReactNode | undefined;
+  /** Server-side queue scope (e.g. vendor pairs), shown above the client filters. */
+  scope?: React.ReactNode | undefined;
+  /** Open the queue on mount, e.g. while a queue scope is being chosen and the page reloads its paths. */
+  queueInitiallyOpen?: boolean | undefined;
+  compactQueue?: boolean;
 }) {
   const detailRef = useRef<HTMLDivElement>(null);
+  const [queueOpen, setQueueOpen] = useState(queueInitiallyOpen);
   const [announcement, setAnnouncement] = useState("");
+  const [mobilePanel, setMobilePanel] = useState<"path" | "queue">(queueInitiallyOpen ? "queue" : "path");
+  const [scrollRequest, setScrollRequest] = useState(0);
+
+  useLayoutEffect(() => {
+    if (scrollRequest === 0) return;
+    // The queue must be hidden and the selected evidence committed first.
+    // Smooth scrolling can be interrupted by the concurrent URL update.
+    detailRef.current?.scrollIntoView({ behavior: "instant", block: "start" });
+  }, [scrollRequest]);
 
   function handleSelect(key: string) {
     const row = rows.find((candidate) => candidate.selectionKey === key);
     onSelect(key);
+    setMobilePanel("path");
     if (row) {
       setAnnouncement(`Focused path ${row.rank}: ${row.cve ? `${row.cve} · ` : ""}${row.title}`);
     }
     if (window.matchMedia?.("(max-width: 1023px)").matches) {
-      window.requestAnimationFrame(() => {
-        detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
+      setScrollRequest((request) => request + 1);
     }
   }
 
@@ -84,29 +108,42 @@ export function InvestigationPathWorkspace({
   return (
     <section
       aria-label="Investigation workspace"
-      data-layout="responsive-split"
-      className="grid gap-4 lg:grid-cols-[minmax(18rem,22rem)_minmax(0,1fr)] lg:items-start"
+      data-layout={queueOpen ? "responsive-split" : "focused-path"}
+      data-mobile-panel={mobilePanel}
+      className="investigation-workspace"
     >
-      <div className="rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4">
-        <div>
-          <h2 className="text-base font-semibold text-[color:var(--foreground)]">{title}</h2>
-          <p className="mt-1 text-xs text-[color:var(--text-tertiary)]">{subtitle}</p>
-        </div>
-
-        <div className="mt-3">
-          <InvestigationFilterDrawer>{filters}</InvestigationFilterDrawer>
-        </div>
-
-        <RankedPathList
-          rows={rows}
-          selectedKey={selectedKey}
-          onSelect={handleSelect}
-          onKeyDown={handleQueueKeyDown}
-          controlsId={DETAIL_REGION_ID}
-        />
-        {queueFooter}
-        {sideRail ? <div className="mt-4">{sideRail}</div> : null}
+      {analysisNotice ? <div className="col-span-full">{analysisNotice}</div> : null}
+      {coverageNotice ? <p role="note" className="col-span-full text-xs text-ink-secondary">{coverageNotice}</p> : null}
+      <div role="group" aria-label="Investigation panels" className="investigation-panel-switch">
+        <button type="button" aria-pressed={mobilePanel === "path"} aria-controls={DETAIL_REGION_ID} onClick={() => setMobilePanel("path")}>Selected path</button>
+        <button type="button" aria-pressed={mobilePanel === "queue"} aria-controls="investigation-queue" onClick={() => { setMobilePanel("queue"); setQueueOpen(true); }}>Paths &amp; filters ({rows.length})</button>
       </div>
+      <details id="investigation-queue" open={queueOpen} onToggle={(event) => setQueueOpen(event.currentTarget.open)} className="investigation-queue rounded-xl border border-outline bg-surface p-3">
+        <summary className="cursor-pointer text-sm font-medium text-foreground">{`${rows.length} ${rows.length === 1 ? "path" : "paths"}`}</summary>
+        <div className="investigation-queue-body mt-3">
+          <details className="text-xs text-ink-secondary">
+            <summary className="cursor-pointer py-1">About these paths</summary>
+            <p className="mt-2 font-medium">{title}</p>
+            <p className="mt-1">{subtitle}</p>
+          </details>
+          {queueHeader}
+          {scope ? <div className="mt-3">{scope}</div> : null}
+          <div className="mt-3">
+            <InvestigationFilterDrawer>{filters}</InvestigationFilterDrawer>
+          </div>
+
+          <RankedPathList
+            compact={compactQueue}
+            rows={rows}
+            selectedKey={selectedKey}
+            onSelect={handleSelect}
+            onKeyDown={handleQueueKeyDown}
+            controlsId={DETAIL_REGION_ID}
+          />
+          {queueFooter}
+          {sideRail ? <details className="mt-3 border-t border-outline pt-3"><summary className="cursor-pointer text-xs font-medium">Crown-jewel groups</summary><div className="mt-3">{sideRail}</div></details> : null}
+        </div>
+      </details>
 
       <div
         ref={detailRef}
@@ -114,7 +151,7 @@ export function InvestigationPathWorkspace({
         role="region"
         aria-label="Selected path detail"
         tabIndex={-1}
-        className="min-w-0 scroll-mt-24 lg:sticky lg:top-20"
+        className="investigation-selected-path min-w-0 scroll-mt-24"
       >
         {detail}
       </div>
@@ -123,4 +160,31 @@ export function InvestigationPathWorkspace({
       </p>
     </section>
   );
+}
+
+/** Secondary actions share one disclosure so the selected graph stays primary. */
+export function InvestigationTools({ scope, deployment, exposure }: {
+  scope: React.ReactNode;
+  deployment?: React.ReactNode;
+  exposure: React.ReactNode;
+}) {
+  const [active, setActive] = useState("scope");
+  const panels = [
+    { id: "scope", label: "Evidence scope", content: scope },
+    ...(deployment ? [{ id: "deployment", label: "Should I deploy?", content: deployment }] : []),
+    { id: "exposure", label: "Exposure paths", content: exposure },
+  ];
+  return <details className="rounded-xl border border-outline bg-surface p-3">
+    <summary className="cursor-pointer text-sm font-medium">Investigation tools · snapshots, correlation &amp; checks</summary>
+    <div role="group" aria-label="Investigation tools" className="my-3 flex flex-wrap gap-1">
+      {panels.map(panel => <button key={panel.id} type="button" aria-pressed={active === panel.id}
+        aria-controls="investigation-tool-panel" onClick={() => setActive(panel.id)}
+        className={`min-h-11 rounded-lg px-3 py-2 text-sm ${active === panel.id ? "bg-[color:var(--accent)] text-[color:var(--accent-contrast)]" : "border border-outline text-ink-secondary"}`}>
+        {panel.label}
+      </button>)}
+    </div>
+    <section id="investigation-tool-panel" aria-label={panels.find(panel => panel.id === active)?.label}>
+      {panels.find(panel => panel.id === active)?.content}
+    </section>
+  </details>;
 }

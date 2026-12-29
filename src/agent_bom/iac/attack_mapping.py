@@ -1,8 +1,7 @@
 """MITRE ATT&CK technique mapping for IaC misconfigurations.
 
 Maps IaC security findings to the ATT&CK techniques that the misconfiguration
-enables an attacker to execute. This provides "so what?" context: not just
-"your S3 bucket is unencrypted" but "this enables T1530 Data from Cloud Storage."
+enables an attacker to execute. This provides "so what?" context: such as public storage enabling T1530 Data from Cloud Storage.
 """
 
 from __future__ import annotations
@@ -13,9 +12,7 @@ from __future__ import annotations
 IAC_ATTACK_MAP: dict[str, list[str]] = {
     # ── Terraform (AWS) ─────────────────────────────────────────────────────
     # Encryption / Data Protection
-    "TF-SEC-001": ["T1530"],  # S3 without encryption → Data from Cloud Storage
     "TF-SEC-005": ["T1530", "T1565"],  # RDS without encryption → Data Manipulation
-    "TF-SEC-008": ["T1530"],  # S3 without SSE
     "TF-SEC-011": ["T1530"],  # RDS without storage encryption
     "TF-SEC-017": ["T1557"],  # ElastiCache no transit encryption → Adversary-in-the-Middle
     "TF-SEC-027": ["T1530"],  # EBS not encrypted
@@ -35,13 +32,14 @@ IAC_ATTACK_MAP: dict[str, list[str]] = {
     "TF-SEC-048": ["T1190"],  # Redshift publicly accessible
     # IAM / Privilege Escalation
     "TF-SEC-004": ["T1078", "T1098"],  # IAM wildcard → Valid Accounts + Account Manipulation
-    "TF-SEC-010": ["T1078", "T1098"],  # IAM wildcards
+    "TF-SEC-010": ["T1078", "T1098"],  # IAM service-wide wildcard actions
     "TF-SEC-012": ["T1552.005"],  # EC2 no IMDSv2 → Cloud Instance Metadata API
     # Credential Exposure
     "TF-SEC-007": ["T1552.004"],  # SSH key hardcoded → Private Keys
     "TF-SEC-039": ["T1552.001"],  # Secrets Manager no KMS → Credentials In Files
     "TF-SEC-040": ["T1552.001"],  # SSM plaintext SecureString
     "TF-SEC-046": ["T1552.001"],  # Lambda env vars with sensitive values
+    "TF-SEC-051": ["T1552.001"],  # Hardcoded secret in a resource argument
     # Logging / Detection Evasion
     "TF-SEC-006": ["T1562.008"],  # CloudWatch not enabled → Disable Cloud Logs
     "TF-SEC-013": ["T1562.008"],  # CloudWatch no retention
@@ -70,17 +68,63 @@ IAC_ATTACK_MAP: dict[str, list[str]] = {
     # Network Isolation
     "TF-SEC-045": ["T1610"],  # Lambda no VPC
     "TF-SEC-015": ["T1530"],  # EKS no envelope encryption
+    # Azure
+    "TF-SEC-101": ["T1190", "T1530"],  # public blob access
+    "TF-SEC-102": ["T1557"],  # HTTP allowed → Adversary-in-the-Middle
+    "TF-SEC-103": ["T1557"],  # TLS < 1.2
+    "TF-SEC-104": ["T1190"],  # NSG open to the internet
+    "TF-SEC-105": ["T1190"],  # database public network access
+    "TF-SEC-106": ["T1557"],  # database SSL not enforced
+    "TF-SEC-107": ["T1485"],  # Key Vault purge → Data Destruction
+    "TF-SEC-108": ["T1530"],  # disk without CMK
+    "TF-SEC-109": ["T1190"],  # VM public IP
+    "TF-SEC-110": ["T1562.008"],  # flow logs off
+    "TF-SEC-111": ["T1562.008"],  # SQL auditing off
+    "TF-SEC-112": ["T1530"],  # TDE disabled
+    # GCP
+    "TF-SEC-201": ["T1190", "T1530"],  # public bucket IAM
+    "TF-SEC-202": ["T1530"],  # per-object ACLs
+    "TF-SEC-203": ["T1190"],  # firewall open to the internet
+    "TF-SEC-204": ["T1190"],  # Cloud SQL public IP
+    "TF-SEC-205": ["T1557"],  # Cloud SQL SSL not required
+    "TF-SEC-206": ["T1485"],  # no backups
+    "TF-SEC-207": ["T1190"],  # instance public IP
+    "TF-SEC-208": ["T1078"],  # OS Login off → Valid Accounts
+    "TF-SEC-209": ["T1021"],  # serial console → Remote Services
+    "TF-SEC-210": ["T1562.008"],  # VPC flow logs off
+    "TF-SEC-211": ["T1090"],  # IP forwarding → Proxy
     # ── Dockerfile ──────────────────────────────────────────────────────────
-    "DOCKER-001": ["T1611"],  # Running as root → Escape to Host
-    "DOCKER-002": ["T1525"],  # Unpinned base image → Implant Internal Image
-    "DOCKER-003": ["T1552.001"],  # Secrets in ENV → Credentials In Files
-    "DOCKER-004": ["T1552.001"],  # Secrets in COPY/ADD
-    "DOCKER-005": ["T1611"],  # Privileged mode
-    "DOCKER-006": ["T1190"],  # Exposed ports without need
-    "DOCKER-007": ["T1525"],  # ADD from URL (supply chain)
-    "DOCKER-008": ["T1059"],  # Shell form CMD → Command Execution
-    "DOCKER-009": ["T1562.001"],  # HEALTHCHECK missing → Disable or Modify Tools
-    "DOCKER-010": ["T1525"],  # latest tag used
+    "DOCKER-001": ["T1525"],  # :latest / untagged base → Implant Internal Image
+    "DOCKER-002": ["T1611"],  # Runs as root → Escape to Host
+    "DOCKER-003": ["T1552.001"],  # Secret in ENV → Credentials In Files
+    "DOCKER-005": ["T1105"],  # curl | sh → Ingress Tool Transfer
+    "DOCKER-008": ["T1021.004"],  # SSH exposed → Remote Services: SSH
+    "DOCKER-009": ["T1552.001"],  # COPY . . without .dockerignore
+    "DOCKER-010": ["T1525"],  # Base not pinned by digest
+    "DOCKER-011": ["T1611"],  # Root-owned copied files
+    "DOCKER-012": ["T1222.002"],  # chmod 777 → Linux Permissions Modification
+    "DOCKER-014": ["T1548.003"],  # sudo → Sudo and Sudo Caching
+    "DOCKER-015": ["T1552.001"],  # Secret in ARG (image history)
+    "DOCKER-021": ["T1222.002"],  # COPY --chmod=777
+    "DOCKER-022": ["T1105"],  # ADD <url> → Ingress Tool Transfer
+    "DOCKER-026": ["T1552.001", "T1552.004"],  # Credential / private key copied into image
+    # ── Docker Compose ──────────────────────────────────────────────────────
+    "COMPOSE-001": ["T1611"],  # privileged
+    "COMPOSE-002": ["T1611", "T1610"],  # docker.sock → Escape to Host + Deploy Container
+    "COMPOSE-003": ["T1611"],  # host network
+    "COMPOSE-004": ["T1611"],  # host PID
+    "COMPOSE-005": ["T1611"],  # escape capabilities
+    "COMPOSE-006": ["T1552.001"],  # literal secret in environment
+    "COMPOSE-007": ["T1611"],  # seccomp/AppArmor/SELinux disabled
+    "COMPOSE-008": ["T1611"],  # host IPC/UTS/user namespace
+    "COMPOSE-009": ["T1611", "T1552.001"],  # sensitive host path mounted
+    "COMPOSE-010": ["T1611"],  # user: root
+    "COMPOSE-011": ["T1548.001"],  # setuid escalation allowed → Setuid and Setgid
+    # ── Docker daemon ───────────────────────────────────────────────────────
+    "DOCKERD-001": ["T1133", "T1610"],  # Unauthenticated TCP API → External Remote Services + Deploy Container
+    "DOCKERD-002": ["T1557"],  # Insecure registry → Adversary-in-the-Middle
+    "DOCKERD-004": ["T1611"],  # No userns remap → container root is host root
+    "DOCKERD-006": ["T1548.001"],  # setuid escalation allowed by default
     # ── Kubernetes ──────────────────────────────────────────────────────────
     "K8S-001": ["T1611"],  # Container running as root
     "K8S-002": ["T1611"],  # Privileged container

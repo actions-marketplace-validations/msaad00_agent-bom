@@ -1,83 +1,19 @@
-"""Align Finding.asset.asset_type with graph EntityType.
+"""Link findings to graph nodes.
 
-``Asset.asset_type`` has historically been a freeform convention string
-(``mcp_server``, ``identity``, …). Graph nodes use the strict
-:class:`~agent_bom.graph.types.EntityType` enum. This module is the single
-normalization + mapping surface so findings, paths, and the investigation UI
-share one vocabulary without inventing a separate info-id taxonomy.
+The ``asset_type`` -> :class:`~agent_bom.core.entity_types.EntityType` mapping lives in
+:mod:`agent_bom.core.asset_types`; it is re-exported here for existing callers.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from agent_bom.graph.types import EntityType
-
-# Freeform / legacy asset_type → canonical EntityType.
-# Unknown values stay unmapped (None) rather than fabricating a type.
-_ASSET_TYPE_ALIASES: dict[str, EntityType] = {
-    # Direct EntityType values
-    **{et.value: et for et in EntityType},
-    # Finding / inventory conventions
-    "mcp_server": EntityType.SERVER,
-    "mcp_tool": EntityType.TOOL,
-    "server": EntityType.SERVER,
-    "agent": EntityType.AGENT,
-    "package": EntityType.PACKAGE,
-    "container": EntityType.CONTAINER,
-    "cloud_resource": EntityType.CLOUD_RESOURCE,
-    "resource": EntityType.RESOURCE,
-    "file": EntityType.SOURCE_FILE,
-    "source_file": EntityType.SOURCE_FILE,
-    "iac_resource": EntityType.CLOUD_RESOURCE,
-    "prompt_template": EntityType.CONFIG_FILE,
-    "browser_extension": EntityType.CONFIG_FILE,
-    "application": EntityType.APPLICATION,
-    "data_store": EntityType.DATA_STORE,
-    "dataset": EntityType.DATASET,
-    "model": EntityType.MODEL,
-    "framework": EntityType.FRAMEWORK,
-    "credential": EntityType.CREDENTIAL,
-    "vulnerability": EntityType.VULNERABILITY,
-    "misconfiguration": EntityType.MISCONFIGURATION,
-    # Identity aliases — "identity" was used by NHI findings; map to managed_identity
-    # when the graph node is an agent-bom issued identity, else service_account.
-    "identity": EntityType.MANAGED_IDENTITY,
-    "managed_identity": EntityType.MANAGED_IDENTITY,
-    "service_account": EntityType.SERVICE_ACCOUNT,
-    "service_principal": EntityType.SERVICE_PRINCIPAL,
-    "role": EntityType.ROLE,
-    "user": EntityType.USER,
-    "group": EntityType.GROUP,
-    "policy": EntityType.POLICY,
-    "federated_identity": EntityType.FEDERATED_IDENTITY,
-}
-
-
-def normalize_asset_type(raw: str | None) -> str:
-    """Return a lowercase snake-ish asset type token, or empty string."""
-    if raw is None:
-        return ""
-    text = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
-    while "__" in text:
-        text = text.replace("__", "_")
-    return text
-
-
-def entity_type_for_asset_type(raw: str | None) -> EntityType | None:
-    """Map a Finding asset_type (or alias) to EntityType, or None if unknown."""
-    key = normalize_asset_type(raw)
-    if not key:
-        return None
-    return _ASSET_TYPE_ALIASES.get(key)
-
-
-def canonical_asset_type(raw: str | None) -> str:
-    """Prefer EntityType.value when known; otherwise return the normalized token."""
-    et = entity_type_for_asset_type(raw)
-    if et is not None:
-        return et.value
-    return normalize_asset_type(raw)
+from agent_bom.core.asset_types import _ASSET_TYPE_ALIASES as _ASSET_TYPE_ALIASES
+from agent_bom.core.asset_types import canonical_asset_type as canonical_asset_type
+from agent_bom.core.asset_types import entity_type_for_asset_type as entity_type_for_asset_type
+from agent_bom.core.asset_types import normalize_asset_type as normalize_asset_type
+from agent_bom.evidence.finding_node_ids import iac_misconfig_node_id
+from agent_bom.graph.types import EntityType, RelationshipType
 
 
 def finding_id_from_node_attributes(attrs: dict | None) -> str | None:
@@ -91,6 +27,50 @@ def finding_id_from_node_attributes(attrs: dict | None) -> str | None:
     return None
 
 
+def finding_ids_for_asset_path(attrs: dict | None, path_hops: list[str]) -> list[str]:
+    """Resolve occurrence IDs only for explicitly linked assets on this path."""
+    if not isinstance(attrs, dict):
+        return []
+    mapping = attrs.get("finding_ids_by_asset")
+    if isinstance(mapping, dict):
+        return sorted(
+            {fid for hop in path_hops if isinstance(mapping.get(hop), list) for fid in mapping[hop] if isinstance(fid, str) and fid}
+        )
+    legacy = finding_id_from_node_attributes(attrs)
+    return [legacy] if legacy else []
+
+
+def _primary_exposure(edge: Any) -> bool:
+    """A VULNERABLE_TO edge that is not a rollup derived from another holder."""
+    relationship = getattr(edge.relationship, "value", edge.relationship)
+    return relationship == RelationshipType.VULNERABLE_TO.value and not (getattr(edge, "evidence", None) or {}).get("derived_via")
+
+
+def _finding_node_candidates(finding: Any, fid: str) -> tuple[list[str], str | None]:
+    """Keys that may name ``finding``'s node, plus the IaC file target when it is one."""
+    cve = str(getattr(finding, "cve_id", None) or getattr(finding, "vulnerability_id", None) or "").strip()
+    title = str(getattr(finding, "title", "") or "")
+    iac_node_id, iac_target_id = _iac_node_ids(finding)
+    candidates = [iac_node_id or "", fid, cve]
+    if cve:
+        candidates.append(f"vuln:{cve}")
+    if ":" in title:
+        candidates.append(title.split(":", 1)[0].strip())
+    return candidates, iac_target_id
+
+
+def _iac_node_ids(finding: Any) -> tuple[str | None, str | None]:
+    """The misconfiguration node and file target ``project_iac`` derives for an IaC finding."""
+    evidence = getattr(finding, "evidence", None)
+    if not isinstance(evidence, dict) or not evidence.get("iac"):
+        return None, None
+    path = evidence.get("file_path") or "unknown"
+    category = str(evidence.get("category") or "iac").lower()
+    return iac_misconfig_node_id(
+        evidence.get("rule_id"), path, evidence.get("line_number"), evidence.get("occurrence_id")
+    ), f"iac_target:{category}:{path}"
+
+
 def link_findings_to_graph_nodes(findings: list[Any], graph: Any) -> int:
     """Stamp Finding ↔ UnifiedNode FKs both ways. Returns number of findings linked.
 
@@ -101,8 +81,6 @@ def link_findings_to_graph_nodes(findings: list[Any], graph: Any) -> int:
 
     Best-effort and idempotent; never raises into callers.
     """
-    from agent_bom.graph.types import EntityType, RelationshipType
-
     nodes = getattr(graph, "nodes", None)
     if not isinstance(nodes, dict) or not findings:
         return 0
@@ -118,6 +96,7 @@ def link_findings_to_graph_nodes(findings: list[Any], graph: Any) -> int:
                 getattr(node, "id", None),
                 getattr(node, "label", None),
                 (getattr(node, "attributes", None) or {}).get("vulnerability_id"),
+                finding_id_from_node_attributes(getattr(node, "attributes", None)),
             ),
         ):
             finding_nodes[str(key).lower()] = node
@@ -127,13 +106,7 @@ def link_findings_to_graph_nodes(findings: list[Any], graph: Any) -> int:
         fid = str(getattr(finding, "id", "") or "").strip()
         if not fid:
             continue
-        cve = str(getattr(finding, "cve_id", None) or getattr(finding, "vulnerability_id", None) or "").strip()
-        title = str(getattr(finding, "title", "") or "")
-        candidates = [cve, fid]
-        if cve:
-            candidates.append(f"vuln:{cve}")
-        if ":" in title:
-            candidates.append(title.split(":", 1)[0].strip())
+        candidates, iac_target_id = _finding_node_candidates(finding, fid)
 
         match: Any | None = None
         for cand in candidates:
@@ -159,27 +132,51 @@ def link_findings_to_graph_nodes(findings: list[Any], graph: Any) -> int:
         if node_id and not getattr(finding, "finding_node_id", None):
             setattr(finding, "finding_node_id", node_id)
 
+        # An explicit occurrence resource outranks a generic package FK produced
+        # by a scanner adapter. Never pick an arbitrary shared-advisory neighbor.
+        asset = getattr(finding, "asset", None)
+        evidence = getattr(finding, "evidence", None) or {}
+        explicit = [
+            evidence.get("resource_id") if isinstance(evidence, dict) else None,
+            getattr(asset, "identifier", None),
+            getattr(finding, "node_id", None),
+        ]
+        asset_node_id = next((value for value in explicit if isinstance(value, str) and value in nodes), None)
+        if asset_node_id is None and iac_target_id in nodes:
+            asset_node_id = iac_target_id
+        if asset_node_id is None:
+            predecessors = {
+                edge.source
+                for edge in getattr(graph, "edges", []) or []
+                if edge.target == node_id and _primary_exposure(edge) and edge.source in nodes
+            }
+            if len(predecessors) == 1:
+                asset_node_id = next(iter(predecessors))
+        if asset_node_id:
+            setattr(finding, "node_id", asset_node_id)
+        # Exact Finding.id matches also repair stale generic advisory FKs.
+        if finding_id_from_node_attributes(getattr(match, "attributes", None)) == fid:
+            setattr(finding, "finding_node_id", node_id)
         attrs = getattr(match, "attributes", None)
-        if isinstance(attrs, dict) and not finding_id_from_node_attributes(attrs):
-            attrs["finding_id"] = fid
-            attrs["canonical_finding_id"] = str(getattr(finding, "canonical_id", None) or fid)
-
-        if not getattr(finding, "node_id", None):
-            # Prefer a VULNERABLE_TO predecessor (package/server) as the estate node.
-            asset_node_id = None
-            for edge in getattr(graph, "edges", []) or []:
-                if getattr(edge, "target", None) != node_id:
-                    continue
-                rel = getattr(edge, "relationship", None)
-                rel_val = getattr(rel, "value", rel)
-                if rel_val != RelationshipType.VULNERABLE_TO.value:
-                    continue
-                src = getattr(edge, "source", None)
-                if src and src in nodes:
-                    asset_node_id = src
-                    break
-            if asset_node_id:
-                setattr(finding, "node_id", asset_node_id)
+        if isinstance(attrs, dict) and asset_node_id:
+            mapping = attrs.get("finding_ids_by_asset")
+            if not isinstance(mapping, dict):
+                mapping = {}
+                attrs["finding_ids_by_asset"] = mapping
+            members = mapping.get(asset_node_id)
+            if not isinstance(members, list):
+                members = []
+                mapping[asset_node_id] = members
+            if fid not in members:
+                members.append(fid)
+                members.sort()
+            all_ids = {value for values in mapping.values() if isinstance(values, list) for value in values if isinstance(value, str)}
+            if len(all_ids) == 1:
+                attrs["finding_id"] = fid
+                attrs["canonical_finding_id"] = str(getattr(finding, "canonical_id", None) or fid)
+            else:
+                for key in ("finding_id", "canonical_finding_id", "unified_finding_id"):
+                    attrs.pop(key, None)
         linked += 1
     return linked
 
@@ -209,7 +206,9 @@ __all__ = [
     "canonical_asset_type",
     "entity_type_for_asset_type",
     "finding_id_from_node_attributes",
+    "finding_ids_for_asset_path",
     "link_findings_to_graph_nodes",
     "link_report_findings_to_graph",
     "normalize_asset_type",
+    "_ASSET_TYPE_ALIASES",
 ]

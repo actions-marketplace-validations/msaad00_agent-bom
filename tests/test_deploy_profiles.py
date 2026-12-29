@@ -38,6 +38,14 @@ def test_helm_validation_profiles_reference_existing_chart_assets():
         "snowflake-backend",
         "gateway-runtime",
         "airgap-vuln-db",
+        "aks-collector-workload-identity",
+        "eks-collector-irsa",
+        "gke-collector-workload-identity",
+        "multicloud-collector",
+        "collector-mtls",
+        "control-plane-identity",
+        "oidc-secret-file",
+        "oidc-discovery-shim",
     ]
     for profile in profiles:
         for values_file in profile.values_files:
@@ -65,10 +73,9 @@ def test_synthetic_enterprise_story_profile_is_explicit_and_demo_only() -> None:
 
     assert profile.values_files == (examples / "synthetic-enterprise-story-values.yaml",)
     values = yaml.safe_load(profile.values_files[0].read_text())
-    env = {row["name"]: row["value"] for row in values["controlPlane"]["api"]["env"]}
-    assert env["AGENT_BOM_DEMO_ESTATE"] == "1"
-    assert env["AGENT_BOM_ALLOW_UNAUTHENTICATED_API"] == "1"
-    assert env["AGENT_BOM_NO_AUTH_ROLE"] == "viewer"
+    env = {row["name"]: row for row in values["controlPlane"]["api"]["env"]}
+    assert env["AGENT_BOM_DEMO_ESTATE"]["value"] == "1"
+    assert env["AGENT_BOM_API_KEYS"]["valueFrom"]["secretKeyRef"]["name"] == "agent-bom-control-plane"
     assert values["scanner"]["enabled"] is False
 
 
@@ -87,7 +94,12 @@ def test_gateway_runtime_profile_uses_shipped_upstreams_example():
     repo_root = Path(__file__).resolve().parent.parent
     profiles = {profile.name: profile for profile in helm_validation_profiles(repo_root)}
     gateway = profiles["gateway-runtime"]
-    assert gateway.set_arguments == ("gateway.enabled=true",)
+    assert gateway.set_arguments == (
+        "gateway.enabled=true",
+        "gateway.replicas=1",
+        "gateway.persistence.enabled=true",
+        "gateway.persistence.existingClaim=agent-bom-gateway-audit",
+    )
     assert gateway.set_file_arguments == (
         ("gateway.upstreamsYaml", repo_root / "deploy" / "helm" / "agent-bom" / "examples" / "gateway-upstreams.example.yaml"),
     )
@@ -103,8 +115,8 @@ def test_keda_profile_layers_production_and_keda_overlay():
         example_dir / "eks-production-values.yaml",
         example_dir / "eks-keda-values.yaml",
     )
-    assert keda.set_arguments == ("gateway.enabled=true",)
-    assert keda.set_file_arguments == (("gateway.upstreamsYaml", example_dir / "gateway-upstreams.example.yaml"),)
+    assert keda.set_arguments == ()
+    assert keda.set_file_arguments == ()
 
 
 def test_postgres_secret_example_documents_byo_postgres_contract():
@@ -378,3 +390,95 @@ def test_eks_postgres_url_percent_encodes_the_rds_password():
             "percent-encode it so reserved characters cannot corrupt the connection string"
         )
         assert "urlquery" in line
+
+
+def test_every_shipped_values_example_is_rendered_by_a_profile() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    examples = repo_root / "deploy" / "helm" / "agent-bom" / "examples"
+    rendered = {path for profile in helm_validation_profiles(repo_root) for path in profile.values_files}
+    rendered |= {path for profile in helm_validation_profiles(repo_root) for _key, path in profile.set_file_arguments}
+    # Kubernetes Secret manifests an operator applies with kubectl, not chart values.
+    secret_manifests = {examples / "control-plane-auth-secret.example.yaml", examples / "postgres-secret.example.yaml"}
+    shipped = set(examples.glob("*.yaml")) - secret_manifests
+    assert sorted(path.name for path in shipped - rendered) == []
+
+
+def test_overlay_examples_say_so_and_render_on_their_documented_base() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    examples = repo_root / "deploy" / "helm" / "agent-bom" / "examples"
+    profiles = {profile.name: profile for profile in helm_validation_profiles(repo_root)}
+    overlays = (("collector-mtls", "collector-mtls-values.yaml"), ("control-plane-identity", "control-plane-identity-values.yaml"))
+    for name, overlay in overlays:
+        header = (examples / overlay).read_text().split("\n\n", 1)[0]
+        assert "overlay" in header.lower(), overlay
+        files = profiles[name].values_files
+        assert files[-1] == examples / overlay and len(files) > 1, name
+        for base in files[:-1]:
+            assert f"-f deploy/helm/agent-bom/examples/{base.name}" in header, (overlay, base.name)
+
+
+def test_overlay_profiles_assert_on_what_the_overlay_renders() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    profiles = helm_validation_profiles(repo_root)
+    overlays = [
+        profile
+        for profile in profiles
+        if profile.name
+        in {
+            "aks-collector-workload-identity",
+            "eks-collector-irsa",
+            "gke-collector-workload-identity",
+            "multicloud-collector",
+            "collector-mtls",
+            "control-plane-identity",
+            "oidc-secret-file",
+            "oidc-discovery-shim",
+        }
+    ]
+    assert len(overlays) == 8
+    assert all(profile.expect_rendered for profile in overlays)
+
+
+def test_oidc_discovery_shim_header_passes_upstreams_as_a_file_not_values() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    text = (repo_root / "deploy" / "helm" / "agent-bom" / "examples" / "oidc-discovery-shim-values.yaml").read_text()
+    assert "-f deploy/helm/agent-bom/examples/gateway-upstreams.example.yaml" not in text
+    assert "--set-file gateway.upstreamsYaml=deploy/helm/agent-bom/examples/gateway-upstreams.example.yaml" in text
+
+
+def test_install_helm_profile_defaults_to_the_published_oci_chart():
+    """A repo-path chart on main pins unreleased images; installs use the published chart."""
+    repo_root = Path(__file__).resolve().parent.parent
+    published = (repo_root / "PUBLISHED_VERSION").read_text().strip()
+    result = subprocess.run(
+        ["python3", "scripts/install_helm_profile.py", "focused-pilot", "--print-command"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    stdout = result.stdout.strip()
+    assert f"agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version {published} " in stdout
+    assert " " + str(repo_root / "deploy" / "helm" / "agent-bom") + " " not in stdout
+
+
+def test_install_helm_profile_local_chart_is_explicit():
+    repo_root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        ["python3", "scripts/install_helm_profile.py", "focused-pilot", "--print-command", "--local-chart"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "oci://" not in result.stdout
+    assert " " + str(repo_root / "deploy" / "helm" / "agent-bom") + " " in result.stdout
+    assert "development" in result.stderr.lower()
+
+
+def test_build_helm_profile_command_accepts_a_published_chart_reference():
+    repo_root = Path(__file__).resolve().parent.parent
+    cmd = build_helm_profile_command(
+        repo_root, "focused-pilot", chart_ref="oci://ghcr.io/koda-ai-studio/charts/agent-bom", chart_version="0.1.0"
+    )
+    assert cmd[4:7] == ["oci://ghcr.io/koda-ai-studio/charts/agent-bom", "--version", "0.1.0"]

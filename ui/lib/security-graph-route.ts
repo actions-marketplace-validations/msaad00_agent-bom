@@ -1,29 +1,22 @@
-export type SecurityGraphSurface = "estate" | "attack-path" | "graph";
+import { unknownGraphViewParam } from "@/lib/graph-view-params";
 
-const LEGACY_ATTACK_PATH_FOCUS_KEYS = [
-  "agent",
-  "cve",
-  "finding",
-  "node",
-  "package",
-  "trace",
-] as const;
+export type SecurityGraphSurface = "access" | "estate" | "attack-path" | "graph" | "not-found";
 
 /**
  * Resolve the composed investigation surface without treating a scan selector
- * as attack-path focus. New links should set a lens explicitly; focus-key
- * inference exists only so previously shared finding links remain stable.
+ * as a different surface. Ranked exposure paths are the default; explicit
+ * lenses preserve estate browsing and previously shared finding links. A lens
+ * or view the graph does not have opens a not-found state, never another view.
  */
 export function resolveSecurityGraphSurface(params: {
   get(name: string): string | null;
 }): SecurityGraphSurface {
+  if (unknownGraphViewParam(params)) return "not-found";
   const lens = params.get("lens")?.trim();
   if (lens === "attack-path") return "attack-path";
+  if (lens === "access") return "access";
   if (lens === "estate") return "estate";
   if (lens) return "graph";
 
-  const hasLegacyAttackPathFocus = LEGACY_ATTACK_PATH_FOCUS_KEYS.some((key) =>
-    Boolean(params.get(key)?.trim()),
-  );
-  return hasLegacyAttackPathFocus ? "attack-path" : "estate";
+  return "attack-path";
 }

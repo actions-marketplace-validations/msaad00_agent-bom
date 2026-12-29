@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -39,6 +40,10 @@ def _no_registry_network():
         yield
 
 
+def _token_deadline(seconds=1800):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
 def _run(coro):
     """Run an async coroutine synchronously."""
     return asyncio.run(coro)
@@ -46,7 +51,10 @@ def _run(coro):
 
 def _call_tool(server, name, args=None):
     """Call a tool and extract the text result."""
-    content_blocks, _meta = _run(server.call_tool(name, args or {}))
+    from mcp_types import CallToolResult
+
+    result = _run(server.call_tool(name, args or {}))
+    content_blocks = result.content if isinstance(result, CallToolResult) else result[0]
     return json.loads(content_blocks[0].text)
 
 
@@ -57,7 +65,7 @@ def _call_tool(server, name, args=None):
 
 def test_check_mcp_sdk_missing():
     """Should raise ImportError if mcp is not installed."""
-    with patch.dict(sys.modules, {"mcp": None, "mcp.server": None, "mcp.server.fastmcp": None}):
+    with patch.dict(sys.modules, {"mcp": None, "mcp.server": None, "mcp.server.mcpserver": None}):
         from agent_bom.mcp_server import _check_mcp_sdk
 
         with pytest.raises(ImportError, match="mcp SDK is required"):
@@ -73,14 +81,14 @@ def test_create_mcp_server_returns_object():
     """create_mcp_server should return a FastMCP instance."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     assert server is not None
     assert server.name == "agent-bom"
 
 
 def test_create_mcp_server_rebuilds_sdk_settings_before_initialization(monkeypatch) -> None:
     """Avoid pydantic-settings incomplete-forward-reference warnings at startup."""
-    from mcp.server.fastmcp.server import Settings
+    from mcp.server.mcpserver.server import Settings
 
     from agent_bom.mcp_server import create_mcp_server
 
@@ -93,7 +101,7 @@ def test_create_mcp_server_rebuilds_sdk_settings_before_initialization(monkeypat
         return original(*args, **kwargs)
 
     monkeypatch.setattr(Settings, "model_rebuild", _rebuild)
-    create_mcp_server()
+    create_mcp_server(profile="full")
 
     assert calls == 1
 
@@ -102,7 +110,7 @@ def test_mcp_server_has_correct_tool_count():
     """Server registers the same number of tools as _SERVER_CARD_TOOLS declares."""
     from agent_bom.mcp_server import _SERVER_CARD_TOOLS, create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = _run(server.list_tools())
     assert len(tools) == len(_SERVER_CARD_TOOLS)
 
@@ -111,7 +119,7 @@ def test_mcp_server_tool_names():
     """Tool names should match expected set."""
     from agent_bom.mcp_server import _SERVER_CARD_TOOLS, create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = _run(server.list_tools())
     names = {t.name for t in tools}
     assert names == {t["name"] for t in _SERVER_CARD_TOOLS}
@@ -119,7 +127,6 @@ def test_mcp_server_tool_names():
 
 def test_guided_mcp_profile_exposes_only_workflow_tools():
     """The guided profile keeps the first agent turn focused and bounded."""
-    import json
 
     from agent_bom.mcp_server import _GUIDED_TOOL_NAMES, create_mcp_server
 
@@ -172,14 +179,15 @@ def test_unknown_mcp_profile_is_rejected():
         create_mcp_server(profile="everything")
 
 
-def test_create_mcp_server_enables_static_bearer_auth():
+def test_create_mcp_server_enables_static_bearer_auth(monkeypatch):
     """create_mcp_server should wire FastMCP auth when a bearer token is configured."""
     from agent_bom.mcp_server import _StaticBearerTokenVerifier, create_mcp_server
 
+    monkeypatch.setenv("AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT", _token_deadline())
     server = create_mcp_server(host="0.0.0.0", port=8423, bearer_token="test-token")
     assert isinstance(server._token_verifier, _StaticBearerTokenVerifier)
     assert server.settings.auth is not None
-    assert str(server.settings.auth.resource_server_url) == "http://0.0.0.0:8423/"
+    assert server.settings.auth.resource_server_url is None
     assert server.settings.auth.required_scopes == []
 
 
@@ -187,7 +195,9 @@ def test_static_bearer_verifier_keeps_read_and_operator_tokens_separate():
     """Read bearer tokens must not authorize MCP write tools."""
     from agent_bom.mcp_server import _StaticBearerTokenVerifier
 
-    verifier = _StaticBearerTokenVerifier("read-token", operator_token="operator-token")
+    verifier = _StaticBearerTokenVerifier(
+        "read-token", operator_token="operator-token", token_expires_at=_token_deadline(), operator_token_expires_at=_token_deadline()
+    )
     read_access = _run(verifier.verify_token("read-token"))
     operator_access = _run(verifier.verify_token("operator-token"))
 
@@ -201,8 +211,10 @@ def test_static_bearer_verifier_keeps_read_and_operator_tokens_separate():
         "cloud:write",
         "findings:write",
         "identity:write",
+        "scan:write",
         "shield:write",
         "ticketing:write",
+        "connectors:write",
     }
 
 
@@ -211,15 +223,28 @@ def test_static_operator_token_authorizes_every_registered_write_family():
     from agent_bom.mcp_server import _StaticBearerTokenVerifier
     from agent_bom.mcp_server_runtime import authorize_destructive_tool
 
-    verifier = _StaticBearerTokenVerifier("read-token", operator_token="operator-token")
+    verifier = _StaticBearerTokenVerifier(
+        "read-token", operator_token="operator-token", token_expires_at=_token_deadline(), operator_token_expires_at=_token_deadline()
+    )
     operator_access = _run(verifier.verify_token("operator-token"))
 
     assert operator_access is not None
     server_root = Path(__file__).resolve().parents[1] / "src" / "agent_bom"
     required_scopes = {
-        match for path in server_root.glob("mcp_server_*.py") for match in re.findall(r'required_scope="([^"]+)"', path.read_text())
+        match
+        for path in [*server_root.glob("mcp_server_*.py"), *server_root.joinpath("mcp_tools").rglob("*.py")]
+        for match in re.findall(r'required_scope="([^"]+)"', path.read_text())
+        if match.endswith(":write")
     }
-    assert required_scopes == {"cloud:write", "findings:write", "identity:write", "shield:write", "ticketing:write"}
+    assert required_scopes == {
+        "cloud:write",
+        "findings:write",
+        "identity:write",
+        "scan:write",
+        "shield:write",
+        "ticketing:write",
+        "connectors:write",
+    }
     for required_scope in required_scopes:
         denial = authorize_destructive_tool(
             "write-tool",
@@ -231,38 +256,25 @@ def test_static_operator_token_authorizes_every_registered_write_family():
         assert denial is None
 
 
-def test_static_bearer_verifier_rejects_expired_read_token():
-    from agent_bom.mcp_server import _StaticBearerTokenVerifier
+@pytest.mark.parametrize("expired_scope", ["read", "operator"])
+def test_static_bearer_verifier_rechecks_independent_deadlines(monkeypatch, expired_scope):
+    from unittest.mock import Mock
 
-    verifier = _StaticBearerTokenVerifier(
+    from agent_bom import mcp_server
+
+    verifier = mcp_server._StaticBearerTokenVerifier(
         "read-token",
         operator_token="operator-token",
-        token_expires_at="2020-01-01T00:00:00Z",
-        operator_token_expires_at="2099-01-01T00:00:00Z",
+        token_expires_at=_token_deadline(60 if expired_scope == "read" else 1800),
+        operator_token_expires_at=_token_deadline(60 if expired_scope == "operator" else 1800),
     )
-
-    assert _run(verifier.verify_token("read-token")) is None
-    operator_access = _run(verifier.verify_token("operator-token"))
-    assert operator_access is not None
-    assert operator_access.client_id == "agent-bom-operator-token"
-    assert operator_access.expires_at is not None
-
-
-def test_static_bearer_verifier_rejects_expired_operator_token():
-    from agent_bom.mcp_server import _StaticBearerTokenVerifier
-
-    verifier = _StaticBearerTokenVerifier(
-        "read-token",
-        operator_token="operator-token",
-        token_expires_at="2099-01-01T00:00:00+00:00",
-        operator_token_expires_at="2020-01-01T00:00:00+00:00",
-    )
-
-    read_access = _run(verifier.verify_token("read-token"))
-    assert read_access is not None
-    assert read_access.client_id == "agent-bom-static-token"
-    assert read_access.expires_at is not None
-    assert _run(verifier.verify_token("operator-token")) is None
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.now(timezone.utc) + timedelta(seconds=120)
+    monkeypatch.setattr(mcp_server, "datetime", clock)
+    assert _run(verifier.verify_token(f"{expired_scope}-token")) is None
+    valid_scope = "operator" if expired_scope == "read" else "read"
+    access = _run(verifier.verify_token(f"{valid_scope}-token"))
+    assert access is not None and access.expires_at is not None
 
 
 def test_static_bearer_verifier_requires_timezone_for_expiry():
@@ -281,7 +293,7 @@ def test_registry_lookup_known_server():
     """Lookup of a known server should succeed."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "registry_lookup", {"server_name": "filesystem"})
     assert result["found"] is True
     assert "risk_level" in result
@@ -292,7 +304,7 @@ def test_registry_lookup_unknown():
     """Lookup of nonexistent server returns the stable not-found envelope (#1960)."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "registry_lookup", {"server_name": "nonexistent-server-xyz"})
     assert result["error"]["code"] == "AGENTBOM_MCP_NOT_FOUND_RESOURCE"
     assert result["error"]["category"] == "not_found"
@@ -303,7 +315,7 @@ def test_registry_lookup_by_package():
     """Lookup by package name should work."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "registry_lookup", {"package_name": "server-github"})
     assert result["found"] is True
     assert "github" in result["name"].lower() or "github" in result["id"].lower()
@@ -313,7 +325,7 @@ def test_registry_lookup_empty_query():
     """Empty query should return error."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "registry_lookup", {})
     assert "error" in result
 
@@ -334,7 +346,7 @@ def test_check_clean_package(mock_osv, mock_ghsa):
 
     mock_osv.side_effect = _fake_osv
     mock_ghsa.return_value = 0
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "check", {"package": "safe-pkg@1.0.0", "ecosystem": "npm"})
     assert result["status"] == "clean"
     assert result["vulnerabilities"] == 0
@@ -367,7 +379,7 @@ def test_check_vulnerable_package(mock_osv, mock_ghsa):
     # isolate both local-DB signals so this contract always exercises the mock.
     with patch("agent_bom.scanners._scan_packages_local_db", return_value=(0, set())):
         with patch("agent_bom.scanners._db_covered_ecosystems", return_value=set()):
-            server = create_mcp_server()
+            server = create_mcp_server(profile="full")
             result = _call_tool(server, "check", {"package": "bad-pkg@1.0.0", "ecosystem": "npm"})
     assert result["status"] == "vulnerable"
     assert result["vulnerabilities"] >= 1
@@ -383,7 +395,7 @@ def test_check_scoped_npm_package(mock_scan):
         return None
 
     mock_scan.side_effect = _fake_scan
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(
         server,
         "check",
@@ -400,7 +412,7 @@ def test_check_scoped_npm_package(mock_scan):
 @patch("agent_bom.scanners.ghsa_advisory.check_github_advisories")
 @patch("agent_bom.scanners.query_osv_batch")
 def test_check_default_ecosystem(mock_osv, mock_ghsa):
-    """Check defaults to npm ecosystem."""
+    """Ambiguous names never silently select a different registry."""
     from agent_bom.mcp_server import create_mcp_server
 
     async def _fake_osv(pkgs):
@@ -408,9 +420,13 @@ def test_check_default_ecosystem(mock_osv, mock_ghsa):
 
     mock_osv.side_effect = _fake_osv
     mock_ghsa.return_value = 0
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "check", {"package": "express@4.18.2"})
-    assert result["ecosystem"] == "npm"
+    assert result["error"]["details"]["argument"] == "ecosystem"
+    mock_osv.assert_not_called()
+    mock_ghsa.assert_not_called()
+    explicit = _call_tool(server, "check", {"package": "express@4.18.2", "ecosystem": "npm"})
+    assert explicit["ecosystem"] == "npm"
 
 
 # ---------------------------------------------------------------------------
@@ -433,7 +449,7 @@ def test_scan_returns_json(mock_pipeline):
 
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "scan", {"auto_update_db": False})
     assert "agents" in result
     assert result["summary"]["total_agents"] >= 1
@@ -445,7 +461,7 @@ def test_scan_no_agents(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "scan", {"auto_update_db": False})
     assert result["status"] == "no_agents_found"
 
@@ -456,11 +472,11 @@ def test_scan_accepts_direct_npx_package(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(
         server,
         "scan",
-        {"package": "npx -y @modelcontextprotocol/server-filesystem", "auto_update_db": False},
+        {"package": "npx -y @modelcontextprotocol/server-filesystem", "auto_update_db": False, "offline": True},
     )
 
     assert result["status"] == "no_agents_found"
@@ -484,7 +500,7 @@ def test_scan_pipeline_builds_inventory_from_npx_package(monkeypatch):
 
     agents, _blast_radii, warnings, scan_sources = _run(
         run_scan_pipeline(
-            safe_path=lambda value: Path(value),
+            safe_path=Path,
             package="npx -y @modelcontextprotocol/server-filesystem",
             offline=True,
         )
@@ -504,18 +520,23 @@ def test_scan_pipeline_builds_inventory_from_npx_package(monkeypatch):
 def test_scan_pipeline_no_discover_excludes_ambient_agents(monkeypatch, tmp_path):
     from agent_bom.mcp_server_scan import run_scan_pipeline
 
-    def _unexpected_discovery(*_args, **_kwargs):
-        raise AssertionError("ambient discovery must be disabled")
+    calls: list[object] = []
+
+    def _project_only_discovery(*_args, project_dir=None, **_kwargs):
+        if project_dir is None:
+            raise AssertionError("ambient discovery must be disabled")
+        calls.append(project_dir)
+        return []
 
     async def _fake_scan_agents(agents, *, options):
         return []
 
-    monkeypatch.setattr("agent_bom.discovery.discover_all", _unexpected_discovery)
+    monkeypatch.setattr("agent_bom.discovery.discover_all", _project_only_discovery)
     monkeypatch.setattr("agent_bom.scanners.scan_agents", _fake_scan_agents)
 
     agents, _blast_radii, _warnings, scan_sources = _run(
         run_scan_pipeline(
-            safe_path=lambda value: Path(value),
+            safe_path=Path,
             config_path=str(tmp_path),
             no_discover=True,
             offline=True,
@@ -523,7 +544,19 @@ def test_scan_pipeline_no_discover_excludes_ambient_agents(monkeypatch, tmp_path
     )
 
     assert agents == []
+    assert calls == [str(tmp_path)]
     assert "agent_discovery" not in scan_sources
+
+
+def test_scan_pipeline_no_discover_without_target_skips_discovery(monkeypatch):
+    from agent_bom.mcp_server_scan import run_scan_pipeline
+
+    def _unexpected_discovery(*_args, **_kwargs):
+        raise AssertionError("ambient discovery must be disabled")
+
+    monkeypatch.setattr("agent_bom.discovery.discover_all", _unexpected_discovery)
+    agents, _b, _w, _s = _run(run_scan_pipeline(safe_path=Path, no_discover=True, offline=True))
+    assert agents == []
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
@@ -531,29 +564,31 @@ def test_scan_tool_forwards_no_discover_for_deterministic_scope(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    result = _call_tool(create_mcp_server(), "scan", {"config_path": ".", "no_discover": True})
+    result = _call_tool(create_mcp_server(profile="full"), "scan", {"config_path": ".", "no_discover": True})
 
     assert result["status"] == "no_agents_found"
     assert mock_pipeline.call_args.kwargs["no_discover"] is True
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_scan_default_read_only_contract_does_not_refresh_db_and_uses_offline_scan(mock_pipeline):
-    """Default read-only scan must avoid DB refresh and online vulnerability scans."""
+def test_scan_default_does_not_refresh_db_and_looks_up_online(mock_pipeline, monkeypatch):
+    """Default scan never refreshes the local DB; lookups are online unless offline is configured."""
     mock_pipeline.return_value = ([], [], [], [])
+    monkeypatch.delenv("AGENT_BOM_OFFLINE", raising=False)
+    monkeypatch.delenv("AGENT_BOM_VULN_DB_OFFLINE", raising=False)
 
     from agent_bom.mcp_server import create_mcp_server
 
     def _unexpected_sync(*_args, **_kwargs):
         raise AssertionError("default MCP scan must not refresh the vulnerability DB")
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch("agent_bom.db.sync.sync_db", side_effect=_unexpected_sync):
         result = _call_tool(server, "scan")
 
     assert result["status"] == "no_agents_found"
     _args, kwargs = mock_pipeline.call_args
-    assert kwargs["offline"] is True
+    assert kwargs["offline"] is False
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
@@ -564,7 +599,7 @@ def test_scan_online_db_refresh_requires_explicit_opt_in(mock_pipeline):
 
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with (
         patch("agent_bom.db.schema.db_freshness_days", return_value=99),
         patch("agent_bom.db.sync.sync_db", side_effect=lambda sources=None: sync_calls.append(sources)),
@@ -588,7 +623,7 @@ def test_blast_radius_not_found(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "blast_radius", {"cve_id": "CVE-9999-00000"})
     assert result["error"]["code"] == "AGENTBOM_MCP_NOT_FOUND_RESOURCE"
     assert result["error"]["category"] == "not_found"
@@ -617,21 +652,21 @@ def test_directory_tools_use_safe_path_before_impl(tool_name, impl_target):
         return json.dumps({"directory": directory})
 
     with patch("agent_bom.mcp_server._safe_path", return_value=safe_path), patch(impl_target, side_effect=_fake_impl):
-        server = create_mcp_server()
+        server = create_mcp_server(profile="full")
         result = _call_tool(server, tool_name, {"directory": "/tmp/../unsafe"})
 
     assert captured["directory"] == str(safe_path)
     assert result["directory"] == str(safe_path)
 
 
-@patch("agent_bom.parsers.external_scanners.detect_and_parse")
+@patch("agent_bom.findings_push.parse_push_report")
 def test_ingest_external_scan_sanitizes_errors(mock_detect):
     """External scan ingestion should not leak raw paths or URLs in errors."""
     from agent_bom.mcp_server import create_mcp_server
 
     mock_detect.side_effect = Exception("failed to parse https://example.com/report at /Users/mohamedsaad/secret.txt " + ("x" * 400))
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     # parse_only stays an allowed read (the write path is destructive-gated, #3681);
     # error sanitization runs in the parse path so this still exercises the envelope.
     result = _call_tool(server, "ingest_external_scan", {"scan_json": "{}", "parse_only": True})
@@ -679,7 +714,7 @@ def test_diff_write_requires_findings_scope(mock_diff):
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("read")):
         result = _call_tool(server, "diff", {})
 
@@ -695,7 +730,7 @@ def test_diff_write_accepts_operator_findings_scope(mock_diff):
     from agent_bom.mcp_server import create_mcp_server
 
     mock_diff.return_value = json.dumps({"status": "ok"})
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write")):
         result = _call_tool(server, "diff", {})
 
@@ -709,7 +744,7 @@ def test_access_review_write_requires_identity_scope(mock_access_review):
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("read")):
         result = _call_tool(server, "access_review", {})
 
@@ -725,7 +760,7 @@ def test_access_review_write_accepts_operator_identity_scope(mock_access_review)
     from agent_bom.mcp_server import create_mcp_server
 
     mock_access_review.return_value = json.dumps({"status": "ok"})
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,identity:write")):
         result = _call_tool(server, "access_review", {})
 
@@ -733,13 +768,13 @@ def test_access_review_write_accepts_operator_identity_scope(mock_access_review)
     mock_access_review.assert_called_once()
 
 
-@patch("agent_bom.parsers.external_scanners.detect_and_parse")
+@patch("agent_bom.findings_push.parse_push_report")
 def test_ingest_external_scan_write_denied_for_read_scope(mock_detect):
     """A read-scope/unauthenticated caller cannot write (parse_only=False)."""
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("read")):
         result = _call_tool(
             server,
@@ -754,13 +789,13 @@ def test_ingest_external_scan_write_denied_for_read_scope(mock_detect):
     mock_detect.assert_not_called()
 
 
-@patch("agent_bom.parsers.external_scanners.detect_and_parse")
+@patch("agent_bom.findings_push.parse_push_report")
 def test_ingest_external_scan_write_denied_without_findings_write_scope(mock_detect):
     """Admin baseline without findings:write is still blocked (defense in depth)."""
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin")):
         result = _call_tool(
             server,
@@ -773,14 +808,14 @@ def test_ingest_external_scan_write_denied_without_findings_write_scope(mock_det
     mock_detect.assert_not_called()
 
 
-@patch("agent_bom.parsers.external_scanners.detect_and_parse")
+@patch("agent_bom.findings_push.parse_push_report")
 def test_ingest_external_scan_write_allowed_with_findings_write_scope(mock_detect):
     """A caller with findings:write is allowed through to the handler."""
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    mock_detect.return_value = []  # no packages -> no network, deterministic
-    server = create_mcp_server()
+    mock_detect.return_value = ([], [])  # no findings -> no network, deterministic
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write")):
         result = _call_tool(
             server,
@@ -793,14 +828,14 @@ def test_ingest_external_scan_write_allowed_with_findings_write_scope(mock_detec
     mock_detect.assert_called_once()
 
 
-@patch("agent_bom.parsers.external_scanners.detect_and_parse")
+@patch("agent_bom.findings_push.parse_push_report")
 def test_ingest_external_scan_parse_only_allowed_without_scope(mock_detect):
     """parse_only stays a read: no control-plane mutation, no scope required."""
     from agent_bom import mcp_server
     from agent_bom.mcp_server import create_mcp_server
 
-    mock_detect.return_value = []
-    server = create_mcp_server()
+    mock_detect.return_value = ([], [])
+    server = create_mcp_server(profile="full")
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("")):
         result = _call_tool(
             server,
@@ -815,16 +850,146 @@ def test_ingest_external_scan_parse_only_allowed_without_scope(mock_detect):
 
 
 def test_ingest_external_scan_annotation_is_write():
-    """The tool must advertise a mutating annotation, not readOnlyHint=true."""
+    """The tool must advertise a mutating annotation, not read_only_hint=true."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = {t.name: t for t in _run(server.list_tools())}
     tool = tools["ingest_external_scan"]
     ann = tool.annotations
     assert ann is not None
-    assert ann.readOnlyHint is False, ann
-    assert ann.destructiveHint is True, ann
+    assert ann.read_only_hint is False, ann
+    assert ann.destructive_hint is True, ann
+
+
+# ---------------------------------------------------------------------------
+# Tool: runtime_evidence_ingest — durable-write authorization
+#
+# The API credential authorizes the source. It does not replace the MCP
+# operator token/role/scope/reason required to invoke a durable write.
+# ---------------------------------------------------------------------------
+
+
+def _call_runtime_evidence_impl(**overrides):
+    from agent_bom.mcp_tools.runtime_evidence import runtime_evidence_ingest_impl
+
+    arguments = {
+        "source_id": "edr-1",
+        "signals_json": "[]",
+        "operator_role": "admin",
+        "operator_scopes": "findings:write",
+        "reason": "ingest approved runtime evidence",
+        "_authenticated_actor": "operator-token",
+        "_truncate_response": lambda value: value,
+        **overrides,
+    }
+    return json.loads(_run(runtime_evidence_ingest_impl(**arguments)))
+
+
+@patch("agent_bom.mcp_tools.runtime_evidence.runtime_evidence_ingest_impl")
+def test_runtime_evidence_ingest_blocks_stdio_before_handler(mock_ingest):
+    """Stdio and tokens missing the admin role cannot reach persistence."""
+    from agent_bom import mcp_server
+    from agent_bom.mcp_server import create_mcp_server
+
+    server = create_mcp_server(profile="full")
+    for auth_scopes in ("", "findings:write"):
+        with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta(auth_scopes)):
+            result = _call_tool(
+                server,
+                "runtime_evidence_ingest",
+                {"source_id": "edr-1", "signals_json": "[]"},
+            )
+
+        assert result.get("status") == "blocked", result
+        assert result.get("required_role") == "admin", result
+    mock_ingest.assert_not_called()
+
+
+@patch("agent_bom.mcp_tools.runtime_evidence.runtime_evidence_ingest_impl")
+def test_runtime_evidence_ingest_requires_findings_write_scope(mock_ingest):
+    """An authenticated admin token without findings:write stays blocked."""
+    from agent_bom import mcp_server
+    from agent_bom.mcp_server import create_mcp_server
+
+    server = create_mcp_server(profile="full")
+    with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin")):
+        result = _call_tool(
+            server,
+            "runtime_evidence_ingest",
+            {
+                "source_id": "edr-1",
+                "signals_json": "[]",
+                "operator_role": "admin",
+                "operator_scopes": "findings:write",
+                "reason": "ingest approved runtime evidence",
+            },
+        )
+
+    assert result.get("status") == "blocked", result
+    assert result.get("required_scope") == "findings:write", result
+    mock_ingest.assert_not_called()
+
+
+def test_runtime_evidence_ingest_impl_requires_audit_context():
+    """The handler independently rejects a missing audit reason before ingest."""
+    with patch("agent_bom.cloud.runtime_evidence_client.push_runtime_evidence") as mock_ingest:
+        result = _call_runtime_evidence_impl(reason="")
+
+    assert result.get("status") == "blocked", result
+    assert "audit reason" in result.get("error", ""), result
+    mock_ingest.assert_not_called()
+
+
+def test_runtime_evidence_ingest_allows_authorized_operator_and_delegates_api_auth(monkeypatch):
+    from agent_bom import mcp_server
+    from agent_bom.mcp_server import create_mcp_server
+
+    monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-alpha")
+    args = dict(
+        source_id="edr-1", signals_json="[]", operator_role="admin", operator_scopes="findings:write", reason="approved runtime evidence"
+    )
+    response = dict(source_id="edr-1", tenant_id="tenant-alpha", accepted=0, persisted=0, rejected_stale=0, rejected_incomplete=0)
+    with (
+        patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write")),
+        patch("agent_bom.cloud.runtime_evidence_client.push_runtime_evidence", return_value=response) as push,
+    ):
+        result = _call_tool(create_mcp_server(profile="full"), "runtime_evidence_ingest", args)
+    assert result["tenant_id"] == "tenant-alpha"
+    assert push.call_args.kwargs["tenant_id"] == "tenant-alpha"
+    assert "secret" not in push.call_args.kwargs
+
+
+def test_runtime_evidence_ingest_rejects_mismatched_api_receipt(monkeypatch):
+    monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-alpha")
+    with patch("agent_bom.cloud.runtime_evidence_client.push_runtime_evidence", return_value={"source_id": "edr-1", "tenant_id": "other"}):
+        result = _call_runtime_evidence_impl()
+    assert result == {"error": "runtime evidence source authentication failed"}
+
+
+def test_runtime_evidence_ingest_unexpected_error_is_generic(caplog, monkeypatch):
+    monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-alpha")
+    with patch(
+        "agent_bom.cloud.runtime_evidence_client.push_runtime_evidence",
+        side_effect=RuntimeError("token=top-secret at /private/customer/runtime.db"),
+    ):
+        result = _call_runtime_evidence_impl()
+    assert result == {"error": "An internal error occurred. Please contact support."}
+    assert "top-secret" not in caplog.text
+    assert "/private/customer/runtime.db" not in caplog.text
+
+
+def test_runtime_evidence_ingest_reports_partial_when_postwrite_audit_fails(monkeypatch):
+    monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-alpha")
+    response = dict(source_id="edr-1", tenant_id="tenant-alpha", accepted=1, persisted=1, rejected_stale=0, rejected_incomplete=0)
+    with (
+        patch("agent_bom.cloud.runtime_evidence_client.push_runtime_evidence", return_value=response),
+        patch("agent_bom.api.audit_log.log_action", side_effect=RuntimeError("audit sink unavailable")),
+    ):
+        result = _call_runtime_evidence_impl()
+    assert result["persisted"] == 1
+    assert result["status"] == "partial"
+    assert result["audit_status"] == "unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +1003,7 @@ def test_policy_check_valid(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     policy = json.dumps({"rules": [{"id": "no-critical", "severity_gte": "critical", "action": "fail"}]})
     result = _call_tool(server, "policy_check", {"policy_json": policy})
     assert result["passed"] is True
@@ -848,7 +1013,7 @@ def test_policy_check_invalid_json():
     """Invalid JSON should return error."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "policy_check", {"policy_json": "not valid json"})
     assert "error" in result
     assert "Invalid JSON" in result["error"]
@@ -873,7 +1038,7 @@ def test_generate_sbom_cyclonedx(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "generate_sbom", {"format": "cyclonedx"})
     assert "bomFormat" in result
     assert result["bomFormat"] == "CycloneDX"
@@ -885,7 +1050,7 @@ def test_generate_sbom_no_agents(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "generate_sbom", {"format": "cyclonedx"})
     assert "error" in result
 
@@ -917,14 +1082,30 @@ def test_cli_mcp_server_transport_options():
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def persisted_compliance_available():
+    """Local-scan contracts must not depend on prior tests leaving tenant evidence."""
+    with (
+        patch("agent_bom.mcp_tools.compliance_persisted._has_persisted_evidence", return_value=True),
+        patch(
+            "agent_bom.mcp_tools.compliance_persisted._persisted",
+            new=AsyncMock(return_value=({"source": "persisted_tenant_compliance", "summary": {}}, None)),
+        ) as persisted,
+    ):
+        yield persisted
+
+
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_compliance_no_agents(mock_pipeline):
+def test_compliance_no_agents(mock_pipeline, persisted_compliance_available):
     """Compliance with no evidence must be unevaluated, never a clean pass."""
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
-    result = _call_tool(server, "compliance", {})
+    server = create_mcp_server(profile="full")
+    result = _call_tool(server, "compliance", {"source": "local_scan"})
+    persisted_compliance_available.assert_not_awaited()
+    mock_pipeline.assert_awaited_once()
+    assert result["source"] == "local_scan"
     assert result["overall_score"] == 0.0
     assert result["overall_status"] == "no_data"
     assert result["evaluated_controls"] == 0
@@ -932,13 +1113,13 @@ def test_compliance_no_agents(mock_pipeline):
     assert result["unscored_catalog_entries"] > 0
     assert len(result["owasp_llm_top10"]) == 10
     assert len(result["mitre_atlas"]) >= 50
-    assert len(result["nist_ai_rmf"]) == 14
+    assert len(result["nist_ai_rmf"]) == 10
     assert all(control["status"] == "not_applicable" for control in result["owasp_llm_top10"])
     assert all(control["status"] == "not_evaluated" for control in result["nist_ai_rmf"])
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_compliance_with_findings(mock_pipeline):
+def test_compliance_with_findings(mock_pipeline, persisted_compliance_available):
     """Compliance with high-severity findings should fail."""
     from agent_bom.models import (
         Agent,
@@ -976,8 +1157,11 @@ def test_compliance_with_findings(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [br], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
-    result = _call_tool(server, "compliance", {})
+    server = create_mcp_server(profile="full")
+    result = _call_tool(server, "compliance", {"source": "local_scan"})
+    persisted_compliance_available.assert_not_awaited()
+    mock_pipeline.assert_awaited_once()
+    assert result["source"] == "local_scan"
     assert result["overall_status"] == "fail"
     assert result["overall_score"] < 100.0
 
@@ -998,7 +1182,7 @@ def test_remediate_no_agents(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "remediate", {})
     assert result["package_fixes"] == []
     assert result["credential_fixes"] == []
@@ -1023,7 +1207,7 @@ def test_remediate_returns_plan(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "remediate", {})
     assert "generated_at" in result
     assert "package_fixes" in result
@@ -1063,11 +1247,11 @@ def test_tool_parameters_have_descriptions():
     """
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = _run(server.list_tools())
 
     for tool in tools:
-        schema = tool.inputSchema
+        schema = tool.input_schema
         props = schema.get("properties", {})
         for param_name, param_schema in props.items():
             assert "description" in param_schema, f"Tool '{tool.name}' param '{param_name}' is missing a description"
@@ -1093,7 +1277,7 @@ def test_scan_with_transitive(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     _call_tool(server, "scan", {"transitive": True, "auto_update_db": False})
     _args, kwargs = mock_pipeline.call_args
     assert kwargs.get("transitive") is True or (len(_args) > 4 and _args[4] is True)
@@ -1113,7 +1297,7 @@ def test_scan_with_fail_severity_pass(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "scan", {"fail_severity": "critical", "auto_update_db": False})
     assert result["gate_status"] == "pass"
     assert result["gate_severity"] == "critical"
@@ -1150,7 +1334,7 @@ def test_scan_with_fail_severity_fail(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [br], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "scan", {"fail_severity": "high", "auto_update_db": False})
     assert result["gate_status"] == "fail"
 
@@ -1169,7 +1353,7 @@ def test_scan_with_policy(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     policy = {"rules": [{"id": "no-crit", "severity_gte": "critical", "action": "fail"}]}
     result = _call_tool(server, "scan", {"policy": policy, "auto_update_db": False})
     assert "policy_results" in result
@@ -1207,7 +1391,7 @@ def test_scan_with_policy_fail_action_surfaces_failure(mock_pipeline):
     mock_pipeline.return_value = ([mock_agent], [br], [], ["agent_discovery"])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     policy = {"rules": [{"id": "fail-high", "severity_gte": "high", "action": "fail"}]}
     result = _call_tool(server, "scan", {"policy": policy, "auto_update_db": False})
     assert result["policy_results"]["passed"] is False
@@ -1223,7 +1407,7 @@ def test_where_returns_clients():
     """where tool should return list of MCP clients with config paths."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "where", {})
     assert "clients" in result
     assert "platform" in result
@@ -1255,7 +1439,7 @@ def test_inventory_returns_agents(mock_discover, mock_extract):
     mock_extract.return_value = []
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "inventory", {})
     assert "agents" in result
     assert result["total_agents"] == 1
@@ -1268,9 +1452,37 @@ def test_inventory_no_agents(mock_discover):
     mock_discover.return_value = []
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "inventory", {})
     assert result["status"] == "no_agents_found"
+
+
+@patch("agent_bom.discovery.discover_all")
+def test_tool_risk_assessment_default_does_not_require_process_approval(mock_discover):
+    """The default protocol-read-only path remains usable without stdio launch."""
+    from agent_bom.mcp_server import create_mcp_server
+
+    mock_discover.return_value = []
+    result = _call_tool(create_mcp_server(profile="full"), "tool_risk_assessment", {})
+
+    assert result["status"] == "no_servers_found"
+    mock_discover.assert_called_once_with(project_dir=None)
+
+
+@patch("agent_bom.discovery.discover_all")
+def test_tool_risk_assessment_stdio_opt_in_requires_authenticated_operator(mock_discover):
+    """A tool argument cannot self-authorize host process execution."""
+    from agent_bom.mcp_server import create_mcp_server
+
+    result = _call_tool(
+        create_mcp_server(profile="full"),
+        "tool_risk_assessment",
+        {"allow_command_execution": True},
+    )
+
+    assert result["status"] == "blocked"
+    assert "authenticated operator token" in result["error"]
+    mock_discover.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1294,7 +1506,7 @@ def test_diff_no_baseline(mock_pipeline):
     with patch("agent_bom.history.latest_report", return_value=None), patch("agent_bom.history.save_report"):
         from agent_bom.mcp_server import create_mcp_server
 
-        server = create_mcp_server()
+        server = create_mcp_server(profile="full")
         from agent_bom import mcp_server
 
         with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write")):
@@ -1309,7 +1521,7 @@ def test_diff_no_agents(mock_pipeline):
     mock_pipeline.return_value = ([], [], [], [])
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     from agent_bom import mcp_server
 
     with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write")):
@@ -1330,7 +1542,7 @@ def test_verify_returns_result(mock_integrity, mock_provenance):
     mock_provenance.return_value = None
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "verify", {"package": "express@4.18.2", "ecosystem": "npm"})
     assert result["package"] == "express"
     assert result["version"] == "4.18.2"
@@ -1348,7 +1560,7 @@ def test_resource_registry_servers():
     """registry://servers resource should return valid JSON."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     resources = _run(server.list_resources())
     uris = [str(r.uri) for r in resources]
     assert "registry://servers" in uris
@@ -1358,7 +1570,7 @@ def test_resource_policy_template():
     """policy://template resource should return valid policy JSON."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     resources = _run(server.list_resources())
     uris = [str(r.uri) for r in resources]
     assert "policy://template" in uris
@@ -1368,7 +1580,7 @@ def test_resource_tool_metrics():
     """metrics://tools resource should be discoverable."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     resources = _run(server.list_resources())
     uris = [str(r.uri) for r in resources]
     assert "metrics://tools" in uris
@@ -1378,7 +1590,7 @@ def test_resources_include_trust_and_hardening_contracts():
     """MCP resources should expose schema, hardening, and compliance guidance."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     resources = _run(server.list_resources())
     uris = {str(r.uri) for r in resources}
     assert "schema://inventory-v1" in uris
@@ -1390,7 +1602,7 @@ def test_mcp_hardening_resource_includes_nsa_control_mapping():
     """MCP hardening resource should expose the NSA-informed operator controls."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     content = _run(server.read_resource("bestpractices://mcp-hardening"))
     payload = json.loads(content[0].content)
 
@@ -1409,7 +1621,7 @@ def test_prompts_include_agentic_workflow_recipes():
     """MCP prompts should expose multi-step recipes, not only raw tools."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     prompts = _run(server.list_prompts())
     names = {prompt.name for prompt in prompts}
     assert "quick-audit" in names
@@ -1427,14 +1639,21 @@ def test_where_tool_returns_json():
     """where tool should return valid JSON with error handling."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "where", {})
     assert "clients" in result
     assert "platform" in result
 
 
+@pytest.fixture
+def local_export_mode(monkeypatch):
+    """graph_export scans locally only when nothing binds the server to a tenant or a Postgres control plane."""
+    for name in ("AGENT_BOM_TENANT_ID", "AGENT_BOM_MCP_TENANT_ID", "AGENT_BOM_POSTGRES_URL", "AGENT_BOM_DB"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_graph_export_uses_scan_pipeline_tuple_contract(mock_pipeline):
+def test_graph_export_uses_scan_pipeline_tuple_contract(mock_pipeline, local_export_mode):
     """graph_export should serialize nodes from the tuple-style scan pipeline result."""
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.models import Agent, AgentType, MCPServer, Package, TransportType, Vulnerability
@@ -1445,7 +1664,7 @@ def test_graph_export_uses_scan_pipeline_tuple_contract(mock_pipeline):
     agent = Agent(name="claude", agent_type=AgentType.CLAUDE_DESKTOP, config_path="/tmp/test", mcp_servers=[server_obj])
     mock_pipeline.return_value = ([agent], [], [], ["agent_discovery"])
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "graph_export", {"format": "json"})
     assert result["nodes"]
     assert any(node["kind"] == "agent" for node in result["nodes"])
@@ -1453,7 +1672,7 @@ def test_graph_export_uses_scan_pipeline_tuple_contract(mock_pipeline):
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_graph_export_mermaid_limit_zero_renders_full_graph(mock_pipeline):
+def test_graph_export_mermaid_limit_zero_renders_full_graph(mock_pipeline, local_export_mode):
     """graph_export should pass the full-render sentinel through for Mermaid output."""
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.models import Agent, AgentType, MCPServer, Package, TransportType
@@ -1475,9 +1694,9 @@ def test_graph_export_mermaid_limit_zero_renders_full_graph(mock_pipeline):
     )
     mock_pipeline.return_value = ([agent], [], [], ["agent_discovery"])
 
-    server = create_mcp_server()
     with patch("agent_bom.output.graph_export.to_mermaid", return_value="graph LR") as mermaid_mock:
-        content_blocks, _meta = _run(server.call_tool("graph_export", {"format": "mermaid", "mermaid_limit": 0}))
+        server = create_mcp_server(profile="full")
+        content_blocks = _run(server.call_tool("graph_export", {"format": "mermaid", "mermaid_limit": 0})).content
 
     assert content_blocks[0].text == "graph LR"
     mermaid_mock.assert_called_once()
@@ -1485,20 +1704,20 @@ def test_graph_export_mermaid_limit_zero_renders_full_graph(mock_pipeline):
 
 
 @patch("agent_bom.mcp_server._run_scan_pipeline")
-def test_graph_export_passes_through_pipeline_error_payload(mock_pipeline):
+def test_graph_export_passes_through_pipeline_error_payload(mock_pipeline, local_export_mode):
     """graph_export should return a pipeline error payload instead of crashing on string results."""
     from agent_bom.mcp_server import create_mcp_server
 
     mock_pipeline.return_value = json.dumps({"error": "blocked path"})
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     result = _call_tool(server, "graph_export", {"format": "json"})
     assert result == {"error": "blocked path"}
 
 
 def test_registry_cache_returns_same_instance():
     """Registry cache should return the same data on repeated calls."""
-    import agent_bom.mcp_server as mod
+    from agent_bom import mcp_server as mod
 
     mod._registry_cache = None  # Reset cache
     data1 = mod._get_registry_data()
@@ -1508,13 +1727,13 @@ def test_registry_cache_returns_same_instance():
 
 
 def test_scan_with_invalid_severity_gate():
-    """Invalid fail_severity should raise ToolError (isError=True in MCP protocol)."""
-    from mcp.server.fastmcp.exceptions import ToolError
+    """Invalid fail_severity should raise ToolError (is_error=True in MCP protocol)."""
+    from mcp.server.mcpserver.exceptions import ToolError
 
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.models import Agent, AgentType, MCPServer, TransportType
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch("agent_bom.mcp_server._run_scan_pipeline") as mock_pipeline:
         mock_agent = Agent(
             name="test-agent",
@@ -1533,7 +1752,7 @@ def test_scan_surfaces_warnings():
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.models import Agent, AgentType, MCPServer, TransportType
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch("agent_bom.mcp_server._run_scan_pipeline") as mock_pipeline:
         mock_agent = Agent(
             name="test-agent",
@@ -1553,7 +1772,7 @@ def test_scan_no_agents_with_warnings():
     """Scan with no agents should still surface warnings."""
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     with patch("agent_bom.mcp_server._run_scan_pipeline") as mock_pipeline:
         mock_pipeline.return_value = ([], [], ["SBOM file too large"], [])
 
@@ -1699,10 +1918,8 @@ def test_safe_path_traversal():
 def test_sdk_check_names_an_incompatible_major_distinctly():
     """An installed-but-incompatible SDK must not read as "not installed".
 
-    ``check_mcp_sdk`` only did ``import mcp``, which succeeds on mcp 2.x — the
-    major that removed ``mcp.server.fastmcp``. Users got "install
-    agent-bom[mcp-server]", the exact command they had just run, for a problem
-    that installing more could never fix.
+    An SDK lacking the server entry point receives the supported version range
+    rather than a generic missing-package diagnosis.
     """
     import builtins
 
@@ -1711,8 +1928,8 @@ def test_sdk_check_names_an_incompatible_major_distinctly():
     real_import = builtins.__import__
 
     def _fastmcp_missing(name, *args, **kwargs):
-        if name == "mcp.server.fastmcp" or name.startswith("mcp.server.fastmcp."):
-            raise ModuleNotFoundError("No module named 'mcp.server.fastmcp'")
+        if name == "mcp.server.mcpserver" or name.startswith("mcp.server.mcpserver."):
+            raise ModuleNotFoundError("No module named 'mcp.server.mcpserver'")
         return real_import(name, *args, **kwargs)
 
     with patch.object(builtins, "__import__", _fastmcp_missing):
@@ -1721,7 +1938,7 @@ def test_sdk_check_names_an_incompatible_major_distinctly():
 
     message = str(excinfo.value)
     assert "incompatible" in message.lower(), message
-    assert "<2" in message or "2.x" in message, message
+    assert "mcp>=2.3,<3" in message, message
 
 
 def test_sdk_check_still_reports_a_genuinely_missing_sdk():
@@ -1731,3 +1948,66 @@ def test_sdk_check_still_reports_a_genuinely_missing_sdk():
     with patch.dict(sys.modules, {"mcp": None}):
         with pytest.raises(ImportError, match="mcp SDK is required"):
             check_mcp_sdk()
+
+
+def test_ingest_external_scan_keeps_code_findings_out_of_package_inventory(monkeypatch):
+    from agent_bom.mcp_server import create_mcp_server
+    from tests.test_external_scanners import SARIF_BASIC
+
+    monkeypatch.delenv("AGENT_BOM_API_URL", raising=False)
+    server = create_mcp_server(profile="full")
+    result = _call_tool(server, "ingest_external_scan", {"scan_json": json.dumps(SARIF_BASIC), "parse_only": True})
+    assert result["packages"] == 0
+    assert result["findings"] == 1
+    assert result["ingested"] == []
+
+
+def test_ingest_external_scan_sends_typed_file_findings(monkeypatch):
+    from agent_bom import mcp_server
+    from tests.test_external_scanners import SARIF_BASIC
+
+    captured = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def ingest_findings(self, findings, **kwargs):
+            captured.extend(findings)
+            return {"ingested": len(findings)}
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("AGENT_BOM_API_URL", "https://control.example.test")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "test-only-token")
+    monkeypatch.setattr("agent_bom.client.AgentBomClient", Client)
+    monkeypatch.setattr(mcp_server, "_current_tool_request", _fixed_request_meta("admin,findings:write"))
+    server = mcp_server.create_mcp_server(profile="full")
+    result = _call_tool(server, "ingest_external_scan", {"scan_json": json.dumps(SARIF_BASIC)})
+    assert result["control_plane"]["ingested"] == 1
+    assert result["packages"] == 0
+    assert captured[0]["finding_type"] == "SAST"
+    assert captured[0]["asset"]["asset_type"] == "source_file"
+    assert "package" not in captured[0]
+
+
+@patch("agent_bom.mcp_tools.endpoint_connectors.endpoint_sync_impl")
+def test_endpoint_sync_rejects_self_asserted_admin_without_authenticated_scope(mock_sync):
+    from agent_bom import mcp_server
+
+    server = mcp_server.create_mcp_server(profile="full")
+    for scopes in ("", "read", "admin", "connectors:write"):
+        with patch.object(mcp_server, "_current_tool_request", _fixed_request_meta(scopes)):
+            result = _call_tool(
+                server,
+                "endpoint_sync",
+                {
+                    "connection_id": "fixture",
+                    "operator_role": "admin",
+                    "operator_scopes": "connectors:write",
+                    "reason": "fixture collection",
+                },
+            )
+        assert result["status"] == "blocked"
+    mock_sync.assert_not_called()

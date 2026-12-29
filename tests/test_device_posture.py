@@ -52,7 +52,8 @@ def test_crowdstrike_edr_payload_normalizes():
     assert sig.source == "crowdstrike"
     assert sig.device_id == "cs-abc"
     assert sig.managed is True  # a reporting CrowdStrike sensor = managed
-    assert sig.compliant is True  # normal + not reduced-functionality
+    assert sig.compliant is None  # sensor health is not policy compliance
+    assert sig.attributes["sensor_healthy"] is True
     assert sig.os_version == "14.5"
 
 
@@ -61,7 +62,8 @@ def test_crowdstrike_reduced_functionality_is_not_compliant():
     payload = {"resources": [{"device_id": "cs-x", "status": "normal", "reduced_functionality_mode": "yes"}]}
     sig = conn.normalize(payload, tenant_id="t")[0]
     assert sig.managed is True
-    assert sig.compliant is False
+    assert sig.compliant is None
+    assert sig.attributes["sensor_healthy"] is False
 
 
 def test_crowdstrike_sparse_host_is_unknown_not_compliant():
@@ -349,11 +351,12 @@ def test_gateway_blocks_noncompliant_device_end_to_end():
             return {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
 
         settings = GatewaySettings(
+            trusted_context_proxy_cidrs=("127.0.0.1/32",),
             registry=UpstreamRegistry([UpstreamConfig(name="filesystem", url="http://fs.local:8100")]),
             policy={},
             upstream_caller=ok_caller,
         )
-        client = TestClient(create_gateway_app(settings))
+        client = TestClient(create_gateway_app(settings), client=("127.0.0.1", 7777))
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_files", "arguments": {}}}
 
         blocked = client.post("/mcp/filesystem", json=message, headers={"x-agent-device-id": "dev-bad"})

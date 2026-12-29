@@ -17,10 +17,11 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
+from agent_bom.core.severity import SEVERITY_RANK
 from agent_bom.event_normalization import build_event_ref, build_event_relationships
 from agent_bom.graph.container import UnifiedGraph
+from agent_bom.graph.interaction_risk_ids import interaction_risk_agent_ids
 from agent_bom.graph.risk_scale import RISK_SCALE_MAX
-from agent_bom.graph.severity import SEVERITY_RANK
 from agent_bom.graph.types import EntityType
 from agent_bom.posture_streaming import PostureEvent, WebhookDestination, WebhookOutbox, default_webhook_outbox
 from agent_bom.security import sanitize_error
@@ -38,13 +39,16 @@ class PriorGraphView(Protocol):
     """
 
     @property
-    def nodes(self) -> Mapping[str, Any]: ...
+    def nodes(self) -> Mapping[str, Any]:
+        """Nodes of the prior graph keyed by node id."""
 
     @property
-    def attack_paths(self) -> Sequence[Any]: ...
+    def attack_paths(self) -> Sequence[Any]:
+        """Attack paths of the prior graph."""
 
     @property
-    def interaction_risks(self) -> Sequence[Any]: ...
+    def interaction_risks(self) -> Sequence[Any]:
+        """Interaction risks of the prior graph."""
 
 
 def _graph_node_ref(
@@ -59,6 +63,7 @@ def _graph_node_ref(
     node = graph.nodes.get(node_id)
     if node is None:
         return None
+    assessment = getattr(node, "risk_assessment", {"status": "not_assessed", "basis": None, "scope": None})
     return build_event_ref(
         ref_type=node.entity_type.value,
         ref_id=node.id,
@@ -68,6 +73,10 @@ def _graph_node_ref(
             "severity": node.severity,
             "status": node.status.value if hasattr(node.status, "value") else str(node.status),
             "risk_score": node.risk_score,
+            # Event-reference attributes are scalar by contract.
+            "risk_assessment_status": assessment["status"],
+            "risk_assessment_basis": assessment["basis"],
+            "risk_assessment_scope": assessment["scope"],
         },
     )
 
@@ -132,6 +141,7 @@ def compute_delta_alerts(
                 "scan_id": new_graph.scan_id,
                 "delta_type": "new_vulnerability",
                 "risk_score": node.risk_score,
+                "risk_assessment": getattr(node, "risk_assessment", {"status": "not_assessed", "basis": None, "scope": None}),
                 "cvss_score": node.attributes.get("cvss_score"),
                 "is_kev": node.attributes.get("is_kev", False),
                 "affected_agent_count": node.attributes.get("affected_agent_count", 0),
@@ -164,6 +174,7 @@ def compute_delta_alerts(
                 "scan_id": new_graph.scan_id,
                 "delta_type": "new_misconfiguration",
                 "risk_score": node.risk_score,
+                "risk_assessment": getattr(node, "risk_assessment", {"status": "not_assessed", "basis": None, "scope": None}),
             }
             alerts.append(
                 {
@@ -231,7 +242,7 @@ def compute_delta_alerts(
     for risk in new_graph.interaction_risks:
         key = (risk.pattern, tuple(sorted(risk.agents)))
         if key not in old_risk_keys and risk.risk_score >= 7.0:
-            node_ids = [f"agent:{a}" for a in risk.agents]
+            node_ids = interaction_risk_agent_ids(risk, new_graph)
             details = {
                 "node_ids": node_ids,
                 "scan_id": new_graph.scan_id,
@@ -446,11 +457,18 @@ def format_alerts_for_siem(alerts: list[dict[str, Any]], product_version: str = 
     """Convert delta alerts to OCSF Detection Finding format for SIEM push."""
     import time
 
-    from agent_bom.graph.severity import SEVERITY_TO_OCSF
+    from agent_bom.core.severity import SEVERITY_TO_OCSF
 
     ocsf_events = []
     for alert in alerts:
-        severity_str = alert.get("severity", "medium").lower()
+        severity_str = str(alert.get("severity") or "medium").lower()
+        alert_type = str(alert.get("type") or "graph_delta")
+        title = str(alert.get("title") or "")
+        node_ids = alert.get("node_ids")
+        primary_node = str(node_ids[0]) if isinstance(node_ids, list) and node_ids else ""
+        uid = f"delta:{alert.get('scan_id') or ''}:{alert_type}"
+        if primary_node:
+            uid = f"{uid}:{primary_node}"
         ocsf_events.append(
             {
                 "class_uid": 2004,
@@ -463,12 +481,12 @@ def format_alerts_for_siem(alerts: list[dict[str, Any]], product_version: str = 
                 "status_id": 1,
                 "status": "New",
                 "time": int(time.time() * 1000),
-                "message": alert["title"],
+                "message": title,
                 "finding_info": {
-                    "title": alert["title"],
-                    "desc": alert["description"],
-                    "types": [alert["type"]],
-                    "uid": f"delta:{alert['scan_id']}:{alert['type']}:{alert.get('node_ids', [''])[0]}",
+                    "title": title,
+                    "desc": str(alert.get("description") or ""),
+                    "types": [alert_type],
+                    "uid": uid,
                 },
                 "metadata": {
                     "product": {

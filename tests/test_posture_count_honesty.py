@@ -19,6 +19,7 @@ from agent_bom.api.models import JobStatus, ScanJob, ScanRequest
 from agent_bom.api.server import app
 from agent_bom.api.store import InMemoryJobStore
 from agent_bom.models import Agent, AgentType, MCPServer
+from tests._host_discovery import host_bound_to
 
 # ── /v1/agents/{name}: total_vulnerabilities vs severity_breakdown ──────────
 
@@ -50,12 +51,18 @@ def _job_store_with_unrated_blast() -> InMemoryJobStore:
     blast += [{"severity": "unknown", "affected_agents": ["unrated-agent"]} for _ in range(3)]
     blast += [{"severity": "none", "affected_agents": ["unrated-agent"]}]
     blast += [{"severity": "", "affected_agents": ["unrated-agent"]}]
+    for index, row in enumerate(blast, start=1000):
+        row["vulnerability_id"] = f"CVE-2026-{index}"
+        row["package"] = "fixture@1.0.0"
+        row["affected_agent_ids"] = [_agent_with_unrated_blast()[0].canonical_id]
     job.result = {"scan_id": "scan-unrated", "blast_radius": blast}
     store.put(job)
     return store
 
 
 def test_agent_detail_severity_breakdown_sums_to_total(monkeypatch):
+    for key, value in host_bound_to("default").items():
+        monkeypatch.setenv(key, value)
     """``total_vulnerabilities`` must equal the sum of ``severity_breakdown``."""
     monkeypatch.setattr("agent_bom.discovery.discover_all", _agent_with_unrated_blast)
     monkeypatch.setattr("agent_bom.api.routes.discovery._get_store", _job_store_with_unrated_blast)

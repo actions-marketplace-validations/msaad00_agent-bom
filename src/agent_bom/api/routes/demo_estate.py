@@ -11,6 +11,7 @@ import anyio.to_thread
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
+from agent_bom.api.exec_read_prewarm import schedule_exec_prewarm
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.demo_estate.presentation import EnterpriseDemoStory, build_enterprise_demo_story
 from agent_bom.rbac import require_authenticated_permission
@@ -68,8 +69,9 @@ class DemoEstateStatus(BaseModel):
     showcase_snapshot_id: str
     showcase_available: bool
     graph_owner_scan_id: str | None
-    graph_alignment: Literal["aligned", "operator_default", "unavailable"]
+    graph_alignment: Literal["aligned", "blocked", "unavailable"]
     reason: str | None = None
+    story_ready: bool = False
 
 
 def _demo_estate_enabled() -> bool:
@@ -134,6 +136,23 @@ def _cached_demo_story(tenant_id: str) -> EnterpriseDemoStory:
     return built
 
 
+def prewarm_demo_story() -> bool:
+    """Build the showcase tenant's story ahead of the first page view.
+
+    A cold build can exceed a browser request timeout on a throttled host, which
+    a visitor would otherwise see as a failed page. Returns whether a story is
+    cached for the showcase tenant afterwards.
+    """
+    from agent_bom.demo_estate.showcase_graph import SHOWCASE_TENANT
+
+    if not _demo_estate_enabled():
+        return False
+    _cached_demo_story(SHOWCASE_TENANT)
+    # The seed just moved the evidence generation: warm the exec reads before the first page view.
+    schedule_exec_prewarm(SHOWCASE_TENANT)
+    return _peek_demo_story(SHOWCASE_TENANT) is not None
+
+
 def demo_story_cache_size() -> int:
     """Number of cached tenant stories. For tests and memory assertions."""
     with _STORY_CACHE_LOCK:
@@ -175,37 +194,37 @@ async def get_enterprise_demo_story(request: Request) -> EnterpriseDemoStory:
 
 
 def _build_demo_estate_status(tenant_id: str) -> DemoEstateStatus:
-    """Reconcile the last seed decision with persisted graph state."""
+    """Report whether the demo's default graph is the synthetic showcase.
+
+    Demo mode only ever presents synthetic evidence. When the store's newest
+    snapshot is neither the showcase nor its preparation baseline, the demo is
+    ``blocked``: the
+    status withholds that snapshot's id so the demo surfaces never link to, or
+    label as sample data, evidence the demo did not create.
+    """
     from agent_bom.api.stores import _get_graph_store
-    from agent_bom.demo_estate.bootstrap import get_demo_estate_bootstrap_status
-    from agent_bom.demo_estate.showcase_graph import SHOWCASE_SCAN_ID
+    from agent_bom.demo_estate.showcase_graph import SHOWCASE_BASELINE_SCAN_ID, SHOWCASE_SCAN_ID
 
     graph_store = _get_graph_store()
-    bootstrap = get_demo_estate_bootstrap_status(tenant_id=tenant_id)
-    owner = str(graph_store.latest_snapshot_id(tenant_id=tenant_id) or "")
-    bootstrap_owner = str(bootstrap.get("graph_owner_scan_id") or "")
+    owner = str(graph_store.latest_snapshot_id(tenant_id=tenant_id, snapshot_kind="scan") or "")
     showcase_stats = graph_store.snapshot_stats(tenant_id=tenant_id, scan_id=SHOWCASE_SCAN_ID)
     showcase_available = int(showcase_stats.get("total_nodes") or 0) > 0
 
+    alignment: Literal["aligned", "blocked", "unavailable"]
+    reason: str | None = None
     if not owner:
-        alignment: Literal["aligned", "operator_default", "unavailable"] = "unavailable"
+        alignment, reason = "unavailable", "no_graph_snapshot"
     elif owner == SHOWCASE_SCAN_ID:
         alignment = "aligned"
+    elif owner == SHOWCASE_BASELINE_SCAN_ID:
+        alignment, reason = "unavailable", "showcase_preparation_incomplete"
     else:
-        alignment = "operator_default"
+        alignment, reason = "blocked", "non_demo_snapshot_present"
 
-    reason: str | None = None
-    if alignment == "unavailable":
-        reason = "no_graph_snapshot"
-    elif alignment == "operator_default":
-        reason = "operator_snapshot_preserved" if bootstrap_owner == owner else "operator_snapshot_became_default"
-
-    # The live store is authoritative for routing. The bootstrap copy provides
-    # the reason the seeder chose not to replace an operator-owned snapshot.
     return DemoEstateStatus(
         showcase_snapshot_id=SHOWCASE_SCAN_ID,
         showcase_available=showcase_available,
-        graph_owner_scan_id=owner or None,
+        graph_owner_scan_id=owner if alignment == "aligned" else None,
         graph_alignment=alignment,
         reason=reason,
     )
@@ -221,13 +240,15 @@ async def get_demo_estate_status(request: Request) -> DemoEstateStatus:
     if not _demo_estate_enabled():
         raise HTTPException(status_code=404, detail="Demo estate is not enabled")
     tenant_id = require_request_tenant_id(request)
-    return await anyio.to_thread.run_sync(_build_demo_estate_status, tenant_id)
+    status = await anyio.to_thread.run_sync(_build_demo_estate_status, tenant_id)
+    return status.model_copy(update={"story_ready": _peek_demo_story(tenant_id) is not None})
 
 
 __all__ = [
     "DEMO_STORY_CACHE_MAXSIZE",
     "DemoEstateStatus",
     "demo_story_cache_size",
+    "prewarm_demo_story",
     "get_demo_estate_status",
     "get_enterprise_demo_story",
     "reset_demo_story_cache",

@@ -54,7 +54,7 @@ function ContinueOfflineButton() {
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const { session, loading, error, reconnecting } = useAuthState();
+  const { session, loading, error, reconnecting, starting, signedOut } = useAuthState();
   const offlineReportMode = useOfflineReportMode();
 
   const needsAuth =
@@ -63,16 +63,21 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     (!error || isAuthFailure(error));
 
   useEffect(() => {
-    if (!needsAuth || offlineReportMode || pathname === "/login") return;
-    const returnTo = encodeURIComponent(pathname || "/");
+    if (!needsAuth || (offlineReportMode && !signedOut) || pathname === "/login") return;
+    const returnTo = encodeURIComponent(`${pathname || "/"}${window.location.search}${window.location.hash}`);
     router.replace(`/login?returnTo=${returnTo}`);
-  }, [needsAuth, offlineReportMode, pathname, router]);
+  }, [needsAuth, offlineReportMode, pathname, router, signedOut]);
 
   if (loading) {
     return (
       <div className="flex min-h-[calc(100vh-5rem)] flex-col items-center justify-center gap-3">
         <Loader2 className="h-6 w-6 animate-spin text-[var(--text-tertiary)]" />
-        {reconnecting ? (
+        {starting ? (
+          <div role="status" className="text-center">
+            <p className="text-sm text-[var(--foreground)]">Starting the control plane…</p>
+            <p className="mt-1 text-xs text-[var(--text-tertiary)]">The API is still booting. This page continues on its own when it is ready.</p>
+          </div>
+        ) : reconnecting ? (
           <p className="text-xs text-[var(--text-tertiary)]">Reconnecting to the control plane…</p>
         ) : null}
       </div>
@@ -86,7 +91,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   // The user asked to work from a local report. Say so plainly — nothing on
   // screen below this banner came from the control plane — and keep the way
   // back to signing in one click away.
-  if (offlineReportMode) {
+  if (offlineReportMode && !signedOut) {
     return (
       <>
         <div

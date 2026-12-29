@@ -9,7 +9,8 @@ import sys
 from copy import deepcopy
 from typing import Any
 
-from agent_bom.graph.severity import severity_policy_rank
+from agent_bom.core.severity import severity_policy_rank
+from agent_bom.evidence.asset_display import readable_asset_name, readable_asset_names
 
 # Keys whose value is credential material and must never appear in the
 # machine-readable envelope, which automation callers routinely capture and log.
@@ -61,14 +62,24 @@ def agent_mode_requested(argv: list[str] | None = None) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+# One definition per count. Vulnerabilities are unique advisories; exposures are
+# the (advisory x package x server) rows behind them; findings are every
+# unified finding type (CVE, credential, prompt, config ...), so the three
+# totals differ by design and each histogram sums to its own total.
+COUNT_DEFINITIONS: dict[str, str] = {
+    "vulnerabilities": "Unique vulnerability advisories matched (summary.total_vulnerabilities).",
+    "vulnerability_exposures": "Vulnerability exposure rows: one per advisory x affected package x server (blast_radius).",
+    "vulnerability_exposures_by_severity": "vulnerability_exposures by advisory severity label; sums to vulnerability_exposures.",
+    "severity_counts": "Deprecated alias of vulnerability_exposures_by_severity.",
+    "exposure_by_severity": "Deprecated alias of vulnerability_exposures_by_severity.",
+    "findings": "Unified findings of every type (CVE, credential, prompt, configuration, ...), one per finding x asset.",
+    "findings_by_severity": "findings by effective severity (after context adjustments); sums to findings.",
+}
+
+
 def _severity_counts(report_json: dict[str, Any]) -> dict[str, int]:
-    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
-    for item in report_json.get("blast_radius", []) or []:
-        if not isinstance(item, dict):
-            continue
-        severity = str(item.get("severity") or "unknown").lower()
-        counts[severity if severity in counts else "unknown"] += 1
-    return counts
+    blast_radius = report_json.get("blast_radius")
+    return _severity_breakdown(blast_radius if isinstance(blast_radius, list) else [], "severity_label", "severity")
 
 
 def _summary(report_json: dict[str, Any]) -> dict[str, Any]:
@@ -89,13 +100,22 @@ def _summary(report_json: dict[str, Any]) -> dict[str, Any]:
     freshness_raw = report_json.get("vuln_data_freshness")
     freshness: dict[str, Any] = freshness_raw if isinstance(freshness_raw, dict) else {}
     from agent_bom import __version__
-    from agent_bom.cloud_sdk_freshness import cloud_sdk_freshness_summary
+
+    sources_raw = report_json.get("scan_sources")
+    sources: list[Any] = sources_raw if isinstance(sources_raw, list) else []
+    # agent-bom's own cloud SDK pins matter only when this scan called a cloud
+    # API; `agent-bom doctor` reports them for every install.
+    cloud_sdk: dict[str, Any] = {}
+    if any(str(source).startswith("cloud:") for source in sources):
+        from agent_bom.cloud_sdk_freshness import cloud_sdk_freshness_summary
+
+        cloud_sdk["cloud_sdk_freshness"] = cloud_sdk_freshness_summary()
 
     return {
         "tool_version": __version__,
         "db_last_updated": freshness.get("last_updated"),
         "db_age_days": freshness.get("age_days"),
-        "cloud_sdk_freshness": cloud_sdk_freshness_summary(),
+        **cloud_sdk,
         "agents": summary.get("total_agents", summary.get("agents", len(agents))),
         "servers": summary.get(
             "total_mcp_servers",
@@ -107,7 +127,9 @@ def _summary(report_json: dict[str, Any]) -> dict[str, Any]:
         )
         or (len(inv_packages) if isinstance(inv_packages, list) else inv_packages),
         "vulnerabilities": summary.get("total_vulnerabilities", len(blast_radius)),
+        "vulnerability_exposures": len(blast_radius),
         "findings": len(findings),
+        "vulnerability_exposures_by_severity": _severity_counts(report_json),
         "severity_counts": _severity_counts(report_json),
         "posture_grade": report_json.get("posture_grade") or scorecard.get("grade"),
     }
@@ -201,15 +223,15 @@ def _compact_exposure(item: dict[str, Any]) -> dict[str, Any]:
         "triage_priority": item.get("triage_priority"),
         "fixed_version": item.get("fixed_version"),
         "graph_reachable": item.get("graph_reachable"),
-        "affected_agents": affected if isinstance(affected, list) else None,
+        "affected_agents": readable_asset_names(affected) if isinstance(affected, list) else None,
     }
 
 
 def _compact_agent(item: dict[str, Any]) -> dict[str, Any]:
     servers = item.get("mcp_servers")
-    server_names = [s.get("name") for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
+    server_names = [readable_asset_name(s.get("name")) for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
     return {
-        "name": item.get("name"),
+        "name": readable_asset_name(item.get("name")),
         "type": item.get("type"),
         "agent_type": item.get("agent_type"),
         "status": item.get("status"),
@@ -248,7 +270,7 @@ def summarize_scan_data(
     counts = dict(_summary(report_json))
     counts["packages_by_ecosystem"] = _packages_by_ecosystem(report_json)
     counts["findings_by_severity"] = _severity_breakdown(findings, "effective_severity", "severity")
-    counts["exposure_by_severity"] = _severity_breakdown(blast_radius, "severity_label", "severity")
+    counts["exposure_by_severity"] = counts["vulnerability_exposures_by_severity"]
 
     return {
         "schema_version": report_json.get("schema_version"),
@@ -258,11 +280,14 @@ def summarize_scan_data(
         "scan_id": report_json.get("scan_id"),
         "posture_grade": report_json.get("posture_grade") or scorecard.get("grade"),
         "counts": counts,
+        "count_definitions": COUNT_DEFINITIONS,
         "top_findings": [_compact_finding(f) for f in top_findings],
         "top_exposure_paths": [_compact_exposure(b) for b in top_exposure],
         "agents": [_compact_agent(a) for a in agents],
         "posture_scorecard": {
             "grade": scorecard.get("grade"),
+            "grade_label": scorecard.get("grade_label"),
+            "partial": scorecard.get("partial"),
             "score": scorecard.get("score"),
             "summary": scorecard.get("summary"),
         },

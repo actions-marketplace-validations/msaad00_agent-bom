@@ -17,14 +17,64 @@ registry (or the code it points at) instead.
 from __future__ import annotations
 
 import importlib
-import os
-import sys
+import time
+from types import SimpleNamespace
 
-# conftest.py holds the isolation registries under test. It is loaded by pytest
-# as a plugin, not necessarily importable by name, so put its directory on the
-# path and import it explicitly.
-sys.path.insert(0, os.path.dirname(__file__))
-import conftest  # noqa: E402
+import pytest
+
+from tests import conftest
+
+
+def test_registry_uses_active_worker_plugin(pytestconfig: pytest.Config) -> None:
+    # Loading the file twice creates a second state directory during collection.
+    assert pytestconfig.pluginmanager.is_registered(conftest)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_store_restore_never_revives_a_closed_postgres_pool(closed, wrapped) -> None:
+    pool = SimpleNamespace(closed=False)
+    backend = SimpleNamespace(_pool=pool)
+    store = SimpleNamespace(_backend=backend) if wrapped else backend
+    module = SimpleNamespace(_store=store)
+    snapshot = [(module, "_store", store)]
+    # A lifespan shutdown or explicit restart closes the captured pool.
+    pool.closed = closed
+    module._store = None
+    conftest._restore_store_singletons(snapshot)
+    assert module._store is (None if closed else store)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_store_snapshot_discards_pool_closed_after_previous_teardown(monkeypatch, closed, wrapped) -> None:
+    from agent_bom.api import stores
+
+    backend = SimpleNamespace(_pool=SimpleNamespace(closed=closed))
+    store = SimpleNamespace(_backend=backend) if wrapped else backend
+    monkeypatch.setattr(stores, "_store", store)
+    snapshot = conftest._snapshot_store_singletons()
+    captured = next(value for module, name, value in snapshot if module is stores and name == "_store")
+    assert captured is (None if closed else store)
+    assert stores._store is captured
+
+
+def test_runtime_reset_clears_mcp_rate_windows_without_disabling_limits(monkeypatch) -> None:
+    from agent_bom import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_MCP_CALLER_RATE_LIMIT", 2)
+    monkeypatch.setattr(mcp_server, "_MCP_GLOBAL_RATE_LIMIT", 2)
+    mcp_server._caller_rate_windows.clear()
+    assert mcp_server._check_caller_rate_limit("local") is None
+    assert mcp_server._check_caller_rate_limit("local") is None
+    assert mcp_server._check_caller_rate_limit("local") is not None
+
+    # An earlier test exhausted both budgets. The next test must start fresh,
+    # while repeated calls inside that test must still enforce both limits.
+    conftest._reset_runtime_state()
+    assert mcp_server._check_caller_rate_limit("local") is None
+    assert mcp_server._check_caller_rate_limit("other-caller") is None
+    assert mcp_server._check_caller_rate_limit("third-caller") is not None
 
 
 def test_store_singleton_modules_all_import_and_contribute() -> None:
@@ -81,6 +131,7 @@ def test_proxy_route_reset_targets_exist() -> None:
         "_audit_dedupe",
         "_audit_dedupe_lock",
         "_reset_audit_dedupe_for_tests",
+        "_reset_ws_handshake_rate_limit_for_tests",
     ):
         assert hasattr(proxy_routes, attr), (
             f"agent_bom.api.routes.proxy.{attr} is gone but _reset_proxy_route_state "
@@ -100,3 +151,54 @@ def test_reset_clears_leaked_audit_dedupe() -> None:
     # the next test re-claiming the same id sees it as new again.
     conftest._reset_proxy_route_state()
     assert proxy_routes._claim_audit_event("default", "evt-isolation-guard") is True
+
+
+@pytest.mark.asyncio
+async def test_api_reset_discards_previous_agents_response(monkeypatch) -> None:
+    """A prior app's cached IDs must not outlive the test's stores and discovery inputs."""
+    from agent_bom.api.routes import discovery
+
+    tenant = "cache-isolation"
+    old = {"agents": [{"canonical_id": "previous-app-agent"}], "count": 1}
+    current = {"agents": [{"canonical_id": "current-app-agent"}], "count": 1}
+    revision = discovery.job_revision(discovery._get_store(), tenant)
+    discovery._agents_response_cache[tenant] = (time.monotonic(), revision, old)
+    monkeypatch.setattr(discovery, "_tenant_id", lambda request: tenant)
+    monkeypatch.setattr(discovery, "_build_agents_response", lambda tenant_id: current)
+
+    assert (await discovery.list_agents(None, refresh=False))["agents"] == old["agents"]
+    conftest._reset_api_runtime_state()
+    assert (await discovery.list_agents(None, refresh=False))["agents"] == current["agents"]
+
+
+def test_graph_drain_waits_for_current_projection_workers(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bom.api import current_graph_builds
+
+    entered, release = threading.Event(), threading.Event()
+
+    class Store:
+        def _current_id(self, tenant):
+            entered.set()
+            assert release.wait(5)
+            return tenant
+
+    queue = current_graph_builds.CurrentBuildQueue(workers=1)
+    monkeypatch.setattr(current_graph_builds, "_QUEUE", queue)
+    try:
+        pending = queue.submit(Store(), "isolation-test")
+        assert entered.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            drained = workers.submit(conftest._drain_graph_warmups)
+            try:
+                time.sleep(0.05)
+                assert not drained.done(), "current projection outlived the test drain"
+            finally:
+                release.set()
+            drained.result(timeout=5)
+        assert pending.done()
+    finally:
+        release.set()
+        queue.executor.shutdown(wait=True)

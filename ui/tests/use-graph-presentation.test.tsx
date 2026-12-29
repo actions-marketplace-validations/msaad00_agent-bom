@@ -58,9 +58,99 @@ describe("useGraphPresentation", () => {
 
     expect(result.current.hasSavedState).toBe(true);
     expect(result.current.restoredSavedState).toBe(true);
+    expect(result.current.hasPositionOverrides).toBe(true);
     expect(result.current.viewport).toEqual({ x: -20, y: 15, zoom: 1.4 });
     expect(result.current.nodes[0]?.position).toEqual({ x: 120, y: 240 });
     expect(result.current.nodes[0]?.ariaLabel).toBe("Package A");
+  });
+
+  it("does not treat a viewport first persisted during this mount as restored", () => {
+    const { result, rerender } = renderHook(({ currentNodes }) =>
+      useGraphPresentation({ nodes: currentNodes, scope, layout: "dagre-lr" }),
+      { initialProps: { currentNodes: nodes } },
+    );
+    act(() => result.current.onMoveEnd(null, { x: 10, y: 20, zoom: 0.3 }));
+    rerender({ currentNodes: nodes.map((node) => ({ ...node, data: { ...node.data, highlighted: true } })) });
+    expect(result.current.hasSavedState).toBe(true);
+    expect(result.current.restoredSavedState).toBe(false);
+    expect(result.current.hasPositionOverrides).toBe(false);
+    expect(result.current.restoredViewport).toBeUndefined();
+  });
+
+  it("keeps legacy saved positions after pan and layout updates until explicitly reset", () => {
+    writeGraphPresentation(window.localStorage, graphPresentationStorageKey(scope), {
+      version: 1, positions: { [graphNodeStorageKey("package:a")]: { x: 120, y: 240 } },
+      viewport: { x: 0, y: 0, zoom: 1 }, layout: "dagre-lr", locked: true,
+    });
+    const { result, rerender } = renderHook(({ currentNodes }) =>
+      useGraphPresentation({ nodes: currentNodes, scope, layout: "dagre-lr" }),
+      { initialProps: { currentNodes: nodes } },
+    );
+    act(() => result.current.onMoveEnd(null, { x: 10, y: 20, zoom: 0.5 }));
+    rerender({ currentNodes: nodes.map((node) => ({ ...node, position: { x: 292, y: 106 } })) });
+    expect(result.current.nodes[0]?.position).toEqual({ x: 120, y: 240 });
+    act(() => result.current.reset());
+    expect(result.current.nodes[0]?.position).toEqual({ x: 292, y: 106 });
+  });
+
+  it("persists viewport-only moves without freezing automatic node coordinates", () => {
+    const { result, rerender } = renderHook(({ currentNodes }) =>
+      useGraphPresentation({ nodes: currentNodes, scope, layout: "dagre-lr" }),
+      { initialProps: { currentNodes: nodes } },
+    );
+    act(() => result.current.onMoveEnd(null, { x: 10, y: 20, zoom: 0.5 }));
+    expect(readGraphPresentation(window.localStorage, graphPresentationStorageKey(scope))?.positions).toEqual({});
+    const reflowed = nodes.map((node) => ({ ...node, position: { x: 292, y: 106 } }));
+    rerender({ currentNodes: reflowed });
+    expect(result.current.nodes[0]?.position).toEqual({ x: 292, y: 106 });
+    expect(result.current.viewport).toEqual({ x: 10, y: 20, zoom: 0.5 });
+    act(() => result.current.toggleEditing());
+    act(() => result.current.toggleEditing());
+    expect(readGraphPresentation(window.localStorage, graphPresentationStorageKey(scope))?.positions).toEqual({});
+  });
+
+  it("preserves only explicit dragged positions when other nodes reflow", () => {
+    const pair = [...nodes, { id: "package:b", position: { x: 476, y: 0 }, data: { label: "Package B" } }];
+    const { result, rerender } = renderHook(({ currentNodes }) =>
+      useGraphPresentation({ nodes: currentNodes, scope, layout: "dagre-lr" }),
+      { initialProps: { currentNodes: pair } },
+    );
+    act(() => result.current.toggleEditing());
+    act(() => result.current.onNodeDragStop({} as never, { ...pair[0]!, position: { x: 40, y: 50 } }, []));
+    act(() => result.current.onMoveEnd(null, { x: 0, y: 0, zoom: 0.7 }));
+    rerender({ currentNodes: pair.map((node) => ({ ...node, position: { x: 292, y: 106 } })) });
+    expect(result.current.nodes[0]?.position).toEqual({ x: 40, y: 50 });
+    expect(result.current.nodes[1]?.position).toEqual({ x: 292, y: 106 });
+    expect(Object.keys(readGraphPresentation(window.localStorage, graphPresentationStorageKey(scope))!.positions)).toEqual([graphNodeStorageKey("package:a")]);
+    act(() => result.current.autoLayout());
+    act(() => result.current.onMoveEnd(null, { x: 0, y: 0, zoom: 0.8 }));
+    expect(readGraphPresentation(window.localStorage, graphPresentationStorageKey(scope))?.positions).toEqual({});
+  });
+
+  it("invalidates restored viewport on reset, including later pan and presentation updates", () => {
+    writeGraphPresentation(window.localStorage, graphPresentationStorageKey(scope), {
+      version: 1, positions: {}, viewport: { x: -20, y: 15, zoom: 0.3 }, layout: "dagre-lr", locked: true,
+    });
+    const { result, rerender } = renderHook(({ currentNodes, currentScope }) =>
+      useGraphPresentation({ nodes: currentNodes, scope: currentScope, layout: "dagre-lr" }),
+      { initialProps: { currentNodes: nodes, currentScope: scope } },
+    );
+    expect(result.current.restoredSavedState).toBe(true);
+    act(() => result.current.reset());
+    expect(result.current.restoredSavedState).toBe(false);
+    expect(result.current.restoredViewport).toBeUndefined();
+    act(() => result.current.onMoveEnd(null, { x: 30, y: 40, zoom: 1.2 }));
+    rerender({ currentNodes: nodes.map((node) => ({ ...node, data: { ...node.data, highlighted: true } })), currentScope: scope });
+    expect(result.current.hasSavedState).toBe(true);
+    expect(result.current.restoredSavedState).toBe(false);
+    expect(result.current.restoredViewport).toBeUndefined();
+    expect(result.current.viewport).toEqual({ x: 30, y: 40, zoom: 1.2 });
+    // Returning from a different graph scope is a fresh restoration of the
+    // newly saved viewport, never the viewport discarded by Reset.
+    rerender({ currentNodes: nodes, currentScope: { ...scope, snapshotId: "another" } });
+    rerender({ currentNodes: nodes, currentScope: scope });
+    expect(result.current.restoredSavedState).toBe(true);
+    expect(result.current.restoredViewport).toEqual({ x: 30, y: 40, zoom: 1.2 });
   });
 
   it("rejects an invalid saved viewport so the canvas can fit visible evidence", () => {
@@ -209,5 +299,28 @@ describe("useGraphPresentation", () => {
     expect(window.localStorage.getItem(graphPresentationStorageKey(nextScope))).not.toBeNull();
     rerender({ activeScope: scope, enabled: true, ownerActive: true });
     expect(window.localStorage.getItem(graphPresentationStorageKey(nextScope))).toBeNull();
+  });
+});
+
+
+describe("transient graph geometry", () => {
+  it("retains measured geometry on hover refresh without enabling layout persistence", () => {
+    const { result, rerender } = renderHook(
+      ({ graphNodes }) => useGraphPresentation({ nodes: graphNodes, scope, layout: "dagre-lr", enabled: false }),
+      { initialProps: { graphNodes: nodes } },
+    );
+    act(() => result.current.onNodesChange([
+      { id: "package:a", type: "dimensions", dimensions: { width: 240, height: 100 } },
+      { id: "package:a", type: "position", position: { x: 999, y: 999 } },
+    ]));
+    expect(result.current.nodes[0]?.measured).toEqual({ width: 240, height: 100 });
+    expect(result.current.nodes[0]?.position).toEqual({ x: 0, y: 0 });
+    rerender({ graphNodes: [{ ...nodes[0]!, data: { label: "Package A", highlighted: true } }] });
+    expect(result.current.nodes[0]?.measured).toEqual({ width: 240, height: 100 });
+    expect(result.current.nodes[0]?.data.highlighted).toBe(true);
+    expect(result.current.enabled).toBe(false);
+    expect(result.current.hasSavedState).toBe(false);
+    rerender({ graphNodes: [{ id: "package:b", position: { x: 10, y: 20 }, data: { label: "Package B" } }] });
+    expect(result.current.nodes[0]?.measured).toBeUndefined();
   });
 });

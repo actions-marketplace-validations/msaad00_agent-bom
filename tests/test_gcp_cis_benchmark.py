@@ -267,10 +267,10 @@ def test_check_3_7_rdp_exposed():
     assert "allow-rdp" in result.evidence
 
 
-def test_check_3_7_no_rdp_exposure():
+def test_check_3_7_no_rules_is_not_applicable():
     _install_mock_gcp_compute(firewalls_list=[])
     result = _check_3_7("my-project")
-    assert result.status == CheckStatus.PASS
+    assert result.status == CheckStatus.NOT_APPLICABLE
 
 
 # ---------------------------------------------------------------------------
@@ -778,20 +778,24 @@ def test_check_1_2_returns_not_applicable():
 
 
 def _install_mock_gcp_logging(metrics=None):
-    """Install a fake google.cloud.logging_v2 with MetricsServiceV2Client."""
+    """Install Logging 3.x service modules; generated clients are not root exports."""
     google_mod, google_cloud = _ensure_google_namespace()
     logging_mod = types.ModuleType("google.cloud.logging_v2")
+    metrics_mod = types.ModuleType("google.cloud.logging_v2.services.metrics_service_v2")
+    config_mod = types.ModuleType("google.cloud.logging_v2.services.config_service_v2")
 
     mock_client = MagicMock()
     mock_client.return_value.list_log_metrics.return_value = metrics or []
-    logging_mod.MetricsServiceV2Client = mock_client
+    metrics_mod.MetricsServiceV2Client = mock_client
 
     # Also add ConfigServiceV2Client for other 2.x checks
     mock_config_client = MagicMock()
-    logging_mod.ConfigServiceV2Client = mock_config_client
+    config_mod.ConfigServiceV2Client = mock_config_client
 
     google_cloud.logging_v2 = logging_mod
     sys.modules["google.cloud.logging_v2"] = logging_mod
+    sys.modules[metrics_mod.__name__] = metrics_mod
+    sys.modules[config_mod.__name__] = config_mod
     return logging_mod
 
 
@@ -868,14 +872,14 @@ def test_check_3_3_fail_dnssec_not_enabled():
     assert "insecure-zone" in result.evidence
 
 
-def test_check_3_3_pass_private_zone_ignored():
+def test_check_3_3_not_applicable_private_zone_ignored():
     zones = [
         {"name": "private-zone", "visibility": "private", "dnssecConfig": {"state": "off"}},
     ]
     mock_dns = _mock_dns_with_zones(zones)
     with patch("googleapiclient.discovery.build", return_value=mock_dns):
         result = _check_3_3("my-project")
-    assert result.status == CheckStatus.PASS
+    assert result.status == CheckStatus.NOT_APPLICABLE
 
 
 def test_check_3_3_fail_no_dnssec_config():
@@ -1068,11 +1072,11 @@ def test_check_7_1_fail_allauthenticatedusers_access():
     assert "semi_public" in result.evidence
 
 
-def test_check_7_1_pass_empty_datasets():
+def test_check_7_1_not_applicable_empty_datasets():
     mock_bq = _mock_bigquery_with_datasets([], dataset_details=[])
     with patch("googleapiclient.discovery.build", return_value=mock_bq):
         result = _check_7_1("my-project")
-    assert result.status == CheckStatus.PASS
+    assert result.status == CheckStatus.NOT_APPLICABLE
 
 
 # ---------------------------------------------------------------------------
@@ -1163,3 +1167,40 @@ def test_run_benchmark_no_sdk(monkeypatch):
     with patch.dict("sys.modules", sdk_mods):
         with pytest.raises((CloudDiscoveryError, Exception)):
             run_benchmark(project_id="my-project")
+
+
+@pytest.mark.parametrize("reason", ["SERVICE_DISABLED", "BILLING_DISABLED", "PERMISSION_DENIED", "unavailable"])
+@pytest.mark.parametrize("public", [False, True])
+def test_bucket_partial_collection_never_reports_clean_or_wrong_remediation(monkeypatch, reason, public):
+    from types import SimpleNamespace
+
+    from agent_bom.cloud import gcp_cis_benchmark as module
+
+    class ReadFailureError(Exception):
+        pass
+
+    exc = ReadFailureError("redacted-provider-failure")
+    exc.reason = reason
+    exc.status_code = 403 if reason != "unavailable" else 503
+    missing = MagicMock(name="unreadable-bucket")
+    missing.name = "unreadable-bucket"
+    missing.get_iam_policy.side_effect = exc
+    known = MagicMock()
+    known.name = "inspected-bucket"
+    known.get_iam_policy.return_value = SimpleNamespace(bindings=[{"members": ["allUsers"] if public else ["group:private"]}])
+    client = MagicMock()
+    client.list_buckets.return_value = [known, missing]
+    monkeypatch.setattr(module, "_import_google_cloud_module", lambda _: SimpleNamespace(Client=lambda **kw: client))
+    result = module._check_5_1("project")
+    unevaluated = CheckStatus.NO_DATA if reason in {"SERVICE_DISABLED", "BILLING_DISABLED"} else CheckStatus.ERROR
+    assert result.status == (CheckStatus.FAIL if public else unevaluated)
+    assert "1/2" in result.evidence
+    expected = {
+        "SERVICE_DISABLED": "service_disabled",
+        "BILLING_DISABLED": "billing_disabled",
+        "PERMISSION_DENIED": "permission denied",
+        "unavailable": "read_failed",
+    }[reason]
+    assert expected in result.evidence
+    if reason in {"SERVICE_DISABLED", "BILLING_DISABLED"}:
+        assert "Grant 'storage.buckets.getIamPolicy'" not in result.evidence

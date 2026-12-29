@@ -29,7 +29,7 @@ from agent_bom.models import BlastRadius, Package, Severity, Vulnerability
 from agent_bom.reachability_cve import (
     FUNCTION_REACHABLE,
     PACKAGE_REACHABLE,
-    UNREACHABLE,
+    UNKNOWN,
     RuntimeDependencyReachIndex,
     SymbolReachIndex,
     advisory_affected_symbols_by_path,
@@ -183,10 +183,10 @@ def test_package_reachable_when_advisory_has_no_symbols() -> None:
     assert "no symbol data" in signal.reason
 
 
-def test_unreachable_when_package_not_reached() -> None:
+def test_unknown_when_package_not_reached_without_coverage() -> None:
     index = SymbolReachIndex.from_reaches([_reach("requests", "requests", "get")])
     signal = classify_reachability(package="jinja2", advisory=_osv_with_symbols(["SandboxedEnvironment"]), index=index)
-    assert signal.state == UNREACHABLE
+    assert signal.state == UNKNOWN
 
 
 def test_graph_reach_fallback_yields_package_reachable() -> None:
@@ -227,7 +227,7 @@ def test_ecosystem_keys_do_not_cross_match() -> None:
         index=index,
         ecosystem="pypi",
     )
-    assert signal.state == UNREACHABLE
+    assert signal.state == UNKNOWN
 
 
 def test_npm_function_reachable_when_affected_symbol_is_reached() -> None:
@@ -289,6 +289,104 @@ def test_function_reachable_from_real_ast_analysis(tmp_path: Path) -> None:
         ],
     }
     assert classify_reachability(package="requests", advisory=other, index=index).state == PACKAGE_REACHABLE
+
+
+# ── one-hop tainted-argument evidence ─────────────────────────────────────
+#
+# Additive to the three-state classification: when the vulnerable call is
+# already ``function_reachable``, check whether the ONE-HOP calling function's
+# own parameter (or a call to a known untrusted-source primitive, e.g.
+# ``input()``) flows directly into the vulnerable call's arguments. This
+# never changes the state — a constant-argument call is still reported
+# ``function_reachable`` per the existing "any call site is reachable" rule —
+# it only adds evidence distinguishing "reached with untrusted data" from
+# "reached with a trusted constant".
+
+
+def _requests_get_advisory() -> dict:
+    return {
+        "id": "CVE-2099-9999",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "requests"},
+                "ecosystem_specific": {"imports": [{"path": "requests", "symbols": ["get"]}]},
+            }
+        ],
+    }
+
+
+def test_tainted_argument_true_when_entrypoint_param_flows_into_vulnerable_call(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text("import requests\n\n@tool\ndef fetch(url):\n    return requests.get(url)\n")
+    result = analyze_project(tmp_path)
+    index = SymbolReachIndex.from_ast_result(result)
+
+    signal = classify_reachability(package="requests", advisory=_requests_get_advisory(), index=index)
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is True
+
+
+def test_tainted_argument_false_when_only_a_constant_is_passed(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text("import requests\n\n@tool\ndef fetch():\n    return requests.get('https://api.internal/health')\n")
+    result = analyze_project(tmp_path)
+    index = SymbolReachIndex.from_ast_result(result)
+
+    signal = classify_reachability(package="requests", advisory=_requests_get_advisory(), index=index)
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is False
+
+
+def test_tainted_argument_true_when_argument_is_a_direct_untrusted_source_call(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text("import requests\n\n@tool\ndef fetch():\n    return requests.get(input())\n")
+    result = analyze_project(tmp_path)
+    index = SymbolReachIndex.from_ast_result(result)
+
+    signal = classify_reachability(package="requests", advisory=_requests_get_advisory(), index=index)
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is True
+
+
+def test_classify_reachability_surfaces_tainted_argument_evidence() -> None:
+    tainted_reach = DependencySymbolReach(
+        entrypoint="tool_entry",
+        package="jinja2",
+        module="jinja2.sandbox",
+        symbol="SandboxedEnvironment",
+        file_path="agent.py",
+        line_number=5,
+        call_path=["tool_entry", "jinja2.sandbox.SandboxedEnvironment"],
+        tainted_argument=True,
+    )
+    index = SymbolReachIndex.from_reaches([tainted_reach])
+    signal = classify_reachability(package="jinja2", advisory=_osv_with_symbols(["SandboxedEnvironment"]), index=index)
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is True
+
+
+def test_classify_reachability_tainted_argument_unknown_by_default() -> None:
+    index = SymbolReachIndex.from_reaches([_reach("jinja2", "jinja2.sandbox", "SandboxedEnvironment")])
+    signal = classify_reachability(package="jinja2", advisory=_osv_with_symbols(["SandboxedEnvironment"]), index=index)
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is None
+
+
+def test_package_reachable_never_carries_tainted_argument_evidence() -> None:
+    # Package-level (not function-level) reach must never claim tainted-argument
+    # evidence — that evidence is only meaningful once a specific call site is
+    # proven function_reachable.
+    untainted_package_reach = DependencySymbolReach(
+        entrypoint="tool_entry",
+        package="jinja2",
+        module="jinja2",
+        symbol="Environment",
+        file_path="agent.py",
+        line_number=5,
+        call_path=["tool_entry", "jinja2.Environment"],
+        tainted_argument=True,
+    )
+    index = SymbolReachIndex.from_reaches([untainted_package_reach])
+    signal = classify_reachability(package="jinja2", advisory=_osv_with_symbols(["SandboxedEnvironment"]), index=index)
+    assert signal.state == PACKAGE_REACHABLE
+    assert signal.tainted_argument is None
 
 
 # ── Go module ⇄ import-path join ──────────────────────────────────────────
@@ -362,7 +460,7 @@ def test_go_module_prefix_respects_module_boundary() -> None:
         index=index,
         ecosystem="go",
     )
-    assert signal.state == UNREACHABLE
+    assert signal.state == UNKNOWN
 
 
 def test_go_function_reachable_from_real_ast_analysis(tmp_path: Path) -> None:
@@ -476,6 +574,32 @@ def test_wiring_stamps_function_reachable_on_python_row() -> None:
     assert br.risk_score > original_score
 
 
+def test_wiring_stamps_tainted_argument_on_python_row() -> None:
+    br = _python_br(["get"])
+    tainted_reach = DependencySymbolReach(
+        entrypoint="tool_entry",
+        package="requests",
+        module="requests",
+        symbol="get",
+        file_path="agent.py",
+        line_number=5,
+        call_path=["tool_entry", "requests.get"],
+        tainted_argument=True,
+    )
+    stamped = apply_symbol_reachability_to_blast_radii([br], ASTAnalysisResult(dependency_symbol_reach=[tainted_reach]))
+    assert stamped == 1
+    assert br.symbol_reachability == FUNCTION_REACHABLE
+    assert br.symbol_reachability_tainted_argument is True
+
+
+def test_wiring_tainted_argument_unknown_without_taint_evidence() -> None:
+    br = _python_br(["get"])
+    stamped = apply_symbol_reachability_to_blast_radii([br], _ast_result_with_get())
+    assert stamped == 1
+    assert br.symbol_reachability == FUNCTION_REACHABLE
+    assert br.symbol_reachability_tainted_argument is None
+
+
 def test_wiring_can_stamp_without_rescoring() -> None:
     br = _python_br(["get"])
     original_score = br.calculate_risk_score()
@@ -526,11 +650,11 @@ def test_wiring_stamps_function_reachable_from_built_vulnerability_model() -> No
     assert br.symbol_reachability == FUNCTION_REACHABLE
 
 
-def test_wiring_stamps_unreachable_when_symbol_absent() -> None:
+def test_wiring_stamps_unknown_when_symbol_absent_without_coverage() -> None:
     br = _python_br(["get"], pkg_name="leftpad")
     stamped = apply_symbol_reachability_to_blast_radii([br], _ast_result_with_get())
     assert stamped == 1
-    assert br.symbol_reachability == UNREACHABLE
+    assert br.symbol_reachability == UNKNOWN
 
 
 def test_wiring_reaches_runtime_transitive_package_from_reached_parent() -> None:
@@ -651,7 +775,7 @@ def test_wiring_does_not_upgrade_unproven_transitive_edges(scope: str, evidence:
         packages=[Package(name="requests", version="2.19.1", ecosystem="pypi"), br.package],
     )
 
-    assert br.symbol_reachability == UNREACHABLE
+    assert br.symbol_reachability == UNKNOWN
     assert br.runtime_dependency_chain == []
 
 
@@ -923,3 +1047,63 @@ def test_dynamic_dispatch_is_never_upgraded_to_function_reachable(tmp_path: Path
         index=index,
     )
     assert signal.state != FUNCTION_REACHABLE
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("value = url\n    return requests.get(value)", True),
+        ("value = url\n    alias = value\n    return requests.get(alias)", True),
+        ("value = url\n    value = 'fixed'\n    return requests.get(value)", False),
+        ("url = 'fixed'\n    return requests.get(url)", False),
+        ("value = input()\n    return requests.get(value)", True),
+        ("return requests.get('fixed', timeout=url)", True),
+        ("return requests.get(external_value)", None),
+        ("if url:\n        value = url\n    return requests.get(value)", None),
+    ],
+)
+def test_taint_tracks_local_assignments_without_claiming_unavailable_analysis(tmp_path: Path, body: str, expected: bool | None) -> None:
+    (tmp_path / "agent.py").write_text(f"import requests\n\n@tool\ndef fetch(url):\n    {body}\n")
+    signal = classify_reachability(
+        package="requests", advisory=_requests_get_advisory(), index=SymbolReachIndex.from_ast_result(analyze_project(tmp_path))
+    )
+    assert signal.state == FUNCTION_REACHABLE
+    assert signal.tainted_argument is expected
+
+
+def test_missing_advisory_symbols_does_not_claim_negative_taint() -> None:
+    signal = classify_reachability(
+        package="requests",
+        advisory={"id": "example", "affected": []},
+        index=SymbolReachIndex.from_reaches([_reach("requests", "requests", "get")]),
+    )
+    assert signal.tainted_argument is None
+
+
+@pytest.mark.parametrize("parameters", ["url, /", "*, url", "*url", "**url"])
+def test_taint_recognizes_all_python_parameter_kinds(tmp_path: Path, parameters: str) -> None:
+    (tmp_path / "agent.py").write_text(f"import requests\n\n@tool\ndef fetch({parameters}):\n    return requests.get(url)\n")
+    signal = classify_reachability(
+        package="requests", advisory=_requests_get_advisory(), index=SymbolReachIndex.from_ast_result(analyze_project(tmp_path))
+    )
+    assert signal.tainted_argument is True
+
+
+@pytest.mark.parametrize(("values", "expected"), [([False, None], None), ([True, None], True), ([False, False], False)])
+def test_taint_aggregates_all_matched_call_sites(values: list[bool | None], expected: bool | None) -> None:
+    reaches = [_reach("requests", "requests", "get") for _ in values]
+    for reach, value in zip(reaches, values):
+        reach.tainted_argument = value
+    signal = classify_reachability(package="requests", advisory=_requests_get_advisory(), index=SymbolReachIndex.from_reaches(reaches))
+    assert signal.tainted_argument is expected
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_json_preserves_unassessed_and_assessed_taint(value: bool | None) -> None:
+    from agent_bom.models import AIBOMReport
+    from agent_bom.output.json_fmt import to_json
+
+    br = _python_br(["get"])
+    br.symbol_reachability_tainted_argument = value
+    payload = to_json(AIBOMReport(agents=[], blast_radii=[br]))
+    assert payload["blast_radius"][0]["symbol_reachability_tainted_argument"] is value

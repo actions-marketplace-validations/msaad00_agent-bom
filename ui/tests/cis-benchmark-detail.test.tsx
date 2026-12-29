@@ -7,6 +7,7 @@ import type { CISBenchmarkCheck } from "@/lib/api";
 const { apiMock } = vi.hoisted(() => ({
   apiMock: {
     listCisBenchmarkChecks: vi.fn(),
+    searchGraph: vi.fn(),
   },
 }));
 
@@ -41,6 +42,8 @@ const writeText = vi.fn().mockResolvedValue(undefined);
 
 beforeEach(() => {
   apiMock.listCisBenchmarkChecks.mockReset();
+  apiMock.searchGraph.mockReset();
+  apiMock.searchGraph.mockResolvedValue({ query: "", results: [], pagination: { total: 0, offset: 0, limit: 5, has_more: false } });
   writeText.mockClear();
   Object.defineProperty(navigator, "clipboard", {
     value: { writeText },
@@ -190,4 +193,122 @@ describe("CISBenchmarkDetail", () => {
     expect(within(filters).getByRole("button", { name: "GCP" })).toBeInTheDocument();
     expect(within(filters).queryByRole("button", { name: "Azure" })).not.toBeInTheDocument();
   });
+
+  it("gives each check exactly one status; the review flag belongs to a fix", async () => {
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [
+        makeCheck({ check_id: "1.20", title: "Analyzer enabled", status: "pass", requires_human_review: true }),
+        makeCheck({ check_id: "4.1", title: "No open SSH", status: "fail", requires_human_review: true, fix_console: "EC2 > Security groups" }),
+      ],
+      count: 2, source: "scan_jobs",
+    });
+    render(<CISBenchmarkDetail />);
+    const passCard = (await screen.findByText("Analyzer enabled")).closest("[data-testid='cis-check']") as HTMLElement;
+    const passBadges = within(passCard).getAllByTestId("cis-check-status");
+    expect(passBadges.map((badge) => badge.textContent)).toEqual(["Pass"]);
+    expect(within(passCard).queryByText(/review/i)).toBeNull();
+    const failCard = screen.getByText("No open SSH").closest("[data-testid='cis-check']") as HTMLElement;
+    expect(within(failCard).getAllByTestId("cis-check-status").map((badge) => badge.textContent)).toEqual(["Fail"]);
+    expect(within(failCard).getByText("Fix requires human review before applying")).toBeInTheDocument();
+  });
+
+  it("links a failing check's resources to the graph and their findings", async () => {
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [makeCheck({ check_id: "2.1.5", title: "Block public access", status: "fail", resource_ids: ["customer-pii-prod"] })],
+      count: 1, source: "scan_jobs",
+    });
+    apiMock.searchGraph.mockResolvedValue({
+      query: "customer-pii-prod",
+      results: [
+        { id: "misconfig:showcase:pii-public", entity_type: "misconfiguration", label: "S3 bucket customer-pii-prod is publicly readable" },
+        { id: "cloud:pii-bucket", entity_type: "cloud_resource", label: "customer-pii-prod (S3)" },
+      ],
+      pagination: { total: 2, offset: 0, limit: 5, has_more: false },
+    });
+    render(<CISBenchmarkDetail />);
+    const list = await screen.findByRole("list", { name: "Resources failing 2.1.5" });
+    const graph = await within(list).findByRole("link", { name: "Open customer-pii-prod (S3) in the graph" });
+    expect(graph).toHaveAttribute("href", "/security-graph?lens=lineage&investigate=1&root=cloud%3Apii-bucket&node=cloud%3Apii-bucket");
+    expect(within(list).getByRole("link", { name: "Findings on customer-pii-prod" })).toHaveAttribute("href", "/findings?q=customer-pii-prod");
+    expect(apiMock.searchGraph).toHaveBeenCalledWith("customer-pii-prod", expect.objectContaining({ limit: 5 }));
+  });
+
+  it("keeps an unresolved resource honest: no graph link, findings search only", async () => {
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [makeCheck({ check_id: "3.7", title: "Storage private", status: "fail", resource_ids: ["stpiiprod"] })],
+      count: 1, source: "scan_jobs",
+    });
+    render(<CISBenchmarkDetail />);
+    const list = await screen.findByRole("list", { name: "Resources failing 3.7" });
+    await waitFor(() => expect(within(list).getByText("Not in the current graph")).toBeInTheDocument());
+    expect(within(list).queryByRole("link", { name: /in the graph/ })).toBeNull();
+    expect(within(list).getByRole("link", { name: "Findings on stpiiprod" })).toBeInTheDocument();
+  });
+
+  it("labels a check with no recorded result as not evaluated, never as a pass", async () => {
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [makeCheck({ check_id: "4.1", title: "No open SSH", status: "not_evaluated", evidence: "No passing result recorded." })],
+      count: 1, source: "scan_jobs+graph",
+    });
+    render(<CISBenchmarkDetail />);
+    const card = (await screen.findByText("No open SSH")).closest("[data-testid='cis-check']") as HTMLElement;
+    expect(within(card).getAllByTestId("cis-check-status").map((badge) => badge.textContent)).toEqual(["Not evaluated"]);
+    expect(screen.getByRole("button", { name: "Not evaluated" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Pass" }));
+    expect(screen.queryByText("No open SSH")).toBeNull();
+  });
+
+  it("links graph-backed resources by node id and opens their exact finding", async () => {
+    const resources = Array.from({ length: 12 }, (_, index) => `snowflake:table:t${index}`);
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [
+        makeCheck({
+          cloud: "snowflake",
+          check_id: "3.1",
+          title: "Tri-Secret Secure enabled",
+          status: "fail",
+          resource_ids: resources,
+          evidence_source: "graph",
+          graph_node_id: "misconfig:snowflake_cis_benchmark:3.1",
+          resource_finding_ids: { "snowflake:table:t0": ["finding-0"] },
+        }),
+      ],
+      count: 1, source: "scan_jobs+graph",
+    });
+    render(<CISBenchmarkDetail />);
+    const list = await screen.findByRole("list", { name: "Resources failing 3.1" });
+    expect(within(list).getByRole("link", { name: "Open snowflake:table:t0 in the graph" })).toHaveAttribute(
+      "href",
+      "/security-graph?lens=lineage&investigate=1&root=snowflake%3Atable%3At0&node=snowflake%3Atable%3At0",
+    );
+    expect(within(list).getByRole("link", { name: "Findings on snowflake:table:t0" })).toHaveAttribute("href", "/findings?finding=finding-0");
+    expect(within(list).getByRole("link", { name: "Findings on snowflake:table:t1" })).toHaveAttribute("href", "/findings?q=snowflake%3Atable%3At1");
+    expect(apiMock.searchGraph).not.toHaveBeenCalled();
+    expect(screen.queryByText("Not in the current graph")).toBeNull();
+    expect(screen.getByRole("link", { name: "Open control 3.1 in the graph" })).toHaveAttribute(
+      "href",
+      "/security-graph?lens=lineage&investigate=1&root=misconfig%3Asnowflake_cis_benchmark%3A3.1&node=misconfig%3Asnowflake_cis_benchmark%3A3.1",
+    );
+    // A long resource list is bounded, with the rest one click away.
+    expect(within(list).getAllByRole("listitem")).toHaveLength(10);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 12 resources" }));
+    expect(within(list).getAllByRole("listitem")).toHaveLength(12);
+  });
+
+  it("lists the checks that need work before recorded passes", async () => {
+    apiMock.listCisBenchmarkChecks.mockResolvedValue({
+      checks: [
+        makeCheck({ check_id: "1.4", title: "Root keys absent", status: "pass" }),
+        makeCheck({ check_id: "4.1", title: "No result", status: "not_evaluated" }),
+        makeCheck({ check_id: "2.1.1", title: "Public access block", status: "fail" }),
+        makeCheck({ check_id: "3.1", title: "Unreadable", status: "error" }),
+      ],
+      count: 4, source: "scan_jobs+graph",
+    });
+    render(<CISBenchmarkDetail />);
+    await screen.findByText("Root keys absent");
+    const titles = screen.getAllByTestId("cis-check").map((card) => within(card).getAllByText(/./)[1]?.textContent);
+    expect(titles).toEqual(["Public access block", "Unreadable", "No result", "Root keys absent"]);
+  });
 });
+

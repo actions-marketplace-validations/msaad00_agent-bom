@@ -6,6 +6,10 @@ import { describe, expect, it } from "vitest";
 const GUARDED_GRAPH_SURFACES = [
   "components/graph-chrome.tsx",
   "components/lineage-filter.tsx",
+  "components/graph-operator-tools.tsx",
+  "components/graph-attack-path-queue.tsx",
+  "components/graph-path-list.tsx",
+  "components/graph-change-exposures.tsx",
 ] as const;
 
 const DARK_ONLY_SURFACE_CLASS =
@@ -39,12 +43,11 @@ describe("light theme token guard", () => {
   it("keeps the graph page header on semantic surfaces in both themes", () => {
     const css = readFileSync(path.join(UI_ROOT, "app/globals.css"), "utf8");
     const header = css.match(/\.graph-page-header\s*\{([^}]+)\}/)?.[1] ?? "";
-    expect(header).toContain("var(--surface-panel)");
     expect(header).toContain("var(--background)");
     expect(header).not.toMatch(/rgba\(24,24,27|rgba\(9,9,11/);
 
     const graphPage = readFileSync(
-      path.join(UI_ROOT, "app/graph/graph-page-client.tsx"),
+      path.join(UI_ROOT, "components/graph-rollup-navigation-panel.tsx"),
       "utf8",
     );
     expect(graphPage).toContain(

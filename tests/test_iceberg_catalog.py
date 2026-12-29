@@ -189,7 +189,7 @@ def test_lake_extra_installs_the_documented_iceberg_runtime() -> None:
 
 def test_lake_extra_is_covered_by_the_extras_dependency_audit() -> None:
     workflow = (Path(__file__).parents[1] / ".github/workflows/extras-audit.yml").read_text()
-    assert 'extras: "postgres dashboard lake"' in workflow
+    assert 'extras: "postgres lake"' in workflow
 
 
 # ── round-trip against a fake REST catalog ────────────────────────────────────
@@ -207,9 +207,9 @@ def test_round_trip_against_fake_catalog() -> None:
     table = fake.tables["lake.cves"]
     # Schema handed to Iceberg is the same additively versioned schema emitted
     # by the flat Parquet artifact.
-    assert len(table.schema()) == 40
+    assert len(table.schema()) == 42
     assert table.schema().names[0] == "cve_id"
-    assert table.schema().names[-3:] == ["lifecycle_status", "symbol_reachability_reason", "runtime_dependency_chain"]
+    assert table.schema().names[-4:] == ["symbol_reachability_reason", "runtime_dependency_chain", "sla_due_at_source", "malicious_basis"]
     assert len(table.appended) == 1
     assert table.appended[0].num_rows == 1
     assert result == {
@@ -259,7 +259,7 @@ def test_existing_additive_table_schema_is_evolved_before_append() -> None:
     assert len(legacy.appended) == 1
 
 
-def test_real_pyiceberg_catalog_evolves_v2_and_commits_v4_snapshot(tmp_path) -> None:
+def test_real_pyiceberg_catalog_evolves_v2_and_commits_v6_snapshot(tmp_path) -> None:
     pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.memory import InMemoryCatalog
 
@@ -280,7 +280,7 @@ def test_real_pyiceberg_catalog_evolves_v2_and_commits_v4_snapshot(tmp_path) -> 
     )
 
     table = catalog.load_table(f"{DEFAULT_NAMESPACE}.{DEFAULT_TABLE}")
-    assert len(table.schema().fields) == 40
+    assert len(table.schema().fields) == 42
     assert table.scan().to_arrow().num_rows == 1
     assert result["rows"] == 1
     assert result["snapshot_id"] is not None
@@ -296,3 +296,62 @@ def test_maybe_register_uses_env(monkeypatch) -> None:
     assert result is not None
     assert result["identifier"] == f"{DEFAULT_NAMESPACE}.{DEFAULT_TABLE}"
     assert fake.tables[result["identifier"]].appended[0].num_rows == 1
+
+
+@pytest.mark.parametrize(
+    ("dropped", "appended"),
+    [
+        (["sla_due_at_source", "malicious_basis"], ["sla_due_at_source", "malicious_basis"]),
+        (["malicious_basis"], ["malicious_basis"]),
+    ],
+    ids=["v4-to-v6", "v5-to-v6"],
+)
+def test_older_field_ids_and_rows_survive_additive_append(tmp_path, dropped, appended):
+    pytest.importorskip("pyiceberg")
+    from pyiceberg.catalog.memory import InMemoryCatalog
+
+    report, br = _report()
+    current = iceberg_catalog.to_arrow_table(report, [br])
+    legacy = current.drop(dropped)
+    catalog = InMemoryCatalog("legacy-upgrade", warehouse=f"file://{tmp_path.resolve()}")
+    catalog.create_namespace((DEFAULT_NAMESPACE,))
+    table = catalog.create_table(f"{DEFAULT_NAMESPACE}.{DEFAULT_TABLE}", schema=legacy.schema)
+    table.append(legacy)
+    old_ids = {field.name: field.field_id for field in table.schema().fields}
+    register_findings(report, IcebergCatalogConfig(catalog_url="memory://"), [br], catalog=catalog)
+    after = catalog.load_table(f"{DEFAULT_NAMESPACE}.{DEFAULT_TABLE}")
+    assert after.scan().to_arrow().num_rows == 2
+    for field in after.schema().fields:
+        if field.name in old_ids:
+            assert field.field_id == old_ids[field.name]
+    assert [field.name for field in after.schema().fields][-len(appended) :] == appended
+    assert [field.name for field in after.schema().fields] == current.schema.names
+    rows = after.scan().to_arrow().to_pylist()
+    assert sorted(row["cve_id"] for row in rows) == [legacy["cve_id"][0].as_py()] * 2
+
+
+def test_polaris_oauth_properties_reach_rest_catalog(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_ICEBERG_CATALOG_URL", "https://polaris.example/api/catalog")
+    monkeypatch.setenv("AGENT_BOM_ICEBERG_CREDENTIAL", "test-id:test-secret")
+    monkeypatch.setenv("AGENT_BOM_ICEBERG_WAREHOUSE", "evidence")
+    monkeypatch.setenv("AGENT_BOM_ICEBERG_SCOPE", "PRINCIPAL_ROLE:ALL")
+    monkeypatch.setenv("AGENT_BOM_ICEBERG_OAUTH2_SERVER_URI", "https://polaris.example/api/catalog/v1/oauth/tokens")
+    captured = {}
+
+    def rest_catalog(name, **props):
+        captured.update(props)
+        return object()
+
+    monkeypatch.setattr(iceberg_catalog, "_require_pyiceberg", lambda: rest_catalog)
+    iceberg_catalog._build_catalog(IcebergCatalogConfig.from_env())
+    assert captured == {
+        "uri": "https://polaris.example/api/catalog",
+        "credential": "test-id:test-secret",
+        "warehouse": "evidence",
+        "scope": "PRINCIPAL_ROLE:ALL",
+        "oauth2-server-uri": "https://polaris.example/api/catalog/v1/oauth/tokens",
+    }
+
+
+def test_generic_catalog_does_not_assume_polaris_scope() -> None:
+    assert IcebergCatalogConfig(catalog_url="https://catalog.example").catalog_properties() == {"uri": "https://catalog.example"}

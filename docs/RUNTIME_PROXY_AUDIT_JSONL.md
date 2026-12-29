@@ -2,7 +2,7 @@
 
 > Part of the **runtime doc set**. For the canonical runtime surface map see
 > [`RUNTIME_REFERENCE.md`](RUNTIME_REFERENCE.md); for proxy deployment see
-> [`RUNTIME_MONITORING.md`](RUNTIME_MONITORING.md).
+> [`RUNTIME_REFERENCE.md`](RUNTIME_REFERENCE.md).
 
 `agent-bom proxy --log audit.jsonl` writes one JSON object per line. The file
 is intended for local review, SIEM forwarding, runtime correlation, and release
@@ -72,6 +72,6 @@ jq -r 'select(.type == "tools/call") | [.ts, .tenant_id, .tool, .policy] | @tsv'
 jq 'select(.type == "proxy_summary") | {total_tool_calls,total_blocked,blocked_by_reason,audit_dlq_bytes}' audit.jsonl
 ```
 
-Use the same `audit.jsonl` path with `agent-bom runtime correlate` or the MCP
-runtime correlation tool when connecting live tool behavior back to scan
+Use the same `audit.jsonl` path with `agent-bom scan --correlate audit.jsonl` or
+the MCP `runtime_correlate` tool when connecting live tool behavior back to scan
 findings.

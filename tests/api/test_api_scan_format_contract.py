@@ -231,14 +231,14 @@ def test_scan_read_endpoint_serves_the_requested_document(tmp_path, monkeypatch)
         _run_scan_sync(job)
         store.put(job)
 
-    monkeypatch.setattr("agent_bom.api.routes.scan.submit_scan_job", _run_inline)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.submit_scan_job", _run_inline)
 
     client = TestClient(app, raise_server_exceptions=False)
     created = client.post("/v1/scan", json={"offline": True, "format": "sarif"})
     assert created.status_code == 202, created.text
     job_id = created.json()["job_id"]
 
-    fetched = client.get(f"/v1/scan/{job_id}")
+    fetched = client.get(f"/v1/scan/{job_id}?view=full")
     assert fetched.status_code == 200, fetched.text
     body = fetched.json()
     assert body["status"] == JobStatus.DONE.value, body.get("error")

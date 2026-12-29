@@ -15,6 +15,7 @@ vi.mock("next/navigation", () => ({
 const { apiMock } = vi.hoisted(() => ({
   apiMock: {
     getAuthMe: vi.fn(),
+    health: vi.fn(),
     createAuthSession: vi.fn(),
     deleteAuthSession: vi.fn(),
   },
@@ -52,6 +53,37 @@ describe("LoginPage", () => {
       span_id: null,
     });
     apiMock.createAuthSession.mockResolvedValue(undefined);
+    apiMock.health.mockReset();
+    apiMock.health.mockResolvedValue({
+      status: "ok",
+      version: "0",
+      auth_required: true,
+      auth_configured: true,
+      configured_auth_modes: ["api_key"],
+      unauthenticated_allowed: false,
+    });
+  });
+
+
+  it("prevents duplicate sign-in and reset while an exchange is pending and permits retry", async () => {
+    let rejectExchange!: (reason: Error) => void;
+    apiMock.createAuthSession.mockImplementationOnce(() => new Promise((_, reject) => { rejectExchange = reject; }));
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+    const input = await screen.findByLabelText("API key");
+    fireEvent.change(input, { target: { value: "test-placeholder" } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.submit(input.closest("form")!);
+    expect(apiMock.createAuthSession).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Signing in…" })).toBeDisabled();
+    expect(input).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reset sign-in" })).toBeDisabled();
+    rejectExchange(new Error("Unauthorized"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign-in failed");
+    expect(input).toHaveValue("");
+    expect(input).not.toBeDisabled();
+    fireEvent.change(input, { target: { value: "test-retry-placeholder" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(apiMock.createAuthSession).toHaveBeenCalledTimes(2));
   });
 
   it("renders a single-purpose API-key sign-in surface", async () => {
@@ -66,10 +98,90 @@ describe("LoginPage", () => {
     expect(screen.getByLabelText("API key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /sign in with sso/i })).not.toBeInTheDocument();
-    // First-run help points operators at the env var, no raw mode identifiers leak.
-    expect(screen.getByText("AGENT_BOM_API_KEYS")).toBeInTheDocument();
+    // Sign-in guidance is for users; server configuration belongs in operator docs.
+    expect(screen.getByText("Need access? Contact your administrator.")).toBeInTheDocument();
+    expect(screen.queryByText("AGENT_BOM_API_KEYS")).not.toBeInTheDocument();
     expect(screen.queryByText("Configured auth modes")).not.toBeInTheDocument();
     expect(screen.queryByText("session_api_key")).not.toBeInTheDocument();
+    expect(screen.queryByText("or use an API key")).not.toBeInTheDocument();
+    expect(screen.queryByText(/no API key is configured/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/--allow-insecure-no-auth/)).not.toBeInTheDocument();
+  });
+
+  it("replaces the administrator dead-end with a first-run hint when the server has no auth configured", async () => {
+    apiMock.getAuthMe.mockReset();
+    apiMock.getAuthMe.mockRejectedValue(new Error("401 Unauthorized"));
+    apiMock.health.mockResolvedValue({
+      status: "ok",
+      version: "0",
+      auth_required: true,
+      auth_configured: false,
+      configured_auth_modes: [],
+      unauthenticated_allowed: false,
+    });
+
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+
+    const hint = await screen.findByText(/no API key is configured/i);
+    const container = hint.closest("div") as HTMLElement;
+    expect(container).toHaveTextContent("agent-bom serve --api-key <your-key>");
+    expect(container).toHaveTextContent("agent-bom serve --allow-insecure-no-auth");
+    expect(screen.queryByText(/contact your administrator/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/provided by your administrator/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/ask your administrator/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the administrator guidance when the health probe fails", async () => {
+    apiMock.getAuthMe.mockReset();
+    apiMock.getAuthMe.mockRejectedValue(new Error("401 Unauthorized"));
+    apiMock.health.mockRejectedValue(new Error("network request failed"));
+
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+
+    expect(await screen.findByText("Need access? Contact your administrator.")).toBeInTheDocument();
+    await waitFor(() => expect(apiMock.health).toHaveBeenCalled());
+    expect(screen.queryByText(/no API key is configured/i)).not.toBeInTheDocument();
+  });
+
+  it("renders SSO buttons from the public health modes when the session call is unauthorized", async () => {
+    apiMock.getAuthMe.mockReset();
+    apiMock.getAuthMe.mockRejectedValue(new Error("401 Unauthorized"));
+    apiMock.health.mockResolvedValue({
+      status: "ok",
+      version: "0",
+      auth_required: true,
+      auth_configured: true,
+      configured_auth_modes: ["api_key", "saml_sso", "oidc_browser"],
+      sso_provider: "okta",
+      unauthenticated_allowed: false,
+    });
+
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+
+    const oidcLink = await screen.findByRole("link", { name: /sign in with okta/i });
+    expect(oidcLink).toHaveAttribute("href", "/v1/auth/oidc/login");
+    const samlLink = screen.getByRole("link", { name: /sign in with saml/i });
+    expect(samlLink).toHaveAttribute("href", "/v1/auth/saml/start");
+    expect(screen.getByText("Sign in with Okta, or use an API key as a fallback.")).toBeInTheDocument();
+    expect(screen.getByLabelText("API key")).toBeInTheDocument();
+  });
+
+  it("falls back to the generic SSO label when health names no provider", async () => {
+    apiMock.getAuthMe.mockReset();
+    apiMock.getAuthMe.mockRejectedValue(new Error("401 Unauthorized"));
+    apiMock.health.mockResolvedValue({
+      status: "ok",
+      version: "0",
+      auth_required: true,
+      auth_configured: true,
+      configured_auth_modes: ["oidc_browser"],
+      unauthenticated_allowed: false,
+    });
+
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+
+    expect(await screen.findByRole("link", { name: /^sign in with sso$/i })).toHaveAttribute("href", "/v1/auth/oidc/login");
+    expect(screen.queryByRole("link", { name: /sign in with saml/i })).not.toBeInTheDocument();
   });
 
   it("shows Sign in with SSO when browser OIDC is configured", async () => {
@@ -99,6 +211,7 @@ describe("LoginPage", () => {
     const ssoLink = await screen.findByRole("link", { name: /sign in with sso/i });
     expect(ssoLink).toHaveAttribute("href", "/v1/auth/oidc/login");
     expect(screen.getByText("Sign in with SSO, or use an API key as a fallback.")).toBeInTheDocument();
+    expect(screen.getAllByText("or use an API key")).toHaveLength(1);
     expect(screen.getByLabelText("API key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
     const invitationInput = screen.getByLabelText("Invitation token");
@@ -205,6 +318,35 @@ describe("LoginPage", () => {
     expect(screen.queryByRole("link", { name: /^sign in with sso$/i })).not.toBeInTheDocument();
     expect(screen.getByLabelText("API key")).toBeInTheDocument();
   });
+  it("links SAML sign-in to the route that binds the browser to the login", async () => {
+    apiMock.getAuthMe.mockReset();
+    apiMock.getAuthMe.mockResolvedValue({
+      authenticated: false,
+      auth_required: true,
+      configured_modes: ["api_key", "saml_sso"],
+      recommended_ui_mode: "session_api_key",
+      auth_method: null,
+      subject: null,
+      role: null,
+      tenant_id: "default",
+      role_summary: null,
+      memberships: [],
+      request_id: null,
+      trace_id: null,
+      span_id: null,
+    });
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    );
+
+    const samlLink = await screen.findByRole("link", { name: /sign in with saml/i });
+    expect(samlLink).toHaveAttribute("href", "/v1/auth/saml/start");
+    expect(screen.getByText("Sign in with SAML, or use an API key as a fallback.")).toBeInTheDocument();
+    expect(screen.getByLabelText("API key")).toBeInTheDocument();
+  });
   it("shows the reverse-proxy SSO hint (no fake button) when trusted_proxy is configured", async () => {
     apiMock.getAuthMe.mockReset();
     apiMock.getAuthMe.mockResolvedValue({
@@ -236,6 +378,7 @@ describe("LoginPage", () => {
     );
     expect(screen.queryByRole("link", { name: /sign in with sso/i })).not.toBeInTheDocument();
     expect(screen.getByLabelText("API key")).toBeInTheDocument();
+    expect(screen.getAllByText("or use an API key")).toHaveLength(1);
   });
 
   it("shows a friendly message when the API key is rejected", async () => {
@@ -253,10 +396,28 @@ describe("LoginPage", () => {
     await waitFor(() =>
       expect(
         screen.getByText(
-          "That key is not active. If the local server restarted, reload to use its new dev session; otherwise paste the current raw key without the :role suffix.",
+          "Sign-in failed. Check your API key or contact your administrator.",
         ),
       ).toBeInTheDocument(),
     );
+  });
+
+  it("does not label an initial session failure as a rejected key", async () => {
+    apiMock.getAuthMe.mockRejectedValue(new Error("401 Unauthorized"));
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+    expect(await screen.findByLabelText("API key")).toBeInTheDocument();
+    expect(screen.queryByText(/Sign-in failed|key is not active|role suffix/)).not.toBeInTheDocument();
+  });
+
+  it("never renders secret-bearing sign-in errors", async () => {
+    apiMock.createAuthSession.mockRejectedValueOnce(new Error("upstream exception secret-canary-549 db://internal-host"));
+    render(<AuthProvider><LoginPage /></AuthProvider>);
+    fireEvent.change(await screen.findByLabelText("API key"), { target: { value: "private-test-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign-in is unavailable. Try again, or contact your administrator.");
+    expect(document.body.textContent).not.toContain("secret-canary-549");
+    expect(document.body.textContent).not.toContain("internal-host");
+    expect(screen.getByLabelText("API key")).toHaveValue("");
   });
 
   it("redirects to returnTo after a successful browser session exchange", async () => {

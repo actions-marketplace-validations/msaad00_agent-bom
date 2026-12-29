@@ -2,14 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
+from contextlib import contextmanager
 from typing import ParamSpec, TypeVar
 
-from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+from agent_bom.api.postgres_common import _bypass_tenant_rls, reset_current_tenant, set_current_tenant
+from agent_bom.api.storage_schema import postgres_deployment_configured
+from agent_bom.core.tenancy import require_explicit_tenant_id
 
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+@contextmanager
+def tenant_bound_context(tenant_id: str) -> Iterator[None]:
+    """Bind explicit tenant authority and suspend maintenance until scope exit."""
+    token = set_current_tenant(require_explicit_tenant_id(tenant_id))
+    bypass_token = _bypass_tenant_rls.set(False)
+    try:
+        yield
+    finally:
+        _bypass_tenant_rls.reset(bypass_token)
+        reset_current_tenant(token)
+
+
+@contextmanager
+def postgres_tenant_scope(tenant_id: str) -> Iterator[None]:
+    """:func:`tenant_bound_context` on a Postgres deployment; nothing to bind otherwise."""
+    if not postgres_deployment_configured():
+        yield
+        return
+    with tenant_bound_context(tenant_id):
+        yield
 
 
 def run_tenant_bound(
@@ -19,13 +44,9 @@ def run_tenant_bound(
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> R:
-    """Run one callable under ``tenant_id`` and always restore prior context."""
-
-    token = set_current_tenant(tenant_id)
-    try:
+    """Run tenant work without inherited maintenance privileges; restore on exit."""
+    with tenant_bound_context(tenant_id):
         return function(*args, **kwargs)
-    finally:
-        reset_current_tenant(token)
 
 
 def submit_tenant_bound(
@@ -38,7 +59,7 @@ def submit_tenant_bound(
 ) -> Future[R]:
     """Submit work whose worker thread is explicitly tenant-bound."""
 
-    return executor.submit(run_tenant_bound, tenant_id, function, *args, **kwargs)
+    return executor.submit(run_tenant_bound, require_explicit_tenant_id(tenant_id), function, *args, **kwargs)
 
 
-__all__ = ["run_tenant_bound", "submit_tenant_bound"]
+__all__ = ["run_tenant_bound", "submit_tenant_bound", "tenant_bound_context"]

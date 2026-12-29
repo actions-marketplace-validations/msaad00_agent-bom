@@ -145,8 +145,7 @@ def test_durable_connection_worker_revalidates_stored_trial_envelope(
 
     monkeypatch.setattr(managed_trial, "enforce_stored_connection_envelope", _guard)
     monkeypatch.setattr(
-        cloud_connections,
-        "_run_connection_scan",
+        "agent_bom.api.connection_scan_worker._run_connection_scan",
         lambda *_args, **_kwargs: pytest.fail("worker ran provider I/O before validation"),
     )
 
@@ -203,10 +202,17 @@ def test_postgres_cleanup_discovers_all_tenant_tables_but_retains_audit_tombston
         ("managed_trial_tenants",),
     ]
     deleted_queries: list[str] = []
+    locked = False
 
     class _Connection:
         def execute(self, query: object, params: object = None) -> object:
+            nonlocal locked
+            if isinstance(query, str) and "pg_advisory_xact_lock" in query:
+                assert params == ("hub-findings:trial-synthetic-001",)
+                locked = True
+                return SimpleNamespace(rowcount=1)
             if isinstance(query, str) and "information_schema.columns" in query:
+                assert locked
                 return SimpleNamespace(fetchall=lambda: discovered)
             if isinstance(query, str) and query.startswith("DELETE FROM teams"):
                 return SimpleNamespace(rowcount=1)
@@ -228,7 +234,7 @@ def test_postgres_cleanup_discovers_all_tenant_tables_but_retains_audit_tombston
     fake_sql = SimpleNamespace(SQL=_SQL, Identifier=lambda table: f'"{table}"')
 
     monkeypatch.setattr("agent_bom.api.routes.privacy._delete_records", lambda tenant_id: {})
-    monkeypatch.setattr("agent_bom.api.storage_schema.postgres_deployment_configured", lambda: True)
+    monkeypatch.setattr("agent_bom.api.tenant_lifecycle.postgres_deployment_configured", lambda: True)
     # Managed-trial cleanup is intentionally cross-tenant maintenance work.
     # Keep this unit test on the explicit maintenance boundary rather than
     # teaching production code to fall back to the ordinary application pool.

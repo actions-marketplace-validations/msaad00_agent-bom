@@ -4,17 +4,19 @@
  * As of #2255 the canonical taxonomy (entity types + relationship types)
  * is generated from the Python source via `npm run codegen:graph-schema`
  * into ./graph-schema.generated.ts. This file re-exports the generated
- * kind enums and continues to host the richer TypeScript-specific types
- * (UnifiedNode/UnifiedEdge interfaces, OCSF mappings, severity helpers,
- * legend data) that are not part of the cross-language contract.
+ * kind enums. Wire fields come from the generated OpenAPI contract; legacy
+ * snapshot compatibility and shared display constants remain here.
  *
  * When adding a new entity / edge type:
  *   1. Add it to agent_bom.graph.types in Python.
  *   2. Run `cd ui && npm run codegen:graph-schema` to refresh
  *      graph-schema.generated.ts.
- *   3. Extend any UI-only maps in this file (ENTITY_OCSF_MAP, color
- *      maps, etc.) to cover the new key.
+ *   3. Extend the display color maps in this file to cover the new key.
  */
+
+import type { components } from "./api-schema.generated";
+
+type GraphApiSchemas = components["schemas"];
 
 // Re-export the codegen output so consumers can keep the
 // `from "@/lib/graph-schema"` import path while still resolving the
@@ -50,6 +52,7 @@ export enum EntityType {
   TOOL_CALL = "tool_call",
   MODEL = "model",
   FRAMEWORK = "framework",
+  EVAL_SUITE = "eval_suite",
   DATASET = "dataset",
   CONTAINER = "container",
   RESOURCE = "resource",
@@ -97,7 +100,9 @@ export enum EntityType {
 
 export enum RelationshipType {
   // Static inventory
+  PLATFORM_FOR = "platform_for",
   HOSTS = "hosts",
+  HOSTED_ON = "hosted_on",
   USES = "uses",
   USES_FRAMEWORK = "uses_framework",
   DEPENDS_ON = "depends_on",
@@ -137,6 +142,9 @@ export enum RelationshipType {
   INVOKED = "invoked",
   CALLED = "called",
   ACCESSED = "accessed",
+  TRACE_STEP = "trace_step",
+  ROLE_BINDING = "role_binding",
+  RECORDED_ACTIVITY = "recorded_activity",
   USED_CREDENTIAL = "used_credential",
   DELEGATED_TO = "delegated_to",
   // Cross-environment correlation (#1892)
@@ -148,6 +156,7 @@ export enum RelationshipType {
   SCOPED_TO = "scoped_to",
   GOVERNS = "governs",
   EXHIBITS_DRIFT = "exhibits_drift",
+  EVALUATES = "evaluates",
 
   // Cloud-CNAPP: exposure, data reachability, effective permissions
   EXPOSED_TO = "exposed_to",
@@ -193,31 +202,6 @@ export type _GraphSchemaParity = [
   _GeneratedEdgeParity,
 ];
 
-export enum OCSFSeverity {
-  UNKNOWN = 0,
-  INFORMATIONAL = 1,
-  LOW = 2,
-  MEDIUM = 3,
-  HIGH = 4,
-  CRITICAL = 5,
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Severity constants (single source of truth)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/** String severity → OCSF severity_id */
-export const SEVERITY_TO_OCSF: Record<string, number> = {
-  critical: OCSFSeverity.CRITICAL,
-  high: OCSFSeverity.HIGH,
-  medium: OCSFSeverity.MEDIUM,
-  low: OCSFSeverity.LOW,
-  info: OCSFSeverity.INFORMATIONAL,
-  informational: OCSFSeverity.INFORMATIONAL,
-  none: OCSFSeverity.UNKNOWN,
-  unknown: OCSFSeverity.UNKNOWN,
-};
-
 /** String severity → numeric rank for sorting (0-5, higher = worse) */
 export const SEVERITY_RANK: Record<string, number> = {
   critical: 5,
@@ -230,139 +214,41 @@ export const SEVERITY_RANK: Record<string, number> = {
   unknown: 0,
 };
 
-/** Severity → compact badge for display */
-export const SEVERITY_BADGE: Record<string, string> = {
-  critical: "R2",
-  high: "R1",
-  medium: "M",
-  low: "L",
-  info: "I",
-  unknown: "?",
-};
-
-/** Severity → risk score contribution */
-export const SEVERITY_RISK_SCORE: Record<string, number> = {
-  critical: 8.0,
-  high: 6.0,
-  medium: 4.0,
-  low: 2.0,
-  info: 0.5,
-  informational: 0.5,
-  none: 0.0,
-  unknown: 0.0,
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// OCSF entity mapping
-// ═══════════════════════════════════════════════════════════════════════════
-
-export const ENTITY_OCSF_MAP: Record<
-  string,
-  { category_uid: number; class_uid: number }
-> = {
-  [EntityType.AGENT]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.SERVER]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.PACKAGE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.TOOL]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.TOOL_CALL]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.MODEL]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.FRAMEWORK]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.DATASET]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CONTAINER]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.RESOURCE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CLOUD_RESOURCE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.SOURCE_FILE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CODE_MODULE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CONFIG_FILE]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.EXTERNAL_IMPORT]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.DIRECTORY]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CI_JOB]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.VULNERABILITY]: { category_uid: 2, class_uid: 2001 },
-  // Credentials are INVENTORY — presence of env var is not a finding
-  [EntityType.CREDENTIAL]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CREDENTIAL_REF]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.MISCONFIGURATION]: { category_uid: 2, class_uid: 2003 },
-  // Identity (Category 3)
-  [EntityType.ORG]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.ACCOUNT]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.USER]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.GROUP]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.ROLE]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.POLICY]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.SERVICE_ACCOUNT]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.SERVICE_PRINCIPAL]: { category_uid: 3, class_uid: 3001 },
-  [EntityType.FEDERATED_IDENTITY]: { category_uid: 3, class_uid: 3001 },
-  // Organizational
-  [EntityType.PROVIDER]: { category_uid: 0, class_uid: 0 },
-  [EntityType.ENVIRONMENT]: { category_uid: 0, class_uid: 0 },
-  [EntityType.FLEET]: { category_uid: 5, class_uid: 4001 },
-  [EntityType.CLUSTER]: { category_uid: 5, class_uid: 4001 },
-};
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Core interfaces
 // ═══════════════════════════════════════════════════════════════════════════
 
-export interface NodeDimensions {
-  ecosystem?: string;
-  cloud_provider?: string;
-  agent_type?: string;
-  surface?: string;
-  environment?: string;
-}
+export type NodeDimensions = Pick<GraphApiSchemas["GraphNodeDimensions"],
+  "ecosystem" | "cloud_provider" | "agent_type" | "surface" | "environment"
+>;
 
-export interface UnifiedNode {
-  id: string;
-  entity_type: EntityType | string;
-  label: string;
-
-  // OCSF classification
-  category_uid: number;
-  class_uid: number;
-  type_uid: number;
-
-  // State
-  status: NodeStatus | string;
-  risk_score: number;
-  severity: string;
-  severity_id: number;
-
-  // Temporal
-  first_seen: string;
-  last_seen: string;
-
-  // Entity-specific
-  attributes: Record<string, unknown>;
-
-  // Tags
-  compliance_tags: string[];
-  data_sources: string[];
-
-  // Dimensions
+/** Current wire fields, with provenance optional for legacy snapshots. */
+export type UnifiedNode = Pick<GraphApiSchemas["GraphNodeRecord"],
+  "id" | "entity_type" | "label" |
+  "status" | "risk_score" | "severity" | "first_seen" | "last_seen" |
+  "attributes" | "compliance_tags" | "data_sources"
+> & {
+  category_uid?: GraphApiSchemas["GraphNodeRecord"]["category_uid"];
+  /** Canonical layer stamped by graph API projections. */
+  semantic_layer?: string | null | undefined;
+  class_uid?: GraphApiSchemas["GraphNodeRecord"]["class_uid"];
+  type_uid?: GraphApiSchemas["GraphNodeRecord"]["type_uid"];
+  severity_id?: GraphApiSchemas["GraphNodeRecord"]["severity_id"];
   dimensions: NodeDimensions;
-}
+  evidence_provenance?: GraphApiSchemas["GraphNodeRecord"]["evidence_provenance"];
+  risk_assessment?: import("@/lib/node-risk-assessment").NodeRiskAssessment | undefined;
+};
 
-export interface UnifiedEdge {
-  id: string;
-  source: string;
-  target: string;
-  relationship: RelationshipType | string;
-
-  // Traversal
+export type UnifiedEdge = Pick<GraphApiSchemas["GraphEdgeRecord"],
+  "id" | "source" | "target" | "relationship" | "weight" | "traversable" |
+  "first_seen" | "last_seen" | "evidence"
+> & {
+  valid_from?: string;
+  valid_to?: string | null;
+  activity_id?: GraphApiSchemas["GraphEdgeRecord"]["activity_id"];
   direction: "directed" | "bidirectional";
-  weight: number;
-  traversable: boolean;
-
-  // Temporal
-  first_seen: string;
-  last_seen: string;
-
-  // Evidence
-  evidence: Record<string, unknown>;
-
-  // OCSF
-  activity_id: number;
-}
+  source_scan_id?: GraphApiSchemas["GraphEdgeRecord"]["source_scan_id"] | null | undefined;
+};
 
 /**
  * A typed MITRE ATT&CK / ATLAS technique mapped to one hop of an attack path.
@@ -373,44 +259,113 @@ export interface UnifiedEdge {
  * to no known technique is simply left without a mapping (fail-closed). Mirrors
  * the Python `TechniqueMapping` (agent_bom.graph.container).
  */
-export interface TechniqueMapping {
-  /** 0-based position in the kill-chain edge sequence. */
-  hop_index: number;
-  /** e.g. "T1078" (ATT&CK) or "AML.T0053" (ATLAS). */
-  technique_id: string;
-  technique_name: string;
-  /** "attack" | "atlas". */
-  catalog: string;
-  tactics: string[];
-  /** Observed evidence that produced the mapping. */
-  provenance: string;
-  /** 0..1 signal, never an assertion of activity. */
-  confidence: number;
+export type TechniqueMapping = Required<Pick<GraphApiSchemas["TechniqueMapping"],
+  "hop_index" | "technique_id" | "technique_name" | "catalog" | "tactics" | "provenance" | "confidence"
+>> & {
+  evidence_basis?: "observed" | "runtime_observed" | "inferred" | "modeled" | null;
+};
+
+export type HopAuthorityEvidence = {
+  status: "recorded" | "partial";
+  decisions: Array<{
+    source: "authorization-evidence";
+    provider: "azure" | "gcp";
+    decision: "allow" | "explicit_deny" | "implicit_deny" | "indeterminate";
+    action: string;
+    principal_id: string | null;
+    resource: string | null;
+    binding_ids: string[];
+    observed_at: string | null;
+  }>;
+  native_grants?: Array<{
+    source: "snowflake-objects";
+    privilege: string;
+    account: string | null;
+    role: string | null;
+    object_fqn: string | null;
+    object_type: string | null;
+  }>;
+  derivation: {
+    basis: "recorded_graph_connections";
+    source_scan_id: string;
+    path_selection: "one_shortest_path_per_grant_and_access";
+    paths: Array<{
+      access: "direct" | "group" | "assume_chain";
+      grant_principal_id: string;
+      grant_edge_id: string;
+      source_edge_ids: string[];
+    }>;
+    truncated: boolean;
+  } | null;
+  reason_codes: string[];
+};
+
+export interface GraphHopEvidence {
+  canonical_edge_id?: string | null;
+  runtime_references?: Array<{ event_id?: string; trace_id?: string }> | undefined;
+  source_node_id: string;
+  target_node_id: string;
+  relationship: string;
+  source_snapshot_ids: string[];
+  relationship_provenance?: "recorded" | "unavailable";
+  correlation_identity_status?: "current" | "recomputation_required" | "unavailable";
+  evidence_tier: "static_scan" | "modeled_infrastructure" | "runtime_observed" | "recorded" | "derived" | "legacy_unrecorded" | "unknown" | string;
+  confidence: number | null;
+  freshness: "fresh" | "stale_allowed" | "unknown" | string;
+  runtime_observed_state: "observed" | "blocked" | "not_observed" | string;
+  direction: string;
+  traversable: boolean;
+  complete: boolean;
+  truncated: boolean;
+  runtime_outcome?: "blocked" | "failed" | "unknown" | undefined;
+  reason_codes?: string[] | undefined;
+  authority?: HopAuthorityEvidence | null;
 }
 
-export interface AttackPath {
-  source: string;
-  target: string;
-  hops: string[];
-  edges: string[];
-  composite_risk: number;
-  summary: string;
-  credential_exposure: string[];
-  tool_exposure: string[];
-  vuln_ids: string[];
-  /** Stable Finding.id anchors when stamped (preferred over CVE labels). */
-  finding_ids?: string[];
-  /** Executability evidence tier; optional on legacy graph snapshots. */
-  reachability?: "confirmed" | "likely" | "unknown" | "unlikely" | string;
-  reachability_basis?: string[];
-  /**
-   * Potential ATT&CK/ATLAS techniques mapped from this path's observed
-   * evidence, ordered by hop. Optional so older graph snapshots without the
-   * field still parse. Mapped/potential — never observed attacker activity.
-   */
+/** Stored paths may predate reachability, technique and finding-ID evidence. */
+export type AttackPath = Pick<GraphApiSchemas["GraphAttackPathRecord"],
+  "source" | "target" | "hops" | "edges" | "composite_risk" | "summary" |
+  "credential_exposure" | "tool_exposure" | "vuln_ids"
+> & Partial<Pick<GraphApiSchemas["GraphAttackPathRecord"],
+  "finding_ids" | "reachability" | "reachability_basis" | "mitre_technique_ids" |
+  "graph_reachable" | "graph_reachability" | "evidence_tier" | "is_kev" | "suppressed"
+>> & {
+  /** Server-ranked finding severity; never inferred from composite_risk. */
+  severity?: string;
+  /** Immutable source receipts for every directed hop in correlated snapshots. */
+  hop_evidence?: GraphHopEvidence[];
+  /** Completeness and limits for the analysis that produced this path. */
+  analysis?: {
+    status?: GraphAnalysisState | string;
+    reason_codes?: string[];
+    limits?: Record<string, number>;
+    observed?: Record<string, number>;
+  };
+  /** Potential mapped techniques, not observed attacker activity. */
   technique_mappings?: TechniqueMapping[];
-  /** Deduped, sorted technique IDs across all hops (convenience). */
-  mitre_technique_ids?: string[];
+  /** Server queue sort values; absent on legacy payloads. */
+  ranking_factors?: AttackPathRankingFactors;
+};
+
+export type AttackPathEvidenceConfidence = "verified" | "likely" | "structural" | "unassessed" | "disproven";
+
+export interface AttackPathRankingFactors {
+  order: string[];
+  evidence_tier: number;
+  is_kev: boolean;
+  /** Worst finding severity on the path; "unknown" means no scored finding (unscored). */
+  severity: string;
+  severity_scored: boolean;
+  /** Hop-receipt support, separate from composite_risk. */
+  evidence_confidence: AttackPathEvidenceConfidence | string;
+  composite_risk: number;
+  credential_count: number;
+  /** Tie-breakers after credential_count; read from path evidence, never added to composite_risk. */
+  max_epss?: number;
+  internet_exposed?: boolean;
+  environment_weight?: number;
+  hop_count?: number;
+  reasons: string[];
 }
 
 export interface InteractionRisk {
@@ -443,8 +398,11 @@ export interface GraphStats {
   total_edges: number;
   node_types: Record<string, number>;
   severity_counts: Record<string, number>;
+  /** What `severity_counts` counts: finding-bearing graph nodes, not issues or occurrences. */
+  severity_basis?: "graph_nodes";
   relationship_types: Record<string, number>;
   attack_path_count: number;
+  attack_paths?: import("@/lib/graph-snapshot-metrics").GraphAttackPathCounts | undefined;
   interaction_risk_count: number;
   max_attack_path_risk: number;
   highest_interaction_risk: number;
@@ -452,6 +410,7 @@ export interface GraphStats {
 }
 
 export interface UnifiedGraphData {
+  snapshot_generation?: string;
   scan_id: string;
   tenant_id: string;
   created_at: string;
@@ -461,32 +420,6 @@ export interface UnifiedGraphData {
   interaction_risks: InteractionRisk[];
   stats: GraphStats;
 }
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Backward-compat aliases (map old kind→entity_type, old edge kind→relationship)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/** Map legacy NodeKind values → EntityType */
-export const NODE_KIND_TO_ENTITY: Record<string, EntityType> = {
-  agent: EntityType.AGENT,
-  server: EntityType.SERVER,
-  credential: EntityType.CREDENTIAL,
-  credential_ref: EntityType.CREDENTIAL_REF,
-  tool: EntityType.TOOL,
-  tool_call: EntityType.TOOL_CALL,
-  resource: EntityType.RESOURCE,
-  vulnerability: EntityType.VULNERABILITY,
-};
-
-/** Map legacy EdgeKind values → RelationshipType */
-export const EDGE_KIND_TO_RELATIONSHIP: Record<string, RelationshipType> = {
-  uses: RelationshipType.USES,
-  exposes: RelationshipType.EXPOSES_CRED,
-  provides: RelationshipType.PROVIDES_TOOL,
-  vulnerable_to: RelationshipType.VULNERABLE_TO,
-  shares_server: RelationshipType.SHARES_SERVER,
-  shares_credential: RelationshipType.SHARES_CRED,
-};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Display constants
@@ -501,6 +434,7 @@ export const ENTITY_COLOR_MAP: Record<string, string> & Record<EntityType, strin
   [EntityType.TOOL_CALL]: "#9333ea", // purple
   [EntityType.MODEL]: "#8b5cf6", // violet
   [EntityType.FRAMEWORK]: "#06b6d4", // cyan
+  [EntityType.EVAL_SUITE]: "#65a30d", // lime
   [EntityType.DATASET]: "#06b6d4", // cyan
   [EntityType.CONTAINER]: "#6366f1", // indigo
   [EntityType.RESOURCE]: "#3b82f6", // blue
@@ -540,7 +474,9 @@ export const ENTITY_COLOR_MAP: Record<string, string> & Record<EntityType, strin
 
 /** Canonical edge colors by relationship type */
 export const RELATIONSHIP_COLOR_MAP: Record<string, string> & Record<RelationshipType, string> = {
+  [RelationshipType.PLATFORM_FOR]: "#6b7280",
   [RelationshipType.HOSTS]: "#6b7280",
+  [RelationshipType.HOSTED_ON]: "#78716c",
   [RelationshipType.USES]: "#10b981",
   [RelationshipType.USES_FRAMEWORK]: "#06b6d4",
   [RelationshipType.DEPENDS_ON]: "#52525b",
@@ -564,6 +500,8 @@ export const RELATIONSHIP_COLOR_MAP: Record<string, string> & Record<Relationshi
   [RelationshipType.INVOKED]: "#10b981",
   [RelationshipType.CALLED]: "#a855f7",
   [RelationshipType.ACCESSED]: "#3b82f6",
+  [RelationshipType.RECORDED_ACTIVITY]: "#64748b",
+  [RelationshipType.TRACE_STEP]: "#6366f1",
   [RelationshipType.USED_CREDENTIAL]: "#facc15",
   [RelationshipType.DELEGATED_TO]: "#a855f7",
   [RelationshipType.CORRELATES_WITH]: "#0ea5e9",
@@ -584,9 +522,11 @@ export const RELATIONSHIP_COLOR_MAP: Record<string, string> & Record<Relationshi
   [RelationshipType.CROSS_ACCOUNT_TRUST]: "#be123c",
   // Agent-identity governance relations.
   [RelationshipType.AUTHENTICATES_AS]: "#0891b2",
+  [RelationshipType.ROLE_BINDING]: "#0d9488",
   [RelationshipType.SCOPED_TO]: "#22d3ee",
   [RelationshipType.GOVERNS]: "#a16207",
   [RelationshipType.EXHIBITS_DRIFT]: "#fb923c",
+  [RelationshipType.EVALUATES]: "#65a30d",
   // Cloud-CNAPP relations.
   [RelationshipType.EXPOSED_TO]: "#e11d48",
   [RelationshipType.STORES]: "#0284c7",
@@ -597,95 +537,7 @@ export const RELATIONSHIP_COLOR_MAP: Record<string, string> & Record<Relationshi
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Helpers
-// ═══════════════════════════════════════════════════════════════════════════
-
-/** Get severity rank for sorting. Higher = worse. */
-export function severityRank(sev: string): number {
-  return SEVERITY_RANK[sev?.toLowerCase() ?? ""] ?? 0;
-}
-
-/** Compare two severity strings. Returns positive if a is worse than b. */
-export function compareSeverity(a: string, b: string): number {
-  return severityRank(a) - severityRank(b);
-}
-
-/** Filter nodes by entity type set and minimum severity rank. */
-export function filterNodes(
-  nodes: UnifiedNode[],
-  opts: {
-    entityTypes?: Set<EntityType | string>;
-    minSeverity?: string;
-    status?: NodeStatus | string;
-    dataSource?: string;
-  } = {},
-): UnifiedNode[] {
-  const minRank = opts.minSeverity ? severityRank(opts.minSeverity) : 0;
-  return nodes.filter((n) => {
-    if (opts.entityTypes && !opts.entityTypes.has(n.entity_type)) return false;
-    if (minRank && severityRank(n.severity) < minRank) return false;
-    if (opts.status && n.status !== opts.status) return false;
-    if (opts.dataSource && !n.data_sources.includes(opts.dataSource))
-      return false;
-    return true;
-  });
-}
-
-/** Filter edges by relationship type set and traversability. */
-export function filterEdges(
-  edges: UnifiedEdge[],
-  opts: {
-    relationships?: Set<RelationshipType | string>;
-    traversableOnly?: boolean;
-    minWeight?: number;
-  } = {},
-): UnifiedEdge[] {
-  return edges.filter((e) => {
-    if (opts.relationships && !opts.relationships.has(e.relationship))
-      return false;
-    if (opts.traversableOnly && !e.traversable) return false;
-    if (opts.minWeight != null && e.weight < opts.minWeight) return false;
-    return true;
-  });
-}
-
-/** BFS from a source node, respecting edge direction. */
-export function reachableFrom(
-  sourceId: string,
-  edges: UnifiedEdge[],
-  maxDepth: number = 6,
-): Set<string> {
-  // Build direction-aware adjacency: directed edges are one-way,
-  // bidirectional edges go both ways.
-  const adj = new Map<string, string[]>();
-  for (const e of edges) {
-    if (!adj.has(e.source)) adj.set(e.source, []);
-    adj.get(e.source)!.push(e.target);
-    if (e.direction === "bidirectional") {
-      if (!adj.has(e.target)) adj.set(e.target, []);
-      adj.get(e.target)!.push(e.source);
-    }
-  }
-
-  const visited = new Set<string>([sourceId]);
-  const queue: Array<[string, number]> = [[sourceId, 0]];
-
-  while (queue.length > 0) {
-    const [current, depth] = queue.shift()!;
-    if (depth >= maxDepth) continue;
-    for (const neighbor of adj.get(current) ?? []) {
-      if (!visited.has(neighbor)) {
-        visited.add(neighbor);
-        queue.push([neighbor, depth + 1]);
-      }
-    }
-  }
-
-  return visited;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Filter options & legend (mirrors Python graph/container.py)
+// Layout options
 // ═══════════════════════════════════════════════════════════════════════════
 
 export enum GraphLayout {
@@ -696,184 +548,6 @@ export enum GraphLayout {
   HIERARCHICAL = "hierarchical",
   GRID = "grid",
 }
-
-export interface GraphFilterOptions {
-  maxDepth: number;
-  maxHops: number;
-  minSeverity: string;
-  entityTypes: Set<EntityType | string>;
-  relationshipTypes: Set<RelationshipType | string>;
-  staticOnly: boolean;
-  dynamicOnly: boolean;
-  includeIds: Set<string>;
-  excludeIds: Set<string>;
-  layout: GraphLayout | string;
-}
-
-export function defaultFilters(): GraphFilterOptions {
-  return {
-    maxDepth: 6,
-    maxHops: 0,
-    minSeverity: "",
-    entityTypes: new Set(),
-    relationshipTypes: new Set(),
-    staticOnly: false,
-    dynamicOnly: false,
-    includeIds: new Set(),
-    excludeIds: new Set(),
-    layout: GraphLayout.DAGRE,
-  };
-}
-
-export interface LegendEntry {
-  key: string;
-  label: string;
-  color: string;
-  shape: "circle" | "diamond" | "square" | "triangle";
-}
-
-export const ENTITY_LEGEND: LegendEntry[] = [
-  { key: "agent", label: "AI Agent", color: ENTITY_COLOR_MAP[EntityType.AGENT], shape: "circle" },
-  { key: "server", label: "MCP Server", color: ENTITY_COLOR_MAP[EntityType.SERVER], shape: "circle" },
-  { key: "package", label: "Package", color: ENTITY_COLOR_MAP[EntityType.PACKAGE], shape: "square" },
-  { key: "tool", label: "Tool", color: ENTITY_COLOR_MAP[EntityType.TOOL], shape: "diamond" },
-  { key: "tool_call", label: "Tool Call", color: ENTITY_COLOR_MAP[EntityType.TOOL_CALL], shape: "diamond" },
-  {
-    key: "vulnerability",
-    label: "Vulnerability",
-    color: ENTITY_COLOR_MAP[EntityType.VULNERABILITY],
-    shape: "triangle",
-  },
-  {
-    key: "credential",
-    label: "Credential",
-    color: ENTITY_COLOR_MAP[EntityType.CREDENTIAL],
-    shape: "diamond",
-  },
-  {
-    key: "credential_ref",
-    label: "Credential Ref",
-    color: ENTITY_COLOR_MAP[EntityType.CREDENTIAL_REF],
-    shape: "diamond",
-  },
-  {
-    key: "misconfiguration",
-    label: "Misconfiguration",
-    color: ENTITY_COLOR_MAP[EntityType.MISCONFIGURATION],
-    shape: "triangle",
-  },
-  { key: "resource", label: "Resource", color: ENTITY_COLOR_MAP[EntityType.RESOURCE], shape: "square" },
-  { key: "model", label: "Model", color: ENTITY_COLOR_MAP[EntityType.MODEL], shape: "square" },
-  { key: "container", label: "Container", color: ENTITY_COLOR_MAP[EntityType.CONTAINER], shape: "square" },
-  {
-    key: "cloud_resource",
-    label: "Cloud Resource",
-    color: ENTITY_COLOR_MAP[EntityType.CLOUD_RESOURCE],
-    shape: "square",
-  },
-  { key: "org", label: "Organization", color: ENTITY_COLOR_MAP[EntityType.ORG], shape: "square" },
-  { key: "account", label: "Account", color: ENTITY_COLOR_MAP[EntityType.ACCOUNT], shape: "square" },
-  { key: "user", label: "User", color: ENTITY_COLOR_MAP[EntityType.USER], shape: "circle" },
-  { key: "group", label: "Group", color: ENTITY_COLOR_MAP[EntityType.GROUP], shape: "circle" },
-  { key: "role", label: "Role", color: ENTITY_COLOR_MAP[EntityType.ROLE], shape: "circle" },
-  { key: "policy", label: "Policy", color: ENTITY_COLOR_MAP[EntityType.POLICY], shape: "diamond" },
-  {
-    key: "service_account",
-    label: "Service Account",
-    color: ENTITY_COLOR_MAP[EntityType.SERVICE_ACCOUNT],
-    shape: "circle",
-  },
-  {
-    key: "service_principal",
-    label: "Service Principal",
-    color: ENTITY_COLOR_MAP[EntityType.SERVICE_PRINCIPAL],
-    shape: "circle",
-  },
-  {
-    key: "federated_identity",
-    label: "Federated Identity",
-    color: ENTITY_COLOR_MAP[EntityType.FEDERATED_IDENTITY],
-    shape: "circle",
-  },
-];
-
-export const RELATIONSHIP_LEGEND: LegendEntry[] = [
-  { key: "uses", label: "Uses", color: RELATIONSHIP_COLOR_MAP[RelationshipType.USES], shape: "circle" },
-  { key: "depends_on", label: "Depends On", color: RELATIONSHIP_COLOR_MAP[RelationshipType.DEPENDS_ON], shape: "circle" },
-  {
-    key: "provides_tool",
-    label: "Provides Tool",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.PROVIDES_TOOL],
-    shape: "circle",
-  },
-  {
-    key: "exposes_cred",
-    label: "Exposes Credential",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.EXPOSES_CRED],
-    shape: "circle",
-  },
-  {
-    key: "reaches_tool",
-    label: "Credential Reaches Tool",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.REACHES_TOOL],
-    shape: "circle",
-  },
-  {
-    key: "vulnerable_to",
-    label: "Vulnerable To",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.VULNERABLE_TO],
-    shape: "circle",
-  },
-  {
-    key: "shares_server",
-    label: "Shares Server",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.SHARES_SERVER],
-    shape: "circle",
-  },
-  {
-    key: "shares_cred",
-    label: "Shares Credential",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.SHARES_CRED],
-    shape: "circle",
-  },
-  {
-    key: "lateral_path",
-    label: "Lateral Path",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.LATERAL_PATH],
-    shape: "circle",
-  },
-  { key: "acted_as", label: "Acted As", color: RELATIONSHIP_COLOR_MAP[RelationshipType.ACTED_AS], shape: "circle" },
-  {
-    key: "invoked",
-    label: "Invoked (runtime)",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.INVOKED],
-    shape: "circle",
-  },
-  { key: "called", label: "Called", color: RELATIONSHIP_COLOR_MAP[RelationshipType.CALLED], shape: "circle" },
-  {
-    key: "accessed",
-    label: "Accessed (runtime)",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.ACCESSED],
-    shape: "circle",
-  },
-  {
-    key: "used_credential",
-    label: "Used Credential",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.USED_CREDENTIAL],
-    shape: "circle",
-  },
-  { key: "assumes", label: "Assumes", color: RELATIONSHIP_COLOR_MAP[RelationshipType.ASSUMES], shape: "circle" },
-  { key: "trusts", label: "Trusts", color: RELATIONSHIP_COLOR_MAP[RelationshipType.TRUSTS], shape: "circle" },
-  { key: "attached", label: "Attached", color: RELATIONSHIP_COLOR_MAP[RelationshipType.ATTACHED], shape: "circle" },
-  { key: "inherits", label: "Inherits", color: RELATIONSHIP_COLOR_MAP[RelationshipType.INHERITS], shape: "circle" },
-  { key: "can_access", label: "Can Access", color: RELATIONSHIP_COLOR_MAP[RelationshipType.CAN_ACCESS], shape: "circle" },
-  {
-    key: "cross_account_trust",
-    label: "Cross-Account Trust",
-    color: RELATIONSHIP_COLOR_MAP[RelationshipType.CROSS_ACCOUNT_TRUST],
-    shape: "circle",
-  },
-];
 
 /** Entity types that represent actual security findings (for SIEM export) */
 export const FINDING_ENTITY_TYPES: Set<EntityType> = new Set([

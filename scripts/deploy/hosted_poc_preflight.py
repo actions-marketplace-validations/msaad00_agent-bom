@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -174,9 +175,49 @@ def _validate_auth_and_bindings(errors: list[str]) -> None:
         _fail(errors, "AGENT_BOM_ALLOW_EPHEMERAL_AUDIT_HMAC must be unset or false")
 
 
+def _validate_oidc_reaches_api(root: Path, errors: list[str]) -> None:
+    """Shell exports never reach the API container; it reads OIDC only from deploy/secrets/oidc.env."""
+    exported = sorted(name for name in os.environ if name.startswith("AGENT_BOM_OIDC_") and os.environ[name].strip())
+    if not exported:
+        return
+    env_file = _secrets_dir(root) / "oidc.env"
+    written: set[str] = set()
+    if env_file.is_file():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and not key.lstrip().startswith("#") and value.strip():
+                written.add(key.strip())
+    missing = [name for name in exported if name not in written]
+    if missing:
+        _fail(
+            errors,
+            f"{', '.join(missing)} set in the shell but not in deploy/secrets/oidc.env; the API container reads OIDC only from that file "
+            "(write it with `agent-bom auth setup-oidc --write`)",
+        )
+
+
 def _fernet_key() -> str:
     # 32 random bytes → urlsafe base64 Fernet key (no cryptography dependency).
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+
+
+def _restrict_secret_file(path: Path) -> None:
+    """Owner and one group only, never world-readable.
+
+    Non-swarm compose bind-mounts a secret file with its host owner and mode;
+    the long-syntax uid/gid/mode fields do not apply. The containers run as
+    other non-root UIDs (postgres 70, the API image's abom user), so a 0600 file
+    owned by the operator is unreadable inside them on Linux. Each compose
+    service joins this group through group_add with AGENT_BOM_SECRETS_GID, which
+    `make platform-up` and `make fullstack-up` set. Anyone else on the host,
+    outside the operator's primary group, still cannot read the file.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fchown(descriptor, -1, os.getgid())
+        os.fchmod(descriptor, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)
+    finally:
+        os.close(descriptor)
 
 
 def _write_secret_files(root: Path, *, force: bool) -> None:
@@ -196,20 +237,19 @@ def _write_secret_files(root: Path, *, force: bool) -> None:
     }
     for name in (*REQUIRED_SECRET_FILES, *OPTIONAL_SECRET_FILES):
         secret_path = secrets_dir / name
+        if secret_path.is_symlink():
+            raise ValueError("Secret destination must not be a symbolic link")
         if secret_path.exists() and not force:
+            _restrict_secret_file(secret_path)
             print(f"secret already exists: {secret_path}")
             continue
-        secret_path.write_text(writers[name](), encoding="utf-8")
-        # World-readable (0644) on purpose: compose (non-swarm) bind-mounts
-        # these host files into /run/secrets/* preserving the HOST file
-        # permissions — the long-syntax mode/uid/gid fields are swarm-only and
-        # ignored by compose — so the non-root container users (postgres UID 70
-        # running initdb scripts, the API app user) must be able to read the
-        # bind-mounted file or they crash-loop with EACCES. On a single-tenant
-        # self-host/demo VM the host filesystem is the trust boundary; swarm/k8s
-        # deployments use proper per-container secret perms instead.
-        secret_path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
-        print(f"wrote {secret_path} with mode 0644")
+        descriptor = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(writers[name]())
+        _restrict_secret_file(secret_path)
+        print(f"wrote {secret_path} with mode 0640")
+    print(f"export AGENT_BOM_SECRETS_GID={os.getgid()}  # lets the compose services read these files")
 
 
 def _compose_config(root: Path) -> str:
@@ -262,6 +302,9 @@ def _validate_compose_config(errors: list[str], rendered: str) -> None:
 
     if "AGENT_BOM_SESSION_COOKIE_SECURE=1" not in rendered and 'AGENT_BOM_SESSION_COOKIE_SECURE: "1"' not in rendered:
         _fail(errors, "compose output must set AGENT_BOM_SESSION_COOKIE_SECURE=1")
+    for trust_setting in ("AGENT_BOM_TRUSTED_PROXY_HOPS", "AGENT_BOM_TRUSTED_PROXY_CIDRS"):
+        if not re.search(rf"{trust_setting}[:=]\s*[\"']?[^\s\"']", rendered):
+            _fail(errors, f"compose output must set {trust_setting}, or all clients share one authentication failure budget")
     if "AGENT_BOM_POSTGRES_PASSWORD_FILE" not in rendered:
         _fail(errors, "compose output must mount AGENT_BOM_POSTGRES_PASSWORD_FILE for agent_bom_app")
     for file_env in (
@@ -295,6 +338,7 @@ def run_preflight(root: Path, *, skip_compose: bool, write_secret: bool, force: 
     public_url = _validate_public_url(errors)
     _validate_cors(errors, public_url)
     _validate_auth_and_bindings(errors)
+    _validate_oidc_reaches_api(root, errors)
 
     if write_secret and not errors:
         _write_secret_files(root, force=force)

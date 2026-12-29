@@ -28,15 +28,22 @@ from __future__ import annotations
 
 import json
 import os
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
-from agent_bom.compliance_utils import effective_blast_radius_tags
+from agent_bom.core.risk_display import assessed_risk_score
+from agent_bom.core.severity import severity_policy_rank
+from agent_bom.evidence.cloud_posture import apply_cloud_dimensions, cloud_posture
+from agent_bom.evidence.posture_dimensions import DimensionScore, assessed_weighted_total, lane_summary
+from agent_bom.evidence.posture_inputs import (
+    all_unrated_summary,
+    posture_inputs_from_report,
+    posture_summary,
+    score_posture_dimensions,
+    unrated_vulnerabilities,
+)
 from agent_bom.evidence.scan_run import vulnerability_coverage_caveat, vulnerability_coverage_incomplete
-from agent_bom.graph.severity import severity_policy_rank
-from agent_bom.scorecard import summarize_scorecard_coverage
 from agent_bom.vex import active_blast_radii
 
 if TYPE_CHECKING:
@@ -176,34 +183,26 @@ class PostureScorecard:
     summary: str = ""
     policy_source: str = "default"
     no_data: bool = False  # True when the scan examined no gradable artifacts
+    partial: bool = False  # True when cloud controls were graded on incomplete evidence
+    grade_label: str = ""  # Grade plus its coverage, e.g. "F (partial, 54 of 56 evaluated)"
+    grade_basis: str = "scan"  # "cloud_controls" when the snapshot holds only cloud control evidence
+    cloud_controls: dict | None = None
+
+    def __post_init__(self) -> None:
+        self.grade_label = self.grade_label or self.grade
 
     def to_dict(self) -> dict:
         return {
             "grade": self.grade,
+            "grade_label": self.grade_label,
+            "partial": self.partial,
+            "grade_basis": self.grade_basis,
             "score": self.score,
             "summary": self.summary,
             "policy_source": self.policy_source,
             "no_data": self.no_data,
+            "cloud_controls": self.cloud_controls,
             "dimensions": {k: v.to_dict() for k, v in self.dimensions.items()},
-        }
-
-
-@dataclass
-class DimensionScore:
-    """Score for a single posture dimension."""
-
-    name: str
-    score: float  # 0-100
-    weight: float  # 0-1
-    details: str = ""
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "score": self.score,
-            "weight": self.weight,
-            "weighted_score": round(self.score * self.weight, 1),
-            "details": self.details,
         }
 
 
@@ -222,6 +221,24 @@ def _score_to_grade(
     if score >= float(bands.get("D", 60)):
         return "D"
     return "F"
+
+
+def _ungraded_scorecard(
+    summary: str,
+    dimensions: dict[str, DimensionScore],
+    policy: PosturePolicy,
+    cloud_controls: dict | None = None,
+) -> PostureScorecard:
+    """An explicit no-grade result; dimensions and policy source stay for downstream plumbing."""
+    return PostureScorecard(
+        grade="N/A",
+        score=0.0,
+        dimensions=dimensions,
+        summary=summary,
+        policy_source=policy.source,
+        no_data=True,
+        cloud_controls=cloud_controls,
+    )
 
 
 def compute_posture_scorecard(
@@ -246,233 +263,19 @@ def compute_posture_scorecard(
         **this report** (current scan / selected snapshot), not a frozen demo.
     """
     resolved = policy or load_posture_policy(weights=weights, grade_thresholds=grade_thresholds)
-    w = resolved.weights
-    dimensions: dict[str, DimensionScore] = {}
+    inputs = posture_inputs_from_report(report)
+    dimensions = score_posture_dimensions(inputs, resolved.weights)
+    cloud = cloud_posture(report)
+    has_inventory = bool(inputs.packages or inputs.evaluated_servers or inputs.vulnerabilities)
+    apply_cloud_dimensions(cloud, dimensions, has_inventory=has_inventory)
+    cloud_controls = cloud.controls() if cloud.present else None
+    if cloud.present and not cloud.gradeable:
+        return _ungraded_scorecard(f"{cloud.ungraded_reason} {cloud.summary}.", dimensions, resolved, cloud_controls)
+    total_vulns = len(inputs.vulnerabilities)
+    all_packages = inputs.packages
+    retained_vulnerability_occurrences = inputs.retained_vulnerability_occurrences
 
-    # ── 1. Vulnerability Posture ──
-    sev_counts: Counter[str] = Counter()
-    fixable = 0
-    total_vulns = 0
-    retained_vulnerability_occurrences = report.total_vulnerabilities
-    active_findings = active_blast_radii(report.blast_radii)
-
-    for br in active_findings:
-        sev = br.vulnerability.severity.value.upper()
-        sev_counts[sev] += 1
-        total_vulns += 1
-        if br.vulnerability.fixed_version:
-            fixable += 1
-
-    if total_vulns == 0:
-        if retained_vulnerability_occurrences:
-            vuln_score = 0.0
-            vuln_detail = (
-                f"{retained_vulnerability_occurrences} vulnerability occurrence(s) retained from inventory; analysis verdict unavailable"
-            )
-        else:
-            vuln_score = 100.0
-            vuln_detail = "No vulnerabilities found"
-    else:
-        # Weighted penalty: critical=15, high=8, medium=3, low=1
-        penalty = (
-            sev_counts.get("CRITICAL", 0) * 15
-            + sev_counts.get("HIGH", 0) * 8
-            + sev_counts.get("MEDIUM", 0) * 3
-            + sev_counts.get("LOW", 0) * 1
-        )
-        vuln_score = max(0.0, 100.0 - penalty)
-        # Bonus for fixable vulns
-        fix_ratio = fixable / total_vulns if total_vulns > 0 else 0
-        vuln_score = min(100.0, vuln_score + fix_ratio * 10)
-        parts = [f"{sev_counts[s]} {s.lower()}" for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW") if sev_counts.get(s, 0) > 0]
-        vuln_detail = f"{total_vulns} vulns ({', '.join(parts)}), {fixable} fixable"
-
-    dimensions["vulnerability_posture"] = DimensionScore(
-        name="Vulnerability Posture",
-        score=round(vuln_score, 1),
-        weight=float(w["vulnerability_posture"]),
-        details=vuln_detail,
-    )
-
-    # ── 2. Credential Hygiene ──
-    total_cred_servers = 0
-    unique_creds: set[str] = set()
-    for agent in report.agents:
-        for server in agent.mcp_servers:
-            if server.has_credentials:
-                total_cred_servers += 1
-                for cred in server.credential_names:
-                    unique_creds.add(cred)
-
-    if total_cred_servers == 0:
-        cred_score = 100.0
-        cred_detail = "No credential exposure detected"
-    else:
-        # Penalty scales with exposed credential count
-        cred_penalty = min(len(unique_creds) * 8 + total_cred_servers * 3, 100)
-        cred_score = max(0.0, 100.0 - cred_penalty)
-        cred_detail = f"{len(unique_creds)} unique credentials across {total_cred_servers} servers"
-
-    dimensions["credential_hygiene"] = DimensionScore(
-        name="Credential Hygiene",
-        score=round(cred_score, 1),
-        weight=float(w["credential_hygiene"]),
-        details=cred_detail,
-    )
-
-    # ── 3. Supply Chain Quality ──
-    scorecard_scores: list[float] = []
-    all_packages = []
-    for agent in report.agents:
-        for server in agent.mcp_servers:
-            for pkg in server.packages:
-                all_packages.append(pkg)
-                if pkg.scorecard_score is not None:
-                    scorecard_scores.append(pkg.scorecard_score)
-
-    scorecard_stats = summarize_scorecard_coverage(all_packages)
-    transient_scorecard_failures = {
-        pkg.scorecard_lookup_reason
-        for pkg in all_packages
-        if pkg.scorecard_lookup_state == "failed"
-        and pkg.scorecard_lookup_reason in {"scorecard_rate_limited", "scorecard_service_unavailable"}
-    }
-    if scorecard_scores:
-        avg_scorecard = sum(scorecard_scores) / len(scorecard_scores)
-        sc_score = min(100.0, avg_scorecard * 10)  # 0-10 → 0-100
-        sc_detail = (
-            f"Avg OpenSSF Scorecard: {avg_scorecard:.1f}/10 "
-            f"({scorecard_stats.enriched_packages}/{scorecard_stats.eligible_packages} eligible packages enriched)"
-        )
-    elif scorecard_stats.eligible_packages == 0:
-        sc_score = 50.0
-        sc_detail = "No GitHub-backed packages eligible for OpenSSF Scorecard"
-    elif scorecard_stats.failed_packages > 0 and transient_scorecard_failures:
-        sc_score = 100.0
-        sc_detail = (
-            "OpenSSF Scorecard temporarily unavailable upstream; "
-            f"not penalizing posture ({scorecard_stats.enriched_packages}/{scorecard_stats.eligible_packages} eligible packages enriched, "
-            f"{scorecard_stats.failed_packages} transient lookup failures)"
-        )
-    elif scorecard_stats.failed_packages > 0:
-        sc_score = 50.0
-        sc_detail = (
-            "OpenSSF Scorecard coverage pending: "
-            f"{scorecard_stats.enriched_packages}/{scorecard_stats.eligible_packages} eligible packages enriched, "
-            f"{scorecard_stats.failed_packages} lookup failures"
-        )
-    else:
-        sc_score = 50.0
-        sc_detail = (
-            "OpenSSF Scorecard coverage unresolved: "
-            f"{scorecard_stats.unresolved_packages} package(s) lacked resolvable GitHub source metadata"
-        )
-
-    dimensions["supply_chain_quality"] = DimensionScore(
-        name="Supply Chain Quality",
-        score=round(sc_score, 1),
-        weight=float(w["supply_chain_quality"]),
-        details=sc_detail,
-    )
-
-    # ── 4. Compliance Coverage (15%) ──
-    total_tags = 0
-    tagged_findings = 0
-    for br in active_findings:
-        tags = effective_blast_radius_tags(br)
-        total_tags += 1
-        has_tag = bool(
-            tags["owasp_tags"]
-            or tags["atlas_tags"]
-            or tags["nist_ai_rmf_tags"]
-            or tags["owasp_mcp_tags"]
-            or tags["owasp_agentic_tags"]
-            or tags["eu_ai_act_tags"]
-            or tags["nist_csf_tags"]
-            or tags["iso_27001_tags"]
-            or tags["soc2_tags"]
-            or tags["cis_tags"]
-        )
-        if has_tag:
-            tagged_findings += 1
-
-    if total_tags == 0:
-        comp_score = 100.0
-        comp_detail = "No findings to map"
-    else:
-        coverage = tagged_findings / total_tags
-        comp_score = min(100.0, coverage * 100)
-        comp_detail = f"{tagged_findings}/{total_tags} findings mapped to threat frameworks"
-
-    dimensions["compliance_coverage"] = DimensionScore(
-        name="Compliance Coverage",
-        score=round(comp_score, 1),
-        weight=float(w["compliance_coverage"]),
-        details=comp_detail,
-    )
-
-    # ── 5. Active Exploitation (10%) ──
-    from agent_bom.config import EPSS_CRITICAL_THRESHOLD
-
-    kev_ids: set[str] = set()
-    high_epss_ids: set[str] = set()
-    for br in active_findings:
-        vid = br.vulnerability.id
-        if br.vulnerability.is_kev:
-            kev_ids.add(vid)
-        if (br.vulnerability.epss_score or 0) >= EPSS_CRITICAL_THRESHOLD:
-            high_epss_ids.add(vid)
-
-    # Deduplicate: vulns that are both KEV and high-EPSS count once at the higher KEV penalty
-    kev_only = kev_ids - high_epss_ids
-    epss_only = high_epss_ids - kev_ids
-    both = kev_ids & high_epss_ids
-
-    if not kev_ids and not high_epss_ids:
-        exploit_score = 100.0
-        exploit_detail = "No actively exploited vulnerabilities"
-    else:
-        # KEV penalty=25, EPSS-only penalty=10, both=25 (no double-count)
-        exploit_penalty = len(kev_only) * 25 + len(epss_only) * 10 + len(both) * 25
-        exploit_score = max(0.0, 100.0 - exploit_penalty)
-        parts = []
-        if kev_ids:
-            parts.append(f"{len(kev_ids)} CISA KEV")
-        if high_epss_ids:
-            parts.append(f"{len(high_epss_ids)} high-EPSS")
-        exploit_detail = ", ".join(parts)
-
-    dimensions["active_exploitation"] = DimensionScore(
-        name="Active Exploitation",
-        score=round(exploit_score, 1),
-        weight=float(w["active_exploitation"]),
-        details=exploit_detail,
-    )
-
-    # ── 6. Configuration Quality (10%) ──
-    total_servers = sum(len(a.mcp_servers) for a in report.agents)
-    verified_servers = sum(1 for a in report.agents for s in a.mcp_servers if s.registry_verified)
-    servers_with_tools = sum(1 for a in report.agents for s in a.mcp_servers if s.tools)
-
-    if total_servers == 0:
-        config_score = 50.0
-        config_detail = "No servers to evaluate"
-    elif not report.has_mcp_context:
-        config_score = 100.0
-        config_detail = "N/A for scans without MCP server configuration context"
-    else:
-        verified_pct = verified_servers / total_servers
-        tools_pct = servers_with_tools / total_servers
-        config_score = verified_pct * 60 + tools_pct * 40
-        config_detail = f"{verified_servers}/{total_servers} verified, {servers_with_tools}/{total_servers} with tool declarations"
-
-    dimensions["configuration_quality"] = DimensionScore(
-        name="Configuration Quality",
-        score=round(config_score, 1),
-        weight=float(w["configuration_quality"]),
-        details=config_detail,
-    )
-
+    vuln_lane_skipped = inputs.vulnerability_lane_skipped
     # ── Did-we-scan guard ──
     # A grade requires real evaluated inputs. When a scan examined ZERO gradable
     # artifacts (no packages, no MCP servers, no active findings), every
@@ -481,15 +284,22 @@ def compute_posture_scorecard(
     # Return an explicit no-data / N/A posture instead, mirroring the honest N/A
     # treatment used elsewhere (overview tile, exec score). Dimensions and policy
     # source are preserved for downstream plumbing; only the headline is honest.
-    examined_artifacts = total_vulns + total_servers + len(all_packages)
+    examined_artifacts = total_vulns + inputs.evaluated_servers + len(all_packages) + cloud.evaluated
     if examined_artifacts == 0:
-        return PostureScorecard(
-            grade="N/A",
-            score=0.0,
-            dimensions=dimensions,
-            summary="No artifacts scanned — posture grade unavailable. Connect a surface or run a scan to grade posture.",
-            policy_source=resolved.source,
-            no_data=True,
+        return _ungraded_scorecard(
+            "No artifacts scanned — posture grade unavailable. Connect a surface or run a scan to grade posture.",
+            dimensions,
+            resolved,
+        )
+
+    # A package the public registry has never heard of has no advisory history to
+    # grade. When that is everything scanned, "no vulnerabilities" is not a result.
+    all_unknown = all(getattr(package, "registry_not_found", False) for package in all_packages)
+    if all_packages and all_unknown and not total_vulns and not report.has_mcp_context:
+        return _ungraded_scorecard(
+            "No scanned package exists on its public registry — posture grade unavailable. Confirm the package names.",
+            dimensions,
+            resolved,
         )
 
     # Imported SBOMs and scan-report snapshots can carry vulnerability records
@@ -498,15 +308,10 @@ def compute_posture_scorecard(
     # context to compute this scorecard.  Never turn that projection gap into a
     # clean posture claim.
     if total_vulns == 0 and retained_vulnerability_occurrences:
-        return PostureScorecard(
-            grade="N/A",
-            score=0.0,
-            dimensions=dimensions,
-            summary=(
-                "Retained vulnerability evidence requires analysis — posture grade unavailable. Re-run with vulnerability analysis enabled."
-            ),
-            policy_source=resolved.source,
-            no_data=True,
+        return _ungraded_scorecard(
+            "Retained vulnerability evidence requires analysis — posture grade unavailable. Re-run with vulnerability analysis enabled.",
+            dimensions,
+            resolved,
         )
 
     # ── Could-we-evaluate guard ──
@@ -515,54 +320,38 @@ def compute_posture_scorecard(
     # unavailable, a required scanner failed. Every dimension then falls back to
     # its empty default and the headline reads "No vulnerabilities found …(A)",
     # which is a false all-clear, not a missing one. Grade only what we could
-    # actually evaluate.
-    if vulnerability_coverage_incomplete(report):
-        return PostureScorecard(
-            grade="N/A",
-            score=0.0,
-            dimensions=dimensions,
-            summary="Vulnerability coverage incomplete — posture grade unavailable. Re-run once vulnerability data is available.",
-            policy_source=resolved.source,
-            no_data=True,
+    # actually evaluate. A cloud-only snapshot has no package lane to invalidate:
+    # its grade rests on the control rows checked above.
+    if (has_inventory or not cloud.present) and vulnerability_coverage_incomplete(report):
+        return _ungraded_scorecard(
+            "Vulnerability coverage incomplete — posture grade unavailable. Re-run once vulnerability data is available.",
+            dimensions,
+            resolved,
+            cloud_controls,
         )
 
+    # ── Could-we-rate guard ── a finding with no severity adds no penalty, so all-unrated would read as assessed.
+    unrated = unrated_vulnerabilities(inputs)
+    if total_vulns and unrated == total_vulns:
+        return _ungraded_scorecard(all_unrated_summary(total_vulns), dimensions, resolved, cloud_controls)
+
     # ── Final score ──
-    total_score = sum(d.score * d.weight for d in dimensions.values())
-    total_score = round(min(100.0, max(0.0, total_score)), 1)
-    grade = _score_to_grade(total_score, resolved.grade_thresholds)
+    total_score = assessed_weighted_total(dimensions)
+    if cloud.present:
+        total_score = min(total_score, cloud.score)
+    grade = cloud.cap_grade(_score_to_grade(total_score, resolved.grade_thresholds))
+    grade_label = cloud.grade_label(grade)
 
-    # Build summary. Keep vulnerability cleanliness separate from
-    # best-practice/configuration quality so clean scans do not read as
-    # contradictory when optional metadata is incomplete.
-    if total_vulns == 0:
-        if grade in ("A", "B"):
-            summary = f"No vulnerabilities found; strong best-practice/config posture ({grade}, {total_score}%)"
-        elif grade == "C":
-            summary = f"No vulnerabilities found; config/best-practice improvements recommended ({grade}, {total_score}%)"
-        else:
-            summary = f"No vulnerabilities found; config/best-practice gaps need attention ({grade}, {total_score}%)"
-    elif grade in ("A", "B"):
-        summary = f"Strong best-practice/config posture ({grade}, {total_score}%)"
-    elif grade == "C":
-        summary = f"Moderate best-practice/config posture ({grade}, {total_score}%) — improvements recommended"
-    else:
-        drivers: list[str] = []
-        if total_cred_servers > 0:
-            drivers.append(f"real credential exposure across {total_cred_servers} server{'s' if total_cred_servers != 1 else ''}")
-        if report.has_mcp_context and total_servers > 0 and verified_servers < total_servers:
-            drivers.append(
-                "unverified or underspecified MCP configuration on "
-                f"{total_servers - verified_servers}/{total_servers} "
-                f"server{'s' if total_servers != 1 else ''}"
-            )
-        if drivers:
-            summary = f"Weak best-practice/config posture ({grade}, {total_score}%) — this grade is driven by " + " and ".join(drivers)
-        else:
-            summary = f"Weak best-practice/config posture ({grade}, {total_score}%) — immediate attention required"
+    summary = posture_summary(report, inputs, grade, total_score)
 
+    summary = lane_summary(summary, skipped=vuln_lane_skipped, grade=grade, score=total_score)
+    if cloud.present:
+        summary = f"{cloud.summary}; assessed snapshot posture {grade_label}, {total_score}%. Cloud control pass rate: {cloud.score}%."
     coverage_caveat = vulnerability_coverage_caveat(report)
     if coverage_caveat:
         summary = f"{summary}. {coverage_caveat}."
+    if unrated:
+        summary = f"{summary}. {unrated} of {total_vulns} vulnerability findings have no severity and add no penalty."
 
     return PostureScorecard(
         grade=grade,
@@ -570,6 +359,10 @@ def compute_posture_scorecard(
         dimensions=dimensions,
         summary=summary,
         policy_source=resolved.source,
+        partial=cloud.present and cloud.partial,
+        grade_label=grade_label,
+        grade_basis="cloud_controls" if cloud.present and not has_inventory else "scan",
+        cloud_controls=cloud_controls,
     )
 
 
@@ -616,7 +409,7 @@ def compute_credential_risk_ranking(report: "AIBOMReport") -> list[dict]:
             elif sev == "HIGH":
                 entry["vuln_high"] += 1
             entry["vuln_total"] += 1
-            entry["max_risk_score"] = max(entry["max_risk_score"], br.risk_score)
+            entry["max_risk_score"] = max(entry["max_risk_score"], assessed_risk_score(br))
 
     # ── Phase 2: discovery-only exposure ──
     # A credential on an MCP server with no CVE-backed blast radius is still a
@@ -734,7 +527,7 @@ def compute_incident_correlation(report: "AIBOMReport") -> list[dict]:
             for cred in br.exposed_credentials:
                 entry["credentials_exposed"].add(cred)
             entry["packages_affected"].add(f"{br.package.name}@{br.package.version}")
-            entry["max_risk_score"] = max(entry["max_risk_score"], br.risk_score)
+            entry["max_risk_score"] = max(entry["max_risk_score"], assessed_risk_score(br))
             if br.ai_risk_context:
                 entry["has_ai_risk"] = True
 

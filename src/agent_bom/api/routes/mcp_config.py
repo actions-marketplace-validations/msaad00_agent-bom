@@ -18,12 +18,14 @@ RBAC-gated and tenant-scoped; a cross-tenant fetch is a 404.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import anyio.to_thread
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agent_bom.api.audit_log import log_action
 from agent_bom.api.mcp_config_store import (
@@ -36,15 +38,20 @@ from agent_bom.api.mcp_config_store import (
     get_mcp_config_store,
     revoke_assignment,
 )
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models import runtime_estate_b as rt
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.api.versioning import API_V1_PREFIX
 from agent_bom.rbac import require_authenticated_permission
+from agent_bom.runtime.profile_resolution import ResolvedRuntimeProfile, resolve_runtime_profile
 from agent_bom.runtime_blueprints import runtime_role_blueprint
 
 if TYPE_CHECKING:
     from agent_bom.api.agent_identity_store import AgentIdentity
 
 router = APIRouter(tags=["mcp-config"])
+
+_logger = logging.getLogger(__name__)
 
 
 def _normalize_string_list(values: list[str]) -> list[str]:
@@ -124,6 +131,113 @@ class McpConfigAssignmentUpdate(BaseModel):
         return _normalize_expiry_value(value)
 
 
+class RuntimeProfileEvaluationRequest(BaseModel):
+    """Operator-supplied simulation context; never caller credentials or payloads."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    config_id: str = Field(min_length=1, max_length=200)
+    issuer: str = Field(min_length=1, max_length=500)
+    environment: str = Field(min_length=1, max_length=120)
+    granted_scopes: list[str] = Field(default_factory=list, max_length=200)
+    upstream: str | None = Field(default=None, min_length=1, max_length=200)
+    tool: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("granted_scopes")
+    @classmethod
+    def _normalize_scopes(cls, values: list[str]) -> list[str]:
+        return _normalize_string_list(values)
+
+    @model_validator(mode="after")
+    def _target_pair(self) -> RuntimeProfileEvaluationRequest:
+        if self.tool is not None and self.upstream is None:
+            raise ValueError("upstream is required when testing a tool")
+        return self
+
+
+class RuntimeProfileEvaluationResponse(BaseModel):
+    schema_version: Literal["runtime.profile.evaluation.v1"] = "runtime.profile.evaluation.v1"
+    scope: Literal["profile_contract_only"] = "profile_contract_only"
+    executed: Literal[False] = False
+    profile_allowed: bool
+    reason_code: str
+    profile_id: str
+    profile: ResolvedRuntimeProfile | None = None
+
+
+@router.post(
+    "/runtime/profiles/evaluate",
+    dependencies=[cast(Any, require_authenticated_permission("read"))],
+    response_model=RuntimeProfileEvaluationResponse,
+)
+async def evaluate_runtime_profile(request: Request, body: RuntimeProfileEvaluationRequest) -> RuntimeProfileEvaluationResponse:
+    """Preview the canonical profile contract without issuing a grant or calling upstream.
+
+    Supplied issuer, environment and scopes are simulation inputs. Policy,
+    firewall, DLP, quotas and live credential verification still run at relay.
+    """
+    if str(getattr(request.state, "auth_method", "") or "") in {"", "anonymous", "no_auth"}:
+        raise HTTPException(status_code=401, detail="Authentication required for runtime profile evaluation")
+    tenant_id = _tenant(request)
+    config_id = body.config_id
+
+    def evaluate() -> RuntimeProfileEvaluationResponse:
+        from agent_bom.api.agent_identity_store import get_agent_identity_store
+
+        store = get_mcp_config_store()
+        assignment = store.get(tenant_id, config_id)
+        if assignment is None:
+            raise HTTPException(status_code=404, detail="MCP-client-config assignment not found")
+        profile = None
+        reason = "managed_identity_required"
+        if assignment.revoked or assignment.status == "revoked":
+            reason = "profile_revoked"
+        elif assignment.status != "active":
+            reason = "profile_disabled"
+        elif assignment.identity_id:
+            identity = get_agent_identity_store().get(assignment.identity_id, tenant_id=tenant_id)
+            if identity is None:
+                reason = "identity_invalid"
+            else:
+                resolution = resolve_runtime_profile(
+                    store,
+                    identity=identity,
+                    tenant_id=tenant_id,
+                    issuer=body.issuer,
+                    environment=body.environment,
+                    granted_scopes=set(body.granted_scopes),
+                )
+                reason = resolution.code.value
+                profile = resolution.profile
+                if profile is not None and profile.client_profile_id != config_id:
+                    profile = None
+                    reason = "profile_binding_changed"
+                if profile is not None and body.upstream is not None and not profile.allows_upstream(body.upstream):
+                    reason = "upstream_not_allowed"
+                elif profile is not None and body.tool is not None and not profile.allows_tool(body.tool):
+                    reason = "tool_not_allowed"
+        log_action(
+            "mcp_config.profile_evaluated",
+            actor=_actor(request),
+            resource=f"mcp-config/{config_id}",
+            tenant_id=tenant_id,
+            reason_code=reason,
+            executed=False,
+        )
+        return RuntimeProfileEvaluationResponse(
+            profile_allowed=reason == "resolved",
+            reason_code=reason,
+            profile_id=config_id,
+            profile=profile,
+        )
+
+    try:
+        return await anyio.to_thread.run_sync(evaluate)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail closed without backend exception text
+        raise HTTPException(status_code=503, detail="Runtime profile evaluation unavailable") from exc
+
+
 def _dep(permission: str) -> Any:
     return cast(Any, require_authenticated_permission(permission))
 
@@ -159,7 +273,8 @@ def _tenant_connections(tenant_id: str) -> list[dict[str, Any]]:
         from agent_bom.api.connection_store import get_connection_store
 
         return [r.to_public_dict() for r in get_connection_store().list_for_tenant(tenant_id)]
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Cloud connection listing failed; MCP config omits connections (%s)", type(exc).__name__)
         return []
 
 
@@ -195,7 +310,7 @@ def _bound_identity(*, tenant_id: str, identity_id: str, profile_id: str) -> Age
 
 
 @router.post("/mcp-config/assignments", status_code=201, dependencies=[_dep("config")])
-async def create_mcp_config_assignment(request: Request, body: McpConfigAssignmentCreate) -> dict[str, object]:
+def create_mcp_config_assignment(request: Request, body: McpConfigAssignmentCreate) -> dict[str, object]:
     """Assign a profile + connectors, yielding one distributable read-only config URL."""
     tenant_id = _tenant(request)
     _validate_references(
@@ -250,7 +365,7 @@ async def create_mcp_config_assignment(request: Request, body: McpConfigAssignme
 
 
 @router.put("/mcp-config/assignments/{config_id}", dependencies=[_dep("config")])
-async def update_mcp_config_assignment(
+def update_mcp_config_assignment(
     request: Request,
     config_id: str,
     body: McpConfigAssignmentUpdate,
@@ -310,8 +425,10 @@ async def update_mcp_config_assignment(
     }
 
 
-@router.get("/mcp-config/assignments", dependencies=[_dep("read")])
-async def list_mcp_config_assignments(request: Request, include_revoked: bool = False, limit: int = 200) -> dict[str, object]:
+@router.get("/mcp-config/assignments", **documented(rt.McpConfigAssignmentsResponse), dependencies=[_dep("read")])
+def list_mcp_config_assignments(
+    request: Request, include_revoked: bool = False, limit: Annotated[int, Query(ge=1, le=1000)] = 200
+) -> dict[str, object]:
     """List MCP-client-config assignments for the active tenant."""
     tenant_id = _tenant(request)
     bounded = max(1, min(limit, 1000))
@@ -331,8 +448,8 @@ def _assignment_for_tenant(request: Request, config_id: str) -> McpClientConfigA
     return assignment
 
 
-@router.get("/mcp-config/assignments/{config_id}", dependencies=[_dep("read")])
-async def get_mcp_config_assignment(request: Request, config_id: str) -> dict[str, object]:
+@router.get("/mcp-config/assignments/{config_id}", **documented(rt.McpConfigAssignmentDetailResponse), dependencies=[_dep("read")])
+def get_mcp_config_assignment(request: Request, config_id: str) -> dict[str, object]:
     """Return one MCP-client-config assignment (metadata)."""
     assignment = _assignment_for_tenant(request, config_id)
     return {
@@ -343,7 +460,7 @@ async def get_mcp_config_assignment(request: Request, config_id: str) -> dict[st
 
 
 @router.post("/mcp-config/assignments/{config_id}/revoke", dependencies=[_dep("config")])
-async def revoke_mcp_config_assignment(request: Request, config_id: str) -> dict[str, object]:
+def revoke_mcp_config_assignment(request: Request, config_id: str) -> dict[str, object]:
     """Revoke an assignment; its served config URL then 404s."""
     _assignment_for_tenant(request, config_id)
     assignment = revoke_assignment(get_mcp_config_store(), tenant_id=_tenant(request), config_id=config_id)
@@ -359,7 +476,7 @@ async def revoke_mcp_config_assignment(request: Request, config_id: str) -> dict
 
 
 @router.get("/mcp-config/{config_id}/mcp.json", dependencies=[_dep("read")])
-async def serve_mcp_client_config(request: Request, config_id: str) -> dict[str, object]:
+def serve_mcp_client_config(request: Request, config_id: str) -> dict[str, object]:
     """Serve the composed, read-only ``.mcp.json`` document for a tenant + config.
 
     References connectors/secrets by handle only — never embeds secret material.

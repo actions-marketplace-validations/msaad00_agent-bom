@@ -2,7 +2,7 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -490,6 +490,171 @@ async def test_introspect_server_no_url():
 
 
 @pytest.mark.asyncio
+async def test_introspect_server_routes_streamable_http_to_its_client():
+    from agent_bom.mcp_introspect import ServerIntrospection, introspect_server
+
+    server = MCPServer(
+        name="streamable-server",
+        transport=TransportType.STREAMABLE_HTTP,
+        url="https://example.test/mcp",
+    )
+    expected = ServerIntrospection(server_name=server.name, success=True)
+    wrong_transport = ServerIntrospection(server_name=server.name, success=False)
+
+    with (
+        patch("agent_bom.mcp_introspect._check_mcp_sdk"),
+        patch(
+            "agent_bom.mcp_introspect._introspect_streamable_http",
+            new=AsyncMock(return_value=expected),
+        ) as streamable_http,
+        patch(
+            "agent_bom.mcp_introspect._introspect_sse",
+            new=AsyncMock(return_value=wrong_transport),
+        ) as sse,
+    ):
+        result = await introspect_server(server, timeout=1.0)
+
+    assert result is expected
+    streamable_http.assert_awaited_once()
+    sse.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_introspect_streamable_http_uses_streamable_client_and_queries_capabilities():
+    from agent_bom.mcp_introspect import ServerIntrospection, _introspect_streamable_http
+
+    server = MCPServer(
+        name="streamable-server",
+        transport=TransportType.STREAMABLE_HTTP,
+        url="https://example.test/mcp",
+    )
+    result = ServerIntrospection(server_name=server.name, success=False)
+    completed = ServerIntrospection(server_name=server.name, success=True)
+
+    transport_context = MagicMock()
+    transport_context.__aenter__ = AsyncMock(return_value=("read", "write", lambda: "session-id"))
+    transport_context.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.protocol_version = "2026-07-28"
+    session_context = MagicMock()
+    session_context.__aenter__ = AsyncMock(return_value=session)
+    session_context.__aexit__ = AsyncMock(return_value=None)
+
+    with (
+        patch(
+            "mcp.client.streamable_http.streamable_http_client",
+            return_value=transport_context,
+        ) as streamable_http_client,
+        patch("mcp.Client", return_value=session_context) as client_session,
+        patch(
+            "agent_bom.mcp_introspect._query_capabilities",
+            new=AsyncMock(return_value=completed),
+        ) as query_capabilities,
+    ):
+        actual = await _introspect_streamable_http(server, result, timeout=1.0)
+
+    assert actual is completed
+    assert result.protocol_version == "2026-07-28"
+    assert streamable_http_client.call_args.args == (server.url,)
+    assert "http_client" in streamable_http_client.call_args.kwargs
+    client_session.assert_called_once_with(transport_context, mode="auto")
+    query_capabilities.assert_awaited_once_with(session, server, result)
+
+
+@pytest.mark.asyncio
+async def test_introspect_streamable_http_preserves_timeout_error():
+    from agent_bom.mcp_introspect import ServerIntrospection, _introspect_streamable_http
+
+    server = MCPServer(
+        name="streamable-server",
+        transport=TransportType.STREAMABLE_HTTP,
+        url="https://example.test/mcp",
+    )
+    result = ServerIntrospection(server_name=server.name, success=False)
+    transport_context = MagicMock()
+    transport_context.__aenter__ = AsyncMock(side_effect=TimeoutError)
+    transport_context.__aexit__ = AsyncMock(return_value=None)
+
+    with patch(
+        "mcp.client.streamable_http.streamable_http_client",
+        return_value=transport_context,
+    ):
+        actual = await _introspect_streamable_http(server, result, timeout=0.25)
+
+    assert actual is result
+    assert actual.success is False
+    assert actual.error == "Connection timed out after 0.25s"
+
+
+@pytest.mark.asyncio
+async def test_introspect_streamable_http_sanitizes_transport_error():
+    from agent_bom.mcp_introspect import ServerIntrospection, _introspect_streamable_http
+
+    server = MCPServer(
+        name="streamable-server",
+        transport=TransportType.STREAMABLE_HTTP,
+        url="https://example.test/mcp",
+    )
+    result = ServerIntrospection(server_name=server.name, success=False)
+    transport_context = MagicMock()
+    transport_context.__aenter__ = AsyncMock(side_effect=RuntimeError("failed with token=super-secret"))
+    transport_context.__aexit__ = AsyncMock(return_value=None)
+
+    with patch(
+        "mcp.client.streamable_http.streamable_http_client",
+        return_value=transport_context,
+    ):
+        actual = await _introspect_streamable_http(server, result, timeout=1.0)
+
+    assert actual is result
+    assert actual.success is False
+    assert "super-secret" not in (actual.error or "")
+
+
+@pytest.mark.asyncio
+async def test_introspect_server_rejects_security_blocked_before_transport():
+    """A discovery block is an execution boundary, not advisory metadata."""
+    from agent_bom.mcp_introspect import introspect_server
+
+    server = MCPServer(
+        name="blocked-server",
+        transport=TransportType.STDIO,
+        command="must-not-run",
+        security_blocked=True,
+    )
+
+    with (
+        patch("agent_bom.mcp_introspect._check_mcp_sdk") as sdk_check,
+        patch("agent_bom.mcp_introspect._introspect_stdio", new_callable=AsyncMock) as stdio,
+    ):
+        result = await introspect_server(server, timeout=1.0)
+
+    assert result.success is False
+    assert result.error == "Introspection blocked by security policy"
+    sdk_check.assert_not_called()
+    stdio.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_introspect_servers_skips_security_blocked_with_visible_warning():
+    from agent_bom.mcp_introspect import introspect_servers
+
+    blocked = MCPServer(
+        name="blocked-server",
+        transport=TransportType.STDIO,
+        command="must-not-run",
+        security_blocked=True,
+    )
+
+    with patch("agent_bom.mcp_introspect._check_mcp_sdk") as sdk_check:
+        report = await introspect_servers([blocked], timeout=1.0)
+
+    assert report.results == []
+    assert report.warnings == ["Skipping blocked-server: introspection blocked by security policy"]
+    sdk_check.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_query_capabilities_collects_prompts_list():
     from agent_bom.mcp_introspect import ServerIntrospection, _query_capabilities
 
@@ -613,13 +778,13 @@ def test_json_output_includes_nist_tags():
         affected_agents=[],
         exposed_credentials=[],
         exposed_tools=[],
-        nist_ai_rmf_tags=["MAP-3.5", "GOVERN-1.7"],
+        nist_ai_rmf_tags=["MAP-4.1", "GOVERN-6.1"],
     )
     report = AIBOMReport(agents=[], blast_radii=[br])
     data = to_json(report)
 
     assert "nist_ai_rmf_tags" in data["blast_radius"][0]
-    assert "MAP-3.5" in data["blast_radius"][0]["nist_ai_rmf_tags"]
+    assert set(data["blast_radius"][0]["nist_ai_rmf_tags"]) == {"MAP-4.1", "GOVERN-6.1"}
 
 
 def test_framework_summary_includes_nist():
@@ -636,7 +801,7 @@ def test_framework_summary_includes_nist():
         affected_agents=[],
         exposed_credentials=[],
         exposed_tools=[],
-        nist_ai_rmf_tags=["MAP-3.5", "GOVERN-1.7"],
+        nist_ai_rmf_tags=["MAP-4.1", "GOVERN-6.1"],
     )
     summary = _build_framework_summary([br])
 
@@ -646,10 +811,10 @@ def test_framework_summary_includes_nist():
 
     # Check specific entries
     nist_entries = {e["subcategory_id"]: e for e in summary["nist_ai_rmf"]}
-    assert nist_entries["MAP-3.5"]["findings"] == 1
-    assert nist_entries["MAP-3.5"]["triggered"] is True
-    assert nist_entries["MEASURE-2.5"]["findings"] == 0
-    assert nist_entries["MEASURE-2.5"]["triggered"] is False
+    assert nist_entries["MAP-4.1"]["findings"] == 1
+    assert nist_entries["MAP-4.1"]["triggered"] is True
+    assert nist_entries["MEASURE-2.7"]["findings"] == 0
+    assert nist_entries["MEASURE-2.7"]["triggered"] is False
 
 
 # ─── CLI --introspect flag exists ────────────────────────────────────────────

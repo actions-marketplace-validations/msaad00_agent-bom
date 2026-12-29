@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { StaticDemoGuide } from "@/components/static-demo-guide";
+import { isStaticDemo } from "@/lib/static-demo";
 import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowRight,
   CheckCircle2,
   Clock3,
   Database,
@@ -19,9 +20,12 @@ import {
 import { StatStrip } from "@/components/stat-strip";
 import { PaginationBar } from "@/components/pagination-bar";
 import { PersonaStartRoutes } from "@/components/persona-start-routes";
-import { PageErrorState, PageLoadingState } from "@/components/states/page-state";
+import { PageErrorState, PageLoadingState, PageState } from "@/components/states/page-state";
 import { api, type DemoEstateStatus, type EnterpriseDemoStory } from "@/lib/api";
+import { ApiError } from "@/lib/api-errors";
 import { securityGraphHref } from "@/lib/page-links";
+import { buildGraphInvestigationHref } from "@/lib/attack-paths";
+import { CorrelatedAssetPath, incidentAssetRoot } from "@/components/correlated-asset-path";
 
 const FIRST_COMMAND = "agent-bom serve --demo-estate --allow-insecure-no-auth";
 const DISPLAY_LABELS: Record<string, string> = {
@@ -70,43 +74,81 @@ function displayTime(value: string): string {
   }).format(new Date(value));
 }
 
+type DemoLoadFailure = "disabled" | "preparing" | "failed";
+
+function classifyDemoLoadFailure(reason: unknown): DemoLoadFailure {
+  if (!(reason instanceof ApiError)) return "failed";
+  if (reason.status === 404) return "disabled";
+  return [0, 429, 502, 503, 504].includes(reason.status) ? "preparing" : "failed";
+}
+
 export default function DemoEstatePage() {
+  return isStaticDemo() ? <StaticDemoGuide /> : <EnterpriseDemoEstatePage />;
+}
+
+function EnterpriseDemoEstatePage() {
   const [story, setStory] = useState<EnterpriseDemoStory | null>(null);
   const [demoStatus, setDemoStatus] = useState<DemoEstateStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [storyView, setStoryView] = useState<StoryView>("posture");
   const [correlationPage, setCorrelationPage] = useState(1);
 
+  const [loadState, setLoadState] = useState<DemoLoadFailure | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
     let active = true;
-    Promise.all([api.getEnterpriseDemoStory(), api.getDemoEstateStatus()])
-      .then(([storyResult, statusResult]) => {
-        if (active) {
-          setStory(storyResult);
-          setDemoStatus(statusResult);
-        }
+    api
+      .getDemoEstateStatus()
+      .then((statusResult) => {
+        if (!active) return null;
+        setDemoStatus(statusResult);
+        return api.getEnterpriseDemoStory().then((storyResult) => {
+          if (active) setStory(storyResult);
+        });
       })
       .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : "Demo estate is unavailable");
+        if (!active) return;
+        setLoadState(classifyDemoLoadFailure(reason));
+        setError(reason instanceof Error ? reason.message : "Demo estate is unavailable");
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [attempt]);
+
+  const retry = () => {
+    setError(null);
+    setLoadState(null);
+    setAttempt((value) => value + 1);
+  };
 
   const orderedEvents = useMemo(
     () => [...(story?.events ?? [])].sort((a, b) => a.observed_at.localeCompare(b.observed_at)),
     [story],
   );
 
+  if (error && loadState === "preparing") {
+    return (
+      <PageState
+        tone="warning"
+        title="Enterprise demo is still preparing"
+        detail="The synthetic estate is still being built on the server; the first load after a restart can take ~30s."
+        action={{ label: "Retry", onClick: retry }}
+        data-testid="demo-estate-preparing"
+      />
+    );
+  }
+
   if (error) {
+    const disabled = loadState === "disabled";
     return (
       <PageErrorState
-        title="Enterprise demo is not enabled"
+        title={disabled ? "Enterprise demo is not enabled" : "Enterprise demo is unavailable"}
         detail="This read-only story is served only when the explicitly labeled synthetic estate is enabled. No production data is substituted when it is absent."
-        command={FIRST_COMMAND}
-        suggestions={[error, "Use authenticated mode for any shared or persistent deployment."]}
-        action={{ label: "Review live findings", href: "/findings", variant: "secondary" }}
+        command={disabled ? FIRST_COMMAND : undefined}
+        suggestions={[error]}
+        action={disabled ? { label: "Review live findings", href: "/findings", variant: "secondary" } : { label: "Retry", onClick: retry }}
         data-testid="demo-estate-error"
       />
     );
@@ -116,7 +158,7 @@ export default function DemoEstatePage() {
     return (
       <PageLoadingState
         title="Verifying enterprise evidence"
-        detail="Checking fixture hashes, normalizing provider observations, and rebuilding correlations."
+        detail={`${demoStatus?.story_ready === false ? "First build can take ~30s. " : ""}Checking fixture hashes, normalizing provider observations, and rebuilding correlations.`}
         data-testid="demo-estate-loading"
       />
     );
@@ -132,12 +174,15 @@ export default function DemoEstatePage() {
     (correlationPage - 1) * CORRELATIONS_PER_PAGE,
     correlationPage * CORRELATIONS_PER_PAGE,
   );
+  // The demo page only ever links the synthetic showcase by its explicit id.
   const graphScanId = demoStatus.showcase_available
     ? demoStatus.showcase_snapshot_id
-    : demoStatus.graph_owner_scan_id;
-  const graphLinkLabel = demoStatus.showcase_available
-    ? "Open security graph"
-    : "Open operator graph";
+    : null;
+  const incidentScanId = graphScanId === story.graph_snapshot_id ? graphScanId : null;
+  const incidentRoot = incidentAssetRoot(primary.asset_path, primary.correlation_id, story.findings);
+  const incidentHref = incidentScanId && incidentRoot
+    ? buildGraphInvestigationHref({ scanId: incidentScanId, rootId: incidentRoot })
+    : securityGraphHref({ scan: graphScanId ?? undefined });
 
   return (
     <div className="space-y-6" data-testid="demo-estate-page">
@@ -160,8 +205,8 @@ export default function DemoEstatePage() {
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
               {graphScanId ? (
-                <Link className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500" href={securityGraphHref({ scan: graphScanId })}>
-                  {graphLinkLabel} <ExternalLink className="h-3.5 w-3.5" />
+                <Link className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-800" href={incidentHref}>
+                  {incidentScanId && incidentRoot ? "Investigate incident" : "Open security graph"} <ExternalLink className="h-3.5 w-3.5" />
                 </Link>
               ) : null}
               <Link className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)] px-3 py-2 text-sm font-medium text-[color:var(--foreground)] hover:border-[color:var(--border-strong)]" href="/traces">
@@ -171,14 +216,14 @@ export default function DemoEstatePage() {
                 Review findings
               </Link>
             </div>
-            {demoStatus.graph_alignment === "operator_default" ? (
+            {demoStatus.reason === "showcase_preparation_incomplete" ? <p role="status" className="mt-3 rounded-xl border border-outline bg-surface px-3 py-2 text-xs text-ink-secondary">Sample graph preparation is incomplete. The retained baseline is demo evidence; the completed showcase is not available yet.</p> : null}
+            {demoStatus.graph_alignment === "blocked" ? (
               <p
-                className="mt-3 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs leading-5 text-sky-800 dark:text-sky-200"
+                className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-200"
                 data-testid="demo-estate-graph-scope"
               >
-                Operator scan owns the default graph. {demoStatus.showcase_available
-                  ? "The synthetic showcase remains available through the explicit graph link."
-                  : "The graph link opens the operator-owned snapshot; synthetic evidence was not substituted."}
+                This demo&apos;s data directory holds non-demo graph data, so the demo is not seeded and that data is not shown here.
+                Run demo mode against its own data directory.
               </p>
             ) : null}
           </div>
@@ -221,16 +266,7 @@ export default function DemoEstatePage() {
             <ShieldCheck className="h-4 w-4" /> {primary.outcome}
           </span>
         </div>
-        <div className="mt-5 flex flex-wrap items-center gap-2" aria-label="Correlated asset path">
-          {primary.asset_path.map((asset, index) => (
-            <div className="contents" key={asset}>
-              {index > 0 ? <ArrowRight className="h-4 w-4 shrink-0 text-[color:var(--text-tertiary)]" aria-hidden="true" /> : null}
-              <span className="min-w-0 max-w-full break-all rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 font-mono text-xs text-[color:var(--foreground)]" title={asset}>
-                {asset}
-              </span>
-            </div>
-          ))}
-        </div>
+        <CorrelatedAssetPath assets={primary.asset_path} scanId={incidentScanId} />
         <div className="mt-4 flex flex-wrap gap-2 text-xs">
           {primary.sources.map((source) => <span key={source} className="rounded-full bg-[color:var(--surface-elevated)] px-2.5 py-1 text-[color:var(--text-secondary)]">{words(source)}</span>)}
           {primary.data_classifications.map((classification) => <span key={classification} className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-semibold uppercase text-rose-700 dark:text-rose-200">{classification}</span>)}
@@ -260,7 +296,7 @@ export default function DemoEstatePage() {
               onClick={() => setStoryView(view)}
               className={`rounded-xl px-4 py-2 text-sm font-medium transition ${
                 selected
-                  ? "bg-emerald-600 text-white"
+                  ? "bg-emerald-700 text-white"
                   : "text-[color:var(--text-secondary)] hover:bg-[color:var(--surface-elevated)] hover:text-[color:var(--foreground)]"
               }`}
             >
@@ -309,7 +345,7 @@ export default function DemoEstatePage() {
             </span>
           ))}
           <span className="text-[11px] text-[color:var(--text-tertiary)]">
-            = {posture.total} findings
+            = {posture.total.toLocaleString()} findings
           </span>
         </div>
 

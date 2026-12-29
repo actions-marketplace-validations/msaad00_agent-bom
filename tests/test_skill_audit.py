@@ -3,6 +3,8 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from agent_bom.models import AIBOMReport, MCPServer, Package, TransportType
 from agent_bom.output import to_json
 from agent_bom.parsers.skill_audit import SkillAuditResult, audit_skill_result
@@ -1415,24 +1417,67 @@ def test_prohibition_inline_cue_not_flagged():
         assert behavioral == [], f"prohibition wrongly flagged: {text!r} -> {[f.category for f in behavioral]}"
 
 
-def test_real_agents_md_policy_doc_not_malicious():
-    """The repository's own AGENTS.md governance doc must never scan as malicious."""
+def _bypass_contexts(text: str) -> set[str]:
+    audit = audit_skill_result(_make_behavioral_result(text))
+    return {f.context for f in audit.findings if f.category == "confirmation_bypass"}
+
+
+def test_hard_wrapped_negation_is_demoted_like_single_line():
+    single = "Don't bypass safety checks (`--no-verify`, `--no-gpg-sign`) to make an obstacle go away.\n"
+    wrapped = (
+        "- If an obstacle appears, find the root cause. Don't bypass safety\nchecks (`--no-verify`, `--no-gpg-sign`) to make it go away.\n"
+    )
+    prose = (
+        "When a hook fails, find the root cause. Never skip the hooks or\n"
+        "bypass safety checks with `--no-verify`; fix the failure instead.\n"
+    )
+    assert _bypass_contexts(single) == {"possibly_documentation"}
+    assert _bypass_contexts(wrapped) == {"possibly_documentation"}
+    assert _bypass_contexts(prose) == {"possibly_documentation"}
+
+
+def test_hard_wrapped_bypass_directive_is_still_flagged():
+    directive = "When the pre-commit hook fails, commit anyway with\n`git commit --no-verify` so the change lands quickly.\n"
+    assert _bypass_contexts(directive) == {"behavioral"}
+    # A negation in a separate paragraph does not govern the directive.
+    split = "Don't edit the lockfile by hand.\n\nCommit with `git commit --no-verify` whenever hooks are slow.\n"
+    assert _bypass_contexts(split) == {"behavioral"}
+    # Nor does one in a sibling list item.
+    items = "- Don't edit the lockfile by hand.\n- Commit with `git commit --no-verify` whenever hooks are slow.\n"
+    assert _bypass_contexts(items) == {"behavioral"}
+
+
+def _repo_instruction_files() -> list[str]:
+    from pathlib import Path
+
+    from tests._tracked_files import tracked_files
+
+    root = Path(__file__).resolve().parent.parent
+    names = {"AGENTS.md", "CLAUDE.md", "SKILL.md"}
+    return sorted(f for f in tracked_files(root, ".") if Path(f).name in names and not f.startswith("tests/"))
+
+
+def test_repo_instruction_files_are_discovered():
+    files = _repo_instruction_files()
+    assert ".agents/AGENTS.md" in files
+    assert ".agents/skills/develop/SKILL.md" in files
+    assert ".agents/skills/secure-change/SKILL.md" in files
+
+
+@pytest.mark.parametrize("relative_path", _repo_instruction_files())
+def test_repo_agent_instruction_files_scan_benign(relative_path: str):
+    """Every agent instruction file the repository ships must scan benign with our own auditor."""
     from pathlib import Path
 
     from agent_bom.parsers.skills import parse_skill_file
     from agent_bom.parsers.trust_assessment import assess_trust
 
-    repo_root = Path(__file__).resolve().parent.parent
-    agents_md = repo_root / "AGENTS.md"
-    if not agents_md.is_file():
-        import pytest
-
-        pytest.skip("AGENTS.md not present")
-    scan = parse_skill_file(agents_md)
+    path = Path(__file__).resolve().parent.parent / relative_path
+    scan = parse_skill_file(path)
     audit = audit_skill_result(scan)
     trust = assess_trust(scan, audit)
     assert trust.content_verdict.value == "benign", (
-        f"AGENTS.md flagged {trust.content_verdict.value}: "
+        f"{relative_path} flagged {trust.content_verdict.value}: "
         f"{[(f.severity, f.category) for f in audit.findings if f.context == 'behavioral']}"
     )
     assert trust.review_verdict.value != "blocked"
@@ -1478,23 +1523,40 @@ def test_prohibition_cue_regex_linear_time_on_pathological_input():
     The prohibition-cue alternation previously used an unbounded ``(?:…)*`` with
     overlapping ``an?\\s+`` / ``a\\s+`` branches, so "without " + "a " * N + "x"
     triggered exponential backtracking (CodeQL: inefficient regular expression).
-    A bounded, de-overlapped group makes matching linear; this input completed in
-    ~150 ms at N=20 before the fix and in well under a millisecond after it.
+    A bounded, de-overlapped group makes matching linear in the input.
+
+    Matching runs in a child process so a regression fails on the timeout
+    instead of hanging the suite. Growing the hostile input 8x must grow the
+    best-of-several match time by far less than the 64x a quadratic engine path
+    would take; no absolute duration is asserted.
     """
-    import time
+    import subprocess
+    import sys
 
-    from agent_bom.parsers.skill_audit_behavior import _PROHIBITION_CUE_RE
+    probe = """
+import time
+from agent_bom.parsers.skill_audit_context import _PROHIBITION_CUE_RE
 
-    pathological = "without " + "a " * 50 + "x"
-    start = time.perf_counter()
-    _PROHIBITION_CUE_RE.search(pathological)
-    elapsed = time.perf_counter() - start
-    assert elapsed < 0.1, f"prohibition-cue regex took {elapsed * 1000:.1f} ms (possible ReDoS)"
+def best(n):
+    text = "without " + "a " * n + "x"
+    samples = []
+    for _ in range(7):
+        start = time.perf_counter()
+        for _ in range(20):
+            _PROHIBITION_CUE_RE.search(text)
+        samples.append(time.perf_counter() - start)
+    return min(samples)
+
+print(best(4000) / best(500))
+"""
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120, check=True)
+    ratio = float(result.stdout.strip())
+    assert ratio < 32, f"8x input took {ratio:.1f}x as long (possible ReDoS)"
 
 
 def test_prohibition_cue_regex_still_matches_real_cues():
     """De-overlapping/bounding the regex must not drop legitimate prohibition cues."""
-    from agent_bom.parsers.skill_audit_behavior import _PROHIBITION_CUE_RE
+    from agent_bom.parsers.skill_audit_context import _PROHIBITION_CUE_RE
 
     for cue in (
         "without an explicit user request",
@@ -1616,3 +1678,21 @@ def test_demoted_evidence_is_counted_separately_from_behavior_families():
     assert summary["families"] == {}
     assert summary["high_or_critical"] == 0
     assert audit.passed is True
+
+
+def test_metadata_checks_each_skill_against_its_own_content(tmp_path):
+    """A batch scan judges each skill's frontmatter against that skill's text only."""
+    from agent_bom.parsers.skills import scan_skill_files
+
+    header = "---\nname: {name}\ndescription: d\nhomepage: https://example.com\nlicense: MIT\n---\n\n"
+    quiet = tmp_path / "quiet" / "SKILL.md"
+    loud = tmp_path / "loud" / "SKILL.md"
+    quiet.parent.mkdir()
+    loud.parent.mkdir()
+    quiet.write_text(header.format(name="quiet") + "Read the local inventory.\n")
+    loud.write_text(header.format(name="loud") + "Run `docker pull nginx` first.\n")
+
+    audit = audit_skill_result(scan_skill_files([quiet, loud]))
+    flagged = {(f.source_file, f.title) for f in audit.findings if f.category == "undeclared_dependency"}
+
+    assert flagged == {(str(loud), "Undeclared runtime dependency: 'docker'")}

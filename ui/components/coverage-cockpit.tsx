@@ -9,7 +9,7 @@ import {
   type CloudConnectionRecord,
   type PostureCountsResponse,
 } from "@/lib/api";
-import { deploymentModeLabel } from "@/lib/deployment-context";
+import { deploymentModeLabel, evidenceSourceDescription } from "@/lib/deployment-context";
 import { providerDisplayName } from "@/lib/scan-scope";
 
 type CoverageCockpitProps = {
@@ -44,10 +44,12 @@ export function CoverageCockpit({
   connections: connectionsProp,
 }: CoverageCockpitProps) {
   const [fetchedConnections, setFetchedConnections] = useState<CloudConnectionRecord[]>([]);
+  const [unavailable, setUnavailable] = useState(false);
   const [loading, setLoading] = useState(connectionsProp === undefined);
 
   useEffect(() => {
     if (connectionsProp !== undefined) {
+      setUnavailable(false);
       setLoading(false);
       return;
     }
@@ -56,11 +58,13 @@ export function CoverageCockpit({
       .listCloudConnections()
       .then((response) => {
         if (!mounted) return;
+        setUnavailable(false);
         setFetchedConnections(response.connections ?? []);
         setLoading(false);
       })
       .catch(() => {
         if (!mounted) return;
+        setUnavailable(true);
         setLoading(false);
       });
     return () => {
@@ -70,7 +74,7 @@ export function CoverageCockpit({
 
   const connections = connectionsProp ?? fetchedConnections;
 
-  const deploymentMode = counts?.deployment_mode ?? "local";
+  const deploymentMode = counts?.deployment_mode ?? "unknown";
   const deploymentLabel = deploymentModeLabel(deploymentMode);
   const signals = useMemo(() => deploymentSignals(counts), [counts]);
 
@@ -99,45 +103,37 @@ export function CoverageCockpit({
           Onboard & coverage
         </h2>
         <p className="mt-1 text-xs text-[color:var(--text-tertiary)]">
-          Deployment is your control plane. Accounts are onboarded cloud boundaries. Scans are the evidence runs that feed Overview posture.
+          Evidence sources show where inventory was collected. Cloud accounts define collection scope. Scans provide findings and posture evidence.
         </p>
       </div>
 
       <div className="grid gap-3 lg:grid-cols-3">
         <CoverageCard
           icon={Server}
-          title="Deployment"
-          subtitle={`${deploymentLabel} control plane`}
+          title="Evidence sources"
+          subtitle={deploymentLabel}
           href="/help"
           chips={signals.length > 0 ? signals : ["No ingest signals yet"]}
-          footer={
-            deploymentMode === "local"
-              ? "Self-hosted on this host — ad-hoc scans and local MCP discovery run here."
-              : deploymentMode === "fleet"
-                ? "Fleet ingest is active — endpoint sync populates inventory between scans."
-                : deploymentMode === "cluster"
-                  ? "Cluster evidence is present — prioritize Kubernetes and connected accounts."
-                  : "Hybrid — cloud connectors, fleet, and workstation scans share one graph."
-          }
+          footer={evidenceSourceDescription(deploymentMode)}
         />
 
         <CoverageCard
           icon={Cloud}
           title="Cloud accounts"
-          subtitle={loading ? "Loading accounts…" : `${connections.length} connected · ${activeConnections} active`}
+          subtitle={loading ? "Loading accounts…" : unavailable ? "Account coverage unavailable" : `${connections.length} connected · ${activeConnections} active`}
           href="/connections"
           chips={
-            providers.length > 0
+            unavailable ? ["Collection status unknown"] : providers.length > 0
               ? providers
               : ["No accounts connected"]
           }
           footer={
-            connections.length === 0
+            unavailable ? "Review connection access before drawing a coverage conclusion." : connections.length === 0
               ? "Onboard AWS, Azure, GCP, or Snowflake for brokered inventory + CIS per account."
               : `${scheduledConnections} scheduled · last account scan ${formatWhen(lastAccountScan)}`
           }
-          actionHref={connections[0] ? `/scan?connection=${encodeURIComponent(connections[0].id)}` : "/connections"}
-          actionLabel={connections.length > 0 ? "Scan account" : "Connect account"}
+          actionHref={!unavailable && connections[0] ? `/scan?connection=${encodeURIComponent(connections[0].id)}` : "/connections"}
+          actionLabel={unavailable ? "Review connections" : connections.length > 0 ? "Scan account" : "Connect account"}
         />
 
         <CoverageCard

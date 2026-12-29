@@ -74,6 +74,14 @@ support data, see
 | Trusted proxy | same-origin ingress or auth gateway in front of API | `X-Agent-Bom-Tenant-ID` | `X-Agent-Bom-Role` | enable `AGENT_BOM_TRUST_PROXY_AUTH=1`; set exact `AGENT_BOM_TRUSTED_PROXY_HOPS` and API-facing `AGENT_BOM_TRUSTED_PROXY_CIDRS` before forwarded addresses affect auth rate limits |
 | mTLS | proxy/gateway → API transport | n/a | n/a | not an identity path |
 
+## Credential display and detection
+
+Error and log sanitization redact recognizable bearer credentials and generated
+`abom_` API keys. The file scanner and runtime credential detector also recognize
+short tokens in explicit bearer headers. Detection identifies exposed credential
+material; it does not prove that a token is valid. Runtime blocking still follows
+the configured proxy or gateway policy.
+
 ## RBAC model
 
 `agent-bom` keeps the role model intentionally small:
@@ -83,9 +91,9 @@ support data, see
 - `viewer`
 
 The permission matrix lives in
-[`src/agent_bom/rbac.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/rbac.py)
+[`src/agent_bom/rbac.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/rbac.py)
 and the route minimum-role map lives in
-[`src/agent_bom/api/middleware.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/api/middleware.py).
+[`src/agent_bom/api/middleware.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/api/middleware.py).
 
 Operationally:
 
@@ -125,6 +133,17 @@ That means tenant scoping is not just a UI filter. It is part of the control
 plane and persistence contract.
 
 ## OIDC claim-to-tenant mapping
+
+Valid bearer access tokens can be reused until expiry. Each request still
+validates the token signature, issuer, audience and time claims. Browser ID-token
+exchanges keep single-use replay protection, scoped to the issuer, audience and
+login nonce.
+
+The configured role claim takes precedence over group membership, including an
+explicit `viewer` role. If that claim is present but malformed or unrecognized,
+groups cannot elevate it: required-role validation rejects authentication;
+configurations that permit a missing role grant only viewer access. Group
+mapping applies only when the configured role claim is absent.
 
 The OIDC knobs are:
 
@@ -239,9 +258,12 @@ artifact is a tenant-bound SCIM user or group under `/scim/v2/Users` or
 The SCIM tenant is resolved only from server configuration, not from the IdP
 payload. Mapped tokens are rejected when blank, duplicated, or bound to a
 reserved tenant ID. Error and posture surfaces do not include token material.
-SCIM deactivation updates provisioned lifecycle state; runtime OIDC, SAML,
-reverse-proxy, browser-session, and API-key access is revoked by the upstream
-auth provider or the API key lifecycle endpoints.
+SCIM deactivation constrains runtime access for matching provisioned identities
+and revokes tenant API keys bound by principal ID, SCIM subject, or legacy
+owner/name. Repeated deactivation retries credential cleanup after a storage
+failure. Send `active` as a JSON boolean; other types return a SCIM 400 error
+without changing lifecycle state. Upstream IdP sessions and unrelated service
+credentials still require their own lifecycle controls.
 
 The data-boundary contract exposes this as
 `payload_tenant_attributes_ignored=true`, with tenant source
@@ -366,14 +388,14 @@ For auth, tenancy, and control-plane actions, the most accurate short claim is:
 ## Evidence and tests
 
 - OIDC implementation:
-  [`src/agent_bom/api/oidc.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/api/oidc.py)
+  [`src/agent_bom/api/oidc.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/api/oidc.py)
 - SAML implementation:
-  [`src/agent_bom/api/saml.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/api/saml.py)
+  [`src/agent_bom/api/saml.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/api/saml.py)
 - auth middleware:
-  [`src/agent_bom/api/middleware.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/api/middleware.py)
+  [`src/agent_bom/api/middleware.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/api/middleware.py)
 - RBAC:
-  [`src/agent_bom/rbac.py`](https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/rbac.py)
+  [`src/agent_bom/rbac.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/rbac.py)
 - auth/tenant tests:
-  [`tests/test_api_oidc.py`](https://github.com/msaad00/agent-bom/blob/main/tests/test_api_oidc.py),
-  [`tests/test_api_hardening.py`](https://github.com/msaad00/agent-bom/blob/main/tests/test_api_hardening.py),
-  [`tests/test_api_cross_tenant_matrix.py`](https://github.com/msaad00/agent-bom/blob/main/tests/test_api_cross_tenant_matrix.py)
+  [`tests/api/test_api_oidc.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/tests/api/test_api_oidc.py),
+  [`tests/api/test_api_hardening.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/tests/api/test_api_hardening.py),
+  [`tests/api/test_api_cross_tenant_matrix.py`](https://github.com/koda-ai-studio/agent-bom/blob/main/tests/api/test_api_cross_tenant_matrix.py)

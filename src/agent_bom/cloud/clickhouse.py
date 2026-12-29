@@ -59,13 +59,14 @@ class ClickHouseClient:
     # Core HTTP interface
     # ------------------------------------------------------------------
 
-    def execute(self, query: str) -> str:
+    def execute(self, query: str, *, use_database: bool = True) -> str:
         """Execute a query, return raw response text."""
         headers = {
             "X-ClickHouse-User": self.user,
             "X-ClickHouse-Key": self.access_token,
-            "X-ClickHouse-Database": self.database,
         }
+        if use_database:
+            headers["X-ClickHouse-Database"] = self.database
         data = query.encode("utf-8")
         try:
             from agent_bom.http_client import create_sync_client, sync_request_with_retry
@@ -88,14 +89,14 @@ class ClickHouseClient:
             return
         _validate_identifier(table, "table")
         ndjson = "\n".join(json.dumps(r, default=str) for r in rows)
-        query = f"INSERT INTO {table} FORMAT JSONEachRow\n{ndjson}"
+        query = f"INSERT INTO {table} FORMAT JSONEachRow\n{ndjson}"  # nosec B608 - table validated; json.dumps rows are data, not SQL
         self.execute(query)
 
     def query_json(self, query: str) -> list[dict[str, Any]]:
         """Execute SELECT, return parsed JSON rows."""
         if not query.rstrip().upper().endswith("FORMAT JSON"):
             query = query.rstrip().rstrip(";") + " FORMAT JSON"
-        raw = self.execute(query)
+        raw = self.execute(query)  # nosec B608 - executor; store callers escape values via _escape; adds only a literal FORMAT JSON
         parsed = json.loads(raw)
         return parsed.get("data", [])
 
@@ -112,7 +113,9 @@ class ClickHouseClient:
         on the next process start without an operator intervention.
         """
         _validate_identifier(self.database, "database")
-        self.execute(f"CREATE DATABASE IF NOT EXISTS {self.database}")
+        # The HTTP handler validates the selected database before executing SQL.
+        # Bootstrap without selecting a database that may not exist yet.
+        self.execute(f"CREATE DATABASE IF NOT EXISTS {self.database}", use_database=False)
         for ddl in _TABLE_DDL:
             self.execute(ddl)
         for migration in _TABLE_MIGRATIONS:
@@ -179,7 +182,9 @@ CREATE TABLE IF NOT EXISTS runtime_events (
     session_id String DEFAULT '',
     trace_id String DEFAULT '',
     request_id String DEFAULT '',
-    source_id String DEFAULT ''
+    source_id String DEFAULT '',
+    producer_assurance LowCardinality(String) DEFAULT 'unknown',
+    submission_provenance String DEFAULT '{}'
 ) ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (tenant_id, event_id)
 PARTITION BY toYYYYMM(event_timestamp)""",
@@ -284,8 +289,8 @@ CREATE TABLE IF NOT EXISTS findings_feed (
     finding_id String,
     canonical_id String,
     severity LowCardinality(String),
-    cvss_score Float32,
-    epss_score Float32,
+    cvss_score Nullable(Float32),
+    epss_score Nullable(Float32),
     package_name String,
     package_version String,
     ecosystem LowCardinality(String),
@@ -307,8 +312,8 @@ CREATE TABLE IF NOT EXISTS findings_feed_staged (
     finding_id String,
     canonical_id String,
     severity LowCardinality(String),
-    cvss_score Float32,
-    epss_score Float32,
+    cvss_score Nullable(Float32),
+    epss_score Nullable(Float32),
     package_name String,
     package_version String,
     ecosystem LowCardinality(String),
@@ -372,6 +377,8 @@ _TABLE_MIGRATIONS: list[str] = [
     "ALTER TABLE runtime_events ADD COLUMN IF NOT EXISTS trace_id String DEFAULT ''",
     "ALTER TABLE runtime_events ADD COLUMN IF NOT EXISTS request_id String DEFAULT ''",
     "ALTER TABLE runtime_events ADD COLUMN IF NOT EXISTS source_id String DEFAULT ''",
+    "ALTER TABLE runtime_events ADD COLUMN IF NOT EXISTS producer_assurance LowCardinality(String) DEFAULT 'unknown'",
+    "ALTER TABLE runtime_events ADD COLUMN IF NOT EXISTS submission_provenance String DEFAULT '{}'",
     "ALTER TABLE posture_scores ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT 'default'",
     "ALTER TABLE scan_metadata ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT 'default'",
     "ALTER TABLE compliance_controls ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT 'default'",

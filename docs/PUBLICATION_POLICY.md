@@ -20,7 +20,7 @@ Rotation procedures and env var names are public by design. Posture endpoints
 (`GET /v1/auth/secrets/lifecycle`, `GET /v1/auth/secrets/rotation-plan`) are
 admin-authenticated at runtime and return metadata only
 (`secret_values_included=false`). See
-[ENTERPRISE_SECURITY_POSTURE.md](ENTERPRISE_SECURITY_POSTURE.md#secrets-lifecycle).
+[TRUST.md](TRUST.md#secrets-lifecycle).
 
 ## Operator-private (never commit)
 
@@ -28,7 +28,7 @@ admin-authenticated at runtime and return metadata only
   passwords, TLS private keys, cloud credentials
 - Live `*_LAST_ROTATED` values for production or hosted POC deployments
 - Bootstrap output (for example `/tmp/agent-bom-customer0-admin.key` from
-  `scripts/deploy/mint_hosted_admin_key.py`)
+  `agent-bom auth mint-admin-key`)
 - Customer names, contracts, pricing, named buyer references
 - Internal rotation calendars tied to real infrastructure (“rotate SCIM token
   every N days on cluster X”)
@@ -53,11 +53,11 @@ Before pushing deploy or ops changes:
 3. No minted keys, kubeconfigs, or connection strings with real hostnames/ARNs
 4. Doc timestamps are clearly examples, not copied from a live environment
 5. Security issues reported via
-   [GitHub Security Advisories](https://github.com/msaad00/agent-bom/security/advisories/new),
+   [GitHub Security Advisories](https://github.com/koda-ai-studio/agent-bom/security/advisories/new),
    not public issues
 
 ## Related docs
 
 - [PRODUCT_BOUNDARIES.md](PRODUCT_BOUNDARIES.md) — shipped lanes vs roadmap
-- [ENTERPRISE_SECURITY_POSTURE.md](ENTERPRISE_SECURITY_POSTURE.md) — buyer-facing controls
+- [TRUST.md](TRUST.md) — buyer-facing controls
 - [SECURITY.md](../SECURITY.md) — vulnerability reporting

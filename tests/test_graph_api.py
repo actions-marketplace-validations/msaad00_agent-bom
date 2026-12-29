@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import time
@@ -13,6 +14,8 @@ from starlette.testclient import TestClient
 from agent_bom.api import stores as api_stores
 from agent_bom.api.graph_store import SQLiteGraphStore
 from agent_bom.api.routes import graph as graph_routes
+from agent_bom.api.routes.graph_routes import _runtime as graph_runtime
+from agent_bom.api.routes.graph_routes import payloads as graph_payloads
 from agent_bom.api.server import app
 from agent_bom.api.stores import set_graph_store
 from agent_bom.db.graph_store import (
@@ -36,6 +39,10 @@ from agent_bom.graph import (
 )
 from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
 from agent_bom.graph.container import apply_node_budget
+
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
 
 
 def _build_persisted_graph(db, scan_id="test-scan-001"):
@@ -96,6 +103,14 @@ def _sqlite_tenant_defaults(conn: sqlite3.Connection, tables: tuple[str, ...]) -
     return defaults
 
 
+@pytest.fixture(autouse=True)
+def isolated_graph_jobs(monkeypatch):
+    """Graph-only backend contracts must not inherit another test's scan jobs."""
+    from agent_bom.api.store import InMemoryJobStore
+
+    monkeypatch.setattr(api_stores, "_store", InMemoryJobStore())
+
+
 @pytest.fixture
 def graph_db():
     conn = sqlite3.connect(":memory:")
@@ -124,9 +139,9 @@ class TestScanPipelineWiring:
         assert total == 5
         assert [len(call) for call in conn.calls] == [2, 2, 1]
 
-    def test_context_graph_to_unified_round_trip(self, graph_db):
-        """Build context graph → bridge → persist → load → verify."""
-        from agent_bom.context_graph import build_context_graph, find_lateral_paths, to_unified_graph
+    def test_report_graph_round_trip(self, graph_db):
+        """Build the unified graph from a report → persist → load → verify."""
+        from agent_bom.graph.builder import build_unified_graph_from_report
 
         agents = [
             {
@@ -155,9 +170,7 @@ class TestScanPipelineWiring:
             }
         ]
 
-        cg = build_context_graph(agents, blast)
-        paths = find_lateral_paths(cg, "agent:claude-desktop")
-        ug = to_unified_graph(cg, paths, scan_id="pipeline-test")
+        ug = build_unified_graph_from_report({"agents": agents, "blast_radius": blast}, scan_id="pipeline-test")
 
         # Persist
         save_graph(graph_db, ug)
@@ -294,8 +307,8 @@ class TestScanPipelineWiring:
                 INSERT INTO attack_paths (
                     source_node, target_node, hop_count, composite_risk, summary,
                     path_nodes, path_edges, credential_exposure, tool_exposure,
-                    vuln_ids, scan_id, tenant_id, computed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    vuln_ids, scan_id, tenant_id, computed_at, path_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     "agent:legacy",
@@ -311,6 +324,7 @@ class TestScanPipelineWiring:
                     "legacy-scan",
                     "",
                     "2026-05-01T00:00:00Z",
+                    "legacy-route",
                 ),
             )
             conn.execute(
@@ -408,7 +422,7 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
     try:
         set_graph_store(store)
         client = TestClient(app)
-        resp = client.get("/v1/graph/diff?old=drift-s1&new=drift-s2")
+        resp = client.get("/v1/graph/diff?old=drift-s1&new=drift-s2&view=full")
         assert resp.status_code == 200
         body = resp.json()
 
@@ -429,6 +443,8 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
     finally:
         set_graph_store(original)
 
+
+class TestPersistedGraphQueries:
     def test_edge_history_tracks_new_changed_removed_and_unchanged_edges(self, graph_db):
         g1 = UnifiedGraph(scan_id="history-s1", tenant_id="default", created_at="2026-06-01T00:00:00Z")
         for node_id in ("agent:a", "server:b", "tool:c", "vuln:d"):
@@ -445,7 +461,13 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
             )
         )
         g1.add_edge(UnifiedEdge(source="server:b", target="tool:c", relationship=RelationshipType.PROVIDES_TOOL, confidence=0.8))
-        g1.add_edge(UnifiedEdge(source="tool:c", target="vuln:d", relationship=RelationshipType.VULNERABLE_TO))
+        # The source supplies this end time; absence in g2 alone must never
+        # invent a validity end for a possibly incomplete later collection.
+        g1.add_edge(
+            UnifiedEdge(source="tool:c", target="vuln:d", relationship=RelationshipType.VULNERABLE_TO, valid_to="2026-06-02T00:00:00Z")
+        )
+        for edge in g1.edges:
+            edge.first_seen = edge.last_seen = edge.valid_from = g1.created_at
         save_graph(graph_db, g1)
 
         g2 = UnifiedGraph(scan_id="history-s2", tenant_id="default", created_at="2026-06-02T00:00:00Z")
@@ -464,6 +486,8 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
         )
         g2.add_edge(UnifiedEdge(source="server:b", target="tool:c", relationship=RelationshipType.PROVIDES_TOOL, confidence=0.8))
         g2.add_edge(UnifiedEdge(source="agent:a", target="tool:c", relationship=RelationshipType.REACHES_TOOL))
+        for edge in g2.edges:
+            edge.first_seen = edge.last_seen = edge.valid_from = g2.created_at
         save_graph(graph_db, g2)
 
         changes = changed_edges_between_scans(graph_db, "history-s1", "history-s2", tenant_id="default")
@@ -677,6 +701,8 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
                 """,
                 ("", "legacy-api-scan", "agent:legacy-api", "agent", "", "", "", "legacy api agent"),
             )
+            # A database holding blank-tenant search rows predates the record of the search backfill.
+            conn.execute("DROP TABLE graph_tenant_backfill")
             conn.commit()
         finally:
             conn.close()
@@ -829,6 +855,12 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
         graph.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="agent-a"))
         store.save_graph(graph)
 
+        # _ensure_schema_initialized performs one migration pass on this
+        # process's first read; subsequent reads must not take that write path.
+        first_read = store.load_graph(tenant_id="tenant-alpha", scan_id="read-scan")
+        assert first_read is not None
+        assert set(first_read.nodes) == {"agent:a"}
+
         def fail_backfill(*_args, **_kwargs):
             raise sqlite3.OperationalError("database is locked")
 
@@ -976,11 +1008,14 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
         graph.add_edge(UnifiedEdge(source="server:s", target="vuln:cve", relationship=RelationshipType.VULNERABLE_TO, traversable=True))
         store.save_graph(graph)
 
-        paths, reachable, truncated = store.bfs_paths(tenant_id="default", scan_id="traversal-scan", source="agent:a", max_depth=3)
+        paths, reachable, truncated, depth_limited = store.bfs_paths(
+            tenant_id="default", scan_id="traversal-scan", source="agent:a", max_depth=3
+        )
 
         assert reachable == {"server:s", "vuln:cve"}
         assert paths == [["agent:a", "server:s"], ["agent:a", "server:s", "vuln:cve"]]
         assert truncated is False
+        assert depth_limited is False
 
     def test_sqlite_graph_store_bfs_paths_traverse_persisted_identity_hops(self, tmp_path):
         from agent_bom.graph.builder import build_unified_graph_from_report
@@ -1020,18 +1055,35 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
 
         account_id = "account:aws:123456789012"
         resource_id = "cloud_resource:aws:bedrock:agent:arn:aws:bedrock:us-east-1:123456789012:agent/agent-abc"
-        paths, reachable, truncated = store.bfs_paths(
+        paths, reachable, truncated, depth_limited = store.bfs_paths(
             tenant_id="default",
             scan_id="identity-hop-scan",
             source=account_id,
-            max_depth=2,
+            max_depth=3,
         )
 
         assert truncated is False
+        assert depth_limited is False
         assert resource_id in reachable
-        assert "agent:cloud-agent" in reachable
         assert [account_id, resource_id] in paths
-        assert [account_id, resource_id, "agent:cloud-agent"] in paths
+        # The agent runs on the resource: the hop is agent -> resource (HOSTED_ON).
+        agent_paths, agent_reachable, _, _ = store.bfs_paths(
+            tenant_id="default", scan_id="identity-hop-scan", source="agent:cloud-agent", max_depth=1
+        )
+        assert resource_id in agent_reachable
+        assert ["agent:cloud-agent", resource_id] in agent_paths
+
+        _, bounded_reachable, budget_truncated, depth_limited = store.bfs_paths(
+            tenant_id="default",
+            scan_id="identity-hop-scan",
+            source=account_id,
+            max_depth=1,
+        )
+        assert resource_id in bounded_reachable
+        assert "agent:cloud-agent" not in bounded_reachable
+        assert budget_truncated is False
+        # The account owns its principal, and the principal manages the agent one hop further on.
+        assert depth_limited is True
 
     def test_sqlite_graph_store_impact_of_uses_reverse_edges(self, tmp_path):
         store = SQLiteGraphStore(tmp_path / "graph.db")
@@ -1068,9 +1120,12 @@ def test_graph_diff_route_tags_change_kind(tmp_path) -> None:
 
         attack_paths = store.attack_paths_for_sources(tenant_id="default", scan_id="attack-path-scan", source_ids={"agent:a"})
 
+        # The snapshot's stored path index answers, the same record the attack-path queue serves.
+        stored = store.snapshot_attack_paths(tenant_id="default", scan_id="attack-path-scan", source_ids={"agent:a"})
+        assert stored is not None
+        assert [path.to_dict() for path in attack_paths] == [path.to_dict() for path in stored.paths]
         assert len(attack_paths) == 1
         assert attack_paths[0].target == "vuln:cve"
-        assert attack_paths[0].summary == ""
         assert attack_paths[0].tool_exposure == []
 
         effective_scan_id, created_at, global_paths, total = store.attack_paths(
@@ -1265,8 +1320,11 @@ class _RecordingGraphStore:
         self.graph.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="agent-a"))
         self.presets: dict[str, dict] = {}
 
-    def latest_snapshot_id(self, *, tenant_id: str = "") -> str:
-        self.calls.append(("latest_snapshot_id", tenant_id))
+    def snapshot_identity(self, **_kwargs):
+        return self.graph.scan_id, "test-generation"
+
+    def latest_snapshot_id(self, *, tenant_id: str = "", snapshot_kind: str | None = None) -> str:
+        self.calls.append(("latest_snapshot_id", tenant_id, snapshot_kind))
         return self.graph.scan_id
 
     def previous_snapshot_id(self, *, tenant_id: str = "", before_scan_id: str = "") -> str:
@@ -1318,7 +1376,8 @@ class _RecordingGraphStore:
         node_budget: int | None = None,
     ) -> UnifiedGraph:
         self.calls.append(("load_graph", tenant_id, scan_id, entity_types, min_severity_rank))
-        return apply_node_budget(self.graph, node_budget)
+        # Real stores build a fresh graph per load; routes enrich the loaded graph in place.
+        return apply_node_budget(copy.deepcopy(self.graph), node_budget)
 
     def diff_snapshots(self, scan_id_old: str, scan_id_new: str, *, tenant_id: str = "") -> dict:
         self.calls.append(("diff_snapshots", tenant_id, scan_id_old, scan_id_new))
@@ -1339,6 +1398,10 @@ class _RecordingGraphStore:
             "edges_unchanged": [],
             "summary": {"added": 0, "removed": 0, "changed": 0, "unchanged": 0},
         }
+
+    def snapshots_by_ids(self, *, tenant_id: str, scan_ids: set[str]) -> list[dict]:
+        self.calls.append(("snapshots_by_ids", tenant_id, tuple(sorted(scan_ids))))
+        return [{"scan_id": scan_id} for scan_id in scan_ids]
 
     def list_snapshots(self, *, tenant_id: str = "", limit: int = 50, since: str | None = None) -> list[dict]:
         self.calls.append(("list_snapshots", tenant_id, limit))
@@ -1433,9 +1496,35 @@ class _RecordingGraphStore:
             next_cursor = encode_graph_cursor(page[-1])
         return self.graph.scan_id, self.graph.created_at, page, full_total, next_cursor
 
-    def edges_for_node_ids(self, *, tenant_id: str = "", scan_id: str = "", node_ids: set[str]):
+    def edges_for_node_ids(
+        self,
+        *,
+        tenant_id: str = "",
+        scan_id: str = "",
+        node_ids: set[str],
+        induced_only: bool = False,
+        direction: str = "both",
+        relationships: set[str] | None = None,
+        limit: int | None = None,
+    ):
         self.calls.append(("edges_for_node_ids", tenant_id, scan_id, tuple(sorted(node_ids))))
-        return [edge for edge in self.graph.edges if edge.source in node_ids or edge.target in node_ids]
+        edges = [
+            edge
+            for edge in self.graph.edges
+            if (
+                (edge.source in node_ids and edge.target in node_ids)
+                if induced_only
+                else (
+                    edge.target in node_ids
+                    if direction == "in"
+                    else edge.source in node_ids
+                    if direction == "out"
+                    else edge.source in node_ids or edge.target in node_ids
+                )
+            )
+            and (not relationships or edge.relationship.value in relationships)
+        ]
+        return edges[:limit] if limit is not None else edges
 
     def search_nodes(
         self,
@@ -1529,7 +1618,7 @@ class _RecordingGraphStore:
         )
         return paths, reachable, self.graph.completeness.truncated, walked.completeness.depth_limited
 
-    def impact_of(self, *, tenant_id: str = "", scan_id: str = "", node_id: str, max_depth: int = 4):
+    def impact_of(self, *, tenant_id: str = "", scan_id: str = "", node_id: str, max_depth: int = 4, direction: str = "reverse"):
         self.calls.append(("impact_of", tenant_id, scan_id, node_id, max_depth))
         if not self.graph.has_node(node_id):
             return None
@@ -1714,7 +1803,7 @@ class TestGraphStoreBackendSelection:
         )
         client = TestClient(app)
 
-        response = client.get("/v1/graph")
+        response = client.get("/v1/graph", params={"view": "full"})
         attack_path_response = client.get("/v1/graph/attack-paths")
         assert response.status_code == 200
         assert attack_path_response.status_code == 200
@@ -1724,10 +1813,11 @@ class TestGraphStoreBackendSelection:
         assert body["attack_paths"][0]["tool_exposure"] == ["run_shell"]
         assert body["attack_paths"][0]["exposure_path"]["source"]["id"] == "agent:a"
         assert body["attack_paths"][0]["exposure_path"]["target"]["id"] == "vuln:cve"
-        assert body["attack_paths"][0]["exposure_path"]["severity"] == "high"
+        assert body["attack_paths"][0]["exposure_path"]["riskScore"] == 8.8
+        assert body["attack_paths"][0]["exposure_path"]["severity"] == "unknown"
         assert body["stats"]["analysis_status"]["attack_path_fusion"]["status"] == "limited"
         assert attack_path_response.json()["stats"]["analysis_status"]["attack_path_fusion"]["status"] == "limited"
-        assert any(call[0] == "latest_snapshot_id" for call in recording_graph_store.calls)
+        assert ("latest_snapshot_id", "default", "scan") in recording_graph_store.calls
         assert any(call[0] == "page_nodes" for call in recording_graph_store.calls)
 
     def test_graph_edge_history_routes_use_pluggable_store(self, recording_graph_store):
@@ -1807,7 +1897,10 @@ class TestGraphStoreBackendSelection:
         }
         assert body["cards"][0]["affected"]["agents"] == ["agent-a"]
         assert body["cards"][0]["affected"]["packages"] == ["express"]
-        assert body["cards"][0]["exposure_path"]["id"] == "agent:a::vuln:cve::agent:a->server:a:fs->pkg:npm:express->vuln:cve"
+        assert (
+            body["cards"][0]["exposure_path"]["id"]
+            == "agent:a::vuln:cve::agent:a->server:a:fs->pkg:npm:express->vuln:cve::uses,depends_on,vulnerable_to"
+        )
         assert body["cards"][0]["exposure_path"]["rank"] == 1
         assert body["cards"][0]["exposure_path"]["source"]["role"] == "agent"
         assert body["cards"][0]["exposure_path"]["target"]["role"] == "finding"
@@ -1815,17 +1908,55 @@ class TestGraphStoreBackendSelection:
         assert body["cards"][0]["exposure_path"]["findings"] == ["CVE-2026-1"]
         assert body["cards"][0]["exposure_path"]["exposedCredentials"] == ["AWS_SECRET_ACCESS_KEY"]
         assert body["cards"][0]["exposure_path"]["reachableTools"] == ["run_shell"]
-        assert body["cards"][0]["exposure_path"]["reachability"] == "confirmed"
-        assert body["cards"][0]["exposure_path"]["reachabilityBasis"] == ["graph_path"]
-        assert body["cards"][0]["rank_meta"]["reachability"] == "confirmed"
+        assert body["cards"][0]["exposure_path"]["reachability"] == "unknown"
+        assert body["cards"][0]["exposure_path"]["reachabilityBasis"] == [
+            "graph_path",
+            "analysis_not_recorded",
+            "incomplete_hop_evidence",
+        ]
+        assert body["cards"][0]["rank_meta"]["reachability"] == "unknown"
         assert body["cards"][0]["rank_meta"]["raw_severity"] == "critical"
         assert {reason["kind"] for reason in body["cards"][0]["risk_reasons"]} >= {
-            "critical_reach",
             "credential_exposure",
             "tool_reach",
         }
         assert body["cards"][0]["next_actions"][0]["href"] == "/findings?cve=CVE-2026-1"
         assert any(call[0] == "load_graph" for call in recording_graph_store.calls)
+
+    @pytest.mark.parametrize(
+        ("label", "package", "cve", "expected"),
+        [
+            ("pyyaml@5.3", "pyyaml", "CVE-2026-1", 1),
+            ("pyyaml@5.3", " PYYAML ", "CVE-2026-1", 1),
+            ("pyyaml@5.3", "pyyaml@5.3", "CVE-2026-1", 1),
+            ("pyyaml@5.3", "pyyaml@5.4", "CVE-2026-1", 0),
+            ("pyyaml@5.3", "yaml", "CVE-2026-1", 0),
+            ("pyyaml@5.3", "pyyaml", "CVE-2026-2", 0),
+            ("@scope/tool@1.0", "@scope/tool", "CVE-2026-1", 1),
+            ("@scope/tool@1.0", "@scope/tool@1.0", "CVE-2026-1", 1),
+            ("@scope/tool@1.0", "@scope/tool@2.0", "CVE-2026-1", 0),
+            ("@scope/tool@1.0", "tool", "CVE-2026-1", 0),
+            ("@scope/tool", "@scope/tool", "CVE-2026-1", 1),
+        ],
+    )
+    def test_fix_first_package_focus_matches_name_or_exact_version(self, recording_graph_store, label, package, cve, expected):
+        graph = recording_graph_store.graph
+        graph.add_node(UnifiedNode(id="pkg:focus", entity_type=EntityType.PACKAGE, label=label))
+        graph.add_node(UnifiedNode(id="vuln:focus", entity_type=EntityType.VULNERABILITY, label="CVE-2026-1"))
+        graph.attack_paths.append(
+            AttackPath(
+                source="agent:a",
+                target="vuln:focus",
+                hops=["agent:a", "pkg:focus", "vuln:focus"],
+                edges=["depends_on", "vulnerable_to"],
+                composite_risk=90,
+                vuln_ids=["CVE-2026-1"],
+            )
+        )
+        response = TestClient(app).get("/v1/graph/views/fix-first", params={"scan_id": "store-scan", "package": package, "cve": cve})
+        assert response.status_code == 200
+        assert response.json()["summary"]["matched_paths"] == expected
+        assert len(response.json()["cards"]) == expected
 
     def test_fix_first_cards_dedupe_presentational_duplicates_but_keep_identity_and_assets(self, recording_graph_store):
         graph = recording_graph_store.graph
@@ -1879,11 +2010,12 @@ class TestGraphStoreBackendSelection:
         assert response.status_code == 200
         body = response.json()
         assert len(graph.attack_paths) == 5
-        assert body["summary"]["matched_paths"] == 5
+        # Served paths are unique per hop/edge chain: the byte-identical repeat is one route.
+        assert body["summary"]["matched_paths"] == 4
         assert body["summary"]["presentation_paths"] == 3
-        assert body["summary"]["collapsed_occurrences"] == 2
+        assert body["summary"]["collapsed_occurrences"] == 1
         assert len(body["cards"]) == 3
-        duplicate_card = next(card for card in body["cards"] if card["occurrence_count"] == 3)
+        duplicate_card = next(card for card in body["cards"] if card["occurrence_count"] == 2)
         assert duplicate_card["title"].startswith("CVE-2026-4242 via agent-a")
         assert duplicate_card["affected"]["findings"] == [
             "8ac0c0e8-cc5a-4a7c-aad8-e9b26c7b10d2",
@@ -1895,7 +2027,8 @@ class TestGraphStoreBackendSelection:
         assert {tuple(card["affected"]["agents"]) for card in body["cards"]} == {("agent-a",), ("agent-b",)}
         assert {tuple(card["affected"]["servers"]) for card in body["cards"]} == {("asset-one",), ("asset-two",)}
 
-    def test_fix_first_graph_view_derives_paths_when_snapshot_has_topology_but_no_path_rows(self, recording_graph_store):
+    @pytest.mark.parametrize("node_reachable", [False, True])
+    def test_fix_first_graph_view_derives_paths_when_snapshot_has_topology_but_no_path_rows(self, recording_graph_store, node_reachable):
         recording_graph_store.graph.add_node(UnifiedNode(id="server:a:fs", entity_type=EntityType.SERVER, label="mcp-fs"))
         recording_graph_store.graph.add_node(UnifiedNode(id="pkg:npm:form-data", entity_type=EntityType.PACKAGE, label="form-data"))
         recording_graph_store.graph.add_node(UnifiedNode(id="cred:aws", entity_type=EntityType.CREDENTIAL, label="AWS_SECRET_ACCESS_KEY"))
@@ -1907,6 +2040,7 @@ class TestGraphStoreBackendSelection:
                 label="CVE-2026-1",
                 severity="critical",
                 risk_score=9.8,
+                attributes={"graph_reachable": True} if node_reachable else {},
             )
         )
         recording_graph_store.graph.add_edge(UnifiedEdge(source="agent:a", target="server:a:fs", relationship=RelationshipType.USES))
@@ -1932,6 +2066,13 @@ class TestGraphStoreBackendSelection:
         assert body["cards"][0]["affected"]["findings"] == ["CVE-2026-1"]
         assert body["cards"][0]["affected"]["credentials"] == ["AWS_SECRET_ACCESS_KEY"]
         assert body["cards"][0]["affected"]["tools"] == ["run_shell"]
+        # Structural uses/dependency edges must not imply inherited authority
+        # after the hop-evidence classifier qualifies this path as unknown.
+        assert body["cards"][0]["exposure_path"]["reachability"] == "unknown"
+        if node_reachable:
+            assert "effective permission, successful use, and exploitation require separate evidence" in body["cards"][0]["summary"]
+        else:
+            assert "Unverified structural candidate" in body["cards"][0]["summary"]
 
         queue = client.get("/v1/graph/attack-paths", params={"scan_id": "store-scan", "limit": 5}).json()
         assert queue["pagination"]["total"] == 1
@@ -1951,6 +2092,7 @@ class TestGraphStoreBackendSelection:
         assert queue["attack_paths"][0]["hops"] == ["agent:a", "server:a:fs", "pkg:npm:form-data", "vuln:cve"]
         assert queue["attack_paths"][0]["edges"] == ["uses", "depends_on", "vulnerable_to"]
         assert queue["attack_paths"][0]["exposure_path"]["severity"] == "critical"
+        assert queue["attack_paths"][0]["summary"] == body["cards"][0]["summary"]
         assert {(edge["source_id"], edge["target_id"]) for edge in queue["edges"]} >= {
             ("agent:a", "server:a:fs"),
             ("server:a:fs", "pkg:npm:form-data"),
@@ -2071,7 +2213,8 @@ class TestGraphStoreBackendSelection:
         assert response.status_code == 200
         helper_calls = [call[0] for call in recording_graph_store.calls]
         assert helper_calls.count("page_nodes") == 1
-        assert helper_calls.count("edges_for_node_ids") == 1
+        # Incident page, one agent-stack level, then incoming containment.
+        assert helper_calls.count("edges_for_node_ids") == 3
         assert helper_calls.count("snapshot_stats") == 1
         assert "load_graph" not in helper_calls
 
@@ -2082,15 +2225,32 @@ class TestGraphStoreBackendSelection:
         recording_graph_store.graph.add_edge(UnifiedEdge(source="agent:a", target="server:s", relationship=RelationshipType.USES))
         client = TestClient(app)
 
-        response = client.get("/v1/graph", params={"scan": "store-scan", "limit": 1})
+        response = client.get("/v1/graph", params={"scan": "store-scan", "limit": 1, "view": "full"})
 
         assert response.status_code == 200
         body = response.json()
         assert body["scan_id"] == "store-scan"
-        assert len(body["nodes"]) == 1
+        assert body["completeness"]["ranked"] == 1
+        assert {node["id"] for node in body["nodes"]} == {"agent:a", "server:s"}
+        assert body["completeness"]["endpoint_nodes"] == 1
         assert body["edges"][0]["source_id"] == "agent:a"
         assert body["edges"][0]["target_id"] == "server:s"
         assert ("page_nodes", "default", "store-scan", None, 0, None, 0, 1) in recording_graph_store.calls
+
+    def test_graph_stats_label_severity_counts_as_graph_nodes_on_both_read_branches(self, recording_graph_store):
+        """``stats.severity_counts`` counts finding-bearing graph nodes, not issues; say so on every branch."""
+        recording_graph_store.graph = UnifiedGraph(scan_id="store-scan", tenant_id="default")
+        recording_graph_store.graph.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="agent-a"))
+        recording_graph_store.graph.add_node(UnifiedNode(id="server:s", entity_type=EntityType.SERVER, label="server-s"))
+        recording_graph_store.graph.add_edge(UnifiedEdge(source="agent:a", target="server:s", relationship=RelationshipType.USES))
+        client = TestClient(app)
+
+        paged = client.get("/v1/graph", params={"scan": "store-scan", "limit": 1})
+        investigated = client.get("/v1/graph", params={"scan": "store-scan", "relationships": "uses"})
+
+        for response in (paged, investigated):
+            assert response.status_code == 200, response.text
+            assert response.json()["stats"]["severity_basis"] == "graph_nodes"
 
     def test_graph_overview_rejects_unknown_entity_type(self, recording_graph_store):
         client = TestClient(app)
@@ -2195,9 +2355,28 @@ class TestGraphStoreBackendSelection:
         assert body["count"] == 0
         assert body["total"] == 0
         assert body["message"] == (
-            "0 paths means no agent-to-vulnerability ExposurePath currently reaches a credential exposure or reachable tool in this scan."
+            "No exposure paths were recorded or derived for this snapshot. This does not establish that its assets are safe."
         )
         assert body["stats"]["total_edges"] == 1
+
+    def test_exposure_paths_rest_derives_the_dashboard_queue(self, recording_graph_store):
+        graph = recording_graph_store.graph
+        graph.add_node(UnifiedNode(id="server:s", entity_type=EntityType.SERVER, label="server-s"))
+        graph.add_node(UnifiedNode(id="vuln:cve", entity_type=EntityType.VULNERABILITY, label="CVE-2026-1", severity="critical"))
+        graph.add_edge(UnifiedEdge(source="agent:a", target="server:s", relationship=RelationshipType.USES))
+        graph.add_edge(UnifiedEdge(source="server:s", target="vuln:cve", relationship=RelationshipType.VULNERABLE_TO))
+        assert not graph.attack_paths
+        client = TestClient(app)
+
+        dashboard = client.get("/v1/graph/attack-paths", params={"scan_id": "store-scan"})
+        exposure = client.get("/v1/graph/exposure-paths", params={"scan_id": "store-scan"})
+
+        assert dashboard.status_code == exposure.status_code == 200
+        body = exposure.json()
+        assert body["total"] == dashboard.json()["pagination"]["total"] == 1
+        assert body["paths"][0]["nodeIds"] == dashboard.json()["attack_paths"][0]["hops"]
+        assert body["paths"][0]["reachability"] == "unknown"
+        assert body["count_metadata"]["source"] == "derived_graph_paths"
 
     def test_should_i_deploy_rest_route_returns_agent_native_decision(self, recording_graph_store):
         recording_graph_store.graph.add_node(UnifiedNode(id="server:s", entity_type=EntityType.SERVER, label="server-s"))
@@ -2284,14 +2463,19 @@ class TestGraphStoreBackendSelection:
         set_graph_store(store)
         try:
             client = TestClient(app)
-            overview = client.get("/v1/graph", params={"scan": "dense-live-scan", "limit": 200})
+            overview = client.get("/v1/graph", params={"scan": "dense-live-scan", "limit": 200, "view": "full"})
             attack_paths = client.get("/v1/graph/attack-paths", params={"scan_id": "dense-live-scan", "limit": 10})
         finally:
             set_graph_store(original)
 
         assert overview.status_code == 200
         overview_body = overview.json()
-        assert len(overview_body["nodes"]) == 200
+        completeness = overview_body["completeness"]
+        assert completeness["ranked"] == 200
+        # Each ranked CVE arrives with the package it lives in (the agent stack).
+        assert len(overview_body["nodes"]) == 200 + completeness["context_nodes"]
+        types = {node["id"]: node["entity_type"] for node in overview_body["nodes"]}
+        assert sum(1 for kind in types.values() if kind == "package") >= 200
         assert overview_body["stats"]["total_edges"] >= 250
         assert len(overview_body["edges"]) >= 200
         assert all(edge["source_id"] and edge["target_id"] for edge in overview_body["edges"])
@@ -2324,28 +2508,39 @@ class TestGraphStoreBackendSelection:
         assert any(call[0] == "delete_preset" for call in recording_graph_store.calls)
 
     def test_scan_pipeline_persists_via_graph_store(self, monkeypatch, recording_graph_store):
+        from agent_bom.api import finding_reachability_prewarm, graph_rollup_prewarm
         from agent_bom.api.pipeline import _persist_graph_snapshot
+        from agent_bom.api.postgres_common import _bypass_tenant_rls, _current_tenant, reset_current_tenant, set_current_tenant
+
+        # Reader warm-ups run on their own threads after commit and are outside
+        # this write-path contract; keep them from recording reads mid-assertion.
+        monkeypatch.setenv("AGENT_BOM_GRAPH_ROLLUP_PREWARM", "0")
+        monkeypatch.setenv("AGENT_BOM_FINDING_REACHABILITY_PREWARM", "0")
+        assert graph_rollup_prewarm.wait_idle(30) and finding_reachability_prewarm.wait_idle(30)
 
         persisted = UnifiedGraph(scan_id="job-123", tenant_id="default")
         persisted.add_node(UnifiedNode(id="agent:scan", entity_type=EntityType.AGENT, label="scan-agent"))
-        tenant_context: list[tuple[str, str]] = []
+        tenant_context: list[tuple[str, bool]] = []
 
-        monkeypatch.setattr("agent_bom.api.pipeline._get_graph_store", lambda: recording_graph_store)
+        def scoped_store():
+            tenant_context.append((_current_tenant.get(), _bypass_tenant_rls.get()))
+            return recording_graph_store
+
+        monkeypatch.setattr("agent_bom.api.pipeline._get_graph_store", scoped_store)
         monkeypatch.setattr(
             "agent_bom.graph.builder.build_unified_graph_from_report", lambda report_json, scan_id, tenant_id, container=None: persisted
         )
         monkeypatch.setattr("agent_bom.graph.webhooks.compute_delta_alerts", lambda previous, current: [])
-        monkeypatch.setattr(
-            "agent_bom.api.postgres_store.set_current_tenant",
-            lambda tenant_id: tenant_context.append(("set", tenant_id)) or "tenant-token",
-        )
-        monkeypatch.setattr(
-            "agent_bom.api.postgres_store.reset_current_tenant",
-            lambda token: tenant_context.append(("reset", token)),
-        )
-
         job = SimpleNamespace(job_id="job-123", tenant_id="default", progress=[], result={})
-        _persist_graph_snapshot(job, {"scan_id": "job-123"})
+        tenant_token = set_current_tenant("outer-tenant")
+        bypass_token = _bypass_tenant_rls.set(True)
+        try:
+            _persist_graph_snapshot(job, {"scan_id": "job-123"})
+            assert _current_tenant.get() == "outer-tenant"
+            assert _bypass_tenant_rls.get() is True
+        finally:
+            _bypass_tenant_rls.reset(bypass_token)
+            reset_current_tenant(tenant_token)
 
         # Write path now streams node/edge iterables into the store instead of
         # handing over a fully built graph, and derives the prior-snapshot delta
@@ -2354,7 +2549,8 @@ class TestGraphStoreBackendSelection:
         assert not any(call[0] == "save_graph" for call in recording_graph_store.calls)
         assert not any(call[0] == "load_graph" for call in recording_graph_store.calls)
         assert ("prior_delta_digest", "default", "store-scan") in recording_graph_store.calls
-        assert tenant_context == [("set", "default"), ("reset", "tenant-token")]
+        assert tenant_context
+        assert set(tenant_context) == {("default", False)}
         assert job.result["graph_persistence"] == {
             "status": "persisted",
             "scan_id": "job-123",
@@ -2396,7 +2592,7 @@ class TestGraphStoreBackendSelection:
             helper_calls.append(fn.__name__)
             return fn(*args, **kwargs)
 
-        monkeypatch.setattr(graph_routes, "_graph_store_call", _fake_graph_store_call)
+        monkeypatch.setattr(graph_runtime, "_graph_store_call", _fake_graph_store_call)
 
         graph_response = client.get("/v1/graph")
         search_response = client.get("/v1/graph/search", params={"q": "agent"})
@@ -2433,7 +2629,7 @@ class TestGraphStoreBackendSelection:
             compute_calls.append(fn.__name__)
             return fn(*args, **kwargs)
 
-        monkeypatch.setattr(graph_routes, "_graph_compute_call", _fake_graph_compute_call)
+        monkeypatch.setattr(graph_runtime, "_graph_compute_call", _fake_graph_compute_call)
 
         fix_first = client.get("/v1/graph/views/fix-first", params={"scan_id": "store-scan"})
         attack_paths = client.get("/v1/graph/attack-paths", params={"scan_id": "store-scan", "limit": 5})
@@ -2447,7 +2643,8 @@ class TestGraphStoreBackendSelection:
         assert "_serialize_attack_path_queue" in compute_calls
         assert "_graph_rollup_payload" in compute_calls
 
-    def test_graph_route_returns_429_when_backpressure_opens(self, recording_graph_store, monkeypatch):
+    @pytest.mark.parametrize("route", ["/v1/graph", "/v1/graph/rollup"])
+    def test_graph_route_returns_429_when_backpressure_opens(self, recording_graph_store, monkeypatch, route):
         from agent_bom.backpressure import reset_backpressure_for_tests
 
         monkeypatch.setenv("AGENT_BOM_BACKPRESSURE_GRAPH_P99_MS", "1")
@@ -2457,16 +2654,25 @@ class TestGraphStoreBackendSelection:
 
         original_latest_snapshot_id = recording_graph_store.latest_snapshot_id
 
-        def _slow_latest_snapshot_id(*, tenant_id: str = "") -> str:
+        def _slow_latest_snapshot_id(*, tenant_id: str = "", snapshot_kind: str | None = None) -> str:
             time.sleep(0.01)
-            return original_latest_snapshot_id(tenant_id=tenant_id)
+            return original_latest_snapshot_id(tenant_id=tenant_id, snapshot_kind=snapshot_kind)
 
         monkeypatch.setattr(recording_graph_store, "latest_snapshot_id", _slow_latest_snapshot_id)
         client = TestClient(app)
 
         try:
-            response = client.get("/v1/graph")
+            # An admitted request must finish, even when its latency opens the
+            # breaker. The next request is rejected before calling the store.
+            response = client.get(route)
+            assert response.status_code == 200
+            from unittest.mock import Mock
+
+            blocked_read = Mock(side_effect=AssertionError("rejected request performed graph IO"))
+            monkeypatch.setattr(recording_graph_store, "latest_snapshot_id", blocked_read)
+            response = client.get(route)
             assert response.status_code == 429
+            blocked_read.assert_not_called()
             body = response.json()["detail"]
             assert body["path"] == "graph"
             assert body["reason"] == "p99_latency_threshold"
@@ -2505,7 +2711,7 @@ class TestGraphStoreBackendSelection:
         assert (
             "search_nodes",
             "default",
-            "",
+            "store-scan",
             "server",
             {"server"},
             4,
@@ -2530,7 +2736,15 @@ class TestGraphStoreBackendSelection:
         next_cursor = first.json()["pagination"]["next_cursor"]
         assert next_cursor
 
-        second = client.get("/v1/graph", params={"entity_types": "agent,server", "limit": 2, "cursor": next_cursor})
+        second = client.get(
+            "/v1/graph",
+            params={
+                "entity_types": "agent,server",
+                "limit": 2,
+                "cursor": next_cursor,
+                "snapshot_generation": first.json()["snapshot_generation"],
+            },
+        )
         assert second.status_code == 200
         assert second.json()["pagination"]["cursor"] == next_cursor
         assert second.json()["pagination"]["offset"] == 0
@@ -2546,16 +2760,20 @@ class TestGraphStoreBackendSelection:
         next_cursor = first.json()["pagination"]["next_cursor"]
         assert next_cursor
 
-        second = client.get("/v1/graph/search", params={"q": "server", "limit": 2, "cursor": next_cursor})
+        second = client.get(
+            "/v1/graph/search",
+            params={"q": "server", "limit": 2, "cursor": next_cursor, "snapshot_generation": first.json()["snapshot_generation"]},
+        )
         assert second.status_code == 200
         assert second.json()["pagination"]["cursor"] == next_cursor
-        assert second.json()["completeness"]["status"] == "truncated"
+        assert second.json()["pagination"]["has_more"] is False
+        assert second.json()["completeness"]["status"] == "complete"
 
     def test_graph_cursor_rejects_invalid_values(self, recording_graph_store):
         client = TestClient(app)
-        response = client.get("/v1/graph", params={"cursor": "not-a-real-cursor"})
-        assert response.status_code == 400
-        assert response.json()["detail"] == "Invalid graph cursor"
+        response = client.get("/v1/graph", params={"cursor": "not-a-real-cursor", "snapshot_generation": "test-generation"})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid cursor for this query; restart from the first page."
 
     def test_graph_paths_reachable_nodes_follow_traversable_edges_only(self, recording_graph_store):
         recording_graph_store.graph = UnifiedGraph(scan_id="store-scan", tenant_id="default")
@@ -2817,6 +3035,51 @@ class TestGraphStoreBackendSelection:
         assert body["attack_paths"][0]["exposure_path"]["target"]["label"] == "CVE-2026-1"
         assert body["attack_paths"][0]["exposure_path"]["severity"] == "critical"
         assert any(call[0] == "traverse_subgraph" for call in recording_graph_store.calls)
+        assert not any(call[0] == "load_graph" for call in recording_graph_store.calls)
+
+    def test_graph_query_hydrates_selected_hops_without_rewriting_edge_authority(self, recording_graph_store):
+        graph = UnifiedGraph(scan_id="store-scan", tenant_id="default")
+        for node_id in ("agent:a", "server:s", "server:other"):
+            graph.add_node(UnifiedNode(id=node_id, entity_type=EntityType.SERVER, label=node_id))
+        graph.add_edge(
+            UnifiedEdge(
+                source="agent:a",
+                target="server:s",
+                relationship=RelationshipType.USES,
+                traversable=False,
+                evidence={"runtime_outcome": "blocked", "receipt_id": "denied-use"},
+            )
+        )
+        graph.add_edge(UnifiedEdge(source="server:s", target="server:other", relationship=RelationshipType.USES))
+        recording_graph_store.graph = graph
+        response = TestClient(app).post(
+            "/v1/graph/query",
+            json={
+                "scan_id": "store-scan",
+                "roots": ["agent:a", "server:s"],
+                "direction": "both",
+                "max_depth": 1,
+                "max_nodes": 2,
+                "max_edges": 2048,
+                "timeout_ms": 2500,
+                "traversable_only": False,
+                "include_roots": True,
+                "include_attack_paths": False,
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scan_id"] == "store-scan"
+        assert body["tenant_id"] == "default"
+        assert {node["id"] for node in body["nodes"]} == {"agent:a", "server:s"}
+        assert len(body["edges"]) == 1
+        assert body["edges"][0]["source"] == "agent:a"
+        assert body["edges"][0]["target"] == "server:s"
+        assert body["edges"][0]["direction"] == "directed"
+        assert body["edges"][0]["traversable"] is False
+        assert body["edges"][0]["evidence"] == {"runtime_outcome": "blocked", "receipt_id": "denied-use"}
+        assert body["attack_paths"] == []
+        assert body["completeness"]["complete"] is False
         assert not any(call[0] == "load_graph" for call in recording_graph_store.calls)
 
     def test_graph_query_traversal_budget_does_not_fabricate_exhaustive_total(self, recording_graph_store):
@@ -3174,8 +3437,9 @@ class TestGraphStoreBackendSelection:
         assert response.status_code == 200
         body = response.json()
         assert body["found"] is False
+        assert body["truncated"] is True
         assert body["neighbors"] == []
-        assert body["total_neighbors"] == 0
+        assert body["total_neighbors"] is None
         assert body["completeness"]["complete"] is False
         assert body["completeness"]["status"] == "truncated"
         assert body["completeness"]["reason"] == "node_not_found"
@@ -3198,7 +3462,7 @@ class TestGraphStoreBackendSelection:
         assert response.status_code == 200
         assert response.json()["truncated"] is True
 
-    def test_graph_query_enforces_operator_budget(self, recording_graph_store, monkeypatch):
+    def test_graph_query_clamps_to_operator_budget(self, recording_graph_store, monkeypatch):
         monkeypatch.setenv("AGENT_BOM_GRAPH_QUERY_MAX_NODES", "2")
         recording_graph_store.graph = UnifiedGraph(scan_id="store-scan", tenant_id="default")
         recording_graph_store.graph.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="agent-a"))
@@ -3209,9 +3473,12 @@ class TestGraphStoreBackendSelection:
             json={"roots": ["agent:a"], "max_nodes": 3},
         )
 
-        assert response.status_code == 422
-        assert response.json()["detail"]["violations"] == {"max_nodes": {"requested": 3, "allowed": 2}}
-        assert not any(call[0] == "nodes_by_ids" for call in recording_graph_store.calls)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["budget_applied"] == {"max_nodes": {"requested": 3, "applied": 2}}
+        assert body["max_nodes"] == 2
+        traversal = next(call for call in recording_graph_store.calls if call[0] == "traverse_subgraph")
+        assert traversal[6] == 2
 
     def test_graph_query_returns_effective_budget(self, recording_graph_store, monkeypatch):
         monkeypatch.setenv("AGENT_BOM_GRAPH_QUERY_MAX_DEPTH", "6")
@@ -3305,8 +3572,8 @@ class TestGraphStoreBackendSelection:
         assert response.json()["detail"]["missing_roots"] == ["agent:missing"]
 
 
-def test_removed_edge_route_emits_ocsf_close_activity(tmp_path) -> None:
-    """The edge-change API emits the same Close(3) activity as Postgres."""
+def test_absent_edge_diff_preserves_observed_activity(tmp_path) -> None:
+    """Snapshot membership differences do not fabricate native Close activity."""
     store = SQLiteGraphStore(tmp_path / "edge-close-graph.db")
     g1 = UnifiedGraph(scan_id="close-s1", created_at="2026-07-16T00:00:00Z")
     g1.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="agent-a"))
@@ -3326,6 +3593,196 @@ def test_removed_edge_route_emits_ocsf_close_activity(tmp_path) -> None:
         assert response.status_code == 200
         removed = response.json()["edges_removed"]
         assert len(removed) == 1
-        assert removed[0]["activity_id"] == 3
+        assert removed[0]["activity_id"] == 1
+        assert removed[0]["valid_to"] is None
     finally:
         set_graph_store(original)
+
+
+@pytest.mark.parametrize("node_id", ["misconfig:iac:/workspace/Dockerfile:2", "pkg:npm/@scope/tool", "resource:/cluster/neighbors"])
+def test_graph_node_query_routes_preserve_slashes_and_suffixes(recording_graph_store, node_id):
+    graph = UnifiedGraph(scan_id="store-scan", tenant_id="default")
+    graph.add_node(UnifiedNode(id="source", entity_type=EntityType.AGENT, label="source"))
+    graph.add_node(UnifiedNode(id=node_id, entity_type=EntityType.MISCONFIGURATION, label="finding"))
+    graph.add_edge(UnifiedEdge(source="source", target=node_id, relationship=RelationshipType.VULNERABLE_TO, traversable=True))
+    recording_graph_store.graph = graph
+    client = TestClient(app)
+    detail = client.get("/v1/graph/node-context", params={"node_id": node_id, "scan_id": "store-scan"})
+    assert detail.status_code == 200
+    assert detail.json()["node"]["id"] == node_id
+    neighbors = client.get("/v1/graph/node-neighbors", params={"node_id": node_id, "scan_id": "store-scan"})
+    assert neighbors.status_code == 200
+    assert neighbors.json()["node_id"] == node_id
+    assert neighbors.json()["total_neighbors"] == 1
+
+
+def test_node_context_preserves_backend_completeness(recording_graph_store, monkeypatch):
+    recording_graph_store.graph.add_node(UnifiedNode(id="pkg:partial", entity_type=EntityType.PACKAGE, label="partial-package"))
+    original = recording_graph_store.node_context
+    completeness = {
+        "status": "truncated",
+        "complete": False,
+        "sampled": False,
+        "truncated": True,
+        "returned": 10000,
+        "reason": "edge_budget",
+        "edge_budget": 10000,
+    }
+
+    def partial_context(**kwargs):
+        return {**original(**kwargs), "completeness": completeness}
+
+    monkeypatch.setattr(recording_graph_store, "node_context", partial_context)
+    response = TestClient(app).get("/v1/graph/node/pkg:partial")
+    assert response.status_code == 200
+    assert response.json()["completeness"] == completeness
+
+
+def test_neighbor_lookup_pins_latest_snapshot_between_real_sqlite_reads(tmp_path, monkeypatch):
+    store = SQLiteGraphStore(tmp_path / "neighbor-snapshot.db")
+    older = UnifiedGraph(scan_id="old", tenant_id="default", created_at="2026-09-01T00:00:00Z")
+    for identity in ("root", "peer"):
+        older.add_node(UnifiedNode(id=identity, entity_type=EntityType.AGENT, label=f"old-{identity}"))
+    older.add_edge(UnifiedEdge(source="root", target="peer", relationship=RelationshipType.USES))
+    store.save_graph(older)
+    newer = UnifiedGraph(scan_id="new", tenant_id="default", created_at="2026-09-02T00:00:00Z")
+    for identity in ("root", "peer"):
+        newer.add_node(UnifiedNode(id=identity, entity_type=EntityType.AGENT, label=f"new-{identity}"))
+    newer.add_edge(UnifiedEdge(source="root", target="peer", relationship=RelationshipType.USES))
+    original_context = store.node_context
+
+    def advance_after_context(**kwargs):
+        result = original_context(**kwargs)
+        store.save_graph(newer)
+        return result
+
+    monkeypatch.setattr(store, "node_context", advance_after_context)
+    original = api_stores._graph_store
+    try:
+        set_graph_store(store)
+        response = TestClient(app).get("/v1/graph/node-neighbors", params={"node_id": "root"})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scan_id"] == "old"
+        assert body["neighbors"][0]["label"] == "old-peer"
+        assert store.latest_snapshot_id(tenant_id="default") == "new"
+    finally:
+        set_graph_store(original)
+
+
+def test_neighbor_lookup_preserves_postgres_edge_budget(recording_graph_store, monkeypatch):
+    graph = recording_graph_store.graph
+    graph.add_node(UnifiedNode(id="peer", entity_type=EntityType.SERVER, label="peer"))
+    graph.add_edge(UnifiedEdge(source="agent:a", target="peer", relationship=RelationshipType.USES))
+    original_context = recording_graph_store.node_context
+
+    def bounded_context(**kwargs):
+        context = original_context(**kwargs)
+        context["completeness"] = {
+            "status": "truncated",
+            "complete": False,
+            "truncated": True,
+            "sampled": False,
+            "returned": 10000,
+            "reason": "edge_budget",
+            "edge_budget": 10000,
+        }
+        return context
+
+    monkeypatch.setattr(recording_graph_store, "node_context", bounded_context)
+    body = TestClient(app).get("/v1/graph/node-neighbors", params={"node_id": "agent:a"}).json()
+    assert body["total_neighbors"] is None
+    assert body["truncated"] is True
+    assert body["completeness"]["reason"] == "edge_budget"
+    assert body["completeness"]["source_completeness"]["edge_budget"] == 10000
+    assert "total" not in body["completeness"]
+
+
+def test_neighbor_lookup_omits_dangling_edges(recording_graph_store, monkeypatch):
+    graph = recording_graph_store.graph
+    graph.add_node(UnifiedNode(id="peer", entity_type=EntityType.SERVER, label="peer"))
+    graph.add_edge(UnifiedEdge(source="agent:a", target="peer", relationship=RelationshipType.USES))
+    monkeypatch.setattr(recording_graph_store, "nodes_by_ids", lambda **kwargs: [])
+    body = TestClient(app).get("/v1/graph/node-neighbors", params={"node_id": "agent:a"}).json()
+    assert body["neighbors"] == body["edges"] == []
+    assert body["total_neighbors"] is None
+    assert body["completeness"]["reason"] == "missing_neighbor_endpoints"
+    assert body["completeness"]["complete"] is False
+
+
+def test_neighbor_lookup_in_empty_current_estate_never_hydrates(recording_graph_store, monkeypatch):
+    monkeypatch.setattr(recording_graph_store, "latest_snapshot_id", lambda **kwargs: "")
+    monkeypatch.setattr(recording_graph_store, "snapshot_identity", lambda **kwargs: ("", ""))
+    body = TestClient(app).get("/v1/graph/node-neighbors", params={"node_id": "agent:a"}).json()
+    assert body["found"] is False
+    assert body["total_neighbors"] is None
+    assert body["completeness"]["reason"] == "node_not_found"
+    assert not any(call[0] in {"node_context", "nodes_by_ids"} for call in recording_graph_store.calls)
+
+
+@pytest.mark.parametrize(
+    "selector,expected",
+    [
+        ("agent:cursor", True),
+        ("cursor", True),
+        ("Cursor", True),
+        ("agent:other", False),
+        ("cur", False),
+        ("pkg:cursor", False),
+    ],
+)
+def test_fix_first_agent_focus_accepts_canonical_identity(selector, expected):
+    graph = UnifiedGraph(scan_id="focus")
+    graph.add_node(UnifiedNode(id="agent:cursor", entity_type=EntityType.AGENT, label="Cursor"))
+    graph.add_node(UnifiedNode(id="pkg:cursor", entity_type=EntityType.PACKAGE, label="cursor"))
+    path = AttackPath(source="agent:cursor", target="pkg:cursor", hops=["agent:cursor", "pkg:cursor"], edges=["uses"], composite_risk=1)
+    assert graph_routes._path_matches_focus(graph, path, cve="", package="", agent=selector) is expected
+
+
+def test_paged_graph_serialization_runs_off_request_event_loop(recording_graph_store, monkeypatch):
+    """Even paginated dictionaries must avoid FastAPI's large inline JSON walk."""
+    import threading
+
+    request_threads: list[int] = []
+    serialization_threads: list[int] = []
+    original_tenant = graph_runtime._tenant
+    original_serialize = graph_payloads._serialize_attack_path_batch
+
+    def tenant(request):
+        request_threads.append(threading.get_ident())
+        return original_tenant(request)
+
+    def serialize(*args, **kwargs):
+        serialization_threads.append(threading.get_ident())
+        return original_serialize(*args, **kwargs)
+
+    monkeypatch.setattr(graph_runtime, "_tenant", tenant)
+    monkeypatch.setattr(graph_payloads, "_serialize_attack_path_batch", serialize)
+    response = TestClient(app).get("/v1/graph", params={"scan_id": "store-scan"})
+    assert response.status_code == 200
+    assert response.json()["nodes"]
+    assert serialization_threads
+    assert not set(serialization_threads).intersection(request_threads)
+
+
+def test_graph_runtime_evidence_enrichment_runs_off_request_event_loop(recording_graph_store, monkeypatch):
+    import threading
+
+    request_threads: list[int] = []
+    enrichment_threads: list[int] = []
+    original_tenant = graph_runtime._tenant
+
+    def tenant(request):
+        request_threads.append(threading.get_ident())
+        return original_tenant(request)
+
+    def enrich(graph, tenant_id):
+        enrichment_threads.append(threading.get_ident())
+        return graph
+
+    monkeypatch.setattr(graph_runtime, "_tenant", tenant)
+    monkeypatch.setattr(graph_runtime, "_enrich_loaded_graph_runtime_evidence", enrich)
+    response = TestClient(app).get("/v1/graph", params={"scan_id": "store-scan", "static_only": True})
+    assert response.status_code == 200
+    assert enrichment_threads
+    assert not set(enrichment_threads).intersection(request_threads)

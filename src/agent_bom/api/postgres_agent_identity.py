@@ -29,6 +29,8 @@ from agent_bom.api.agent_identity_store import (
     AgentJITGrant,
     ConditionalAccessPolicy,
 )
+from agent_bom.api.identity_grants import require_grant_tenant
+from agent_bom.api.identity_policies import require_policy_tenant
 from agent_bom.api.postgres_common import (
     ConnectionPool,
     _ensure_tenant_rls,
@@ -37,7 +39,9 @@ from agent_bom.api.postgres_common import (
     _tenant_connection,
     bypass_tenant_rls,
 )
+from agent_bom.api.postgres_tenant_upsert import write_tenant_row
 from agent_bom.api.storage_schema import ensure_postgres_schema_version
+from agent_bom.core.tenancy import require_explicit_tenant_id
 
 
 class PostgresAgentIdentityStore:
@@ -54,17 +58,18 @@ class PostgresAgentIdentityStore:
 
     def _init_tables(self) -> None:
         with self._pool.connection() as conn:
-            if not ensure_postgres_schema_version(conn, "agent_identities"):
+            if not ensure_postgres_schema_version(conn, "agent_identities", version=3):
                 return
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_identities (
-                    identity_id TEXT PRIMARY KEY,
+                    identity_id TEXT NOT NULL,
                     tenant_id   TEXT NOT NULL,
                     token_hash  TEXT NOT NULL UNIQUE,
                     status      TEXT NOT NULL,
                     issued_at   TEXT NOT NULL,
                     agent_id    TEXT NOT NULL DEFAULT '',
-                    data        TEXT NOT NULL
+                    data        TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, identity_id)
                 )
             """)
             # Revocation is an agent-keyed question. Without this column the
@@ -121,7 +126,7 @@ class PostgresAgentIdentityStore:
                 """
                 INSERT INTO agent_identities (identity_id, tenant_id, token_hash, status, issued_at, agent_id, data)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (identity_id) DO UPDATE SET
+                ON CONFLICT (tenant_id, identity_id) DO UPDATE SET
                     token_hash = EXCLUDED.token_hash,
                     status = EXCLUDED.status,
                     issued_at = EXCLUDED.issued_at,
@@ -168,6 +173,16 @@ class PostgresAgentIdentityStore:
                 ).fetchall()
         return [AgentIdentity(**json.loads(r[0])) for r in rows]
 
+    def count(self, tenant_id: str, *, include_inactive: bool = False) -> int:
+        with _tenant_connection(self._pool) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM agent_identities WHERE tenant_id = %s AND (%s OR status IN ('active', 'rotating'))",
+                (tenant_id, include_inactive),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Identity aggregation did not return a result")
+        return int(row[0])
+
     def list_by_agent(self, tenant_id: str, agent_id: str, *, limit: int = 200) -> builtins.list[AgentIdentity]:
         with _tenant_connection(self._pool) as conn:
             rows = conn.execute(
@@ -178,35 +193,46 @@ class PostgresAgentIdentityStore:
 
     # ── JIT grants ──────────────────────────────────────────────────────────
 
-    def put_jit_grant(self, grant: AgentJITGrant) -> None:
+    def put_jit_grant(self, grant: AgentJITGrant, *, tenant_id: str) -> None:
+        tenant = require_grant_tenant(grant, tenant_id)
         with _tenant_connection(self._pool) as conn:
-            conn.execute(
-                """
-                INSERT INTO agent_identity_jit_grants
-                    (grant_id, tenant_id, identity_id, tool_name, status, requested_at, expires_at, data)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (grant_id) DO UPDATE SET
-                    status = EXCLUDED.status,
-                    expires_at = EXCLUDED.expires_at,
-                    data = EXCLUDED.data
-                """,
-                (
-                    grant.grant_id,
-                    grant.tenant_id,
-                    grant.identity_id,
-                    grant.tool_name,
-                    grant.status,
-                    grant.requested_at,
-                    grant.expires_at,
-                    json.dumps(asdict(grant), sort_keys=True),
+            written = write_tenant_row(
+                conn,
+                table="agent_identity_jit_grants",
+                key="grant_id",
+                tenant="tenant_id",
+                row={
+                    "grant_id": grant.grant_id,
+                    "tenant_id": tenant,
+                    "identity_id": grant.identity_id,
+                    "tool_name": grant.tool_name,
+                    "status": grant.status,
+                    "requested_at": grant.requested_at,
+                    "expires_at": grant.expires_at,
+                    "data": json.dumps(asdict(grant), sort_keys=True),
+                },
+                update=(
+                    "status",
+                    "expires_at",
+                    "data",
                 ),
             )
+            if not written:
+                raise ValueError("JIT grant identity belongs to another tenant")
             conn.commit()
 
-    def get_jit_grant(self, grant_id: str) -> AgentJITGrant | None:
+    def get_jit_grant(self, grant_id: str, *, tenant_id: str) -> AgentJITGrant | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with _tenant_connection(self._pool) as conn:
-            row = conn.execute("SELECT data FROM agent_identity_jit_grants WHERE grant_id = %s", (grant_id,)).fetchone()
-        return AgentJITGrant(**json.loads(row[0])) if row else None
+            row = conn.execute(
+                "SELECT data FROM agent_identity_jit_grants WHERE grant_id = %s AND tenant_id = %s", (grant_id, tenant)
+            ).fetchone()
+        grant = AgentJITGrant(**json.loads(row[0])) if row else None
+        if grant is not None:
+            require_grant_tenant(grant, tenant)
+            if grant.grant_id != grant_id:
+                raise ValueError("JIT grant record identity does not match")
+        return grant
 
     def list_jit_grants(
         self,
@@ -273,33 +299,44 @@ class PostgresAgentIdentityStore:
 
     # ── conditional-access policies ─────────────────────────────────────────
 
-    def put_conditional_policy(self, policy: ConditionalAccessPolicy) -> None:
+    def put_conditional_policy(self, policy: ConditionalAccessPolicy, *, tenant_id: str) -> None:
+        tenant = require_policy_tenant(policy, tenant_id)
         with _tenant_connection(self._pool) as conn:
-            conn.execute(
-                """
-                INSERT INTO agent_conditional_access_policies
-                    (policy_id, tenant_id, status, priority, created_at, data)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (policy_id) DO UPDATE SET
-                    status = EXCLUDED.status,
-                    priority = EXCLUDED.priority,
-                    data = EXCLUDED.data
-                """,
-                (
-                    policy.policy_id,
-                    policy.tenant_id,
-                    policy.status,
-                    int(policy.priority),
-                    policy.created_at,
-                    json.dumps(asdict(policy), sort_keys=True),
+            written = write_tenant_row(
+                conn,
+                table="agent_conditional_access_policies",
+                key="policy_id",
+                tenant="tenant_id",
+                row={
+                    "policy_id": policy.policy_id,
+                    "tenant_id": tenant,
+                    "status": policy.status,
+                    "priority": int(policy.priority),
+                    "created_at": policy.created_at,
+                    "data": json.dumps(asdict(policy), sort_keys=True),
+                },
+                update=(
+                    "status",
+                    "priority",
+                    "data",
                 ),
             )
+            if not written:
+                raise ValueError("Conditional policy identity belongs to another tenant")
             conn.commit()
 
-    def get_conditional_policy(self, policy_id: str) -> ConditionalAccessPolicy | None:
+    def get_conditional_policy(self, policy_id: str, *, tenant_id: str) -> ConditionalAccessPolicy | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with _tenant_connection(self._pool) as conn:
-            row = conn.execute("SELECT data FROM agent_conditional_access_policies WHERE policy_id = %s", (policy_id,)).fetchone()
-        return ConditionalAccessPolicy(**json.loads(row[0])) if row else None
+            row = conn.execute(
+                "SELECT data FROM agent_conditional_access_policies WHERE policy_id = %s AND tenant_id = %s", (policy_id, tenant)
+            ).fetchone()
+        policy = ConditionalAccessPolicy(**json.loads(row[0])) if row else None
+        if policy is not None:
+            require_policy_tenant(policy, tenant)
+            if policy.policy_id != policy_id:
+                raise ValueError("Conditional policy record identity does not match")
+        return policy
 
     def list_conditional_policies(
         self,
@@ -308,6 +345,7 @@ class PostgresAgentIdentityStore:
         include_disabled: bool = False,
         limit: int = 200,
     ) -> builtins.list[ConditionalAccessPolicy]:
+        tenant_id = require_explicit_tenant_id(tenant_id)
         with _tenant_connection(self._pool) as conn:
             if include_disabled:
                 rows = conn.execute(

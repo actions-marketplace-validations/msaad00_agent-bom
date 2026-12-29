@@ -33,8 +33,12 @@ from agent_bom.api.export_destination_store import (
     ExportDestinationRecord,
     get_export_destination_store,
     is_supported_kind,
+    open_destination_secret,
 )
 from agent_bom.api.export_schedule_store import ExportSchedule, get_export_schedule_store
+from agent_bom.api.read_models import admin as m
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models.admin import documented_list
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.api.tenant_worker import submit_tenant_bound
 from agent_bom.export.destinations import SUPPORTED_EXPORT_KINDS, ExportPublicationIndeterminateError
@@ -96,7 +100,7 @@ def _actor(request: Request) -> str:
 
 # ── Destinations ──────────────────────────────────────────────────────────
 @router.post("/exports/destinations", tags=["exports"], status_code=201)
-async def create_export_destination(request: Request, body: ExportDestinationCreate, _role: Any = _WRITE_DEP) -> dict[str, Any]:
+def create_export_destination(request: Request, body: ExportDestinationCreate, _role: Any = _WRITE_DEP) -> dict[str, Any]:
     """Create a connect-once export destination; the secret is encrypted at rest."""
     tenant_id = require_request_tenant_id(request)
     kind = body.kind.strip().lower()
@@ -107,6 +111,7 @@ async def create_export_destination(request: Request, body: ExportDestinationCre
     if kind in {"snowflake", "databricks"} and (not body.secret or not body.secret.strip()):
         raise HTTPException(status_code=422, detail=f"{kind.title()} export destination requires a write-only secret")
 
+    destination_id = str(uuid.uuid4())
     secret_encrypted = ""
     if body.secret:
         if not connections_key_configured():
@@ -115,13 +120,13 @@ async def create_export_destination(request: Request, body: ExportDestinationCre
                 detail="Destination secret encryption is not configured (AGENT_BOM_CONNECTIONS_KEY unset); refusing to store a secret.",
             )
         try:
-            secret_encrypted = encrypt_secret(body.secret.strip())
+            secret_encrypted = encrypt_secret(body.secret.strip(), tenant_id=tenant_id, record_id=destination_id)
         except ConnectionSecretError as exc:
             raise HTTPException(status_code=503, detail=sanitize_error(exc, generic=True)) from exc
 
     now = _now()
     record = ExportDestinationRecord(
-        id=str(uuid.uuid4()),
+        id=destination_id,
         tenant_id=tenant_id,
         kind=kind,
         display_name=body.display_name.strip(),
@@ -131,21 +136,21 @@ async def create_export_destination(request: Request, body: ExportDestinationCre
         created_at=now,
         updated_at=now,
     )
-    get_export_destination_store().put(record)
+    get_export_destination_store().put(record, tenant_id=tenant_id)
     log_action(
         "export_destination.create", actor=_actor(request), resource=f"export-destination/{record.id}", tenant_id=tenant_id, kind=kind
     )
     return record.to_public_dict()
 
 
-@router.get("/exports/destinations", tags=["exports"])
-async def list_export_destinations(request: Request, _role: Any = _READ_DEP) -> list[dict[str, Any]]:
+@router.get("/exports/destinations", **documented_list(m.ExportDestinationsResponse), tags=["exports"])
+def list_export_destinations(request: Request, _role: Any = _READ_DEP) -> list[dict[str, Any]]:
     tenant_id = require_request_tenant_id(request)
     return [r.to_public_dict() for r in get_export_destination_store().list_for_tenant(tenant_id)]
 
 
-@router.get("/exports/destinations/{destination_id}", tags=["exports"])
-async def get_export_destination(request: Request, destination_id: str, _role: Any = _READ_DEP) -> dict[str, Any]:
+@router.get("/exports/destinations/{destination_id}", **documented(m.ExportDestinationResponse), tags=["exports"])
+def get_export_destination(request: Request, destination_id: str, _role: Any = _READ_DEP) -> dict[str, Any]:
     tenant_id = require_request_tenant_id(request)
     record = get_export_destination_store().get(tenant_id, destination_id)
     if record is None:
@@ -154,7 +159,7 @@ async def get_export_destination(request: Request, destination_id: str, _role: A
 
 
 @router.delete("/exports/destinations/{destination_id}", tags=["exports"], status_code=204)
-async def delete_export_destination(request: Request, destination_id: str, _role: Any = _WRITE_DEP) -> None:
+def delete_export_destination(request: Request, destination_id: str, _role: Any = _WRITE_DEP) -> None:
     tenant_id = require_request_tenant_id(request)
     if not get_export_destination_store().delete(tenant_id, destination_id):
         raise HTTPException(status_code=404, detail=f"Export destination {destination_id} not found")
@@ -162,7 +167,7 @@ async def delete_export_destination(request: Request, destination_id: str, _role
 
 
 @router.post("/exports/destinations/{destination_id}/run", tags=["exports"], status_code=202)
-async def run_export_destination(request: Request, destination_id: str, _role: Any = _WRITE_DEP) -> dict[str, Any]:
+def run_export_destination(request: Request, destination_id: str, _role: Any = _WRITE_DEP) -> dict[str, Any]:
     """Fire a one-off findings export to this destination now (off the event loop)."""
     tenant_id = require_request_tenant_id(request)
     record = get_export_destination_store().get(tenant_id, destination_id)
@@ -181,7 +186,6 @@ async def run_export_destination(request: Request, destination_id: str, _role: A
 
 def _run_export_sync(tenant_id: str, destination_id: str, run_id: str) -> None:
     """Blocking one-off export executed on the shared worker pool."""
-    from agent_bom.api.connection_crypto import decrypt_secret
     from agent_bom.export.runner import run_findings_export
 
     store = get_export_destination_store()
@@ -189,7 +193,7 @@ def _run_export_sync(tenant_id: str, destination_id: str, run_id: str) -> None:
     if record is None:
         return
     try:
-        secret = decrypt_secret(record.secret_encrypted) if record.secret_encrypted else None
+        secret = open_destination_secret(record)
         run_findings_export(
             tenant_id=tenant_id,
             kind=record.kind,
@@ -200,26 +204,28 @@ def _run_export_sync(tenant_id: str, destination_id: str, run_id: str) -> None:
             actor="api",
         )
     except ExportPublicationIndeterminateError:
-        record.status = "indeterminate"
-        record.last_run_status = "indeterminate"
-        record.status_detail = "Publication status is indeterminate; verify the destination marker before retrying"
+        status = run_status = "indeterminate"
+        detail = "Publication status is indeterminate; verify the destination marker before retrying"
         logger.warning("One-off export publication is indeterminate for destination %s", destination_id)
     except Exception as exc:  # noqa: BLE001 - worker must persist destination failure state
-        record.status = "error"
-        record.last_run_status = "error"
-        record.status_detail = sanitize_error(exc)
+        status = run_status = "error"
+        detail = sanitize_error(exc)
         logger.warning("One-off export failed for destination %s", destination_id)
     else:
-        record.status = "active"
-        record.last_run_status = "success"
-        record.status_detail = ""
-    record.last_run_at = datetime.now(timezone.utc).isoformat()
-    store.put(record)
+        status, run_status, detail = "active", "success", ""
+    store.record_run(
+        record,
+        tenant_id=tenant_id,
+        status=status,
+        detail=detail,
+        run_status=run_status,
+        completed_at=datetime.now(timezone.utc).isoformat(),
+    )
 
 
 # ── Schedules ─────────────────────────────────────────────────────────────
 @router.post("/exports/schedules", tags=["exports"], status_code=201)
-async def create_export_schedule(request: Request, body: ExportScheduleCreate, _role: Any = _WRITE_DEP) -> dict[str, Any]:
+def create_export_schedule(request: Request, body: ExportScheduleCreate, _role: Any = _WRITE_DEP) -> dict[str, Any]:
     from agent_bom.api.scheduler import parse_cron_next, validate_cron_expression
 
     tenant_id = require_request_tenant_id(request)
@@ -244,7 +250,7 @@ async def create_export_schedule(request: Request, body: ExportScheduleCreate, _
         created_at=now.isoformat(),
         updated_at=now.isoformat(),
     )
-    get_export_schedule_store().put(schedule)
+    get_export_schedule_store().put(schedule, tenant_id=tenant_id)
     log_action(
         "export_schedule.create",
         actor=_actor(request),
@@ -255,14 +261,14 @@ async def create_export_schedule(request: Request, body: ExportScheduleCreate, _
     return schedule.model_dump()
 
 
-@router.get("/exports/schedules", tags=["exports"])
-async def list_export_schedules(request: Request, _role: Any = _READ_DEP) -> list[dict[str, Any]]:
+@router.get("/exports/schedules", **documented_list(m.ExportSchedulesResponse), tags=["exports"])
+def list_export_schedules(request: Request, _role: Any = _READ_DEP) -> list[dict[str, Any]]:
     tenant_id = require_request_tenant_id(request)
     return [s.model_dump() for s in get_export_schedule_store().list_all(tenant_id=tenant_id)]
 
 
 @router.delete("/exports/schedules/{schedule_id}", tags=["exports"], status_code=204)
-async def delete_export_schedule(request: Request, schedule_id: str, _role: Any = _WRITE_DEP) -> None:
+def delete_export_schedule(request: Request, schedule_id: str, _role: Any = _WRITE_DEP) -> None:
     tenant_id = require_request_tenant_id(request)
     if not get_export_schedule_store().delete(schedule_id, tenant_id=tenant_id):
         raise HTTPException(status_code=404, detail=f"Export schedule {schedule_id} not found")
@@ -270,7 +276,7 @@ async def delete_export_schedule(request: Request, schedule_id: str, _role: Any 
 
 
 @router.put("/exports/schedules/{schedule_id}/toggle", tags=["exports"])
-async def toggle_export_schedule(request: Request, schedule_id: str, _role: Any = _WRITE_DEP) -> dict[str, Any]:
+def toggle_export_schedule(request: Request, schedule_id: str, _role: Any = _WRITE_DEP) -> dict[str, Any]:
     tenant_id = require_request_tenant_id(request)
     store = get_export_schedule_store()
     schedule = store.get(schedule_id, tenant_id=tenant_id)
@@ -278,7 +284,7 @@ async def toggle_export_schedule(request: Request, schedule_id: str, _role: Any 
         raise HTTPException(status_code=404, detail=f"Export schedule {schedule_id} not found")
     schedule.enabled = not schedule.enabled
     schedule.updated_at = _now()
-    store.put(schedule)
+    store.put(schedule, tenant_id=tenant_id)
     log_action(
         "export_schedule.toggle",
         actor=_actor(request),

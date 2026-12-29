@@ -3,12 +3,50 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
 from agent_bom.api import postgres_common
+
+
+@pytest.mark.parametrize("failing_pool", ["", "app"])
+def test_process_exit_closes_all_postgres_pools(tmp_path, failing_pool):
+    marker = tmp_path / "closed.txt"
+    script = """
+import sys
+from pathlib import Path
+from agent_bom.api import postgres_common
+
+class Pool:
+    def __init__(self, name):
+        self.name = name
+
+    def close(self):
+        with Path(sys.argv[1]).open('a') as output:
+            output.write(self.name + '\\n')
+        if self.name == sys.argv[2]:
+            raise RuntimeError('close failed')
+
+postgres_common._pool = Pool('app')
+postgres_common._idempotency_fence_pool = Pool('fence')
+postgres_common._maintenance_pool = Pool('maintenance')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(marker), failing_pool],
+        env={**os.environ, "PYTHONPATH": str(Path(postgres_common.__file__).resolve().parents[2])},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.exists(), "Process exit left Postgres pools open"
+    assert marker.read_text().splitlines() == ["app", "fence", "maintenance"]
+    assert "Exception ignored" not in result.stderr
 
 
 class _Cursor:
@@ -202,8 +240,24 @@ def test_maintenance_pool_is_distinct_bounded_and_password_is_separate(monkeypat
     assert len(captured) == 2
     maintenance_config = next(item for item in captured if "agent_bom_maintenance" in item["conninfo"])
     assert maintenance_config["kwargs"]["min_size"] == 1
+    assert maintenance_config["kwargs"]["kwargs"]["keepalives_idle"] == 10
     assert 1 <= maintenance_config["kwargs"]["max_size"] <= 4
     assert maintenance_config["kwargs"]["kwargs"]["password"] == "maintenance-secret"
+
+
+def test_idempotency_fence_pool_is_distinct_bounded_and_uses_app_role(monkeypatch, tmp_path):
+    _configure_urls(monkeypatch, tmp_path)
+    captured = _install_pool_factory(monkeypatch)
+
+    app_pool = postgres_common._get_pool()
+    fence_pool = postgres_common._get_idempotency_fence_pool()
+
+    assert fence_pool is not app_pool
+    assert len(captured) == 2
+    assert all("agent_bom_app" in str(item["conninfo"]) for item in captured)
+    fence_config = captured[1]
+    assert fence_config["kwargs"]["min_size"] == 1
+    assert 1 <= fence_config["kwargs"]["max_size"] <= 4
 
 
 def test_combined_preflight_rejects_superuser_app_without_explicit_acknowledgement(
@@ -259,17 +313,21 @@ def test_maintenance_connection_applies_scoped_bypass_to_maintenance_pool(monkey
     assert not postgres_common.is_tenant_rls_bypassed()
 
 
-def test_reset_pool_closes_app_and_maintenance_pools(monkeypatch):
+def test_reset_pool_closes_app_fence_and_maintenance_pools(monkeypatch):
     app_pool = _Pool(_Connection("agent_bom_app"))
+    fence_pool = _Pool(_Connection("agent_bom_app"))
     maintenance_pool = _Pool(_Connection("agent_bom_maintenance", maintenance_member=True))
     monkeypatch.setattr(postgres_common, "_pool", app_pool)
+    monkeypatch.setattr(postgres_common, "_idempotency_fence_pool", fence_pool, raising=False)
     monkeypatch.setattr(postgres_common, "_maintenance_pool", maintenance_pool, raising=False)
 
     postgres_common.reset_pool()
 
     assert app_pool.closed is True
+    assert fence_pool.closed is True
     assert maintenance_pool.closed is True
     assert postgres_common._pool is None
+    assert postgres_common._idempotency_fence_pool is None
     assert postgres_common._maintenance_pool is None
 
 

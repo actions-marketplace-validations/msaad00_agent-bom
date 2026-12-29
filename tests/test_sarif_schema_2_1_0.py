@@ -204,8 +204,7 @@ def test_sarif_results_carry_required_fields(sarif_doc: dict) -> None:
         assert result.get("ruleId"), f"result missing ruleId: {result}"
         assert result.get("level") in {"none", "note", "warning", "error"}, result
         assert result["message"].get("text"), f"result missing message.text: {result}"
-        loc = result["locations"][0]["physicalLocation"]
-        assert loc["artifactLocation"].get("uri"), result
+        assert result["locations"][0]["physicalLocation"]["artifactLocation"].get("uri"), result
     # Every advertised result.ruleId must resolve to a rule in the driver catalog.
     catalog = {rule["id"] for rule in sarif_doc["runs"][0]["tool"]["driver"]["rules"]}
     dangling = rule_ids - catalog
@@ -272,7 +271,8 @@ def test_unified_sarif_findings_keep_rule_identity_and_real_locations() -> None:
     assert by_rule["finding/SAST/AB-SAST-002"]["locations"][0]["physicalLocation"]["region"]["startLine"] == 41
 
     logical = by_rule["finding/CREDENTIAL_EXPOSURE/agent_credential_exposure"]
-    assert "physicalLocation" not in logical["locations"][0]
+    assert logical["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "agent-bom-findings/agent/payments-agent"
+    assert logical["properties"]["no_source_file"] is True
     assert logical["locations"][0]["logicalLocations"] == [{"name": "payments-agent", "kind": "agent"}]
     assert "agent-bom-report.json" not in json.dumps(logical)
 
@@ -298,7 +298,6 @@ def test_sarif_framework_taxonomy_labels_mappings_vendor_asserted() -> None:
     report.blast_radii[0].nist_800_53_tags = ["SI-10"]
     report.blast_radii[0].iso_27001_tags = ["A.8.8"]
     doc = to_sarif(report)
-    taxonomies = doc["runs"][0]["tool"]["driver"].get("supportedTaxonomies") or doc["runs"][0].get("taxonomies") or []
     # taxonomies live under run.taxonomies in this exporter
     taxonomies = doc["runs"][0].get("taxonomies", [])
     by_name = {t["name"]: t for t in taxonomies}
@@ -309,6 +308,38 @@ def test_sarif_framework_taxonomy_labels_mappings_vendor_asserted() -> None:
     assert "SI-10" in taxa_ids
     assert all(set(t.keys()) <= {"id", "name"} for t in nist["taxa"])
     assert all(t["name"] == t["id"] for t in nist["taxa"])  # name == id, no title text
+
+
+def test_sarif_result_taxa_use_compact_resolvable_index_references(sarif_doc: dict) -> None:
+    """Repeated result references resolve through tool extensions without IDs."""
+    from agent_bom.output.sarif import _FRAMEWORK_TAXONOMY_META
+
+    run = sarif_doc["runs"][0]
+    extensions = run["tool"]["extensions"]
+    tagged_results = [result for result in run["results"] if result.get("taxa")]
+    assert tagged_results
+
+    for result in tagged_results:
+        resolved: set[tuple[str, str]] = set()
+        for reference in result["taxa"]:
+            if reference.get("toolComponent", {}).get("name") == "CWE":
+                taxonomy = next(t for t in run["taxonomies"] if t.get("guid") == reference["toolComponent"]["guid"])
+                assert any(t["guid"] == reference["guid"] and t["id"] == reference["id"] for t in taxonomy["taxa"])
+                assert f"CWE-{reference['id']}" in result["properties"]["cwe_ids"]
+                continue
+            assert set(reference) == {"index", "toolComponent"}
+            assert set(reference["toolComponent"]) == {"index"}
+            extension = extensions[reference["toolComponent"]["index"]]
+            taxon = extension["taxa"][reference["index"]]
+            assert set(taxon) == {"id"}, "extension taxa must not repeat name when it equals id"
+            resolved.add((extension["name"], taxon["id"]))
+
+        expected = {
+            (taxonomy_name, str(tag))
+            for property_name, (taxonomy_name, _full_name, _uri) in _FRAMEWORK_TAXONOMY_META.items()
+            for tag in result["properties"].get(property_name, [])
+        }
+        assert resolved == expected
 
 
 def _full_chain_report() -> AIBOMReport:
@@ -378,9 +409,13 @@ def test_sarif_exposure_chain_in_message_and_related_locations() -> None:
     # Idiomatic SARIF: each hop is a relatedLocation logicalLocation.
     related = result["relatedLocations"]
     fq_names = [loc["logicalLocations"][0]["fullyQualifiedName"] for loc in related]
-    assert "agent:cursor" in fq_names
-    assert "server:database-server" in fq_names
-    assert "tool:run_query" in fq_names
+    from agent_bom.canonical_ids import agent_graph_id_for, mcp_server_graph_id_for
+
+    agent = _full_chain_report().agents[0]
+    server_id = mcp_server_graph_id_for(agent.mcp_servers[0], agent)
+    assert agent_graph_id_for(agent) in fq_names
+    assert server_id in fq_names
+    assert f"tool:{server_id}:run_query" in fq_names
 
 
 def test_sarif_exposure_chain_document_is_schema_valid(sarif_validator: Draft7Validator) -> None:

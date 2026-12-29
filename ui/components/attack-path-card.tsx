@@ -1,14 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import type { LucideIcon } from "lucide-react";
-import { ArrowRight, Bot, Bug, ChevronRight, Database, Fingerprint, KeyRound, Package, Server, ShieldAlert, Wrench } from "lucide-react";
-
-interface AttackPathNode {
-  type: "cve" | "package" | "server" | "agent" | "credential" | "tool" | "data" | "identity" | "entity";
-  label: string;
-  severity?: string | undefined;
-}
+import { ArrowRight, ChevronRight } from "lucide-react";
+import { ASSET_KINDS, assetIcon, type AssetKind } from "@/lib/asset-icon-registry";
+import type { AttackPathCardNode as AttackPathNode } from "@/lib/attack-paths";
 
 interface AttackPathCardProps {
   nodes: AttackPathNode[];
@@ -20,20 +15,16 @@ interface AttackPathCardProps {
   showRiskBadge?: boolean | undefined;
 }
 
-const NODE_META: Record<AttackPathNode["type"], { icon: LucideIcon; tint: string; ring: string }> = {
-  cve: { icon: Bug, tint: "text-red-700 dark:text-red-300 bg-red-500/12", ring: "border-red-500/25" },
-  package: { icon: Package, tint: "text-amber-700 dark:text-amber-300 bg-amber-500/12", ring: "border-amber-500/25" },
-  server: { icon: Server, tint: "text-sky-700 dark:text-sky-300 bg-sky-500/12", ring: "border-sky-500/25" },
-  agent: { icon: Bot, tint: "text-emerald-700 dark:text-emerald-300 bg-emerald-500/12", ring: "border-emerald-500/25" },
-  credential: { icon: KeyRound, tint: "text-fuchsia-700 dark:text-fuchsia-300 bg-fuchsia-500/12", ring: "border-fuchsia-500/25" },
-  tool: { icon: Wrench, tint: "text-purple-700 dark:text-purple-300 bg-purple-500/12", ring: "border-purple-500/25" },
-  data: { icon: Database, tint: "text-cyan-700 dark:text-cyan-300 bg-cyan-500/12", ring: "border-cyan-500/25" },
-  identity: { icon: Fingerprint, tint: "text-indigo-700 dark:text-indigo-300 bg-indigo-500/12", ring: "border-indigo-500/25" },
-  entity: {
-    icon: ShieldAlert,
-    tint: "text-[color:var(--text-secondary)] bg-[color:var(--surface-elevated)]",
-    ring: "border-[color:var(--border-subtle)]",
-  },
+const NODE_META: Record<AttackPathNode["type"], { kind: AssetKind; tint: string; ring: string }> = {
+  cve: { kind: "vulnerability", tint: "text-red-700 dark:text-red-300 bg-red-500/12", ring: "border-red-500/25" },
+  package: { kind: "package", tint: "text-amber-700 dark:text-amber-300 bg-amber-500/12", ring: "border-amber-500/25" },
+  server: { kind: "mcp_server", tint: "text-sky-700 dark:text-sky-300 bg-sky-500/12", ring: "border-sky-500/25" },
+  agent: { kind: "agent", tint: "text-emerald-700 dark:text-emerald-300 bg-emerald-500/12", ring: "border-emerald-500/25" },
+  credential: { kind: "credential", tint: "text-fuchsia-700 dark:text-fuchsia-300 bg-fuchsia-500/12", ring: "border-fuchsia-500/25" },
+  tool: { kind: "tool", tint: "text-purple-700 dark:text-purple-300 bg-purple-500/12", ring: "border-purple-500/25" },
+  data: { kind: "database", tint: "text-cyan-700 dark:text-cyan-300 bg-cyan-500/12", ring: "border-cyan-500/25" },
+  identity: { kind: "service_principal", tint: "text-indigo-700 dark:text-indigo-300 bg-indigo-500/12", ring: "border-indigo-500/25" },
+  entity: { kind: "unknown", tint: "text-ink-secondary bg-surface-elevated", ring: "border-outline" },
 };
 
 export function AttackPathCard({
@@ -50,15 +41,15 @@ export function AttackPathCard({
       ? "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-200"
       : riskScore >= 5
         ? "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-200"
-        : "border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)] text-[color:var(--text-secondary)]";
+        : "border-outline bg-surface-elevated text-ink-secondary";
 
   const cardBody = (
     <>
       {!compact && (
         <div className="mb-3 flex items-start justify-between gap-3">
           <div>
-            <p className="text-[11px] uppercase tracking-[0.2em] text-[color:var(--text-tertiary)]">Attack path</p>
-            <p className="mt-1 text-sm font-semibold text-[color:var(--foreground)]">Credential-aware blast radius</p>
+            <p className="text-[11px] uppercase tracking-[0.2em] text-ink-tertiary">Attack path</p>
+            <p className="mt-1 text-sm font-semibold text-foreground">Credential-aware blast radius</p>
           </div>
           <div className={`rounded-xl border px-2.5 py-1 font-mono text-xs font-semibold ${riskTone}`}>
             <span className="text-[11px] uppercase tracking-[0.14em]">Risk</span>{" "}
@@ -75,7 +66,7 @@ export function AttackPathCard({
         )}
         {nodes.map((node, i) => {
           const meta = NODE_META[node.type];
-          const Icon = meta.icon;
+          const Icon = node.entityType ? assetIcon({ entityType: node.entityType, attributes: node.attributes }) : ASSET_KINDS[meta.kind].icon;
           const severityRing =
             node.severity === "critical"
               ? "border-red-500/30"
@@ -85,17 +76,17 @@ export function AttackPathCard({
           return (
             <div key={`${node.type}-${node.label}-${i}`} className="flex items-center gap-1.5">
               {i > 0 && (
-                <div className="flex h-5 w-5 items-center justify-center text-[color:var(--text-tertiary)]">
+                <div className="flex h-5 w-5 items-center justify-center text-ink-tertiary">
                   <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   <span className="sr-only">→</span>
                 </div>
               )}
               <div className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 ${severityRing} ${meta.tint}`}>
-                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                 <div className="min-w-0">
                   <p
                     title={node.label}
-                    className={`text-[11px] font-medium text-[color:var(--foreground)] ${
+                    className={`text-[11px] font-medium text-foreground ${
                       captureMode
                         ? "max-w-[13rem] whitespace-normal break-words leading-4"
                         : "max-w-[16rem] whitespace-normal break-words leading-4 [overflow-wrap:anywhere]"
@@ -103,7 +94,7 @@ export function AttackPathCard({
                   >
                     {node.label}
                   </p>
-                  <p className="text-[11px] uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">{node.type}</p>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-ink-tertiary">{node.type}</p>
                 </div>
               </div>
             </div>
@@ -111,14 +102,14 @@ export function AttackPathCard({
         })}
       </div>
       {href && (
-        <div className="mt-4 flex items-center justify-between border-t border-[color:var(--border-subtle)] pt-3">
+        <div className="mt-4 flex items-center justify-between border-t border-outline pt-3">
           <div>
-            <p className="text-[11px] uppercase tracking-[0.16em] text-[color:var(--text-tertiary)]">Drilldown</p>
+            <p className="text-[11px] uppercase tracking-[0.16em] text-ink-tertiary">Drilldown</p>
             <p className="mt-1 text-xs font-medium text-emerald-500 transition-colors group-hover:text-emerald-400">
               Open focused security graph
             </p>
           </div>
-          <div className="flex items-center gap-1 text-xs font-medium text-[color:var(--text-secondary)] transition-colors group-hover:text-[color:var(--foreground)]">
+          <div className="flex items-center gap-1 text-xs font-medium text-ink-secondary transition-colors group-hover:text-foreground">
             Inspect path
             <ArrowRight className="h-3.5 w-3.5" />
           </div>
@@ -128,7 +119,7 @@ export function AttackPathCard({
   );
 
   const className =
-    `group block w-full rounded-2xl border border-[color:var(--border-subtle)] bg-[linear-gradient(135deg,var(--surface),var(--surface-elevated))] text-left shadow-lg transition-all hover:border-[color:var(--border-strong)] hover:shadow-xl hover:shadow-emerald-500/5 ${
+    `group block w-full rounded-2xl border border-outline bg-[linear-gradient(135deg,var(--surface),var(--surface-elevated))] text-left shadow-lg transition-all hover:border-outline-strong hover:shadow-xl hover:shadow-emerald-500/5 ${
       compact ? "px-3 py-2" : "px-4 py-3"
     } ${
       captureMode ? "" : "hover:-translate-y-0.5"

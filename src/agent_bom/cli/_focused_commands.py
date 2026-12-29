@@ -16,53 +16,22 @@ Usage::
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import click
 
-from agent_bom.cli._scan_help import AliasedChoice
-from agent_bom.cli.options_sources import SCAN_OUTPUT_FORMAT_ALIASES, SCAN_OUTPUT_FORMATS
-from agent_bom.graph.severity import severity_at_or_above
-
-
-def _scan_format_option():
-    """`-f/--format` validated against the same formats the `scan` command accepts.
-
-    A bad ``-f`` is rejected with rc=2 (like `scan`), instead of being accepted
-    as a free string that silently bypasses the default fail-on-severity gate.
-    """
-    return click.option(
-        "-f",
-        "--format",
-        "output_format",
-        type=AliasedChoice(SCAN_OUTPUT_FORMATS, aliases=SCAN_OUTPUT_FORMAT_ALIASES),
-        default="console",
-        help="Output format",
-    )
-
-
-def _validate_json_or_console_format(command_name: str, output_format: str) -> str:
-    """Focused intelligence commands do not emit SARIF or implement vuln gates."""
-    normalized = output_format.lower()
-    if normalized not in {"console", "json"}:
-        raise click.ClickException(
-            f"{command_name} supports only format=console or format=json; "
-            "SARIF output and vulnerability gates are not supported for this focused mode."
-        )
-    return normalized
-
-
-def _focused_default_output(output_format: str, output_path: Optional[str]) -> Optional[str]:
-    """Focused scan JSON/SARIF modes stream by default instead of creating a report file."""
-    if output_path is None and output_format.lower() in {"json", "sarif"}:
-        return "-"
-    return output_path
-
-
-def _has_finding_at_or_above(findings, threshold: str = "high") -> bool:
-    """Return True when focused findings should fail CI by default."""
-    return any(severity_at_or_above(str(getattr(finding, "severity", "unknown")), threshold) for finding in findings)
+from agent_bom.cli._focused_options import (
+    _focused_default_output,
+    _image_supply_chain_options,
+    _scan_format_option,
+    _validate_json_or_console_format,
+    verbose_option,
+)
+from agent_bom.cli._focused_output import code_quiet_line, print_code_console, print_secret_console, secret_exit_code
+from agent_bom.cli._param_source import invoke_forwarding
+from agent_bom.cli.options_iac import iac_control_options
 
 
 @click.command("image")
@@ -74,13 +43,21 @@ def _has_finding_at_or_above(findings, threshold: str = "high") -> bool:
     type=click.Path(dir_okay=False, file_okay=True, path_type=str),
     help="Scan a docker save / OCI image tarball without a Docker daemon.",
 )
-@click.option("--platform", help="Target platform (e.g. linux/amd64)")
+@click.option(
+    "--platform",
+    help="Platform to select from a multi-arch image on a registry pull (default linux/amd64), e.g. linux/arm64. "
+    "On the Docker daemon path it is passed to Docker; without it the daemon's stored copy is scanned, "
+    "usually the host's architecture.",
+)
+@_image_supply_chain_options
 @_scan_format_option()
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--fail-on-severity", type=click.Choice(["critical", "high", "medium", "low"]))
 @click.option("--enrich", is_flag=True, help="Add NVD CVSS + EPSS + KEV enrichment")
-@click.option("--offline", is_flag=True, help="Scan against local DB only")
+@click.option("--offline", is_flag=True, help="Scan against local DB only (no registry pull; images come from the Docker daemon)")
 @click.option("--quiet", "-q", is_flag=True, help="Minimal output")
+@click.option("--log-json", "log_json", is_flag=True, help="Emit structured JSON logs to stderr (for SIEM ingestion)")
+@verbose_option
 @click.option("--fixable-only", "fixable_only", is_flag=True, default=False, help="Show only vulnerabilities with available fixes.")
 @click.option(
     "--exclude-unfixable",
@@ -102,23 +79,37 @@ def image_cmd(
     image_ref: str | None,
     image_tar: str | None,
     platform: Optional[str],
+    image_pull_mode: str,
+    image_cosign_key: Optional[str],
+    require_image_signature: bool,
     output_format: str,
     output_path: Optional[str],
     fail_on_severity: Optional[str],
     enrich: bool,
     offline: bool,
     quiet: bool,
+    log_json: bool,
+    verbose: bool,
     fixable_only: bool,
     exclude_unfixable: bool,
     ignore_file: Optional[str],
 ) -> None:
     """Scan a container image for vulnerabilities.
 
+    Images are pulled straight from their registry (no Docker daemon needed;
+    credentials come from ~/.docker/config.json or --registry-user/--registry-pass
+    on `scan`). The local Docker daemon is used instead when a reference with no
+    registry host (nginx:latest, acme/app:dev) names an image the daemon already
+    holds, so it never resolves to a same-named Docker Hub image; when the
+    registry pull fails; with --pull-mode daemon; and with --offline.
+
     \b
     Examples:
       agent-bom image nginx:latest
       agent-bom image --tar image.tar
       agent-bom image myapp:v2.1 --enrich --fail-on-severity high
+      agent-bom image ghcr.io/org/app:1.4 --platform linux/arm64
+      agent-bom image ghcr.io/org/app:1.4 --cosign-key cosign.pub --require-signature
       agent-bom image ghcr.io/org/app:sha256-abc -f sarif -o results.sarif
     """
     from agent_bom.cli.agents import scan
@@ -129,19 +120,26 @@ def image_cmd(
         raise click.BadParameter(f"Path '{image_tar}' does not exist.", param_hint="--tar")
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        aliases={"image_platform": "platform"},
         images=(image_ref,) if image_ref else (),
         image_tars=(image_tar,) if image_tar else (),
         _image_only=True,
         no_skill=True,
         image_platform=platform,
+        image_pull_mode=image_pull_mode,
+        image_cosign_key=image_cosign_key,
+        require_image_signature=require_image_signature,
         output_format=output_format,
         output=output_path,
         fail_on_severity=fail_on_severity,
         enrich=enrich,
         offline=offline,
         quiet=quiet,
+        log_json=log_json,
+        verbose=verbose,
         fixable_only=fixable_only,
         exclude_unfixable=exclude_unfixable,
         ignore_file=ignore_file,
@@ -156,6 +154,8 @@ def image_cmd(
 @click.option("--enrich", is_flag=True, help="Add NVD CVSS + EPSS + KEV enrichment")
 @click.option("--offline", is_flag=True, help="Scan against local DB only")
 @click.option("--quiet", "-q", is_flag=True, help="Minimal output")
+@click.option("--log-json", "log_json", is_flag=True, help="Emit structured JSON logs to stderr (for SIEM ingestion)")
+@verbose_option
 @click.option("--fixable-only", "fixable_only", is_flag=True, default=False, help="Show only vulnerabilities with available fixes.")
 @click.option(
     "--exclude-unfixable",
@@ -181,6 +181,8 @@ def fs_cmd(
     enrich: bool,
     offline: bool,
     quiet: bool,
+    log_json: bool,
+    verbose: bool,
     fixable_only: bool,
     exclude_unfixable: bool,
     ignore_file: Optional[str],
@@ -196,7 +198,8 @@ def fs_cmd(
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
         filesystem_paths=(path,),
         output_format=output_format,
@@ -205,6 +208,8 @@ def fs_cmd(
         enrich=enrich,
         offline=offline,
         quiet=quiet,
+        log_json=log_json,
+        verbose=verbose,
         fixable_only=fixable_only,
         exclude_unfixable=exclude_unfixable,
         ignore_file=ignore_file,
@@ -217,6 +222,7 @@ def fs_cmd(
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--fail-on-severity", type=click.Choice(["critical", "high", "medium", "low"]))
 @click.option("--quiet", "-q", is_flag=True, help="Minimal output")
+@verbose_option
 @click.option("--fixable-only", "fixable_only", is_flag=True, default=False, help="Show only vulnerabilities with available fixes.")
 @click.option(
     "--k8s-live",
@@ -226,21 +232,25 @@ def fs_cmd(
 @click.option("--k8s-namespace", "k8s_live_namespace", default="default", show_default=True, help="Kubernetes namespace for --k8s-live")
 @click.option("--k8s-all-namespaces", "k8s_live_all_namespaces", is_flag=True, help="Inspect all namespaces for --k8s-live")
 @click.option("--k8s-context", "k8s_live_context", default=None, help="kubectl context for --k8s-live")
+@iac_control_options
 def iac_cmd(
     paths: tuple[str, ...],
     output_format: str,
     output_path: Optional[str],
     fail_on_severity: Optional[str],
     quiet: bool,
+    verbose: bool,
     fixable_only: bool,
     k8s_live: bool,
     k8s_live_namespace: str,
     k8s_live_all_namespaces: bool,
     k8s_live_context: Optional[str],
+    **iac_controls: Any,
 ) -> None:
     """Scan infrastructure-as-code files for misconfigurations.
 
-    Supports: Dockerfile, Kubernetes YAML, Terraform (.tf), CloudFormation (.json/.yaml),
+    Supports: Dockerfile/Containerfile, Docker Compose, Docker daemon.json,
+    Kubernetes YAML, Terraform (.tf), CloudFormation (.json/.yaml),
     and standalone AWS IAM policies (.json).
 
     \b
@@ -270,7 +280,8 @@ def iac_cmd(
         effective_fail_on_severity = "high"
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
         iac_paths=paths,
         no_scan=True,  # IaC command: skip CVE scanning, package extraction, MCP agent discovery
@@ -280,11 +291,13 @@ def iac_cmd(
         output=output_path,
         fail_on_severity=effective_fail_on_severity,
         quiet=quiet,
+        verbose=verbose,
         fixable_only=fixable_only,
         k8s_live=k8s_live,
         k8s_live_namespace=k8s_live_namespace,
         k8s_live_all_namespaces=k8s_live_all_namespaces,
         k8s_live_context=k8s_live_context,
+        **iac_controls,  # --ignore-file / --policy
     )
 
 
@@ -297,6 +310,7 @@ def iac_cmd(
 @click.option("--enrich", is_flag=True, help="Add NVD CVSS + EPSS + KEV enrichment")
 @click.option("--offline", is_flag=True, help="Scan against local DB only")
 @click.option("--quiet", "-q", is_flag=True, help="Minimal output")
+@verbose_option
 @click.option("--fixable-only", "fixable_only", is_flag=True, default=False, help="Show only vulnerabilities with available fixes.")
 def sbom_cmd(
     path: str,
@@ -307,6 +321,7 @@ def sbom_cmd(
     enrich: bool,
     offline: bool,
     quiet: bool,
+    verbose: bool,
     fixable_only: bool,
 ) -> None:
     """Ingest an existing SBOM (CycloneDX/SPDX) and scan for vulnerabilities.
@@ -319,7 +334,8 @@ def sbom_cmd(
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
         sbom_file=path,
         sbom_name=sbom_name,
@@ -329,6 +345,7 @@ def sbom_cmd(
         enrich=enrich,
         offline=offline,
         quiet=quiet,
+        verbose=verbose,
         fixable_only=fixable_only,
     )
 
@@ -350,11 +367,22 @@ def sbom_cmd(
     help="Also flag high-entropy values assigned to secret-named keys (catches novel secrets; higher recall, some false positives).",
 )
 @click.option(
+    "--validate-credentials",
+    is_flag=True,
+    default=False,
+    help=(
+        "Use found GitHub user tokens and Stripe keys in read-only provider requests. "
+        "Explicit opt-in; results may be valid, invalid, or unknown."
+    ),
+)
+@click.option(
     "--offline",
     is_flag=True,
-    help="No-op — secret scanning is always local and never makes network calls. Accepted for parity with `scan`.",
+    help="Keep scanning local; cannot be combined with --validate-credentials.",
 )
-@click.option("--quiet", "-q", is_flag=True)
+@click.option(
+    "--quiet", "-q", is_flag=True, help="Print only the findings and the total (or the clean result); no header or coverage notes."
+)
 def secrets_cmd(
     path: str,
     output_format: str,
@@ -363,26 +391,25 @@ def secrets_cmd(
     log_json: bool,
     log_file: Optional[str],
     detect_entropy: bool,
+    validate_credentials: bool,
     offline: bool,
     quiet: bool,
 ) -> None:
     """Scan a directory for hardcoded secrets and PII.
 
-    Uses 34 credential patterns + 11 PII patterns + 4 file-specific
-    patterns. Scans source code, config files, .env files, Dockerfiles,
-    Terraform, and more.
+    Detects credential and PII patterns with file-specific checks for source
+    code, config files, .env files, Dockerfiles, Terraform, and more.
 
     \b
     Examples:
       agent-bom secrets .                   # scan current directory
       agent-bom secrets /path/to/project    # scan specific project
       agent-bom secrets . --format json     # JSON output
-      agent-bom secrets . --offline         # --offline is a no-op (always local)
+      agent-bom secrets . --offline         # no provider requests
+      agent-bom secrets . --validate-credentials --format json
     """
-    # --offline is accepted for parity with `scan` (shared CI invocations) but is
-    # inherently a no-op: secret scanning reads local files and never touches the
-    # network. Referenced here so its acceptance is explicit.
-    _ = offline
+    if offline and validate_credentials:
+        raise click.UsageError("--validate-credentials cannot be combined with --offline")
     import json as _json
 
     from rich.console import Console
@@ -393,36 +420,32 @@ def secrets_cmd(
     output_format = _validate_json_or_console_format("secrets", output_format)
     setup_logging(level="ERROR" if quiet else "INFO", json_output=log_json, log_file=log_file)
 
-    report_con = Console(file=click.get_text_stream("stdout"), quiet=quiet, no_color=no_color)
+    # -q drops the header and coverage notes; the findings and the total are the result and still print.
+    report_con = Console(file=sys.stdout, no_color=no_color)
     diagnostic_con = Console(stderr=True, quiet=quiet, no_color=no_color)
-    result = scan_secrets(path, detect_entropy=detect_entropy)
+    if validate_credentials:
+        result = scan_secrets(path, detect_entropy=detect_entropy, validate_credentials=True)
+    elif offline:
+        result = scan_secrets(path, detect_entropy=detect_entropy, aws_live_validation=False)
+    else:
+        result = scan_secrets(path, detect_entropy=detect_entropy)
 
     if output_format == "json":
         output = _json.dumps(result.to_dict(), indent=2)
         if output_path:
             from pathlib import Path as _Path
 
-            _Path(output_path).write_text(output)
-            diagnostic_con.print(f"[green]Secrets report written[/green] → {output_path}")
+            _Path(output_path).write_text(output, encoding="utf-8")
+            diagnostic_con.print(f"[green]Secrets report written[/green] → {output_path}", soft_wrap=True)
+            if quiet:
+                click.echo(f"Report: {output_path}")
         else:
             click.echo(output)
-        if _has_finding_at_or_above(result.findings):
-            raise click.exceptions.Exit(1)
-        return
-
-    # Console output
-    report_con.print(f"\n[bold]Secret scan:[/bold] {result.files_scanned} files scanned\n")
-    if not result.findings:
-        report_con.print("[green]No secrets or PII found.[/green]")
-        return
-
-    for f in result.findings:
-        sev_color = {"critical": "red", "high": "yellow", "medium": "blue"}.get(f.severity, "white")
-        report_con.print(f"  [{sev_color}]{f.severity.upper()}[/{sev_color}]  {f.file_path}:{f.line_number}  {f.secret_type}")
-
-    report_con.print(f"\n[bold]{result.total} findings[/bold] ({result.critical_count} critical)")
-    if _has_finding_at_or_above(result.findings):
-        raise click.exceptions.Exit(1)
+        exit_code = secret_exit_code(result)
+    else:
+        exit_code = print_secret_console(report_con, diagnostic_con, result, quiet=quiet)
+    if exit_code:
+        raise click.exceptions.Exit(exit_code)
 
 
 # ── Source code analysis ─────────────────────────────────────────────────────
@@ -432,8 +455,9 @@ def secrets_cmd(
 @click.argument("path", type=click.Path(exists=True))
 @click.option("-f", "--format", "output_format", default="console", help="Output format (console or json)")
 @click.option("-o", "--output", "output_path", help="Output file path")
-@click.option("--quiet", "-q", is_flag=True)
-def code_cmd(path: str, output_format: str, output_path: Optional[str], quiet: bool) -> None:
+@click.option("--quiet", "-q", is_flag=True, help="Print one result line (counts) instead of the detailed listing.")
+@click.option("--log-json", "log_json", is_flag=True, help="Emit structured JSON logs to stderr (for SIEM ingestion)")
+def code_cmd(path: str, output_format: str, output_path: Optional[str], quiet: bool, log_json: bool) -> None:
     """Run native AST and AI-component analysis — prompts, guardrails, tools.
 
     Native AST-based analysis of Python AI framework code. Extracts system
@@ -454,14 +478,13 @@ def code_cmd(path: str, output_format: str, output_path: Optional[str], quiet: b
     """
     import json as _json
 
-    from rich.console import Console
-
     from agent_bom.ai_components import scan_source
     from agent_bom.ast_analyzer import analyze_project
+    from agent_bom.cli.agents._stderr import stderr_console
 
     output_format = _validate_json_or_console_format("code", output_format)
 
-    con = Console(stderr=True, quiet=quiet)
+    con = stderr_console(quiet=quiet, log_json=log_json)
     result = analyze_project(path)
     ai_report = scan_source(path)
 
@@ -472,56 +495,15 @@ def code_cmd(path: str, output_format: str, output_path: Optional[str], quiet: b
         if output_path:
             from pathlib import Path as _Path
 
-            _Path(output_path).write_text(output)
-            con.print(f"[green]Analysis written[/green] → {output_path}")
+            _Path(output_path).write_text(output, encoding="utf-8")
+            con.print(f"[green]Analysis written[/green] → {output_path}", soft_wrap=True)
+            if quiet:
+                click.echo(f"Report: {output_path}")
         else:
             click.echo(output)
         return
 
-    # Console output
-    con.print(f"\n[bold]Native code analysis:[/bold] {result.files_analyzed} files analyzed\n")
-
-    if result.prompts:
-        con.print(f"[bold]System Prompts ({len(result.prompts)}):[/bold]")
-        for p in result.prompts:
-            risk = f" [red]⚠ {', '.join(p.risk_flags)}[/red]" if p.risk_flags else ""
-            con.print(f"  {p.file_path}:{p.line_number}  [{p.prompt_type}] {p.variable_name}{risk}")
-            con.print(f"    [dim]{p.text[:80]}...[/dim]")
-
-    if result.guardrails:
-        con.print(f"\n[bold]Guardrails ({len(result.guardrails)}):[/bold]")
-        for g in result.guardrails:
-            con.print(f"  {g.file_path}:{g.line_number}  [{g.guardrail_type}] {g.name}")
-
-    if result.tools:
-        con.print(f"\n[bold]Tool Signatures ({len(result.tools)}):[/bold]")
-        for t in result.tools:
-            params = ", ".join(f"{p['name']}: {p['type']}" for p in t.parameters)
-            con.print(f"  {t.file_path}:{t.line_number}  {t.name}({params}) → {t.return_type}")
-
-    if ai_report.total:
-        con.print(f"\n[bold]AI Components ({ai_report.total} across {ai_report.files_scanned} files):[/bold]")
-        for comp in ai_report.components[:12]:
-            extra = " [yellow](shadow)[/yellow]" if comp.is_shadow else ""
-            con.print(
-                f"  {comp.file_path}:{comp.line_number}  [{comp.language}] {comp.component_type.value}  [bold]{comp.name}[/bold]{extra}"
-            )
-        if ai_report.total > 12:
-            con.print(f"  [dim]... {ai_report.total - 12} more component finding(s)[/dim]")
-
-    if ai_report.warnings:
-        con.print("\n[yellow]Warnings:[/yellow]")
-        for warning in ai_report.warnings:
-            con.print(f"  [yellow]-[/yellow] {warning}")
-
-    if result.flow_findings:
-        con.print(f"\n[bold]Flow Findings ({len(result.flow_findings)}):[/bold]")
-        for finding in result.flow_findings[:8]:
-            path = " -> ".join(finding.call_path) if finding.call_path else finding.sink
-            con.print(f"  {finding.file_path}:{finding.line_number}  [red]{finding.title}[/red]")
-            con.print(f"    [dim]{path}[/dim]")
-
-    stats = result.to_dict()["stats"]
-    risky = stats["prompts_with_risks"]
-    if risky:
-        con.print(f"\n[red bold]{risky} prompt(s) with security risks[/red bold]")
+    if quiet:
+        click.echo(code_quiet_line(result, ai_report))
+        return
+    print_code_console(con, result, ai_report)

@@ -6,7 +6,6 @@ import json
 import uuid
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
 
 import pytest
 from starlette.testclient import TestClient
@@ -27,6 +26,15 @@ from agent_bom.models import Severity, Vulnerability
 
 
 @pytest.fixture(autouse=True)
+def _isolate_dashboard_mount_registry(monkeypatch):
+    from agent_bom.api import middleware
+
+    # Fixture apps share the startup registry with the process app.
+    monkeypatch.setattr(middleware, "_DASHBOARD_SPA_ROUTES", middleware._DASHBOARD_SPA_ROUTES)
+    monkeypatch.setattr(middleware, "_DASHBOARD_PUBLIC_FILES", middleware._DASHBOARD_PUBLIC_FILES)
+
+
+@pytest.fixture(autouse=True)
 def _mock_scan_pipeline(monkeypatch):
     """Prevent real MCP discovery during scan CRUD tests.
 
@@ -34,7 +42,7 @@ def _mock_scan_pipeline(monkeypatch):
     discover_all() scanning the local machine. Replace submission with a no-op
     so these tests only exercise HTTP routing, not the full pipeline.
     """
-    monkeypatch.setattr("agent_bom.api.routes.scan.submit_scan_job", lambda job: None)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.submit_scan_job", lambda job: None)
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +56,35 @@ def _fresh_client():
     set_job_store(store)
     _jobs.clear()
     return TestClient(app, raise_server_exceptions=False), store
+
+
+@pytest.mark.parametrize("local_scans", ["disabled", "enabled"])
+def test_scan_host_discovery_requires_deployment_opt_in(monkeypatch, local_scans):
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", local_scans)
+    monkeypatch.delenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", raising=False)
+    queued = []
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.submit_scan_job", queued.append)
+    client, store = _fresh_client()
+
+    response = client.post("/v1/scan", json={"discover_host": True})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Host discovery is not enabled for this tenant"
+    assert queued == []
+
+
+def test_scan_host_discovery_accepts_only_the_bound_authenticated_tenant(monkeypatch):
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
+    queued = []
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.submit_scan_job", queued.append)
+    client, _store = _fresh_client()
+
+    response = client.post("/v1/scan", json={"discover_host": True})
+
+    assert response.status_code == 202
+    assert len(queued) == 1
+    assert queued[0].tenant_id == "default"
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +288,7 @@ def test_direct_dashboard_html_static_file_strips_csp_meta(tmp_path: Path, monke
     )
     from fastapi import FastAPI
 
-    import agent_bom.api.server as server_module
+    from agent_bom.api import server as server_module
     from agent_bom.api.server import _mount_dashboard
 
     monkeypatch.setattr(server_module, "__file__", str(server_file))
@@ -283,7 +320,7 @@ def test_dashboard_extensionless_route_serves_static_export_page(tmp_path: Path,
 
     from fastapi import FastAPI
 
-    import agent_bom.api.server as server_module
+    from agent_bom.api import server as server_module
     from agent_bom.api.server import _mount_dashboard
 
     monkeypatch.setattr(server_module, "__file__", str(server_file))
@@ -319,7 +356,7 @@ def test_dashboard_client_routes_fall_back_to_app_shell(tmp_path: Path, monkeypa
 
     from fastapi import FastAPI
 
-    import agent_bom.api.server as server_module
+    from agent_bom.api import server as server_module
     from agent_bom.api.server import _mount_dashboard
 
     monkeypatch.setattr(server_module, "__file__", str(server_file))
@@ -375,6 +412,15 @@ def test_ui_csp_headers_do_not_allow_eval():
     # one-line CSP flip when the collector lands.
 
 
+def test_security_docs_define_production_browser_exposure_boundaries():
+    root = Path(__file__).resolve().parent.parent.parent
+    security_md = (root / "SECURITY.md").read_text(encoding="utf-8")
+
+    assert "Wildcard CORS is restricted to loopback development" in security_md
+    assert "AGENT_BOM_DISABLE_DOCS=1" in security_md
+    assert "`/docs`, `/redoc`, and `/openapi.json`" in security_md
+
+
 def test_root_allows_head_when_dashboard_is_bundled(tmp_path: Path, monkeypatch):
     """Packaged dashboard should answer HEAD like a normal static site root."""
     index_file = tmp_path / "index.html"
@@ -398,7 +444,7 @@ def test_health_keeps_strict_api_csp():
 
 
 def test_docs_csp_relaxation_is_exact_route_scoped():
-    """Only the real Swagger/ReDoc HTML routes should get CDN CSP relaxations."""
+    """Only the real Swagger/ReDoc HTML routes authorize their nonce-bearing scripts."""
     client, _ = _fresh_client()
 
     docs_resp = client.get("/docs")
@@ -409,8 +455,8 @@ def test_docs_csp_relaxation_is_exact_route_scoped():
     directives = [directive.strip() for directive in csp.split(";") if directive.strip()]
     script_src = next((directive for directive in directives if directive.startswith("script-src ")), "")
     script_src_sources = script_src.split()[1:] if script_src else []
-    parsed_sources = [urlsplit(source) for source in script_src_sources]
-    assert any(source.scheme == "https" and source.netloc == ".".join(("cdn", "jsdelivr", "net")) for source in parsed_sources)
+    assert len(script_src_sources) == 1 and script_src_sources[0].startswith("'nonce-")
+    assert "unsafe-inline" not in script_src and "https:" not in script_src
     assert near_miss_resp.headers.get("content-security-policy") == "default-src 'self'"
 
 
@@ -519,12 +565,16 @@ def test_create_scan_rejects_local_paths_by_default(monkeypatch, payload):
 
 
 def test_create_scan_non_path_targets_allowed_by_default(monkeypatch):
-    """Image / connector / k8s / repo scans do not require the path gate."""
+    """Image / repo scans do not require the path gate; k8s needs its own operator opt-in."""
     monkeypatch.delenv("AGENT_BOM_API_LOCAL_PATH_SCANS", raising=False)
+    monkeypatch.delenv("AGENT_BOM_API_K8S_SCANS", raising=False)
     client, _ = _fresh_client()
-    for payload in ({"images": ["redis:7"]}, {"k8s": True}, {}, {"repo_url": "https://github.com/org/repo"}):
+    for payload in ({"images": ["redis:7"]}, {}, {"repo_url": "https://github.com/org/repo"}):
         resp = client.post("/v1/scan", json=payload)
         assert resp.status_code == 202, payload
+    assert client.post("/v1/scan", json={"k8s": True}).status_code == 403
+    monkeypatch.setenv("AGENT_BOM_API_K8S_SCANS", "1")
+    assert client.post("/v1/scan", json={"k8s": True}).status_code == 202
 
 
 def test_create_scan_allows_valid_path_when_gate_enabled(monkeypatch, tmp_path):
@@ -627,7 +677,7 @@ def test_get_scan_status_omits_large_result_payload():
     )
     store.put(job)
 
-    full = client.get("/v1/scan/job-large-result")
+    full = client.get("/v1/scan/job-large-result?view=full")
     status = client.get("/v1/scan/job-large-result/status")
 
     assert full.status_code == 200
@@ -637,6 +687,7 @@ def test_get_scan_status_omits_large_result_payload():
     assert len(full_body["result"]["blast_radius"][0]["payload"]) == 250_000
     body = status.json()
     assert body["job_id"] == "job-large-result"
+    assert body["graph_scan_id"] == "job-large-result"
     assert body["status"] == "done"
     assert body["summary"]["total_packages"] == 165
     assert body["request"]["inventory"] == "<path:agents.json>"
@@ -674,7 +725,7 @@ def test_get_scan_redacts_result_findings_replay_only_fields():
     )
     store.put(job)
 
-    response = client.get("/v1/scan/job-finding-redaction")
+    response = client.get("/v1/scan/job-finding-redaction?view=full")
 
     assert response.status_code == 200
     finding = response.json()["result"]["findings"][0]
@@ -1007,13 +1058,15 @@ def test_baseline_compare_requires_job_ids_without_404():
 # ---------------------------------------------------------------------------
 
 
-def test_agents_endpoint_declares_local_discovery_scope():
-    """GET /v1/agents self-labels as local-disk discovery, distinct from the estate.
+def test_agents_endpoint_declares_local_discovery_scope(monkeypatch):
+    """With host discovery bound to the tenant, GET /v1/agents labels itself local discovery.
 
     /v1/agents (live local-config discovery) and /v1/inventory (scanned-estate
     roll-up) were disjoint with no marker telling clients which population each
     represents. Each now declares a ``scope`` so the two never silently overlap.
     """
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
     client, _ = _fresh_client()
     with patch("agent_bom.discovery.discover_all", return_value=[]):
         from agent_bom.api.routes.discovery import _clear_agents_response_cache_for_tests
@@ -1026,6 +1079,18 @@ def test_agents_endpoint_declares_local_discovery_scope():
     assert body.get("source")
     # Cross-reference the scanned-estate surface so consumers don't conflate them.
     assert "/v1/inventory" in body["source"]
+
+
+def test_agents_endpoint_serves_the_scanned_estate_without_a_host_binding(monkeypatch):
+    """Without an operator binding, the API host's own environment is never shown to a tenant."""
+    monkeypatch.delenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", raising=False)
+    client, _ = _fresh_client()
+    from agent_bom.api.routes.discovery import _clear_agents_response_cache_for_tests
+
+    _clear_agents_response_cache_for_tests()
+    resp = client.get("/v1/agents")
+    assert resp.status_code == 200
+    assert resp.json()["scope"] == "scanned_estate"
 
 
 def test_inventory_endpoint_declares_scanned_estate_scope():

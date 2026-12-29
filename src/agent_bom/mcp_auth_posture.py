@@ -173,6 +173,7 @@ def _declares_auth(server: MCPServer) -> bool:
 
     Reference-only signals, in priority order:
       * an explicit ``mcp_auth`` posture entry with ``requires_auth``/``oauth``;
+      * a configured auth header name or OAuth block on the connection;
       * a credential env var the server presents to the *upstream* (bearer /
         OAuth / token) — i.e. ``auth_mode == "env-credentials"`` with an
         auth-shaped credential name, which means the server is configured to
@@ -181,13 +182,12 @@ def _declares_auth(server: MCPServer) -> bool:
     meta = _server_metadata(server)
     if bool(meta.get("requires_auth")) or bool(meta.get("oauth")) or bool(meta.get("oidc")):
         return True
-    # A server that carries an auth-shaped credential ref (bearer/token/oauth)
-    # is configured with authentication material; treat it as authenticated.
-    for cred in server.credential_names:
-        low = cred.lower()
-        if any(hint in low for hint in ("token", "bearer", "oauth", "auth", "key", "secret")):
-            return True
-    return False
+    # Configured auth header names (values are never retained) or an OAuth block.
+    if server.declared_auth_headers or server.connection_metadata.get("oauth_configured"):
+        return True
+    # An auth-shaped credential ref (bearer/token/oauth) is authentication material.
+    hints = ("token", "bearer", "oauth", "auth", "key", "secret")
+    return any(hint in cred.lower() for cred in server.credential_names for hint in hints)
 
 
 def _has_tls(server: MCPServer) -> bool:
@@ -254,7 +254,7 @@ def _finding(
 ) -> Finding:
     from agent_bom.compliance_hub import apply_hub_classification
 
-    evidence = {"mcp_auth_weakness": weakness, **evidence}
+    evidence = {"mcp_auth_weakness": weakness, "assessment_basis": "configuration", "anonymous_access_verified": False, **evidence}
     finding = Finding(
         finding_type=FindingType.PROMPT_SECURITY,
         source=FindingSource.MCP_SCAN,
@@ -315,12 +315,12 @@ def _detect_unauthenticated_server(pairs: list[tuple[Agent | None, MCPServer]]) 
         emitted.add(key)
         findings.append(
             _finding(
-                title="Unauthenticated network-reachable MCP server",
+                title="No authentication observed in MCP server configuration",
                 description=(
-                    f"MCP server {server.name!r} is reachable over a network transport "
-                    f"({server.transport.value}) but requires no authentication (no bearer token, OAuth, "
-                    "or proxy binding observed). Per the MCP authorization spec, remote MCP servers must "
-                    "require OAuth 2.1; an open network endpoint lets any caller invoke its tools."
+                    f"MCP server {server.name!r} is configured for a network transport "
+                    f"({server.transport.value}) without observed authentication declarations. "
+                    "The server may enforce authentication outside this configuration. "
+                    "Anonymous access and authorization bypass have not been tested."
                 ),
                 severity="high",
                 asset=_server_asset(server),
@@ -494,11 +494,11 @@ def _detect_agent_mcp_auth_gap(
             reason = "no governing proxy policy binds this agent (bound_agents is empty or wildcard)"
         findings.append(
             _finding(
-                title="Agent calls MCP server without verified identity",
+                title="No verified agent identity observed in MCP configuration",
                 description=(
-                    f"Agent {agent.name!r} calls network MCP server {server.name!r}, but {reason}. The MCP server "
-                    "cannot confirm which agent is invoking it, so any caller reaching the endpoint is "
-                    "indistinguishable from this agent."
+                    f"Agent {agent.name!r} is configured for network MCP server {server.name!r}, but {reason}. "
+                    "Caller identity enforcement was not observed in the supplied configuration. "
+                    "The server may enforce identity elsewhere; live authorization was not tested."
                 ),
                 severity="high",
                 asset=_server_asset(server),
@@ -576,13 +576,13 @@ def annotate_graph_mcp_auth_from_report(graph: UnifiedGraph, report_json: dict[s
     nodes. No-op when no MCP-auth findings are present.
     """
     from agent_bom.graph.container import InteractionRisk
-    from agent_bom.graph.types import EntityType
+    from agent_bom.graph.mcp_audit_projection import auth_server_index
 
     raw_findings = report_json.get("findings")
     if not isinstance(raw_findings, list):
         return {"nodes_flagged": 0, "interaction_risks": 0}
 
-    server_nodes = {n.label: n for n in graph.nodes.values() if n.entity_type == EntityType.SERVER}
+    server_nodes = auth_server_index(graph)
 
     flagged = 0
     risks_added = 0
@@ -597,9 +597,10 @@ def annotate_graph_mcp_auth_from_report(graph: UnifiedGraph, report_json: dict[s
         raw_asset = raw.get("asset")
         asset: dict[str, Any] = raw_asset if isinstance(raw_asset, dict) else {}
         server_label = str(evidence.get("server", "")) or str(asset.get("name", ""))
-        node = server_nodes.get(server_label)
-        if node is not None and _flag_node(node, weakness):
-            flagged += 1
+        matches = server_nodes.get("id:" + str(asset.get("identifier") or ""), []) or server_nodes.get("label:" + server_label, [])
+        for node in matches:
+            if _flag_node(node, weakness):
+                flagged += 1
         try:
             risk_score = min(10.0, max(0.0, float(raw.get("risk_score", 0.0) or 0.0)))
         except (TypeError, ValueError):
@@ -619,34 +620,5 @@ def annotate_graph_mcp_auth_from_report(graph: UnifiedGraph, report_json: dict[s
 
 
 def annotate_graph_mcp_auth(graph: UnifiedGraph, findings: list[Finding]) -> dict[str, int]:
-    """Flag MCP-server nodes named by MCP-auth findings; record interaction risks.
-
-    Reuses existing ``EntityType.SERVER`` and ``InteractionRisk`` — invents
-    no new graph types. Matches findings to nodes by server label/name. Never
-    raises into the builder.
-    """
-    from agent_bom.graph.container import InteractionRisk
-    from agent_bom.graph.types import EntityType
-
-    flagged = 0
-    risks_added = 0
-    server_nodes = {n.label: n for n in graph.nodes.values() if n.entity_type == EntityType.SERVER}
-
-    for finding in findings:
-        weakness = str(finding.evidence.get("mcp_auth_weakness", ""))
-        server_label = str(finding.evidence.get("server", "")) or finding.asset.name
-        node = server_nodes.get(server_label)
-        if node is not None and _flag_node(node, weakness):
-            flagged += 1
-        graph.interaction_risks.append(
-            InteractionRisk(
-                pattern=f"mcp_auth.{weakness}" if weakness else "mcp_auth",
-                agents=[str(finding.evidence.get("agent", ""))] if finding.evidence.get("agent") else [],
-                risk_score=min(10.0, max(0.0, finding.risk_score)),
-                description=finding.title,
-                owasp_agentic_tag=_MCP_AUTH_OWASP_AGENTIC[0],
-            )
-        )
-        risks_added += 1
-
-    return {"nodes_flagged": flagged, "interaction_risks": risks_added}
+    """Use the same identity-safe projection for object and serialized findings."""
+    return annotate_graph_mcp_auth_from_report(graph, {"findings": [finding.to_dict() for finding in findings]})

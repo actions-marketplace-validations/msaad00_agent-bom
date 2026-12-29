@@ -20,7 +20,7 @@ the scan hot path does not fetch MITRE or other framework data at runtime.
 | OWASP LLM Top 10 | `owasp.py` | LLM-specific risks |
 | OWASP Agentic Security | `owasp_agentic.py` | Agent autonomy risks |
 | OWASP MCP Top 10 | `owasp_mcp.py` | MCP protocol risks |
-| MITRE ATLAS | `atlas.py` | Adversarial ML tactics |
+| MITRE ATLAS | `atlas.py` | Source-backed weakness associations; not scored as controls |
 | EU AI Act | `eu_ai_act.py` | EU regulatory compliance |
 | NIST AI RMF | `nist_ai_rmf.py` | AI risk management |
 | NIST CSF | `nist_csf.py` | Cybersecurity framework |
@@ -33,6 +33,16 @@ the scan hot path does not fetch MITRE or other framework data at runtime.
 | PCI DSS | `pci_dss.py` | Payment data controls |
 
 ## Benchmark surfaces
+
+MITRE ATT&CK and ATLAS are applicability overlays, excluded from control pass
+rates. For package findings in AI/MCP inventory, ATLAS associations require an
+advisory CWE with an explicit CWE → CAPEC → ATT&CK catalog relationship and a
+matching ATLAS ATT&CK reference. Tool names, credential references, package names
+and severity alone do not establish adversary techniques or observed execution.
+The scan retains catalog hashes and the association chain in
+`atlas_mapping_evidence`. Expand **Mapping sources** on a scan result, or inspect
+the JSON/SARIF receipt and the CycloneDX/SPDX annotations. Missing associations
+mean insufficient mapping evidence, not absence of risk.
 
 | Benchmark | Module | Focus |
 |-----------|--------|-------|
@@ -47,6 +57,41 @@ agent-bom agents --compliance
 # Compliance evidence export
 agent-bom agents --compliance --compliance-export nist-ai-rmf
 ```
+
+## Executive brief and signed evidence pack
+
+With an authenticated control plane configured, export a leadership brief:
+
+```bash
+agent-bom report brief --api-url https://control-plane.example.com --format markdown > executive-brief.md
+agent-bom report brief --api-url https://control-plane.example.com --format json > executive-brief.json
+```
+
+Set `AGENT_BOM_API_KEY` or `AGENT_BOM_API_TOKEN` through your normal secret
+manager. Scoped API keys need the `brief:read` grant, which authorizes this
+aggregate read of posture, remediation, graph, compliance and scan history.
+An existing `posture:read` grant alone does not authorize the brief.
+The same JSON is available at `GET /v1/brief?limit=5` and through the
+`executive_brief` MCP tool in the `graph`, `audit` and `full` profiles.
+MCP reads the persisted control-plane stores and requires the `api` extra.
+
+The brief preserves canonical owner and SLA source fields, ranked graph paths
+and their completeness metadata, evaluated-control denominators, and scoped
+scan history. Different scans can cover different assets: a historical scan
+score is not subtracted from the current tenant-wide score. These are
+independent source reads, not one atomic snapshot. The brief is unsigned and
+does not attest compliance, execution or exploitation.
+
+For an auditor, follow its `links.evidence_pack` to
+`GET /v1/compliance/report/pack` on the same authenticated control plane.
+That export requires its own `compliance:read` permission. Save the response
+body and signing headers, check the tenant, audit window, expiry and truncation
+fields, and verify the signature using the advertised signing configuration.
+The pack distinguishes finding counts from control-to-finding mapping rows;
+unknown evidence remains unevaluated. A signature alone does not establish
+evidence completeness or independent attestation. See
+[audit and compliance verification](../deployment/audit-and-compliance-verification.md)
+for verification and key-trust boundaries.
 
 ## CIS Benchmarks (cloud)
 

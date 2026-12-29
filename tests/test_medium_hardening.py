@@ -331,8 +331,9 @@ def test_npm_resolve_skips_prerelease():
     assert "rc" not in result
 
 
-def test_npm_resolve_all_prerelease_falls_back_to_latest():
-    """When all candidates are pre-release, falls back to latest."""
+def test_npm_resolve_all_prerelease_is_unresolved():
+    """``^1.0.0`` excludes 1.0.0-beta (it sorts below 1.0.0); npm install fails
+    with ETARGET here, so the resolver must not invent a version either."""
     from agent_bom.transitive import _resolve_npm_version
 
     pkg_data = {
@@ -343,9 +344,8 @@ def test_npm_resolve_all_prerelease_falls_back_to_latest():
         },
     }
 
-    result = _resolve_npm_version("^1.0.0", pkg_data)
-    # No stable candidates, should fall back to latest
-    assert result == "1.0.0-beta"
+    assert _resolve_npm_version("^1.0.0", pkg_data) == ""
+    assert _resolve_npm_version("^1.0.0-alpha", pkg_data) == "1.0.0-beta"
 
 
 def test_npm_is_prerelease():
@@ -438,9 +438,9 @@ def test_fixed_version_skips_prerelease():
                         "events": [
                             {"introduced": "0"},
                             {"fixed": "3.0.0rc1"},
-                            {"fixed": "3.0.0"},
                         ],
-                    }
+                    },
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.0"}]},
                 ],
             }
         ]
@@ -450,8 +450,8 @@ def test_fixed_version_skips_prerelease():
     assert result == "3.0.0"
 
 
-def test_fixed_version_suppresses_prerelease_only_fix_by_default():
-    """parse_fixed_version suppresses prerelease-only fixes by default."""
+def test_fixed_version_returns_prerelease_only_fix_by_default():
+    """A prerelease-only fix is still the only fix; callers opt out with allow_prerelease=False."""
     from agent_bom.scanners import parse_fixed_version
 
     vuln_data = {
@@ -471,8 +471,8 @@ def test_fixed_version_suppresses_prerelease_only_fix_by_default():
         ]
     }
 
-    result = parse_fixed_version(vuln_data, "mylib")
-    assert result is None
+    assert parse_fixed_version(vuln_data, "mylib") == "2.0.0a1"
+    assert parse_fixed_version(vuln_data, "mylib", allow_prerelease=False) is None
 
 
 def test_fixed_version_can_return_prerelease_when_explicitly_allowed():

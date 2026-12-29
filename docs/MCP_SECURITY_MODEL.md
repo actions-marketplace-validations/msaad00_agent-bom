@@ -92,8 +92,9 @@ The agent sees this as part of the tool's interface and may follow the injected 
 
 **What agent-bom does:**
 - `agent-bom scan --enforce` — static analysis of tool descriptions for injection patterns
+- `agent-bom mcp audit --live` and `agent-bom mcp introspect` — the same rules on live tool, resource and prompt descriptors: hidden instruction markup (`<IMPORTANT>`, `<SYSTEM>`, HTML comments), "do not tell the user", credential file reads (`~/.ssh`, `~/.aws`, `id_rsa`, `.kube/config`), data sent to a URL, values smuggled through a parameter, "before/after every tool call" sequencing, and base64-encoded payloads; each rule runs on the raw text and on every de-obfuscation projection separately. Hits are tagged OWASP MCP03 / LLM01 and raise the introspected tool's risk to at least high.
 - `agent-bom proxy` `ArgumentAnalyzer` detector — inspects live tool arguments for prompt injection
-- `agent-bom introspect` — captures tool descriptions and diffs them against baseline
+- `agent-bom mcp introspect` — captures tool descriptions and diffs them against baseline
 
 ### 3.3 Tool drift — rug pull attack
 
@@ -155,7 +156,7 @@ The same machine-readable mapping is exposed to assistants through
 |-----------|-------------------|-------------------|
 | Choose supported MCP projects | `registry_lookup`, `marketplace_check`, `fleet_scan`, MCP registry freshness gate | Registry metadata, package provenance, source freshness, advisory matches |
 | Design for boundaries | `context_graph`, `exposure_paths`, `runtime_blueprints`, gateway policy | Graph edges, allowed tool categories, drift decisions, gateway metrics |
-| Validate parameters | 77 strict-args MCP tools, API validation errors, `policy_check` | `tools/list` schemas, `additionalProperties:false`, correlation IDs |
+| Validate parameters | 100 strict-args MCP tools (full profile), API validation errors, `policy_check` | `tools/list` schemas, `additionalProperties:false`, correlation IDs |
 | Constrain and sandbox execution | `tool_risk_assessment`, proxy, gateway, deployment profiles | Capability classes, block decisions, sandbox posture, Helm/Docker settings |
 | Sign and verify sensitive actions | `audit_integrity`, signed posture outbox, Shield admin-gated tools | HMAC chain status, source-agent labels, audit reasons, posture events |
 | Filter chained outputs | prompt-injection sentinels, `runtime_correlate`, proxy response inspection | Runtime alerts, detector findings, redaction mode, policy decisions |
@@ -177,8 +178,8 @@ The same machine-readable mapping is exposed to assistants through
 │  2. PROXY         Sits between client and server, intercepts     │
 │     (agent-bom proxy) every JSON-RPC message, enforces policy    │
 │                                                                  │
-│  3. MCP SERVER    Exposes 77 scan/governance tools to any agent  │
-│     (agent-bom mcp server)  — scan, check, registry, compliance  │
+│  3. MCP SERVER    8 default tools, 99 with --profile full, for   │
+│     (agent-bom mcp server)  any agent: scan, check, compliance   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -201,8 +202,8 @@ The proxy wraps any MCP server without modifying it. The client connects to `age
 # stdio server
 agent-bom proxy "uvx mcp-server-filesystem /" --policy policy.yml
 
-# SSE server
-agent-bom proxy --url http://localhost:3000 --policy policy.yml
+# Streamable HTTP server
+agent-bom proxy --url http://localhost:3000/mcp --policy policy.yml
 ```
 
 **7 inline proxy detectors on every message:**
@@ -237,7 +238,8 @@ For cross-agent correlation, use the broader runtime protection engine (`agent-b
 agent-bom mcp server
 ```
 
-Exposes 84 tools to any MCP-compatible AI assistant. Your agent can run scans,
+Exposes 8 tools by default, or the explicit 101-tool `--profile full` catalog, to AI assistants that negotiate the verified session-era
+`2025-11-25` MCP handshake (or retain that fallback). Your agent can run scans,
 check packages, query ExposurePaths, ask for deploy decisions, query threat
 intel, inspect runtime posture, run admin-gated Shield actions, and generate
 compliance reports without leaving the chat:
@@ -245,7 +247,7 @@ compliance reports without leaving the chat:
 ```
 scan                — full discovery + scan, returns JSON report
 check               — CVE check for a single package
-registry_lookup     — search 1112 MCP servers by name/tag
+registry_lookup     — search 1597 MCP servers by name/tag
 compliance          — generate framework-mapped compliance report
 blast_radius        — blast radius for a specific CVE
 should_i_deploy     — allow/warn/block guidance from ExposurePath risk
@@ -260,7 +262,7 @@ should_i_deploy     — allow/warn/block guidance from ExposurePath risk
   may launch or wrap a configured stdio process, but agent-bom does not discover,
   restart, or operate arbitrary upstream servers on its own.
 - **Does not store credentials.** Only env var *names* (not values) appear in reports.
-- **Does not modify MCP configs** unless you explicitly run `agent-bom proxy-configure --apply`.
+- **Does not modify MCP configs** unless you explicitly run `agent-bom runtime configure --apply`.
 - **Does not send telemetry.** Only package name + version leaves your machine for CVE lookups (OSV, NVD, EPSS). See [PERMISSIONS.md](PERMISSIONS.md).
 - **Does not replace IAM or network controls.** It is a detection and enforcement layer, not a perimeter.
 - **Does not prove malicious intent from blocklist patterns.** Pattern matches are suspicious-name heuristics and can produce false positives.
@@ -275,7 +277,7 @@ should_i_deploy     — allow/warn/block guidance from ExposurePath risk
 ### CI/CD (GitHub Action)
 
 ```yaml
-- uses: msaad00/agent-bom@v0.102.0
+- uses: koda-ai-studio/agent-bom@v0
   with:
     format: sarif
     upload-sarif: 'true'
@@ -307,7 +309,7 @@ echo "ignores:\n  - id: CVE-2024-1234\n    reason: 'Not reachable'\n    expires:
 
 ```bash
 # Wrap every MCP server in your Claude Desktop config
-agent-bom proxy-configure --apply
+agent-bom runtime configure --apply
 
 # Or wrap a single server manually
 agent-bom proxy "uvx mcp-server-filesystem /" \
@@ -320,7 +322,7 @@ agent-bom proxy "uvx mcp-server-filesystem /" \
 ## 8. Further reading
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — component diagram, data flow, module boundaries
-- [RUNTIME_MONITORING.md](RUNTIME_MONITORING.md) — proxy internals, detector configuration
+- [RUNTIME_REFERENCE.md](RUNTIME_REFERENCE.md) — proxy internals, detector configuration
 - [CLAUDE_INTEGRATION.md](CLAUDE_INTEGRATION.md) — Claude Desktop / Claude Code setup and proxy flow
 - [CORTEX_CODE.md](CORTEX_CODE.md) — Cortex CoCo / Cortex Code setup, discovery, permissions, and hooks
 - [AI_INFRASTRUCTURE_SCANNING.md](AI_INFRASTRUCTURE_SCANNING.md) — GPU, CUDA, ML framework scanning

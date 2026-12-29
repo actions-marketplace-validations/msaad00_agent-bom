@@ -9,6 +9,8 @@ bounded working set (no full-estate path enumeration).
 
 from __future__ import annotations
 
+import pytest
+
 from agent_bom.graph.analysis import GraphAnalysisState
 from agent_bom.graph.attack_path_campaigns import (
     _MAX_PARTITION_NODES,
@@ -19,6 +21,10 @@ from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
+
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
 
 
 def _entry(node_id: str, account: str, *, risk: float = 5.0) -> UnifiedNode:
@@ -112,6 +118,27 @@ def test_no_jewel_yields_no_campaigns() -> None:
     assert result.campaigns == []
 
 
+def test_non_traversable_edge_never_yields_partitioned_path() -> None:
+    """Large-estate fusion must honor the same edge gate as small graphs."""
+    g = UnifiedGraph(scan_id="s", tenant_id="tenant-alpha")
+    g.add_node(_entry("entry", "acct-a"))
+    g.add_node(_jewel("ds:crown", "acct-a"))
+    g.add_edge(
+        UnifiedEdge(
+            source="entry",
+            target="ds:crown",
+            relationship=RelationshipType.CAN_ACCESS,
+            traversable=False,
+        )
+    )
+    _pad(g, _MAX_NODES + 10, account="acct-a")
+
+    result = compute_partitioned_campaigns(g)
+
+    assert result.paths == []
+    assert result.campaigns == []
+
+
 def test_cross_partition_path_is_reconciled() -> None:
     """Entry in account A -> (cross-account ASSUMES) -> crown jewel in account B.
 
@@ -190,8 +217,10 @@ def test_campaign_carries_decision_fields() -> None:
     assert campaign.crown_jewel == "ds:crown"
     assert campaign.owner == "team-acct-a"
     assert "PCI-DSS" in campaign.business_impact
-    assert campaign.exploitability > 0
-    assert campaign.expected_risk_reduction > 0
+    assert campaign.priority_score > 0
+    assert campaign.priority_method == "structural_path_rank.v1"
+    assert campaign.exploitability is None
+    assert campaign.expected_risk_reduction is None
     assert campaign.path_count >= 1
     assert campaign.top_path_summary
 
@@ -218,3 +247,28 @@ def test_apply_is_idempotent_on_large_graph() -> None:
     apply_attack_path_fusion(g)
     assert len(g.attack_paths) == first_paths
     assert [c.campaign_id for c in g.attack_campaigns] == first_campaigns
+
+
+def test_legacy_campaign_metrics_remain_unavailable():
+    from agent_bom.graph.container import Campaign
+
+    campaign = Campaign.from_dict({"campaign_id": "old", "exploitability": 28.0, "expected_risk_reduction": 28.0})
+    data = campaign.to_dict()
+    assert data["exploitability"] is None
+    assert data["expected_risk_reduction"] is None
+    assert data["exploitability_evidence"]["status"] == "unavailable"
+    assert data["priority_score"] is None
+
+
+def test_campaign_assessed_metric_roundtrip_requires_evidence():
+    from agent_bom.graph.container import Campaign
+
+    data = {
+        "campaign_id": "assessed",
+        "exploitability": 0.7,
+        "exploitability_evidence": {"status": "complete", "basis": "modeled", "evidence_refs": ["assessment:1"]},
+    }
+    campaign = Campaign.from_dict(data)
+    assert campaign.to_dict()["exploitability"] == 0.7
+    data["exploitability_evidence"]["evidence_refs"] = []
+    assert Campaign.from_dict(data).to_dict()["exploitability"] is None

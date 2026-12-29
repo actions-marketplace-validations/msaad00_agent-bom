@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
+from agent_bom.output.cis_posture import finding_free_posture
 from agent_bom.output.finding_views import cve_findings, severity_value, topology_package_key, with_output_sanitizer_cache
-from agent_bom.output.html._common import _esc
+from agent_bom.output.html._common import _esc, ascii_html
 from agent_bom.output.html.scripts import (
     SCALE_REPORT_SCRIPT,
     _apply_offline_assets_mode,
@@ -19,10 +20,12 @@ from agent_bom.output.html.sections import (
     _blast_table,
     _chart_data,
     _cis_benchmark_section,
+    _cloud_grade_line,
     _compliance_section,
     _cytoscape_elements,
     _delta_banner,
     _enforcement_section,
+    _executive_headline_section,
     _exposure_path_section,
     _inventory_cards,
     _non_cve_findings,
@@ -34,9 +37,14 @@ from agent_bom.output.html.sections import (
     _trust_assessment_section,
     _vuln_table,
     _warn_gate_banner,
+    graph_filter_bar,
 )
+from agent_bom.output.html.sections_iac_exceptions import iac_exceptions_banner
+from agent_bom.output.html.sections_possibly_affected import possibly_affected_section
+from agent_bom.output.html.slots import Slots
 from agent_bom.output.html.styles import render_styles
 from agent_bom.output.html.tabs import _apply_tabs
+from agent_bom.output.next_steps import next_steps_html
 
 if TYPE_CHECKING:
     from agent_bom.models import AIBOMReport, BlastRadius
@@ -48,15 +56,20 @@ def to_html(
     blast_radii: list["BlastRadius"] | None = None,
     *,
     offline_assets: bool = False,
+    _write_to: TextIO | None = None,
 ) -> str:
-    from agent_bom.output.finding_views import apply_workload_runtime_evidence_for_export
+    """Render the report. With ``_write_to``, write it there piece by piece and return ``""``."""
+    from agent_bom.output.finding_views import anchor_first_seen, apply_workload_runtime_evidence_for_export
 
     blast_radii = blast_radii or []
-    findings = apply_workload_runtime_evidence_for_export(cve_findings(report, blast_radii))
-    policy_findings = apply_workload_runtime_evidence_for_export(_non_cve_findings(report))
+    slots = Slots()
+    # Each projection converts every record, so build each one once and share it.
+    findings = anchor_first_seen(apply_workload_runtime_evidence_for_export(cve_findings(report, blast_radii)), report)
+    unified = report.to_findings()
+    policy_findings = anchor_first_seen(apply_workload_runtime_evidence_for_export(_non_cve_findings(report, unified)), report)
     generated = report.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-    elements_json = _cytoscape_elements(report, blast_radii)
-    attack_flow_json = _attack_flow_elements(report, blast_radii)
+    elements_json = _cytoscape_elements(report, blast_radii, findings=findings, unified_findings=unified)
+    attack_flow_json = _attack_flow_elements(report, blast_radii, findings=findings)
     chart_data_json = _chart_data(findings)
     crit = sum(1 for finding in findings if severity_value(finding) == "critical")
     policy_crit = sum(1 for finding in policy_findings if str(finding.severity).lower() == "critical")
@@ -75,7 +88,7 @@ def to_html(
     elif total_vulns or policy_high or policy_findings:
         status_color, status_label = "#d97706", "SECURITY FINDINGS"
     else:
-        status_color, status_label = "#16a34a", "CLEAN"
+        status_color, status_label = finding_free_posture(report)
 
     # Sections
     vuln_sections = ""
@@ -85,7 +98,7 @@ def to_html(
             f'<div class="sec-title">&#x26a0;&#xfe0f; Vulnerabilities'
             f'<sup style="font-size:.7rem;color:#475569;margin-left:6px">{len(findings)}</sup>'
             f"</div>"
-            f'<div class="panel">{_vuln_table(report, blast_radii, findings=findings)}</div>'
+            f'<div class="panel">{slots.hold(_vuln_table(report, blast_radii, findings=findings))}</div>'
             f"</section>"
             f'<section id="exposure-paths">'
             f'<div class="sec-title">&#x1f9ed; Exposure Paths'
@@ -99,14 +112,15 @@ def to_html(
             f'<sup style="font-size:.65rem;color:#475569;margin-left:6px;font-weight:400">'
             f"risk = CVSS + agents + creds + tools + KEV/EPSS boosts (max 10)"
             f"</sup></div>"
-            f'<div class="panel">{_blast_table(report, blast_radii, findings=findings)}</div>'
+            f'<div class="panel">{slots.hold(_blast_table(report, blast_radii, findings=findings))}</div>'
             f"</section>"
             f'<section id="remediation">'
             f'<div class="sec-title">&#x1f527; Remediation Plan</div>'
-            f'<div class="panel">{_remediation_list(findings)}</div>'
+            f'<div class="panel">{slots.hold(_remediation_list(findings))}</div>'
             f"</section>"
         )
     policy_section = _policy_findings_section(policy_findings)
+    policy_section = slots.hold_section(policy_section) if policy_section else ""
 
     # Compliance section
     compliance_html = _compliance_section(findings)
@@ -129,9 +143,9 @@ def to_html(
     # Determine node counts for graph subtitle
     vuln_node_count = len({topology_package_key(finding) for finding in findings})
     graph_note = (
-        f"agents + servers + {vuln_node_count} vulnerable pkg(s) only — {report.total_packages - vuln_node_count} clean packages hidden"
+        f"agents + servers + {vuln_node_count} vulnerable pkg(s) only - {report.total_packages - vuln_node_count} clean packages hidden"
         if report.total_packages > vuln_node_count
-        else "agents + servers + packages"
+        else "recorded inventory and package relationships"
     )
 
     html = f"""<!DOCTYPE html>
@@ -144,7 +158,6 @@ def to_html(
   <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
   <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
   <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
-  <script src="https://unpkg.com/cytoscape-popper@2.0.0/cytoscape-popper.js"></script>
 {render_styles(status_color)}
 </head>
 <body>
@@ -217,7 +230,7 @@ def to_html(
 
   <div class="sidebar-footer">
     <div class="scan-time">{_esc(generated)}</div>
-    <button class="print-btn" onclick="window.print()">&#x1f5b6;&#xfe0f; Print / Export PDF</button>
+    <button class="print-btn" onclick="window.print()"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:6px"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>Print / Export PDF</button>
   </div>
 </div>
 
@@ -241,7 +254,9 @@ def to_html(
   <!-- Delta / warn-gate banners (only rendered when applicable) -->
   {_delta_banner(report)}
   {_warn_gate_banner(report)}
-  {_scan_outcome_banner(report)}
+  {_scan_outcome_banner(report)}{_cloud_grade_line(report)}{iac_exceptions_banner(report)}
+
+  {_executive_headline_section(findings, policy_findings, observed_at=report.generated_at)}
 
   <!-- Summary stat cards -->
   <section id="summary">
@@ -249,7 +264,73 @@ def to_html(
     {_summary_cards(report, findings, policy_findings)}
   </section>
 
-  <!-- Charts row -->
+  {_charts_and_graph_panel(graph_note)}
+
+  <!-- Agent inventory (collapsible) -->
+  <section id="inventory">
+    <div class="sec-title">Agent and Asset Inventory</div>
+    <input type="text" class="inv-search" id="invSearch" placeholder="Search agents, servers, packages&hellip;">
+    {_inventory_cards(report)}
+  </section>
+
+  <!-- AI component inventory -->
+  {ai_inv_section}
+
+  <!-- Skill audit -->
+  {skill_section}
+
+  <!-- Trust assessment -->
+  {trust_section}
+
+  <!-- Enforcement -->
+  {enforce_section}
+
+  <!-- CIS benchmark posture (issue #665) -->
+  {cis_bench_section}
+
+  <!-- Attack flow graph (only when vulns exist) -->
+  {_attack_flow_section(findings)}
+
+  <!-- Vuln / Blast / Remediation -->
+  {policy_section}
+  {vuln_sections}{possibly_affected_section(report)}
+
+  <!-- Compliance posture -->
+  {compliance_html}
+
+</div>
+
+<footer>{next_steps_html(report)}
+  Generated by <strong style="color:#475569">agent-bom</strong> v{_esc(report.tool_version)} &middot;
+  <a href="https://github.com/koda-ai-studio/agent-bom">github.com/koda-ai-studio/agent-bom</a> &middot;
+  Vulnerability data: OSV.dev &middot; NVD &middot; CISA KEV &middot; EPSS
+</footer>
+
+{SCALE_REPORT_SCRIPT}
+
+{render_graph_script(chart_data_json, slots.hold(elements_json), slots.hold(attack_flow_json))}
+
+</body>
+</html>"""
+    if offline_assets:
+        # Navigation and pagination have no network dependency.
+        html = _apply_offline_assets_mode(html)
+    tab_counts = {
+        "findings": total_vulns + len(policy_findings),
+        "agents": len(report.agents),
+    }
+    # Escaped values and templates are ASCII already; this only catches a stray
+    # glyph. Scripts and styles are ASCII, so a reference only lands in markup.
+    skeleton = _apply_tabs(ascii_html(html), tab_counts)
+    if _write_to is None:
+        return slots.fill(skeleton)
+    slots.write(skeleton, _write_to)
+    return ""
+
+
+def _charts_and_graph_panel(graph_note: str) -> str:
+    """The risk charts and the supply-chain graph panel; their content is drawn by script."""
+    return f"""<!-- Charts row -->
   <section id="charts">
     <div class="sec-title">Risk Overview</div>
     <div class="charts-row">
@@ -278,14 +359,7 @@ def to_html(
     </div>
     <div class="graph-container">
       <div id="cy"></div>
-      <div class="graph-filter-bar" style="position:absolute;top:12px;left:12px;display:flex;gap:8px;align-items:center;z-index:10;background:rgba(15,23,42,.92);padding:8px 12px;border-radius:8px;border:1px solid #334155;backdrop-filter:blur(8px)">
-        <label style="display:flex;align-items:center;gap:3px;font-size:.72rem;color:#fca5a5;cursor:pointer"><input type="checkbox" class="graph-sev-filter" value="critical" checked> Crit</label>
-        <label style="display:flex;align-items:center;gap:3px;font-size:.72rem;color:#fb923c;cursor:pointer"><input type="checkbox" class="graph-sev-filter" value="high" checked> High</label>
-        <label style="display:flex;align-items:center;gap:3px;font-size:.72rem;color:#fbbf24;cursor:pointer"><input type="checkbox" class="graph-sev-filter" value="medium" checked> Med</label>
-        <label style="display:flex;align-items:center;gap:3px;font-size:.72rem;color:#94a3b8;cursor:pointer"><input type="checkbox" class="graph-sev-filter" value="low" checked> Low</label>
-        <span style="width:1px;height:16px;background:#334155"></span>
-        <input type="text" id="graphSearch" placeholder="Search nodes&hellip;" style="padding:4px 8px;background:#0f172a;border:1px solid #334155;border-radius:4px;color:#e2e8f0;font-size:.72rem;width:120px;outline:none">
-      </div>
+      {graph_filter_bar("graphSearch")}
       <div class="graph-controls">
         <button class="graph-btn" id="zoomIn" title="Zoom in">+</button>
         <button class="graph-btn" id="zoomOut" title="Zoom out">&minus;</button>
@@ -294,6 +368,7 @@ def to_html(
       </div>
     </div>
     <div class="legend">
+      <span><i style="background:#64748b"></i>Inventory source</span>
       <span><i style="background:#818cf8"></i>Provider</span>
       <span><i style="background:#3b82f6"></i>Agent</span>
       <span><i style="background:#10b981"></i>Server (clean)</span>
@@ -302,63 +377,7 @@ def to_html(
       <span><i style="background:#dc2626"></i>Vulnerable package</span>
       <span><i class="diamond" style="background:#f87171"></i>CVE</span>
     </div>
-  </section>
-
-  <!-- Agent inventory (collapsible) -->
-  <section id="inventory">
-    <div class="sec-title">Agent Inventory</div>
-    <input type="text" class="inv-search" id="invSearch" placeholder="Search agents, servers, packages&hellip;">
-    {_inventory_cards(report)}
-  </section>
-
-  <!-- AI component inventory -->
-  {ai_inv_section}
-
-  <!-- Skill audit -->
-  {skill_section}
-
-  <!-- Trust assessment -->
-  {trust_section}
-
-  <!-- Enforcement -->
-  {enforce_section}
-
-  <!-- CIS benchmark posture (issue #665) -->
-  {cis_bench_section}
-
-  <!-- Attack flow graph (only when vulns exist) -->
-  {_attack_flow_section(findings)}
-
-  <!-- Vuln / Blast / Remediation -->
-  {policy_section}
-  {vuln_sections}
-
-  <!-- Compliance posture -->
-  {compliance_html}
-
-</div>
-
-<footer>
-  Generated by <strong style="color:#475569">agent-bom</strong> v{_esc(report.tool_version)} &middot;
-  <a href="https://github.com/msaad00/agent-bom">github.com/msaad00/agent-bom</a> &middot;
-  Vulnerability data: OSV.dev &middot; NVD &middot; CISA KEV &middot; EPSS
-</footer>
-
-{SCALE_REPORT_SCRIPT}
-
-{render_graph_script(chart_data_json, elements_json, attack_flow_json)}
-
-</body>
-</html>"""
-    if offline_assets:
-        # Offline mode strips the interactive script layer, so keep the report a
-        # single scrollable page (no tab bar to click into a dead end).
-        return _apply_offline_assets_mode(html)
-    tab_counts = {
-        "findings": total_vulns + len(policy_findings),
-        "agents": len(report.agents),
-    }
-    return _apply_tabs(html, tab_counts)
+  </section>"""
 
 
 def export_html(
@@ -368,5 +387,6 @@ def export_html(
     *,
     offline_assets: bool = False,
 ) -> None:
-    """Write the HTML report to a file."""
-    Path(output_path).write_text(to_html(report, blast_radii or [], offline_assets=offline_assets), encoding="utf-8")
+    """Write the HTML report to a file, piece by piece, with the same bytes as ``to_html``."""
+    with Path(output_path).open("w", encoding="utf-8") as handle:
+        to_html(report, blast_radii, offline_assets=offline_assets, _write_to=handle)

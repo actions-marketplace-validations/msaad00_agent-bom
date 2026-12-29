@@ -219,13 +219,20 @@ def test_graph_edges_versioning_migration_exists():
 
 
 def _attack_paths_store_columns() -> set[str]:
-    """Columns postgres_graph.py reads/writes on attack_paths (parsed from source)."""
-    source = (Path(__file__).parent.parent / "src" / "agent_bom" / "api" / "postgres_graph.py").read_text()
+    """Columns the Postgres graph store modules read/write on attack_paths (parsed from source)."""
+    api_dir = Path(__file__).parent.parent / "src" / "agent_bom" / "api"
+    source = "\n".join(path.read_text() for path in sorted(api_dir.glob("postgres_graph*.py")))
     columns: set[str] = set()
     insert_match = re.search(r"INSERT INTO attack_paths\s*\(([^)]*)\)", source)
     assert insert_match, "attack_paths INSERT not found in postgres_graph.py"
     columns.update(col.strip() for col in insert_match.group(1).split(",") if col.strip())
+    from agent_bom.db.graph_store_schema import ATTACK_PATH_SELECT
+
+    # Shared path reads interpolate this column list; parse it directly.
+    columns.update(col.strip() for col in ATTACK_PATH_SELECT.split(","))
     for select_match in re.finditer(r"SELECT\s+((?:(?!\bFROM\b)[\s\S])*?)\s+FROM attack_paths", source):
+        if "{" in select_match.group(1):
+            continue
         for token in select_match.group(1).split(","):
             token = token.strip()
             if re.fullmatch(r"[a-z_]+", token):
@@ -353,15 +360,15 @@ def test_scan_jobs_has_triggered_by():
 def test_scan_jobs_has_schedule_id_back_pointer():
     cols = _columns_for("scan_jobs")
     assert "schedule_id" in cols
-    assert "idx_jobs_schedule" in _indexes()
+    assert "idx_pg_jobs_schedule" in _indexes()
 
 
 def test_scan_jobs_has_batch_parent_child_columns():
     cols = _columns_for("scan_jobs")
     for col in ("batch_id", "parent_job_id", "child_job_ids", "target", "target_index", "target_count"):
         assert col in cols
-    assert "idx_jobs_batch" in _indexes()
-    assert "idx_jobs_parent" in _indexes()
+    assert "idx_pg_jobs_batch" in _indexes()
+    assert "idx_pg_jobs_parent" in _indexes()
 
 
 def test_scan_jobs_keeps_team_id_as_rls_column_with_api_tenant_translation():
@@ -664,8 +671,35 @@ def test_graph_hot_path_indexes_exist():
         "idx_pg_graph_edges_snapshot_key",
         "idx_pg_attack_paths_source_risk",
         "idx_pg_graph_node_search_trgm",
-        "idx_pg_graph_node_search_lower_trgm",
     ):
         assert index_name in indexes
-    assert "LOWER(search_text) gin_trgm_ops" in SQL
+    # search_text is stored lowercased and searched with ``search_text LIKE``; a
+    # LOWER(search_text) expression index is never chosen (dropped in 20261111_01).
+    assert "idx_pg_graph_node_search_lower_trgm" not in indexes
     assert "WHERE traversable = 1" in SQL
+
+
+def test_no_btree_index_carries_unbounded_json_payloads():
+    """INCLUDE values sit inline in btree leaves (~2.7 kB cap); one wide row would abort the write."""
+    from agent_bom.api.postgres_graph_schema import _GRAPH_TABLES_DDL
+
+    for source in (SQL, *_GRAPH_TABLES_DDL):
+        for included in re.findall(r"INCLUDE\s*\(([^)]*)\)", source):
+            assert not {"attributes", "evidence", "provenance", "data"} & {c.strip() for c in included.split(",")}, included
+
+
+def test_alembic_env_keeps_existing_loggers_enabled():
+    """fileConfig's default disables every existing logger, muting agent-bom warnings after an in-process migration."""
+    import ast
+
+    env = INIT_SQL.parent / "alembic" / "env.py"
+    calls = [
+        node
+        for node in ast.walk(ast.parse(env.read_text()))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "fileConfig"
+    ]
+    assert calls
+    for call in calls:
+        keywords = {kw.arg: kw.value for kw in call.keywords}
+        assert isinstance(keywords.get("disable_existing_loggers"), ast.Constant)
+        assert keywords["disable_existing_loggers"].value is False

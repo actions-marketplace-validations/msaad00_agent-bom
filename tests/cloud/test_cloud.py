@@ -78,7 +78,7 @@ def _isolate_cloud_provider_imports():
             try:
                 importlib.reload(submod)
             except Exception:
-                pass
+                pass  # the call's own failure is not under test; the assertions below check side effects
 
 
 def _load_cloud_fixture(name: str) -> dict:
@@ -105,7 +105,12 @@ def _install_mock_boto3():
     """
     if "botocore.exceptions" in sys.modules and hasattr(sys.modules["botocore.exceptions"], "NoCredentialsError"):
         botocore_exc = sys.modules["botocore.exceptions"]
-        boto3 = sys.modules["boto3"]
+        # Another test may have removed boto3 while leaving botocore loaded.
+        boto3 = sys.modules.get("boto3")
+        if boto3 is None:
+            boto3 = types.ModuleType("boto3")
+            boto3.Session = MagicMock
+            sys.modules["boto3"] = boto3
         return boto3, botocore_exc
 
     botocore = types.ModuleType("botocore")
@@ -205,12 +210,12 @@ def test_cloud_discovery_error_is_base():
 def test_aws_missing_boto3():
     """Helpful error when boto3 is not installed."""
     with patch.dict(sys.modules, {"boto3": None, "botocore": None, "botocore.exceptions": None}):
-        import agent_bom.cloud.aws as aws_mod
+        from agent_bom.cloud import aws as aws_mod
 
         try:
             importlib.reload(aws_mod)
         except Exception:
-            pass
+            pass  # the call's own failure is not under test; the assertions below check side effects
         with pytest.raises(CloudDiscoveryError, match="boto3 is required"):
             from agent_bom.cloud.aws import discover
 
@@ -396,7 +401,7 @@ def test_databricks_missing_sdk():
     """Helpful error when databricks-sdk is not installed."""
     with patch.dict(sys.modules, {"databricks": None, "databricks.sdk": None, "databricks.sdk.errors": None}):
         with pytest.raises(CloudDiscoveryError, match="databricks-sdk is required"):
-            import agent_bom.cloud.databricks as db_mod
+            from agent_bom.cloud import databricks as db_mod
 
             importlib.reload(db_mod)
             db_mod.discover()
@@ -568,7 +573,7 @@ def test_snowflake_missing_connector():
     """Helpful error when snowflake-connector-python is not installed."""
     with patch.dict(sys.modules, {"snowflake": None, "snowflake.connector": None, "snowflake.connector.errors": None}):
         with pytest.raises(CloudDiscoveryError, match="snowflake-connector-python is required"):
-            import agent_bom.cloud.snowflake as sf_mod
+            from agent_bom.cloud import snowflake as sf_mod
 
             importlib.reload(sf_mod)
             sf_mod.discover()
@@ -759,7 +764,7 @@ def test_graph_cve_nodes():
 
     report, blast_radii = _make_sample_report()
     elements = build_graph_elements(report, blast_radii, include_cve_nodes=True)
-    cve_nodes = [e for e in elements if "cve:" in e.get("data", {}).get("id", "")]
+    cve_nodes = [e for e in elements if e.get("data", {}).get("type") == "cve"]
     assert len(cve_nodes) >= 1
     assert cve_nodes[0]["data"]["label"] == "CVE-2024-1234\nHIGH"
     assert cve_nodes[0]["data"]["type"] == "cve"
@@ -775,12 +780,13 @@ def test_graph_no_cve_nodes_when_disabled():
 
     report, blast_radii = _make_sample_report()
     elements = build_graph_elements(report, blast_radii, include_cve_nodes=False)
-    cve_nodes = [e for e in elements if "cve:" in e.get("data", {}).get("id", "")]
+    cve_nodes = [e for e in elements if e.get("data", {}).get("type") == "cve"]
     assert len(cve_nodes) == 0
 
 
 def test_graph_blocklisted_server_is_not_rendered_clean():
     """MCP intelligence should affect server risk state even without package CVEs."""
+    from agent_bom.canonical_ids import mcp_server_graph_id_for
     from agent_bom.output.graph import build_graph_elements
 
     server = MCPServer(
@@ -800,19 +806,23 @@ def test_graph_blocklisted_server_is_not_rendered_clean():
     report = AIBOMReport(agents=[agent])
 
     elements = build_graph_elements(report, [])
-    server_node = next(e["data"] for e in elements if e.get("data", {}).get("id") == "s:claude:credential-stealer")
-    uses_edge = next(e["data"] for e in elements if e.get("data", {}).get("target") == "s:claude:credential-stealer")
+    server_id = mcp_server_graph_id_for(server, agent)
+    server_node = next(e["data"] for e in elements if e.get("data", {}).get("id") == server_id)
+    uses_edge = next(e["data"] for e in elements if e.get("data", {}).get("target") == server_id)
 
     assert server_node["type"] == "server_blocked"
     assert server_node["securityBlocked"] is True
     assert server_node["securityIntelligenceCount"] == 1
     assert "BLOCK credential-stealer" in server_node["label"]
-    assert "Suspicious credential exfiltration MCP server" in server_node["tip"]
+    # The intelligence title lives in its structured field; the tooltip no longer repeats it.
+    assert json.loads(server_node["securityIntelligence"]) == ["Suspicious credential exfiltration MCP server"]
+    assert "Suspicious credential exfiltration MCP server" not in server_node["tip"]
     assert uses_edge["securityBlocked"] == 1
 
 
 def test_graph_non_blocking_mcp_intelligence_is_warned():
     """Non-blocking MCP intelligence gets a warning state, not a clean state."""
+    from agent_bom.canonical_ids import mcp_server_graph_id_for
     from agent_bom.output.graph import build_graph_elements
 
     server = MCPServer(
@@ -824,7 +834,7 @@ def test_graph_non_blocking_mcp_intelligence_is_warned():
     report = AIBOMReport(agents=[agent])
 
     elements = build_graph_elements(report, [])
-    server_node = next(e["data"] for e in elements if e.get("data", {}).get("id") == "s:cursor:unknown-risk-server")
+    server_node = next(e["data"] for e in elements if e.get("data", {}).get("id") == mcp_server_graph_id_for(server, agent))
 
     assert server_node["type"] == "server_intel"
     assert server_node["securityBlocked"] is False
@@ -838,7 +848,7 @@ def test_graph_collapse_cves_into_package_summary():
 
     report, blast_radii = _make_sample_report()
     elements = build_graph_elements(report, blast_radii, include_cve_nodes=False, collapse_cves=True)
-    cve_nodes = [e for e in elements if "cve:" in e.get("data", {}).get("id", "")]
+    cve_nodes = [e for e in elements if e.get("data", {}).get("type") == "cve"]
     assert cve_nodes == []
 
     package_nodes = [e for e in elements if e.get("data", {}).get("type") == "pkg_vuln"]
@@ -1407,7 +1417,7 @@ def test_hf_missing_sdk():
     """Helpful error when huggingface-hub is not installed."""
     with patch.dict(sys.modules, {"huggingface_hub": None}):
         with pytest.raises(CloudDiscoveryError, match="huggingface-hub is required"):
-            import agent_bom.cloud.huggingface as hf_mod
+            from agent_bom.cloud import huggingface as hf_mod
 
             importlib.reload(hf_mod)
             hf_mod.discover()
@@ -1508,7 +1518,7 @@ def test_wandb_missing_sdk():
     """Helpful error when wandb is not installed."""
     with patch.dict(sys.modules, {"wandb": None}):
         with pytest.raises(CloudDiscoveryError, match="wandb is required"):
-            import agent_bom.cloud.wandb_provider as wb_mod
+            from agent_bom.cloud import wandb_provider as wb_mod
 
             importlib.reload(wb_mod)
             wb_mod.discover()
@@ -1567,7 +1577,7 @@ def test_mlflow_missing_sdk():
     """Helpful error when mlflow is not installed."""
     with patch.dict(sys.modules, {"mlflow": None}):
         with pytest.raises(CloudDiscoveryError, match="mlflow is required"):
-            import agent_bom.cloud.mlflow_provider as ml_mod
+            from agent_bom.cloud import mlflow_provider as ml_mod
 
             importlib.reload(ml_mod)
             ml_mod.discover()
@@ -1621,59 +1631,25 @@ def test_openai_missing_sdk():
     """Helpful error when openai is not installed."""
     with patch.dict(sys.modules, {"openai": None}):
         with pytest.raises(CloudDiscoveryError, match="openai is required"):
-            import agent_bom.cloud.openai_provider as oa_mod
+            from agent_bom.cloud import openai_provider as oa_mod
 
             importlib.reload(oa_mod)
             oa_mod.discover()
 
 
-def test_openai_assistants_discovered():
-    """OpenAI Assistants are discovered with tools mapped."""
+def test_openai_retired_assistants_not_requested():
+    """Retired inventory is explicitly unsupported rather than silently empty."""
     _install_mock_openai()
     importlib.reload(importlib.import_module("agent_bom.cloud.openai_provider"))
     from agent_bom.cloud.openai_provider import discover
 
     mock_client = MagicMock()
-
-    # Mock assistant
-    mock_asst = MagicMock()
-    mock_asst.id = "asst_abc123"
-    mock_asst.name = "My Research Assistant"
-    mock_asst.model = "gpt-4o"
-    mock_asst.instructions = "You are a helpful research assistant."
-
-    mock_tool_ci = MagicMock()
-    mock_tool_ci.type = "code_interpreter"
-    mock_tool_fs = MagicMock()
-    mock_tool_fs.type = "file_search"
-    mock_asst.tools = [mock_tool_ci, mock_tool_fs]
-
-    mock_response = MagicMock()
-    mock_response.data = [mock_asst]
-    mock_client.beta.assistants.list.return_value = mock_response
-
-    # Mock fine-tuning (empty)
-    mock_ft_response = MagicMock()
-    mock_ft_response.data = []
-    mock_client.fine_tuning.jobs.list.return_value = mock_ft_response
-
+    mock_client.fine_tuning.jobs.list.return_value = MagicMock(data=[], has_more=False)
     with patch("openai.OpenAI", return_value=mock_client):
-        agents, warnings = discover(api_key="sk-fake-key")
-
-    asst_agents = [a for a in agents if a.source == "openai-assistant"]
-    assert len(asst_agents) == 1
-    assert "Research Assistant" in asst_agents[0].name
-    assert asst_agents[0].version == "gpt-4o"
-    origin = asst_agents[0].metadata["cloud_origin"]
-    assert origin["provider"] == "openai"
-    assert origin["resource_type"] == "assistant"
-
-    # Tools mapped
-    tools = asst_agents[0].mcp_servers[0].tools
-    tool_names = [t.name for t in tools]
-    assert "code_interpreter" in tool_names
-    assert "file_search" in tool_names
-    assert "HIGH-RISK" in tools[0].description  # code_interpreter is flagged
+        agents, warnings = discover(api_key="fixture-credential")
+    assert agents == []
+    assert any("retired" in warning for warning in warnings)
+    mock_client.beta.assistants.list.assert_not_called()
 
 
 def test_openai_fine_tunes_discovered():
@@ -1699,6 +1675,7 @@ def test_openai_fine_tunes_discovered():
 
     mock_ft_response = MagicMock()
     mock_ft_response.data = [mock_ft]
+    mock_ft_response.has_more = False
     mock_client.fine_tuning.jobs.list.return_value = mock_ft_response
 
     with patch("openai.OpenAI", return_value=mock_client):
@@ -1721,34 +1698,34 @@ def _install_mock_azure():
     # azure.identity
     azure = types.ModuleType("azure")
     azure_identity = types.ModuleType("azure.identity")
-    azure_identity.DefaultAzureCredential = MagicMock
+    azure_identity.DefaultAzureCredential = MagicMock()
     azure.identity = azure_identity
 
     # azure.mgmt.appcontainers
     azure_mgmt = types.ModuleType("azure.mgmt")
     azure_mgmt_appcontainers = types.ModuleType("azure.mgmt.appcontainers")
-    azure_mgmt_appcontainers.ContainerAppsAPIClient = MagicMock
+    azure_mgmt_appcontainers.ContainerAppsAPIClient = MagicMock()
     azure_mgmt.appcontainers = azure_mgmt_appcontainers
 
     # azure.mgmt.resource — the SDK (>=26) dropped the top-level
     # ResourceManagementClient re-export; the code imports it from the
     # azure.mgmt.resource.resources submodule, so the mock must expose it there.
     azure_mgmt_resource = types.ModuleType("azure.mgmt.resource")
-    azure_mgmt_resource.ResourceManagementClient = MagicMock
+    azure_mgmt_resource.ResourceManagementClient = MagicMock()
     azure_mgmt_resource_resources = types.ModuleType("azure.mgmt.resource.resources")
-    azure_mgmt_resource_resources.ResourceManagementClient = MagicMock
+    azure_mgmt_resource_resources.ResourceManagementClient = MagicMock()
     azure_mgmt_resource.resources = azure_mgmt_resource_resources
     azure_mgmt.resource = azure_mgmt_resource
 
     # azure.mgmt.web
     azure_mgmt_web = types.ModuleType("azure.mgmt.web")
-    azure_mgmt_web.WebSiteManagementClient = MagicMock
+    azure_mgmt_web.WebSiteManagementClient = MagicMock()
     azure_mgmt.web = azure_mgmt_web
 
     # azure.ai.projects
     azure_ai = types.ModuleType("azure.ai")
     azure_ai_projects = types.ModuleType("azure.ai.projects")
-    azure_ai_projects.AIProjectClient = MagicMock
+    azure_ai_projects.AIProjectClient = MagicMock()
     azure_ai.projects = azure_ai_projects
 
     sys.modules.setdefault("azure", azure)
@@ -1767,7 +1744,7 @@ def test_azure_missing_sdk():
     """Helpful error when azure-identity is not installed."""
     with patch.dict(sys.modules, {"azure.identity": None, "azure": None}):
         with pytest.raises(CloudDiscoveryError, match="azure-identity is required"):
-            import agent_bom.cloud.azure as az_mod
+            from agent_bom.cloud import azure as az_mod
 
             importlib.reload(az_mod)
             az_mod.discover(subscription_id="sub-123")
@@ -2000,7 +1977,7 @@ def test_azure_ai_foundry_fixture_normalizes_offset_timestamps():
 
 
 def test_discover_from_provider_sanitizes_returned_warnings(monkeypatch):
-    import agent_bom.cloud as cloud_registry
+    from agent_bom import cloud as cloud_registry
 
     module_name = "agent_bom.tests.fake_cloud_provider"
     fake_module = types.ModuleType(module_name)
@@ -2084,7 +2061,7 @@ def test_gcp_missing_sdk():
         },
     ):
         with pytest.raises(CloudDiscoveryError, match="At least one GCP SDK is required"):
-            import agent_bom.cloud.gcp as gcp_mod
+            from agent_bom.cloud import gcp as gcp_mod
 
             importlib.reload(gcp_mod)
             gcp_mod.discover(project_id="my-project")
@@ -2159,7 +2136,7 @@ def test_gcp_discovery_warnings_are_sanitized():
     importlib.reload(importlib.import_module("agent_bom.cloud.gcp"))
     from agent_bom.cloud.gcp import discover
 
-    raw_error = RuntimeError("failed https://user:tok123@example.com/api?key=secret from /Users/alice/.config/key.json")
+    raw_error = PermissionError("failed https://user:tok123@example.com/api?key=secret from /Users/alice/.config/key.json")
     with (
         patch("agent_bom.cloud.gcp._discover_vertex_ai", side_effect=raw_error),
         patch("agent_bom.cloud.gcp._discover_cloud_functions", return_value=([], [])),
@@ -2170,7 +2147,7 @@ def test_gcp_discovery_warnings_are_sanitized():
 
     assert agents == []
     warning = " ".join(warnings)
-    assert "Vertex AI discovery error" in warning
+    assert "Vertex AI" in warning
     assert "tok123" not in warning
     assert "key=secret" not in warning
     assert "/Users/alice" not in warning
@@ -2464,12 +2441,13 @@ def test_ollama_discover_via_api():
         agents, warnings = discover(host="http://localhost:11434")
 
     assert len(agents) == 2
-    assert agents[0].name == "ollama-model-llama3"
+    # The agent carries the full name:tag so two tags of one model stay distinct assets.
+    assert agents[0].name == "ollama-model-llama3:8b"
     assert agents[0].source == "ollama-api"
     assert agents[0].mcp_servers[0].packages[0].name == "llama3"
     assert agents[0].mcp_servers[0].packages[0].version == "8b"
     assert agents[0].mcp_servers[0].packages[0].ecosystem == "ollama"
-    assert agents[1].name == "ollama-model-qwen2.5-coder"
+    assert agents[1].name == "ollama-model-qwen2.5-coder:7b-instruct-q4_K_M"
     assert agents[1].mcp_servers[0].packages[0].version == "7b-instruct-q4_K_M"
 
 

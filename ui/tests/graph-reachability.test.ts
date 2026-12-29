@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { summarizeReachability } from "@/lib/graph-reachability";
+import { summarizeReachability, describeTraversalSequence } from "@/lib/graph-reachability";
 import { EntityType, RelationshipType, type UnifiedEdge, type UnifiedNode } from "@/lib/graph-schema";
 
 function node(id: string, entityType: EntityType, label: string, riskScore = 0): UnifiedNode {
@@ -24,6 +24,12 @@ function edge(id: string, source: string, target: string, traversable = true): U
 }
 
 describe("graph reachability", () => {
+  it("builds incoming-only paths without crossing an outgoing shortcut", () => {
+    const summary = summarizeReachability({ rootId: "root", direction: "incoming", nodes: [node("root", EntityType.AGENT, "Root"), node("parent", EntityType.AGENT, "Parent"), node("child", EntityType.AGENT, "Child")],
+      edges: [edge("in", "parent", "root"), edge("out", "root", "child")] });
+    expect([...summary.nodeIds].sort()).toEqual(["parent", "root"]);
+    expect(summary.pathPreviews[0]).toMatchObject({ hops: ["root", "parent"], depth: 1 });
+  });
   it("summarizes reachable nodes, edge keys, type counts, and bounded path previews", () => {
     const summary = summarizeReachability({
       rootId: "agent-1",
@@ -70,4 +76,28 @@ describe("graph reachability", () => {
     expect(summary.nodeIds).toEqual(new Set(["agent-1"]));
     expect(summary.pathPreviews).toEqual([]);
   });
+  it("does not turn server depth hints into nonexistent attack paths", () => {
+    const summary = summarizeReachability({
+      rootId: "root",
+      nodes: [node("root", EntityType.AGENT, "Root"), node("blocked", EntityType.TOOL, "Blocked"), node("reverse", EntityType.PACKAGE, "Dependency")],
+      edges: [edge("blocked-edge", "root", "blocked", false), edge("reverse-edge", "reverse", "root")],
+      depthByNode: { root: 0, blocked: 1, reverse: 1 },
+    });
+    expect([...summary.nodeIds]).toEqual(["root"]);
+    expect(summary.pathPreviews).toEqual([]);
+    expect([...summary.edgeKeys]).toEqual([]);
+  });
+
+  it("retains reverse relationships in an explicitly related-context view", () => {
+    const summary = summarizeReachability({
+      rootId: "finding", direction: "both", includeNonTraversable: true,
+      nodes: [node("finding", EntityType.VULNERABILITY, "Finding"), node("package", EntityType.PACKAGE, "Package"), node("server", EntityType.SERVER, "Server")],
+      edges: [edge("e1", "package", "finding", false), edge("e2", "server", "package")],
+    });
+    expect(summary.pathPreviews.find((path) => path.targetId === "server")?.hops).toEqual(["finding", "package", "server"]);
+    const path = summary.pathPreviews.find((item) => item.targetId === "server")!;
+    expect(describeTraversalSequence(path.labels)).toBe(`Traversal order: ${path.labels.join(" · ")}`);
+    expect(describeTraversalSequence(path.labels)).not.toMatch(/->|→/);
+  });
+
 });

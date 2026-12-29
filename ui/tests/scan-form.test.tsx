@@ -51,8 +51,9 @@ vi.mock("@/components/auth-provider", () => ({
   },
 }));
 
+const pushMock = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: pushMock }),
 }));
 
 vi.mock("@/hooks/use-deployment-context", () => ({
@@ -74,6 +75,7 @@ const mockConnection = {
   display_name: "Prod AWS",
   role_ref: "arn:aws:iam::123456789012:role/AgentBomReadOnly",
   has_external_id: true,
+  credential_present: true,
   regions: ["us-east-1"],
   status: "active",
   status_detail: "",
@@ -84,6 +86,31 @@ const mockConnection = {
   last_scan_id: null,
   scan_interval_minutes: null,
   auth_params: {},
+  capability_probe_status: "verified",
+  verified_capabilities: ["bedrock:list-agents"],
+};
+
+const mockSource = {
+  source_id: "source-repo-1",
+  tenant_id: "default",
+  display_name: "Repository source",
+  kind: "scan.repo" as const,
+  description: "",
+  owner: "",
+  connector_name: null,
+  credential_mode: "none" as const,
+  credential_ref: null,
+  enabled: true,
+  status: "configured" as const,
+  config: { scan_request: { repo_url: "https://example.com/acme/repo" } },
+  last_tested_at: null,
+  last_test_status: null,
+  last_test_message: null,
+  last_run_at: null,
+  last_run_status: null,
+  last_job_id: null,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
 };
 
 describe("ScanForm", () => {
@@ -95,12 +122,18 @@ describe("ScanForm", () => {
     authState.role = "analyst";
     vi.spyOn(api, "listCloudConnections").mockResolvedValue({
       schema_version: "cloud.connections.v1",
+      connections_scheduler_enabled: false,
+      workload_auth_modes: {},
       tenant_id: "default",
       connections: [mockConnection],
       count: 1,
     });
     vi.spyOn(api, "listSources").mockResolvedValue({
+      schema_version: "v1",
       sources: [],
+      total: 0,
+      limit: 1000,
+      offset: 0,
       count: 0,
     });
   });
@@ -116,14 +149,16 @@ describe("ScanForm", () => {
     expect(screen.getByText("Scope now")).toBeInTheDocument();
     expect(screen.getByText("What this scan collects and produces")).toBeInTheDocument();
     expect(screen.getByText("Read-only boundary")).toBeInTheDocument();
+    expect(screen.getByText(/a scan does not enable every capability/)).toBeInTheDocument();
     await waitFor(() => {
-      expect(screen.getByText(/Agent and MCP discovery/)).toBeInTheDocument();
+      expect(screen.getByText(/Mounted project discovery/)).toBeInTheDocument();
     });
     expect(screen.getByRole("link", { name: "Scan jobs" })).toHaveAttribute("href", "/jobs");
 
     await user.click(screen.getByRole("tab", { name: "Cloud account" }));
     await waitFor(() => {
       expect(screen.getByText("Read-only inventory + CIS")).toBeInTheDocument();
+      expect(screen.getByText(/CIS benchmarks are one part of cloud security posture management/)).toBeInTheDocument();
     });
   });
 
@@ -140,18 +175,18 @@ describe("ScanForm", () => {
   it("pre-fills the enterprise introspection preset from the URL", async () => {
     render(<ScanForm initialPreset="enterprise" />);
 
-    // Enterprise preset lands on the ad-hoc workstation introspection scan…
+    // Enterprise preset lands on the ad-hoc mounted-project configuration…
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: "Ad-hoc" })).toHaveAttribute(
         "aria-selected",
         "true",
       );
     });
-    expect(screen.getByRole("tab", { name: /Workstation/i })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /Mounted project/i })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    // …with enrichment turned on, mirroring `--preset enterprise`.
+    // …with enrichment on, while the operator still chooses a project scope.
     expect(
       screen.getByRole("checkbox", { name: /Enrich with CVSS/i }),
     ).toBeChecked();
@@ -167,23 +202,44 @@ describe("ScanForm", () => {
     ).not.toBeChecked();
   });
 
-  it("shows ad-hoc scope chips and starts a direct scan job", async () => {
+  it("does not claim ambient host discovery and blocks an empty ad-hoc request", async () => {
+    const user = userEvent.setup();
+    const startScan = vi.spyOn(api, "startScan");
+
+    render(<ScanForm />);
+    await user.click(screen.getByRole("tab", { name: "Ad-hoc" }));
+    expect(screen.getByText("Scope now")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /control plane host/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Local MCP configs on control plane host/i)).not.toBeInTheDocument();
+    expect(screen.getByText("AGENT_BOM_API_SCAN_ROOT")).toBeInTheDocument();
+    expect(screen.getByText("AGENT_BOM_API_LOCAL_PATH_SCANS=enabled")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("terraform/prod")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("repos/app")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Start scan/i }));
+    expect(startScan).not.toHaveBeenCalled();
+    expect(screen.getByText(/Choose a scan target/i)).toBeInTheDocument();
+  });
+
+  it("runs an explicitly selected relative project path without ambient host discovery", async () => {
     const user = userEvent.setup();
     const startScan = vi.spyOn(api, "startScan").mockResolvedValue({
-      job_id: "job-123",
+      job_id: "job-project-1",
       status: "pending",
       created_at: "2026-01-01T00:00:00Z",
-      request: {},
+      request: { agent_projects: ["projects/agent"] },
       progress: [],
     });
 
     render(<ScanForm />);
     await user.click(screen.getByRole("tab", { name: "Ad-hoc" }));
-    expect(screen.getByText("Scope now")).toBeInTheDocument();
-    expect(screen.getByText(/Local MCP configs on control plane host/i)).toBeInTheDocument();
-
+    await user.type(screen.getByPlaceholderText("projects/agent"), "projects/agent");
+    await user.click(screen.getAllByRole("button", { name: "Add" })[0]!);
     await user.click(screen.getByRole("button", { name: /Start scan/i }));
-    expect(startScan).toHaveBeenCalled();
+
+    expect(startScan).toHaveBeenCalledWith(expect.objectContaining({ agent_projects: ["projects/agent"] }));
+    expect(startScan.mock.calls[0]?.[0]).not.toHaveProperty("discover_host");
+    expect(pushMock).toHaveBeenCalledWith("/scan?id=job-project-1");
   });
 
   it("runs a brokered cloud scan for the selected connection", async () => {
@@ -203,20 +259,29 @@ describe("ScanForm", () => {
     });
     await user.click(screen.getByRole("button", { name: /Run cloud scan/i }));
     expect(scanCloudConnection).toHaveBeenCalledWith("conn-aws-1");
+    expect(pushMock).toHaveBeenCalledWith("/scan?id=scan-abc");
   });
 
   it("keeps direct cloud-scan routes read-only without scan.run", async () => {
     authState.capabilities = ["inventory.read"];
     authState.role = "viewer";
     const scanCloudConnection = vi.spyOn(api, "scanCloudConnection");
+    const startScan = vi.spyOn(api, "startScan");
+    const user = userEvent.setup();
 
     render(<ScanForm initialConnectionId="conn-aws-1" />);
 
     const runButton = await screen.findByRole("button", { name: /Run cloud scan/i });
     expect(runButton).toBeDisabled();
     expect(screen.getByText(/Scans require the Contributor role or higher/i)).toBeInTheDocument();
-    await userEvent.click(runButton);
+    await user.click(runButton);
     expect(scanCloudConnection).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("tab", { name: "Ad-hoc" }));
+    const startButton = screen.getByRole("button", { name: /Start scan/i });
+    expect(startButton).toBeDisabled();
+    await user.click(startButton);
+    expect(startScan).not.toHaveBeenCalled();
   });
 
   it("intersects role capabilities with the managed-trial route envelope", async () => {
@@ -259,6 +324,36 @@ describe("ScanForm", () => {
     expect(await screen.findByText("Data sources are unavailable for this session.")).toBeInTheDocument();
   });
 
+  it.each([
+    {
+      name: "push source",
+      source: { ...mockSource, kind: "ingest.result_push" as const },
+      reason: /receive evidence externally and cannot run directly/i,
+    },
+    {
+      name: "credential-bound source",
+      source: {
+        ...mockSource,
+        credential_mode: "reference" as const,
+        credential_ref: "credential-metadata",
+      },
+      reason: /governance metadata and cannot execute this source/i,
+    },
+  ])("does not offer a runnable action for a $name", async ({ source, reason }) => {
+    vi.spyOn(api, "listSources").mockResolvedValue({ schema_version: "v1", sources: [source], count: 1, total: 1, limit: 1000, offset: 0 });
+    const runSource = vi.spyOn(api, "runSource");
+    const user = userEvent.setup();
+
+    render(<ScanForm />);
+    await user.click(screen.getByRole("tab", { name: "Data source" }));
+
+    const button = await screen.findByRole("button", { name: /Run source/i });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", expect.stringMatching(reason));
+    await user.click(button);
+    expect(runSource).not.toHaveBeenCalled();
+  });
+
   it("starts a public repository scan from a git URL", async () => {
     const user = userEvent.setup();
     const startScan = vi.spyOn(api, "startScan").mockResolvedValue({
@@ -271,7 +366,11 @@ describe("ScanForm", () => {
 
     render(<ScanForm />);
     await user.click(screen.getByRole("tab", { name: "Ad-hoc" }));
+    await user.type(screen.getByPlaceholderText("projects/agent"), "projects/agent");
+    await user.click(screen.getAllByRole("button", { name: "Add" })[0]!);
     await user.click(screen.getByRole("tab", { name: /Public repo/i }));
+    expect(screen.getByText("Not selected — enter a public http(s) URL")).toBeInTheDocument();
+    expect(screen.queryByText("Agent projects")).not.toBeInTheDocument();
     await user.type(
       screen.getByPlaceholderText("https://github.com/org/repo"),
       "https://github.com/org/repo",
@@ -328,4 +427,21 @@ describe("ScanForm", () => {
     await user.click(screen.getByRole("checkbox", { name: /Scan pods in current kube context/i }));
     expect(screen.getByLabelText("Namespace filter")).toBeInTheDocument();
   });
+
+  it("says kubernetes scans use the server's identity and need an operator opt-in", async () => {
+    const user = userEvent.setup();
+    render(<ScanForm />);
+
+    await user.click(screen.getByRole("tab", { name: "Ad-hoc" }));
+    await user.click(screen.getByRole("tab", { name: /Kubernetes/i }));
+    expect(screen.getByTestId("k8s-ambient-note")).toHaveTextContent("AGENT_BOM_API_K8S_SCANS");
+  });
+});
+
+it("leads the scan rail with selected evidence scope before generic boundary prose", async () => {
+  render(<ScanForm />);
+  await waitFor(() => expect(screen.getByRole("heading", { name: "Scope now" })).toBeInTheDocument());
+  const scope = screen.getByRole("heading", { name: "Scope now" });
+  const boundary = screen.getByRole("region", { name: "Read-only boundary" });
+  expect(scope.compareDocumentPosition(boundary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

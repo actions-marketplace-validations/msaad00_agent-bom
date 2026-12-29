@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests._helm_render import ATTESTED_API_SET_ARGS
+
 DEPLOY_DIR = Path(__file__).parent.parent / "deploy"
 K8S_DIR = DEPLOY_DIR / "k8s"
 HELM_DIR = DEPLOY_DIR / "helm" / "agent-bom"
@@ -36,12 +38,20 @@ def test_runtime_images_probe_the_expected_running_process() -> None:
         assert "agent-bom --version" not in healthcheck
 
 
+def test_generic_cli_image_disables_process_health_inheritance() -> None:
+    """The root image runs one-shot commands, so it cannot claim service health."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert "HEALTHCHECK NONE" in dockerfile
+    assert "HEALTHCHECK" not in dockerfile.split("HEALTHCHECK NONE", 1)[1]
+    assert "agent-bom --version || exit 1" not in dockerfile
+
+
 def test_airgap_profile_disables_cdn_backed_interactive_docs() -> None:
     values = yaml.safe_load((HELM_DIR / "examples" / "airgap-vuln-db-values.yaml").read_text())
     env = {entry["name"]: entry["value"] for entry in values["controlPlane"]["api"]["env"]}
     assert env["AGENT_BOM_DISABLE_DOCS"] == "1"
 
-    deployment_docs = (REPO_ROOT / "docs" / "ENTERPRISE_DEPLOYMENT.md").read_text()
+    deployment_docs = (REPO_ROOT / "docs" / "DEPLOY_PLATFORM.md").read_text()
     assert "docs/openapi/v1.yaml" in deployment_docs
 
 
@@ -259,7 +269,11 @@ def test_helm_templates_exist():
     templates_dir = HELM_DIR / "templates"
     expected = {
         "_helpers.tpl",
+        "_controlplane-api-pod.tpl",
         "controlplane-api-deployment.yaml",
+        "controlplane-worker-deployment.yaml",
+        "controlplane-worker-hpa.yaml",
+        "controlplane-worker-keda-scaledobject.yaml",
         "controlplane-api-hpa.yaml",
         "controlplane-api-service.yaml",
         "controlplane-backup-cronjob.yaml",
@@ -326,8 +340,8 @@ def test_ci_pipeline_validates_helm_profiles():
     """CI should render the shipped Helm profiles instead of trusting docs alone."""
     workflow = yaml.safe_load((Path(__file__).parent.parent / ".github" / "workflows" / "ci.yml").read_text())
     jobs = workflow["jobs"]
-    assert "helm-profiles" in jobs
-    job = jobs["helm-profiles"]
+    assert "lint" in jobs
+    job = jobs["lint"]
     step_runs = [step.get("run", "") for step in job["steps"] if isinstance(step, dict)]
     assert any("scripts/validate_helm_profiles.py" in run for run in step_runs)
 
@@ -432,12 +446,12 @@ def test_helm_sidecar_injection_defaults():
 
 
 def test_helm_control_plane_observability_defaults():
-    """PrometheusRule alerts ship enabled while dashboards remain opt-in."""
+    """CRD-dependent alerts and dashboards remain opt-in for default installs."""
     doc = yaml.safe_load((HELM_DIR / "values.yaml").read_text())
     observability = doc["controlPlane"]["observability"]
     assert observability["grafanaDashboard"]["enabled"] is False
     assert observability["grafanaDashboard"]["folder"] == "agent-bom"
-    assert observability["prometheusRule"]["enabled"] is True
+    assert observability["prometheusRule"]["enabled"] is False
     assert observability["prometheusRule"]["rules"]["apiErrorRate"]["enabled"] is True
     assert observability["prometheusRule"]["rules"]["proxyAuditBacklog"]["backlogBytesThreshold"] == 10485760
 
@@ -491,8 +505,17 @@ def test_helm_gateway_service_account_defaults():
     assert gateway["detectVisualLeaks"] is False
     assert gateway["allowVisualLeakBestEffort"] is False
     assert gateway["profileEnforcement"] == "off"
+    assert gateway["graphReachability"] == {
+        "enforcement": "off",
+        "bundleUrl": "",
+        "tenant": "default",
+        "signingKeyFile": "",
+        "pollSeconds": 30,
+        "failureMode": "allow",
+    }
     assert gateway["profileEnvironment"] == ""
     assert gateway["profileIssuer"] == "agent-bom"
+    assert gateway["stateDir"] == "/tmp/agent-bom"
 
 
 def test_helm_gateway_network_policy_defaults_to_explicit_egress_allowlist():
@@ -527,11 +550,17 @@ def test_helm_gateway_template_wires_control_plane_and_runtime_flags():
     assert "--allow-visual-leak-best-effort" in template
     assert "--profile-enforcement" in template
     assert ".Values.gateway.profileEnforcement" in template
+    assert ".Values.gateway.graphReachability" in template
+    assert "--graph-reachability-bundle-url" in template
+    assert "--graph-reachability-failure-mode" in template
     assert "--profile-environment" in template
     assert ".Values.gateway.profileEnvironment" in template
     assert "--profile-issuer" in template
     assert "$gatewayEnvFrom = .Values.controlPlane.api.envFrom" not in template
     assert "gateway profile enforcement requires gateway.envFrom" in template
+    assert "AGENT_BOM_STATE_DIR" in template
+    assert "AGENT_BOM_GATEWAY_REPLICAS" in template
+    assert ".Values.gateway.stateDir" in template
 
 
 def test_helm_examples_do_not_ship_duplicate_sqlite_pilot_profile():
@@ -553,6 +582,139 @@ def test_helm_gateway_autoscaling_defaults():
     assert autoscaling["keda"]["enabled"] is False
     assert autoscaling["keda"]["prometheus"]["relayRateThreshold"] == "25"
     assert autoscaling["keda"]["prometheus"]["pressureRateThreshold"] == "1"
+
+
+def test_helm_gateway_persistent_audit_backlog_is_single_replica_and_pvc_bound():
+    values = yaml.safe_load((HELM_DIR / "values.yaml").read_text())
+    persistence = values["gateway"]["persistence"]
+    template = (HELM_DIR / "templates" / "gateway-deployment.yaml").read_text()
+
+    assert persistence == {
+        "enabled": False,
+        "existingClaim": "",
+        "mountPath": "/var/lib/agent-bom",
+    }
+    assert "gateway persistence requires gateway.replicas=1" in template
+    assert "gateway persistence is incompatible with gateway autoscaling" in template
+    assert "gateway.persistence.existingClaim is required" in template
+    assert "persistentVolumeClaim" in template
+    assert "$gatewayPersistence.mountPath" in template
+    assert "path: /readyz" in template
+    assert "type: Recreate" in template
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
+def test_helm_gateway_renders_restart_stable_single_writer_persistence() -> None:
+    def _render(*sets: str) -> list[dict]:
+        args = ["helm", "template", "abom", str(HELM_DIR)]
+        for item in sets:
+            args.extend(("--set", item))
+        result = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+        assert result.returncode == 0, result.stderr
+        return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+    def _gateway_deployment(documents: list[dict]) -> dict:
+        return next(
+            doc for doc in documents if doc.get("kind") == "Deployment" and doc.get("metadata", {}).get("name", "").endswith("-gateway")
+        )
+
+    persistent = _gateway_deployment(
+        _render(
+            "gateway.enabled=true",
+            "gateway.replicas=1",
+            "gateway.persistence.enabled=true",
+            "gateway.persistence.existingClaim=gateway-audit",
+            "gateway.controlPlaneDiscovery.url=https://control.example.test",
+        )
+    )
+    assert persistent["spec"]["strategy"] == {"type": "Recreate"}
+    persistent_env = {item["name"]: item["value"] for item in persistent["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert persistent_env["AGENT_BOM_GATEWAY_REPLICAS"] == "1"
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
+def test_helm_gateway_rejects_local_only_ephemeral_audit_state() -> None:
+    result = subprocess.run(
+        [
+            "helm",
+            "template",
+            "abom",
+            str(HELM_DIR),
+            "--set",
+            "gateway.enabled=true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "gateway audit requires gateway.persistence.enabled=true" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
+def test_helm_gateway_rejects_remote_connected_ephemeral_audit_state() -> None:
+    result = subprocess.run(
+        [
+            "helm",
+            "template",
+            "abom",
+            str(HELM_DIR),
+            "--set",
+            "gateway.enabled=true",
+            "--set",
+            "gateway.controlPlaneDiscovery.url=https://control.example.test",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "gateway audit requires gateway.persistence.enabled=true" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
+@pytest.mark.parametrize(
+    ("sets", "expected_error"),
+    [
+        (
+            ("gateway.replicas=2",),
+            "gateway persistence requires gateway.replicas=1",
+        ),
+        (
+            ("gateway.replicas=1", "gateway.autoscaling.enabled=true"),
+            "gateway persistence is incompatible with gateway autoscaling",
+        ),
+        (
+            ("gateway.replicas=1", "gateway.autoscaling.keda.enabled=true"),
+            "gateway persistence is incompatible with gateway autoscaling",
+        ),
+    ],
+)
+def test_helm_gateway_persistence_rejects_overlapping_owners(
+    sets: tuple[str, ...],
+    expected_error: str,
+) -> None:
+    args = [
+        "helm",
+        "template",
+        "abom",
+        str(HELM_DIR),
+        "--set",
+        "gateway.enabled=true",
+        "--set",
+        "gateway.persistence.enabled=true",
+        "--set",
+        "gateway.persistence.existingClaim=gateway-audit",
+    ]
+    for item in sets:
+        args.extend(("--set", item))
+    result = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+    assert result.returncode != 0
+    assert expected_error in result.stderr
 
 
 def test_helm_gateway_keda_template_suppresses_static_hpa():
@@ -682,8 +844,9 @@ def test_production_values_enable_operator_defaults():
     }
     env = {entry["name"]: entry["value"] for entry in production["controlPlane"]["api"]["env"]}
     assert env["AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT"] == "1"
-    assert env["AGENT_BOM_POSTGRES_POOL_MIN_SIZE"] == "5"
-    assert env["AGENT_BOM_POSTGRES_POOL_MAX_SIZE"] == "20"
+    assert env["AGENT_BOM_TRUST_PROXY_AUTH"] == "1"
+    assert production["controlPlane"]["api"]["listenerAttestation"] == {"fromSecret": True}
+    assert production["controlPlane"]["postgres"]["pool"] == {"minSize": 2, "maxSize": 20}
     assert env["AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS"] == "5"
     assert env["AGENT_BOM_POSTGRES_STATEMENT_TIMEOUT_MS"] == "15000"
     assert production["controlPlane"]["podAntiAffinity"]["enabled"] is True
@@ -877,6 +1040,19 @@ def test_control_plane_backup_uses_scoped_maintenance_identity():
     assert "generic envFrom cannot prove a maintenance identity" in template
 
 
+def test_backup_excludes_binding_authority_and_restore_preserves_its_boundary():
+    template = (HELM_DIR / "templates" / "controlplane-backup-cronjob.yaml").read_text()
+    workflow = (REPO_ROOT / ".github/workflows/backup-restore.yml").read_text()
+    restore = (OPS_DIR / "restore-postgres-backup.sh").read_text()
+    for source in (template, workflow):
+        assert "--exclude-table=public.agent_bom_tenant_binding_keys" in source
+    assert "agent_bom_tenant_binding_keys" in restore
+    assert "--single-transaction" in restore
+    assert "--exit-on-error" in restore
+    assert "--no-privileges" not in restore
+    assert "REVOKE ALL ON TABLE public.agent_bom_tenant_binding_keys" in workflow
+
+
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
 def test_helm_postgres_jobs_fail_render_without_distinct_credentials() -> None:
     common = [
@@ -888,6 +1064,8 @@ def test_helm_postgres_jobs_fail_render_without_distinct_credentials() -> None:
         "controlPlane.enabled=true",
         "--set",
         "controlPlane.api.envFrom[0].secretRef.name=runtime-db",
+        "--set",
+        "controlPlane.api.listenerAttestation.fromSecret=true",
     ]
 
     missing_admin = subprocess.run(common, capture_output=True, text=True, check=False)
@@ -963,6 +1141,7 @@ def test_helm_postgres_jobs_fail_render_without_distinct_credentials() -> None:
         "controlPlane.postgresSecrets.maintenanceSecretRef.name=maintenance-db",
         "--set",
         "controlPlane.postgresSecrets.adminSecretRef.name=admin-db",
+        *ATTESTED_API_SET_ARGS,
     ]
     for values_path, variable, expected in (
         ("controlPlane.api.env", "AGENT_BOM_POSTGRES_URL", "controlPlane.api.env cannot override"),
@@ -1054,6 +1233,20 @@ def test_published_control_plane_helm_example_renders() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_backup_restore_object_store_builds_pinned_upstream_source():
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "backup-restore.yml").read_text())
+    steps = workflow["jobs"]["roundtrip"]["steps"]
+    start = next(step for step in steps if step.get("name", "").startswith("Start MinIO"))
+    build = next(step for step in steps if step.get("name", "").startswith("Build MinIO"))
+    assert re.search(r"go install github\.com/minio/minio@[a-f0-9]{40}", build["run"])
+    assert "127.0.0.1:9000" in start["run"]
+    assert "docker run" not in start["run"]
+    assert "minio.pid" in start["run"]
+    cleanup = next(step for step in steps if step.get("name") == "Stop MinIO fixture")
+    assert cleanup["if"] == "always()"
+    assert "minio.pid" in cleanup["run"]
+
+
 def test_backup_restore_workflow_proves_rls_maintenance_dump_contract():
     workflow = (REPO_ROOT / ".github" / "workflows" / "backup-restore.yml").read_text()
     assert "CREATE ROLE agent_bom_rls_maintenance NOLOGIN" in workflow
@@ -1066,7 +1259,9 @@ def test_backup_restore_workflow_proves_rls_maintenance_dump_contract():
     assert '[ "$role_flags" = "false:false" ]' in workflow
     assert "PGOPTIONS: -c app.bypass_rls=1" in workflow
     assert "PGPASSWORD: maintenancepass" in workflow
-    assert ('pg_dump "$AGENT_BOM_POSTGRES_MAINTENANCE_URL" \\\n            --enable-row-security --format=custom --file "$out"') in workflow
+    assert 'pg_dump "$AGENT_BOM_POSTGRES_MAINTENANCE_URL"' in workflow
+    assert "--enable-row-security --format=custom" in workflow
+    assert "--exclude-table=public.agent_bom_tenant_binding_keys" in workflow
 
 
 def test_scanner_only_cronjob_warning_annotation():
@@ -1155,11 +1350,11 @@ def test_control_plane_profiles_reference_only_documented_secrets():
 
 
 def test_sqlite_pilot_opens_a_working_first_run_login():
-    """The single-replica demo profile has no auth backend; it must ship the
-    visible demo-only unauthenticated overlay so login is not a dead wall."""
+    """The API refuses a non-loopback bind without auth, so the demo profile seeds a key."""
     values = yaml.safe_load((HELM_DIR / "examples" / "eks-control-plane-sqlite-pilot-values.yaml").read_text())
-    env = {e["name"]: e["value"] for e in values["controlPlane"]["api"]["env"]}
-    assert env.get("AGENT_BOM_ALLOW_UNAUTHENTICATED_API") == "1"
+    env = {e["name"]: e for e in values["controlPlane"]["api"]["env"]}
+    assert "AGENT_BOM_ALLOW_UNAUTHENTICATED_API" not in env
+    assert env["AGENT_BOM_API_KEYS"]["valueFrom"]["secretKeyRef"]["key"] == "AGENT_BOM_API_KEYS"
 
 
 def test_snowflake_key_secret_mount_is_group_readable_under_fsgroup():
@@ -1179,7 +1374,7 @@ def test_helm_connections_scheduler_env_gated_by_values():
         pytest.skip("helm not installed")
 
     def _render(*sets: str) -> str:
-        args = ["helm", "template", "abom", str(HELM_DIR), "--set", "controlPlane.enabled=true"]
+        args = ["helm", "template", "abom", str(HELM_DIR), "--set", "controlPlane.enabled=true", *ATTESTED_API_SET_ARGS]
         for item in sets:
             args += ["--set", item]
         proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
@@ -1207,6 +1402,87 @@ def test_helm_connections_scheduler_env_gated_by_values():
     assert 'value: "30"' in on
 
 
+def test_helm_auto_correlation_defaults_on_with_strict_freshness_and_can_be_disabled():
+    """Durable control-plane installs auto-correlate exact scan batches by default."""
+
+    if shutil.which("helm") is None:
+        pytest.skip("helm not installed")
+
+    def _render(*sets: str) -> str:
+        args = [
+            "helm",
+            "template",
+            "abom",
+            str(HELM_DIR),
+            "--set",
+            "controlPlane.enabled=true",
+            "--set",
+            "controlPlane.migrations.enabled=false",
+            *ATTESTED_API_SET_ARGS,
+        ]
+        for item in sets:
+            args += ["--set", item]
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    default_render = _render()
+    assert "name: AGENT_BOM_GRAPH_AUTO_CORRELATE" in default_render
+    assert 'value: "true"' in default_render
+    assert "name: AGENT_BOM_GRAPH_AUTO_CORRELATE_MAX_AGE_HOURS" in default_render
+    assert 'value: "168"' in default_render
+
+    disabled = _render("controlPlane.autoCorrelation.enabled=false")
+    assert "name: AGENT_BOM_GRAPH_AUTO_CORRELATE" in disabled
+    assert 'value: "false"' in disabled
+
+    duplicate = subprocess.run(
+        [
+            "helm",
+            "template",
+            "abom",
+            str(HELM_DIR),
+            "--set",
+            "controlPlane.enabled=true",
+            "--set",
+            "controlPlane.migrations.enabled=false",
+            *ATTESTED_API_SET_ARGS,
+            "--set",
+            "controlPlane.api.env[0].name=AGENT_BOM_GRAPH_AUTO_CORRELATE",
+            "--set",
+            "controlPlane.api.env[0].value=false",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert duplicate.returncode != 0
+    assert "use controlPlane.autoCorrelation" in duplicate.stderr
+
+    invalid_freshness = subprocess.run(
+        [
+            "helm",
+            "template",
+            "abom",
+            str(HELM_DIR),
+            "--set",
+            "controlPlane.enabled=true",
+            "--set",
+            "controlPlane.migrations.enabled=false",
+            *ATTESTED_API_SET_ARGS,
+            "--set",
+            "controlPlane.autoCorrelation.maxAgeHours=0",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert invalid_freshness.returncode != 0
+    assert "must be between 1 and 8760" in invalid_freshness.stderr
+
+
 def test_pilot_compose_optional_connections_scheduler_env():
     """Pilot profile exposes AGENT_BOM_CONNECTIONS_SCHEDULER, defaulted OFF.
 
@@ -1217,3 +1493,11 @@ def test_pilot_compose_optional_connections_scheduler_env():
     text = (DEPLOY_DIR / "docker-compose.pilot.yml").read_text()
     assert "AGENT_BOM_CONNECTIONS_SCHEDULER" in text
     assert "${AGENT_BOM_CONNECTIONS_SCHEDULER:-0}" in text
+
+
+def test_pilot_ui_uses_server_runtime_api_destination():
+    """The immutable standalone UI must resolve its API destination at runtime."""
+    data = yaml.safe_load((DEPLOY_DIR / "docker-compose.pilot.yml").read_text())
+    env = data["services"]["ui"]["environment"]
+    assert env["AGENT_BOM_API_URL"] == "http://api:8422"
+    assert "NEXT_PUBLIC_API_URL" not in env

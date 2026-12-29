@@ -1,5 +1,8 @@
+import { complianceEvidenceHref } from "@/lib/finding-controls";
+import { exposedByImpactLabel } from "@/lib/credential-basis";
+import { exposurePriorityLabel } from "@/lib/plain-labels";
 import { buildFindingInvestigationHref } from "@/lib/finding-investigation-href";
-import type { EnrichedVuln } from "@/lib/findings-view";
+import { advisoryMatchNeedsReview, findingWorkloadScope, type EnrichedVuln } from "@/lib/findings-view";
 
 export interface WhyItMattersLink {
   href: string;
@@ -16,19 +19,16 @@ export interface WhyItMattersNarrative {
 }
 
 function reachSentence(vuln: EnrichedVuln): string | null {
+  if (advisoryMatchNeedsReview(vuln)) return "This advisory match needs verification. Package applicability and reachability remain unknown; review the source advisory and refresh local vulnerability data.";
   const band = vuln.effective_reach_band?.trim();
   if (!band) return null;
-  const score =
-    typeof vuln.effective_reach_score === "number"
-      ? ` (score ${vuln.effective_reach_score.toFixed(0)})`
-      : "";
   const hop =
     typeof vuln.graph_min_hop_distance === "number" && vuln.graph_min_hop_distance > 0
       ? ` with a ${vuln.graph_min_hop_distance}-hop graph path`
       : vuln.graph_reachable
-        ? " with a confirmed graph path"
+        ? " with a reported graph path"
         : "";
-  return `Reachability is ${band}${score}${hop}, so this finding is prioritized above static-only CVE noise.`;
+  return `${exposurePriorityLabel(band, vuln.effective_reach_score)}${hop}. Inspect the path evidence before concluding that the finding is exploitable.`;
 }
 
 function runtimeSentence(vuln: EnrichedVuln): string | null {
@@ -37,36 +37,40 @@ function runtimeSentence(vuln: EnrichedVuln): string | null {
   if (state === "blocked") {
     const count = vuln.runtime_evidence?.blocked_count;
     const suffix = typeof count === "number" && count > 0 ? ` (${count} blocked invocation${count === 1 ? "" : "s"})` : "";
-    return `Runtime enforcement already blocked tool activity tied to this exposure${suffix}; use the trace explorer to prove the deny decision.`;
+    return `Runtime enforcement recorded blocked tool activity${suffix}; remediation still needs verification. Review the trace for the deny decision.`;
   }
   if (state === "observed") {
     const count = vuln.runtime_evidence?.observed_count;
     const suffix = typeof count === "number" && count > 0 ? ` (${count} observed call${count === 1 ? "" : "s"})` : "";
-    return `Agents have invoked reachable tools on live paths${suffix}, so exploitability is not theoretical.`;
+    return `Runtime tool activity was observed${suffix}. Activity alone does not prove exploitation or a complete attack path.`;
   }
   return `Runtime evidence is ${state}, which should be weighed alongside static reachability.`;
 }
 
 function exposureSentence(vuln: EnrichedVuln): string | null {
+  const scope = findingWorkloadScope(vuln);
   const parts: string[] = [];
-  if (vuln.agents.length > 0) {
-    parts.push(`${vuln.agents.length} agent surface${vuln.agents.length === 1 ? "" : "s"}`);
+  if (scope.agents.length > 0) {
+    parts.push(`${scope.agents.length} agent surface${scope.agents.length === 1 ? "" : "s"}`);
+  }
+  if (scope.sbomSources.length > 0) {
+    parts.push(`${scope.sbomSources.length} SBOM source${scope.sbomSources.length === 1 ? "" : "s"}`);
   }
   if (vuln.exposed_credentials.length > 0) {
-    parts.push(`${vuln.exposed_credentials.length} exposed credential name${vuln.exposed_credentials.length === 1 ? "" : "s"}`);
+    parts.push(exposedByImpactLabel(vuln.exposed_credentials.length));
   }
   if (vuln.reachable_tools.length > 0) {
-    parts.push(`${vuln.reachable_tools.length} confirmed tool${vuln.reachable_tools.length === 1 ? "" : "s"}`);
+    parts.push(`${vuln.reachable_tools.length} linked tool${vuln.reachable_tools.length === 1 ? "" : "s"}`);
   }
   if (parts.length === 0) return null;
-  let sentence = `Blast radius spans ${parts.join(", ")}.`;
+  let sentence = `Reported scope includes ${parts.join(", ")}.`;
   if (vuln.phantom_tools?.length) {
     sentence += ` ${vuln.phantom_tools.length} registry-only tool${vuln.phantom_tools.length === 1 ? " is" : "s are"} excluded from scoring.`;
   }
   return sentence;
 }
 
-export function buildWhyItMatters(vuln: EnrichedVuln): WhyItMattersNarrative | null {
+export function buildWhyItMatters(vuln: EnrichedVuln, options?: { scanId?: string | undefined }): WhyItMattersNarrative | null {
   const paragraphs = [
     reachSentence(vuln),
     runtimeSentence(vuln),
@@ -83,7 +87,7 @@ export function buildWhyItMatters(vuln: EnrichedVuln): WhyItMattersNarrative | n
 
   const links: WhyItMattersLink[] = [];
   if (vuln.graph_reachable || vuln.effective_reach_band || vuln.node_id || vuln.finding_node_id) {
-    links.push({ href: buildFindingInvestigationHref(vuln), label: "Open investigation" });
+    links.push({ href: buildFindingInvestigationHref(vuln, options), label: "Open investigation" });
   }
   if (vuln.runtime_evidence?.state === "blocked") {
     links.push({ href: "/traces", label: "Open trace explorer" });
@@ -91,13 +95,10 @@ export function buildWhyItMatters(vuln: EnrichedVuln): WhyItMattersNarrative | n
     links.push({ href: "/runtime", label: "Review runtime posture" });
   }
   if (vuln.framework_tags?.length) {
-    links.push({ href: "/compliance", label: "View compliance evidence" });
+    links.push({ href: complianceEvidenceHref(vuln, options?.scanId), label: "View compliance evidence" });
   }
 
-  const headline =
-    vuln.severity === "critical" || vuln.severity === "high"
-      ? "Prioritize remediation — reachable exposure with governance impact"
-      : "Why this finding is ranked in your queue";
+  const headline = "Reported scope and activity";
 
   return { headline, paragraphs, complianceTags, links };
 }

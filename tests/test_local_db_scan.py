@@ -24,6 +24,12 @@ def _make_pkg(name: str = "requests", version: str = "2.28.0", eco: str = "pypi"
     return Package(name=name, version=version, ecosystem=eco)
 
 
+def _local_freshness(*, stale: bool):
+    from agent_bom.vuln_freshness import VulnDataFreshness
+
+    return VulnDataFreshness(mode="local", sources=["OSV"], record_count=1, stale=stale)
+
+
 def _make_local_vuln(vuln_id: str = "CVE-2024-1111", severity: str = "high", cvss: float = 7.5):
     lv = MagicMock()
     lv.id = vuln_id
@@ -259,12 +265,12 @@ def test_cyclonedx_maven_purl_matches_groupid_artifact_advisories(tmp_path):
 
     def lookup_package_side_effect(_conn, ecosystem: str, name: str, version: str):
         lookup_calls.append((ecosystem, name, version))
-        if (ecosystem, name, version) == ("maven", "org.apache.logging.log4j:log4j-core", "2.14.1"):
+        if (ecosystem, name, version) == ("maven", "org.apache.logging.log4j/log4j-core", "2.14.1"):
             return [lv]
         return []
 
     def package_in_db_side_effect(_conn, ecosystem: str, name: str) -> bool:
-        return ecosystem == "maven" and name == "org.apache.logging.log4j:log4j-core"
+        return ecosystem == "maven" and name == "org.apache.logging.log4j/log4j-core"
 
     with (
         patch("agent_bom.db.schema.db_freshness_days", return_value=1),
@@ -276,7 +282,7 @@ def test_cyclonedx_maven_purl_matches_groupid_artifact_advisories(tmp_path):
         count, covered = _scan_packages_local_db(packages)
 
     assert pkg.lookup_names == ["log4j-core", "org.apache.logging.log4j:log4j-core"]
-    assert ("maven", "org.apache.logging.log4j:log4j-core", "2.14.1") in lookup_calls
+    assert ("maven", "org.apache.logging.log4j/log4j-core", "2.14.1") in lookup_calls
     assert count == 1
     assert covered == {"maven:log4j-core@2.14.1"}
     assert [v.id for v in pkg.vulnerabilities] == ["CVE-2021-44228"]
@@ -315,6 +321,7 @@ def test_scan_packages_skips_osv_for_db_covered_packages():
     db_key = "pypi:requests@2.28.0"
 
     with (
+        patch("agent_bom.vuln_freshness.compute_freshness", return_value=_local_freshness(stale=False)),
         patch("agent_bom.scanners._scan_packages_local_db", return_value=(1, {db_key})),
         patch("agent_bom.scanners._db_covered_ecosystems", return_value=set()),
         patch("agent_bom.scanners.query_osv_batch") as mock_osv,
@@ -352,6 +359,7 @@ def test_scan_packages_only_skips_exact_db_covered_version():
     newer = _make_pkg("requests", "2.31.0")
 
     with (
+        patch("agent_bom.vuln_freshness.compute_freshness", return_value=_local_freshness(stale=False)),
         patch("agent_bom.scanners._scan_packages_local_db", return_value=(1, {"pypi:requests@2.28.0"})),
         patch("agent_bom.scanners._db_covered_ecosystems", return_value=set()),
         patch("agent_bom.scanners.query_osv_batch", return_value={}) as mock_osv,
@@ -655,3 +663,28 @@ def test_scan_packages_offline_gap_warning_omits_empty_ecosystem_parens(monkeypa
     assert all("()" not in w for w in warnings), warnings
     # No double space left behind where the ecosystem list would have gone.
     assert all("ecosystem(s)  " not in w for w in warnings), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stale,offline,prefer_local,expected",
+    [(True, False, False, True), (True, False, True, True), (False, False, True, False), (True, True, False, False)],
+)
+async def test_stale_local_coverage_does_not_suppress_online_osv(stale, offline, prefer_local, expected):
+    from unittest.mock import AsyncMock
+
+    from agent_bom.scanners import ScanOptions, scan_packages
+
+    package = Package(name="requests", version="2.28.0", ecosystem="pypi")
+    with (
+        patch("agent_bom.scanners._scan_packages_local_db", return_value=(0, {"pypi:requests@2.28.0"})),
+        patch("agent_bom.scanners._db_covered_ecosystems", return_value={"PyPI"}),
+        patch("agent_bom.vuln_freshness.compute_freshness", return_value=_local_freshness(stale=stale)),
+        patch("agent_bom.scanners.query_osv_batch", new_callable=AsyncMock, return_value={}) as osv,
+        patch("agent_bom.scanners.record_scan_warning") as warning,
+    ):
+        await scan_packages([package], options=ScanOptions(offline=offline, prefer_local_db=prefer_local))
+    assert osv.called is expected
+
+    if not offline:
+        warning.assert_not_called()

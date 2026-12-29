@@ -1,8 +1,8 @@
 site_name: agent-bom
-site_description: Open security scanner and self-hosted control plane for AI, MCP, and cloud infrastructure
-site_url: https://msaad00.github.io/agent-bom
-repo_url: https://github.com/msaad00/agent-bom
-repo_name: msaad00/agent-bom
+site_description: "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach"
+site_url: https://koda-ai-studio.github.io/agent-bom
+repo_url: https://github.com/koda-ai-studio/agent-bom
+repo_name: koda-ai-studio/agent-bom
 edit_uri: edit/main/site-docs/
 docs_dir: site-docs
 
@@ -72,27 +72,34 @@ markdown_extensions:
 extra:
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/msaad00/agent-bom
+      link: https://github.com/koda-ai-studio/agent-bom
     - icon: fontawesome/brands/python
       link: https://pypi.org/project/agent-bom/
 
 nav:
   - Home: index.md
   - Getting Started:
+      - Start Here by Role: getting-started/start-by-role.md
       - Installation: getting-started/install.md
       - Quick Start: getting-started/quickstart.md
       - MCP Server Setup: getting-started/mcp-server.md
   - Features:
       - Scanning & Discovery: features/scanning.md
+      - Accuracy on Real Repositories: features/real-repository-accuracy.md
       - Cloud Posture and IaC Gates: features/cloud-posture.md
+      - Exceptions and Policy for IaC: features/iac-exceptions-policy.md
       - Blast Radius: features/blast-radius.md
       - Cloud Normalization: features/cloud-normalization.md
       - Compliance: features/compliance.md
       - Registry: features/registry.md
+      - MCP Server Risk Catalog: mcp-servers/index.md
       - Runtime Proxy: features/runtime-proxy.md
       - SBOM Generation: features/sbom.md
       - Hardware/Firmware Evidence Ingest: features/hardware-evidence.md
+      - GPU and AI Infrastructure: features/gpu-ai-infrastructure.md
       - Policy Engine: features/policy.md
+      - Import Lake Evidence: deployment/lake-evidence-ingestion.md
+      - Executive Brief: deployment/executive-brief.md
   - Deployment:
       - Overview: deployment/overview.md
       - Deploy Quickstart: deployment/quickstart.md
@@ -109,13 +116,14 @@ nav:
           - Runtime Operations: deployment/runtime-operations.md
           - Gateway Auto-Discovery: deployment/gateway-auto-discovery.md
       - Enterprise Controls:
-          - Hosted Authenticated Instance + Connect Your Cloud: deployment/authenticated-hosted-instance.md
+          - Authenticated Self-Hosted Instance + Connect Your Cloud: deployment/authenticated-hosted-instance.md
           - Enterprise Auth and Tenancy: deployment/enterprise-auth-and-tenancy.md
           - Data Access Boundaries: deployment/data-access-boundaries.md
           - Customer Data and Support Boundary: deployment/customer-data-and-support-boundary.md
           - Data Retention by Class: deployment/data-retention.md
           - Audit Chain vs Compliance Signing: deployment/audit-and-compliance-verification.md
-      - Operations Reference:
+  - Operations:
+      - Runbooks and Tuning:
           - Packaged API + UI Control Plane: deployment/control-plane-helm.md
           - Postgres Provisioning Workflow: deployment/postgres-provisioning.md
           - LLM Key Exposure Drill: deployment/llm-key-exposure-drill.md
@@ -127,7 +135,7 @@ nav:
           - SIEM Integration: deployment/siem-integration.md
           - Posture Event Streaming: deployment/posture-event-streaming.md
           - Grafana Dashboard: deployment/grafana.md
-      - Specialized Reference:
+      - Specialized Deployments and Backends:
           - Deployment Modes and Alignment: deployment/deployment-modes-and-alignment.md
           - AWS Company Rollout: deployment/aws-company-rollout.md
           - Enterprise MCP / Endpoint Pilot: deployment/enterprise-pilot.md
@@ -162,9 +170,11 @@ nav:
       - CLI Commands: reference/cli.md
       - CLI Debug Guide: reference/cli-debug.md
       - CLI Exit Codes and HTTP Status Mapping: reference/exit-codes.md
+      - Cloud Posture Grading: reference/cloud-posture-grading.md
       - Remediate Output Contract: reference/remediate-output.md
       - Configuration: reference/configuration.md
   - Integrations:
+      - GitHub Action: integrations/github-action.md
       - Smithery: integrations/smithery.md
   - API Reference:
       - Python API: api/python-sdk.md
@@ -179,3 +189,5 @@ nav:
       - Overview: skills/index.md
   - Contributing: contributing.md
   - Security: security.md
+  - Privacy: privacy.md
+  - Terms: terms.md

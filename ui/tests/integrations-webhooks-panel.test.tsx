@@ -96,10 +96,15 @@ describe("WebhooksPanel", () => {
     fireEvent.click(scope.getByRole("button", { name: /Test/i }));
     await waitFor(() => expect(apiMock.testWebhookSubscription).toHaveBeenCalledWith("wh-1"));
 
-    fireEvent.click(scope.getByRole("button", { name: /Disable/i }));
+    // Dispatch proves the request started; the table stays busy until its
+    // refreshed subscription/outbox reads finish. Query the current table.
+    const action = (name: RegExp) => within(screen.getByTestId("webhooks-table")).getByRole("button", { name });
+    await waitFor(() => expect(action(/Disable/i)).toBeEnabled());
+    fireEvent.click(action(/Disable/i));
     await waitFor(() => expect(apiMock.disableWebhookSubscription).toHaveBeenCalledWith("wh-1"));
 
-    fireEvent.click(scope.getByRole("button", { name: /Delete/i }));
+    await waitFor(() => expect(action(/Delete/i)).toBeEnabled());
+    fireEvent.click(action(/Delete/i));
     await waitFor(() => expect(apiMock.deleteWebhookSubscription).toHaveBeenCalledWith("wh-1"));
   });
 
@@ -115,4 +120,18 @@ describe("WebhooksPanel", () => {
     expect(await screen.findByText(/Viewing only/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /New subscription/i })).toBeDisabled();
   });
+});
+
+
+it("preserves subscriptions without converting failed delivery telemetry to zero", async () => {
+  apiMock.listWebhookOutbox.mockRejectedValueOnce(new Error("unavailable"));
+  render(<WebhooksPanel />);
+  expect(await screen.findByText("https://hooks.example.com/•••")).toBeInTheDocument();
+  expect(screen.getByText("Delivery telemetry unavailable")).toBeInTheDocument();
+  for (const label of ["Outbox pending", "Delivered", "Dead-letter"]) {
+    expect(screen.getByText(label).parentElement?.parentElement).toHaveTextContent("Unavailable");
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(screen.queryByText("Delivery telemetry unavailable")).not.toBeInTheDocument());
+  expect(screen.getByText("Delivered").parentElement?.parentElement).toHaveTextContent("5");
 });

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from agent_bom.constants import is_credential_key
+from agent_bom.domain.agent_model import agent_record_counts_as_agent
+from agent_bom.domain.mcp_model import agent_is_repository_inventory, surface_counts_as_mcp_server
 
 
 def _vuln_color(count: int) -> str:
@@ -14,6 +16,23 @@ def _vuln_color(count: int) -> str:
     if count <= 8:
         return "#f97316"  # orange
     return "#ef4444"  # red
+
+
+def _reported_agent_count(agents_data: list[dict]) -> int:
+    """Count agents with the same judgement ``scan`` uses (``AIBOMReport.total_agents``)."""
+    return sum(1 for agent in agents_data if agent_record_counts_as_agent(agent))
+
+
+def _is_repository_inventory(agent: dict) -> bool:
+    """A repository's scan inventory is not an agent, so the topology does not draw one."""
+    servers = agent.get("mcp_servers", [])
+    return agent_is_repository_inventory(
+        agent.get("source"), [(srv.get("surface"), srv.get("command")) for srv in servers], agent.get("metadata")
+    )
+
+
+def _agent_vulnerability_count(servers: list[dict]) -> int:
+    return sum(len(pkg.get("vulnerabilities", [])) for srv in servers for pkg in srv.get("packages", []))
 
 
 def build_agent_mesh(agents_data: list[dict], blast_radius: list[dict] | None = None) -> dict:
@@ -48,12 +67,10 @@ def build_agent_mesh(agents_data: list[dict], blast_radius: list[dict] | None = 
     for agent in agents_data:
         agent_name = agent.get("name", "unknown")
         servers = agent.get("mcp_servers", [])
+        if _is_repository_inventory(agent):
+            continue
 
-        # Count agent-level vulns
-        agent_vuln_count = 0
-        for srv in servers:
-            for pkg in srv.get("packages", []):
-                agent_vuln_count += len(pkg.get("vulnerabilities", []))
+        agent_vuln_count = _agent_vulnerability_count(servers)
 
         # Agent node
         agent_id = f"agent:{agent_name}"
@@ -77,7 +94,7 @@ def build_agent_mesh(agents_data: list[dict], blast_radius: list[dict] | None = 
 
         for srv in servers:
             srv_name = srv.get("name", "unknown")
-            total_servers += 1
+            total_servers += int(surface_counts_as_mcp_server(srv.get("surface"), srv.get("discovery_sources") or ()))
             pkgs = srv.get("packages", [])
             tools = srv.get("tools", [])
             total_packages += len(pkgs)
@@ -174,7 +191,7 @@ def build_agent_mesh(agents_data: list[dict], blast_radius: list[dict] | None = 
         "nodes": nodes,
         "edges": edges,
         "stats": {
-            "total_agents": len(agents_data),
+            "total_agents": _reported_agent_count(agents_data),
             "total_servers": total_servers,
             "total_packages": total_packages,
             "total_tools": total_tools,

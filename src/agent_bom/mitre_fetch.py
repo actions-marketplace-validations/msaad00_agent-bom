@@ -17,12 +17,16 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import httpx
+from agent_bom.storage import state_home
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -64,13 +68,19 @@ TOP_TACTIC_PHASE_NAMES = frozenset(
 _CATALOG_SCHEMA_VERSION = 1
 _FETCH_TIMEOUT = 60
 _BUNDLED_CATALOG_PATH = Path(__file__).with_name("data") / "mitre_attack_catalog.json"
-_DEFAULT_SYNC_PATH = Path.home() / ".agent-bom" / "catalogs" / "mitre_attack_catalog.json"
+# Test/embedding override; ``None`` resolves under the active state dir per call.
+_DEFAULT_SYNC_PATH: Path | None = None
+_SYNC_FILENAME = "mitre_attack_catalog.json"
 _ALLOWED_CATALOG_MODES = {"auto", "bundled", "synced", "refresh"}
 
 
 def _sync_catalog_path() -> Path:
     override = os.environ.get("AGENT_BOM_MITRE_CATALOG_PATH", "").strip()
-    return Path(override).expanduser() if override else _DEFAULT_SYNC_PATH
+    if override:
+        return Path(override).expanduser()
+    if _DEFAULT_SYNC_PATH is not None:
+        return _DEFAULT_SYNC_PATH
+    return state_home.state_path("catalogs", _SYNC_FILENAME)
 
 
 def _catalog_mode() -> str:
@@ -122,11 +132,37 @@ def get_catalog_metadata() -> dict:
     return _catalog_metadata(build_catalog())
 
 
+_PARSED_CATALOGS: dict[tuple[str, int, int, bool], dict] = {}
+_PARSED_CATALOGS_LOCK = threading.Lock()
+
+
 def _load_catalog_file(path: Path) -> Optional[dict]:
-    if not path.exists():
-        return None
+    """Parsed catalog at ``path``, reused while its mtime and size are unchanged.
+
+    The bundled catalog is several MB; per-finding enrichment would otherwise
+    re-read and re-parse it once per vulnerability.
+    """
     try:
-        data = json.loads(path.read_text())
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_mtime_ns, stat.st_size, path == _sync_catalog_path())
+    with _PARSED_CATALOGS_LOCK:
+        cached = _PARSED_CATALOGS.get(key)
+    if cached is None:
+        cached = _parse_catalog_file(path)
+        if cached is None:
+            return None
+        with _PARSED_CATALOGS_LOCK:
+            for stale in [k for k in _PARSED_CATALOGS if k[0] == key[0]]:
+                del _PARSED_CATALOGS[stale]
+            _PARSED_CATALOGS[key] = cached
+    return dict(cached)
+
+
+def _parse_catalog_file(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Failed to read MITRE catalog %s: %s", path, exc)
         return None
@@ -160,9 +196,17 @@ def _load_synced_catalog() -> Optional[dict]:
     return _load_catalog_file(_sync_catalog_path())
 
 
+def _http_client() -> httpx.Client:
+    # httpx costs ~150 ms to import and only network sync needs it; the
+    # bundled catalog is read on every CLI start through compliance coverage.
+    import httpx
+
+    return httpx.Client(timeout=_FETCH_TIMEOUT, follow_redirects=True)
+
+
 def _fetch_json(url: str) -> Optional[dict]:
     try:
-        with httpx.Client(timeout=_FETCH_TIMEOUT, follow_redirects=True) as client:
+        with _http_client() as client:
             resp = client.get(url)
             resp.raise_for_status()
             return resp.json()
@@ -173,7 +217,7 @@ def _fetch_json(url: str) -> Optional[dict]:
 
 def _fetch_text(url: str) -> Optional[str]:
     try:
-        with httpx.Client(timeout=_FETCH_TIMEOUT, follow_redirects=True) as client:
+        with _http_client() as client:
             resp = client.get(url)
             resp.raise_for_status()
             return resp.text
@@ -370,7 +414,7 @@ def _normalize_catalog(
 
 def _write_catalog(catalog: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(catalog, separators=(",", ":")))
+    path.write_text(json.dumps(catalog, separators=(",", ":")), encoding="utf-8")
 
 
 def _refresh_from_upstream(source: str) -> Optional[dict]:

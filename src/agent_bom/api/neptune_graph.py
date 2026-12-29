@@ -12,33 +12,31 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, NoReturn, Protocol, Sequence, cast
 
+from agent_bom.api.storage.neptune_results import normalize_neptune_result as _normalize_result
+from agent_bom.core.graph_backend_errors import NeptuneGraphStoreConfigError as NeptuneGraphStoreConfigError
+from agent_bom.core.graph_backend_errors import NeptuneGraphStoreError as NeptuneGraphStoreError
+from agent_bom.core.graph_backend_errors import NeptuneGraphStoreUnsupportedOperationError as NeptuneGraphStoreUnsupportedOperationError
+from agent_bom.db.graph_store import normalize_snapshot_kind
 from agent_bom.graph import EntityType, RelationshipType, UnifiedEdge, UnifiedGraph, UnifiedNode
 from agent_bom.graph.analysis import GraphAnalysisStatus, analysis_status_map_from_dict, analysis_status_map_to_dict
 from agent_bom.graph.container import apply_node_budget
 from agent_bom.graph.severity_floor import node_passes_severity_floor
 
 if TYPE_CHECKING:
+    from agent_bom.graph.correlation import CorrelationRunStatus, GraphCorrelationRun
     from agent_bom.graph.delta_digest import PriorSnapshotDigest
+    from agent_bom.graph.snapshot_paths import SnapshotPath
 
-
-class NeptuneGraphStoreError(RuntimeError):
-    """Base error for Neptune graph backend failures."""
-
-
-class NeptuneGraphStoreConfigError(NeptuneGraphStoreError):
-    """Raised when the Neptune backend is selected without required config."""
-
-
-class NeptuneGraphStoreUnsupportedOperationError(NeptuneGraphStoreError):
-    """Raised for GraphStoreProtocol operations not yet implemented by Neptune."""
+__all__ = ["NeptuneGraphStoreError"]  # fmt: skip
 
 
 class GremlinClientProtocol(Protocol):
     """Small gremlin-python-compatible surface used by the adapter."""
 
-    def submit(self, query: str, bindings: dict[str, Any] | None = None) -> Any: ...
+    def submit(self, query: str, bindings: dict[str, Any] | None = None) -> Any:
+        """Submit a Gremlin query with bindings and return the result set."""
 
 
 def neptune_graph_backend_enabled() -> bool:
@@ -106,20 +104,6 @@ def _relationship_value(value: RelationshipType | str) -> str:
     return value.value if isinstance(value, RelationshipType) else str(value)
 
 
-def _normalize_result(result: Any) -> list[Any]:
-    """Normalize gremlin-python futures and simple fake-client lists."""
-
-    if hasattr(result, "all"):
-        result = result.all()
-    if hasattr(result, "result"):
-        result = result.result()
-    if result is None:
-        return []
-    if isinstance(result, list):
-        return result
-    return [result]
-
-
 def _first(value: Any, default: Any = "") -> Any:
     if isinstance(value, list):
         return value[0] if value else default
@@ -160,6 +144,10 @@ class NeptuneGraphStore:
     def __init__(self, config: NeptuneGraphConfig | None = None, client: GremlinClientProtocol | None = None) -> None:
         self.config = config or NeptuneGraphConfig.from_env()
         self._client = client or _client_from_config(self.config)
+
+    def check_readiness(self) -> None:
+        """No bounded remote readiness contract is implemented for Neptune."""
+        self._unsupported("check_readiness")
 
     def _submit(self, query: str, bindings: dict[str, Any] | None = None) -> list[Any]:
         return _normalize_result(self._client.submit(query, bindings or {}))
@@ -262,6 +250,10 @@ class NeptuneGraphStore:
         interaction_risks: Iterable[Any] = (),
         analysis_status: Mapping[str, GraphAnalysisStatus] | None = None,
         created_at: str = "",
+        snapshot_kind: str = "scan",
+        correlation_id: str = "",
+        evidence_manifest_sha256: str = "",
+        write_generation: str = "",
     ) -> dict[str, int]:
         """Persist a snapshot from node/edge iterables.
 
@@ -271,6 +263,10 @@ class NeptuneGraphStore:
         NOT yet realise the #4055 peak-RSS bound the SQLite/Postgres streaming
         paths do — see the PR notes. Neptune is not the millions-of-nodes target.
         """
+        if write_generation:
+            self._unsupported("generation-owned snapshot persistence")
+        if snapshot_kind != "scan" or correlation_id or evidence_manifest_sha256:
+            self._unsupported("correlation snapshot persistence")
         graph = UnifiedGraph(scan_id=scan_id, tenant_id=tenant_id, created_at=created_at)
         for node in nodes:
             graph.add_node(node)
@@ -294,11 +290,26 @@ class NeptuneGraphStore:
         graph = self.load_graph(tenant_id=tenant_id, scan_id=scan_id)
         return digest_from_graph(graph)
 
-    def latest_snapshot_id(self, *, tenant_id: str = "") -> str:
+    def snapshot_identity(self, *, tenant_id: str = "", scan_id: str = "", for_paging: bool = False) -> tuple[str, str]:
+        raise NotImplementedError("Generation-pinned graph pages are not supported by this backend")
+
+    def latest_snapshot_id(self, *, tenant_id: str = "", snapshot_kind: str = "scan") -> str:
+        snapshot_kind = normalize_snapshot_kind(snapshot_kind)
+        if snapshot_kind != "scan":
+            return ""
         snapshots = self.list_snapshots(tenant_id=tenant_id, limit=1)
         return snapshots[0]["scan_id"] if snapshots else ""
 
-    def previous_snapshot_id(self, *, tenant_id: str = "", before_scan_id: str = "") -> str:
+    def previous_snapshot_id(
+        self,
+        *,
+        tenant_id: str = "",
+        before_scan_id: str = "",
+        snapshot_kind: str = "scan",
+    ) -> str:
+        snapshot_kind = normalize_snapshot_kind(snapshot_kind)
+        if snapshot_kind != "scan":
+            return ""
         snapshots = self.list_snapshots(tenant_id=tenant_id, limit=1000)
         for index, snapshot in enumerate(snapshots):
             if snapshot["scan_id"] == before_scan_id and index + 1 < len(snapshots):
@@ -319,6 +330,79 @@ class NeptuneGraphStore:
             bindings,
         )
         return [self._snapshot_from_record(row) for row in rows]
+
+    def snapshots_by_ids(self, *, tenant_id: str, scan_ids: set[str]) -> list[dict[str, Any]]:
+        self._unsupported("snapshots_by_ids")
+
+    def create_correlation_run(self, run: "GraphCorrelationRun") -> tuple["GraphCorrelationRun", bool]:
+        self._unsupported("create_correlation_run")
+
+    def get_correlation_run(self, *, tenant_id: str, correlation_id: str) -> "GraphCorrelationRun | None":
+        self._unsupported("get_correlation_run")
+
+    def get_correlation_run_by_idempotency_key(
+        self,
+        *,
+        tenant_id: str,
+        idempotency_key: str,
+    ) -> "GraphCorrelationRun | None":
+        self._unsupported("get_correlation_run_by_idempotency_key")
+
+    def complete_correlation_run(
+        self,
+        graph: UnifiedGraph,
+        *,
+        result_manifest: Mapping[str, Any],
+        manifest_sha256: str,
+        completed_at: str = "",
+        execution_owner: str = "",
+        snapshot_paths: Sequence[SnapshotPath] | None = None,
+    ) -> "GraphCorrelationRun":
+        self._unsupported("complete_correlation_run")
+
+    def list_correlation_runs(self, *, tenant_id: str, limit: int = 100) -> list["GraphCorrelationRun"]:
+        self._unsupported("list_correlation_runs")
+
+    def count_active_correlation_runs(self, *, tenant_id: str) -> int:
+        self._unsupported("count_active_correlation_runs")
+
+    def claim_correlation_run_execution(
+        self,
+        *,
+        tenant_id: str,
+        correlation_id: str,
+        owner_token: str,
+        lease_seconds: int,
+        now: str,
+    ) -> "GraphCorrelationRun | None":
+        self._unsupported("claim_correlation_run_execution")
+
+    def heartbeat_correlation_run_execution(
+        self,
+        *,
+        tenant_id: str,
+        correlation_id: str,
+        owner_token: str,
+        lease_seconds: int,
+        now: str,
+    ) -> bool:
+        self._unsupported("heartbeat_correlation_run_execution")
+
+    def update_correlation_run(
+        self,
+        *,
+        tenant_id: str,
+        correlation_id: str,
+        status: CorrelationRunStatus,
+        manifest_sha256: str = "",
+        result_manifest: Mapping[str, Any] | None = None,
+        output_scan_id: str = "",
+        failure_code: str = "",
+        started_at: str = "",
+        completed_at: str = "",
+        execution_owner: str = "",
+    ) -> "GraphCorrelationRun":
+        self._unsupported("update_correlation_run")
 
     def graph_history(self, *, tenant_id: str = "", limit: int = 50, since: str | None = None) -> dict[str, Any]:
         self._unsupported("graph_history")
@@ -351,12 +435,13 @@ class NeptuneGraphStore:
         )
         if snapshot_rows:
             graph.analysis_status = analysis_status_map_from_dict(_json_loads(snapshot_rows[0].get("analysis_status_json"), {}))
+            graph.created_at = str(_first(snapshot_rows[0].get("created_at"))) or graph.created_at
         node_rows = self._submit(
             "g.V().hasLabel('abom_node').has('tenant_id', tenant_id).has('scan_id', scan_id).valueMap()",
             {"tenant_id": tenant, "scan_id": scan},
         )
         for row in node_rows:
-            node = self._node_from_record(row)
+            node = self._node_from_record(row, stored_at=graph.created_at)
             entity_value = node.entity_type.value if hasattr(node.entity_type, "value") else str(node.entity_type)
             if entity_types and entity_value not in entity_types:
                 continue
@@ -367,9 +452,9 @@ class NeptuneGraphStore:
             graph.add_node(node)
         edge_rows = self._edge_rows(tenant_id=tenant, scan_id=scan)
         for row in edge_rows:
-            edge = self._edge_from_record(row)
+            edge = self._edge_from_record(row, stored_at=graph.created_at)
             if edge.source in graph.nodes and edge.target in graph.nodes:
-                graph.add_edge(edge)
+                graph.add_stored_edge(edge)
         # No query-side limit on this backend; cap after the load so the
         # declared completeness contract matches every other store.
         return apply_node_budget(graph, node_budget)
@@ -442,6 +527,23 @@ class NeptuneGraphStore:
         count = rows[0].get("count", 0) if isinstance(rows[0], dict) else rows[0]
         return int(_first(count, 0) or 0)
 
+    def delete_snapshot(self, *, tenant_id: str, scan_id: str, expected_generation: str | None = None) -> int:
+        """Remove one tenant-scoped snapshot from the experimental backend."""
+        if expected_generation is not None:
+            self._unsupported("generation-owned snapshot rollback")
+        rows = self._submit(
+            """
+            g.V().has('tenant_id', tenant_id).has('scan_id', scan_id).fold().
+              project('count').by(count(local)).
+              sideEffect(unfold().drop())
+            """,
+            {"tenant_id": tenant_id or "default", "scan_id": scan_id},
+        )
+        if not rows:
+            return 0
+        count = rows[0].get("count", 0) if isinstance(rows[0], dict) else rows[0]
+        return int(_first(count, 0) or 0)
+
     def snapshot_stats(
         self,
         *,
@@ -481,7 +583,7 @@ class NeptuneGraphStore:
         }
 
     @staticmethod
-    def _node_from_record(row: dict[str, Any]) -> UnifiedNode:
+    def _node_from_record(row: dict[str, Any], *, stored_at: str = "") -> UnifiedNode:
         payload = _json_loads(row.get("payload_json"), {})
         if payload:
             return UnifiedNode.from_dict(payload)
@@ -489,10 +591,11 @@ class NeptuneGraphStore:
             id=str(_first(row.get("node_id"))),
             entity_type=EntityType(str(_first(row.get("entity_type")))),
             label=str(_first(row.get("label"))),
+            first_seen=stored_at,
         )
 
     @staticmethod
-    def _edge_from_record(row: dict[str, Any]) -> UnifiedEdge:
+    def _edge_from_record(row: dict[str, Any], *, stored_at: str = "") -> UnifiedEdge:
         payload = _json_loads(row.get("payload_json"), {})
         if payload:
             return UnifiedEdge.from_dict(payload)
@@ -503,6 +606,7 @@ class NeptuneGraphStore:
             traversable=_bool_value(row.get("traversable"), True),
             valid_from=str(_first(row.get("valid_from"))),
             valid_to=str(_first(row.get("valid_to"))) or None,
+            first_seen=stored_at,
         )
 
     def _unsupported(self, name: str) -> NoReturn:
@@ -540,6 +644,9 @@ class NeptuneGraphStore:
 
     def attack_paths(self, **_kwargs: Any) -> tuple[str, str, list[Any], int]:
         self._unsupported("attack_paths")
+
+    def incident_edges_page(self, **_kwargs: Any) -> dict[str, Any] | None:
+        self._unsupported("incident_edges_page")
 
     def node_context(self, **_kwargs: Any) -> dict[str, Any] | None:
         self._unsupported("node_context")

@@ -17,10 +17,21 @@ Published schemas:
 
 - `agent-mode-envelope.schema.json` - machine-readable CLI envelope returned
   by `--agent-mode` for assistant and automation callers.
-- `scan-report.schema.json` - top-level AI-BOM JSON scan output.
+- `scan-report.schema.json` - top-level AI-BOM JSON scan output, schema 1.0.
+  `scan -f json` writes this shape by default in 0.115.x (`--report-format v1`,
+  alias `legacy`); `--report-format v2` writes the [v2 report](../v2/README.md),
+  which expands to exactly this shape and becomes the default in 0.116.0.
+  `POST /v1/results/push` stores this shape for either version.
 - `graph-export.schema.json` - graph nodes, edges, and materialized attack
-  paths.
-- `fleet-snapshot.schema.json` - tenant/fleet agent posture rows.
+  paths. HTTP dependency exports include authenticated tenant and job scope,
+  canonical `entity_type`/`relationship` fields, and retained `kind` aliases.
+  Relationship evidence retains its existing object form; the schema also
+  accepts legacy receipt arrays. Scan reports validate the `result` inside the
+  HTTP job envelope, not the envelope itself.
+- `fleet-snapshot.schema.json` - tenant/fleet agent posture rows from `GET /v1/fleet/agents`.
+  `agent_name` retains the existing `name` field as an additive alias. `last_seen`
+  is the latest recorded scan or discovery timestamp, and is null when neither
+  is available; edits to a registry row do not imply a new observation.
 - `finding-feedback.schema.json` - tenant finding feedback and suppression
   lifecycle records.
 - `audit-export.schema.json` - signed audit export envelope returned by

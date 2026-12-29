@@ -128,7 +128,7 @@ def _needs_baseline_stamp(url: str) -> bool:
 
 def _run_alembic(root: Path, config_path: str, *args: str) -> None:
     cmd = ["alembic", "-c", config_path, *args]
-    print("+", " ".join(cmd), flush=True)
+    print("+", " ".join(cmd), flush=True)  # noqa: T201 -- migration CLI progress
     subprocess.check_call(cmd, cwd=str(root))
 
 
@@ -151,6 +151,54 @@ def _runtime_credential(url_name: str, password_file_name: str, expected_role: s
     if not password:
         raise SystemExit(f"error: {url_name} must supply a non-empty runtime-role password")
     return raw_url, password
+
+
+# Runtime roles never migrate. ``20261023_02`` revokes their writes on
+# ``alembic_version``, so a deployment that historically migrated as one would
+# revoke its own ledger access mid-upgrade and fail on the next revision.
+RUNTIME_ROLES_REFUSED_FOR_MIGRATION = frozenset({"agent_bom_app", "agent_bom_rls_maintenance"})
+
+
+def assert_migration_role(connection: Any) -> str:
+    """Refuse to migrate as a runtime role; return the connected role name.
+
+    Issues only ``SELECT current_user``. The error names the role and the
+    requirement, never the DSN: the URL may embed a password.
+    """
+    role = str(connection.exec_driver_sql("SELECT current_user").scalar() or "")
+    if role in RUNTIME_ROLES_REFUSED_FOR_MIGRATION:
+        raise RuntimeError(
+            f"ALEMBIC_DATABASE_URL connects as runtime role {role!r}; schema migrations must run as the "
+            "Postgres bootstrap/admin (migration owner) role. Runtime roles cannot write alembic_version "
+            "(revision 20261023_02), so migrating as one fails partway through. Point ALEMBIC_DATABASE_URL "
+            "(and ALEMBIC_DATABASE_PASSWORD_FILE) at the admin credential."
+        )
+    return role
+
+
+def configure_bootstrap_credentials(connection: Any) -> None:
+    """Supply baseline role passwords only inside the migration transaction.
+
+    Fresh managed databases do not run the Compose init wrapper. Reuse its
+    transaction-local settings so init.sql creates and hardens the fixed roles
+    before runtime-schema.sql grants privileges. Validate all supplied
+    identities before sending any credentials to Postgres; absent credentials
+    retain the existing out-of-band provisioning path.
+    """
+    credentials = (
+        ("init.app_password", _runtime_credential("AGENT_BOM_POSTGRES_URL", "AGENT_BOM_POSTGRES_PASSWORD_FILE", "agent_bom_app")),
+        (
+            "init.maintenance_password",
+            _runtime_credential(
+                "AGENT_BOM_POSTGRES_MAINTENANCE_URL",
+                "AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE",
+                "agent_bom_maintenance",
+            ),
+        ),
+    )
+    for setting, resolved in credentials:
+        if resolved is not None:
+            connection.exec_driver_sql("SELECT set_config(%s, %s, true)", (setting, resolved[1]))
 
 
 def _reconcile_runtime_role_passwords(admin_url: str) -> None:
@@ -231,6 +279,92 @@ def _reconcile_runtime_role_passwords(admin_url: str) -> None:
         engine.dispose()
 
 
+# Required CONNECTION LIMIT per fixed runtime role. Helm derives both from the
+# replica counts and pool sizes it renders; other installs leave them unset.
+CONNECTION_LIMIT_ENV = (
+    ("agent_bom_app", "AGENT_BOM_POSTGRES_APP_CONNECTION_LIMIT"),
+    ("agent_bom_maintenance", "AGENT_BOM_POSTGRES_MAINTENANCE_CONNECTION_LIMIT"),
+)
+_ROLE_LIMIT_SQL = """
+    SELECT t.rolconnlimit,
+           s.rolsuper OR (s.rolcreaterole AND EXISTS (
+             SELECT 1 FROM pg_auth_members m
+             WHERE m.member = s.oid AND m.roleid = t.oid AND m.admin_option
+           ))
+    FROM pg_roles t, pg_roles s
+    WHERE s.rolname = session_user AND t.rolname = %s
+"""
+
+
+def required_connection_limits() -> dict[str, int]:
+    required: dict[str, int] = {}
+    for role, name in CONNECTION_LIMIT_ENV:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value < 1:
+            raise SystemExit(f"error: {name} must be a positive integer, got {raw!r}")
+        required[role] = value
+    return required
+
+
+def reconcile_connection_limits(connection: Any, required: dict[str, int]) -> None:
+    """Raise each runtime role's CONNECTION LIMIT to cover what its processes can open; never lower one.
+
+    A limit of 0 is an operator's lock on the role and is kept, with a warning.
+    """
+    for role, needed in required.items():
+        row = connection.execute(_ROLE_LIMIT_SQL, (role,)).fetchone()
+        if row is None:
+            print(f"compose-migrate: role {role} does not exist; give it CONNECTION LIMIT {needed} or more", flush=True)  # noqa: T201
+            continue
+        current, can_alter = int(row[0]), bool(row[1])
+        if current == -1 or current >= needed:
+            continue
+        if current == 0:
+            print(  # noqa: T201
+                f"compose-migrate: warning: {role} CONNECTION LIMIT is 0 (locked); left unchanged. "
+                f"To let it connect: ALTER ROLE {role} CONNECTION LIMIT {needed}",
+                flush=True,
+            )
+            continue
+        if not can_alter:
+            raise SystemExit(
+                f"error: {role} CONNECTION LIMIT is {current}, below the {needed} connections the configured replicas can open, "
+                f"and the migration role cannot change it. Run as a role administrator: ALTER ROLE {role} CONNECTION LIMIT {needed}"
+            )
+        # Role names come from CONNECTION_LIMIT_ENV and the limit is an int.
+        connection.execute(f"ALTER ROLE {role} CONNECTION LIMIT {int(needed)}")
+        print(f"compose-migrate: {role} CONNECTION LIMIT {current} -> {needed}", flush=True)  # noqa: T201
+    row = connection.execute("SELECT current_setting('max_connections')").fetchone()
+    server_max = int(row[0]) if row else 0
+    total = sum(required.values())
+    if server_max and total > server_max:
+        print(  # noqa: T201
+            f"compose-migrate: warning: max_connections={server_max} is below the {total} connections the runtime roles may open; "
+            "raise max_connections or lower controlPlane.postgres.pool.maxSize",
+            flush=True,
+        )
+
+
+def _reconcile_runtime_role_connection_limits(admin_url: str) -> None:
+    required = required_connection_limits()
+    if not required:
+        return
+    import sqlalchemy
+
+    engine = sqlalchemy.create_engine(admin_url)
+    try:
+        with engine.begin() as conn:
+            reconcile_connection_limits(conn.connection.driver_connection, required)
+    finally:
+        engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Postgres migrations and reconcile the fixed runtime roles.")
     parser.add_argument("--config", default=ALEMBIC_CONFIG, help="Alembic configuration path relative to the repository root.")
@@ -241,14 +375,15 @@ def main(argv: list[str] | None = None) -> int:
     # Keep PASSWORD_FILE for operator diagnostics; ALEMBIC_DATABASE_URL now
     # carries the admin secret only in this child process.
     if _needs_baseline_stamp(url):
-        print(
+        print(  # noqa: T201 -- migration CLI progress
             f"compose-migrate: init.sql baseline detected without alembic_version; stamping {BASELINE_REVISION}",
             flush=True,
         )
         _run_alembic(root, args.config, "stamp", BASELINE_REVISION)
     _run_alembic(root, args.config, "upgrade", "head")
     _reconcile_runtime_role_passwords(url)
-    print("compose-migrate: upgrade head OK", flush=True)
+    _reconcile_runtime_role_connection_limits(url)
+    print("compose-migrate: upgrade head OK", flush=True)  # noqa: T201 -- migration CLI progress
     return 0
 
 

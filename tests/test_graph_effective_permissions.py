@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.effective_permissions import apply_effective_permissions
@@ -358,36 +360,104 @@ def test_scanner_privilege_level_admin_is_honored_without_document():
     assert g.nodes["role:svc"].attributes.get("admin_equivalence_basis") == "scanner_actions"
 
 
-def test_capped_graph_surfaces_skipped_signal():
-    # Past the principal cap, the overlay returns 0 escalations but must mark the
-    # result 'skipped' so consumers do not read a large estate as 'genuinely none'.
-    from agent_bom.graph.effective_permissions import _MAX_PRINCIPALS
+@pytest.mark.parametrize(
+    "statements",
+    [
+        [{"Effect": "Allow", "Action": "*", "Resource": "*"}, {"Effect": "Deny", "Action": "*", "Resource": "*"}],
+        [{"Effect": "Allow", "Action": "iam:*", "Resource": "arn:aws:iam::111122223333:user/self-service"}],
+        [{"Effect": "Allow", "Action": "*", "Resource": "*", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}}}],
+    ],
+    ids=["explicit-deny", "resource-scoped", "condition-unresolved"],
+)
+def test_policy_evaluation_precedes_scanner_admin_classification(statements):
+    from agent_bom.cloud.aws import _classify_policy_actions, _policy_actions_from_document
 
+    document = {"Version": "2012-10-17", "Statement": statements}
+    # The AWS collector emits both the action-only classification and raw document.
+    privilege = _classify_policy_actions(_policy_actions_from_document(document))
+    assert privilege == "admin"
     g = UnifiedGraph(scan_id="s", tenant_id="t")
-    for i in range(_MAX_PRINCIPALS + 1):
-        g.add_node(UnifiedNode(id=f"user:{i}", entity_type=EntityType.USER, label=f"u{i}"))
+    for node_id, kind in [("user:alice", EntityType.USER), ("role:restricted", EntityType.ROLE), ("cloud:x", EntityType.CLOUD_RESOURCE)]:
+        g.add_node(UnifiedNode(id=node_id, entity_type=kind, label=node_id))
+    g.add_node(
+        UnifiedNode(
+            id="pol:restricted",
+            entity_type=EntityType.POLICY,
+            label="restricted",
+            attributes={"privilege_level": privilege, "policy_document": document},
+        )
+    )
+    g.add_edge(UnifiedEdge(source="user:alice", target="role:restricted", relationship=RelationshipType.ASSUMES))
+    g.add_edge(UnifiedEdge(source="role:restricted", target="pol:restricted", relationship=RelationshipType.ATTACHED))
+    g.add_edge(UnifiedEdge(source="role:restricted", target="cloud:x", relationship=RelationshipType.CAN_ACCESS))
+
     stats = apply_effective_permissions(g)
-    assert stats["privilege_escalations"] == 0
-    assert stats["skipped"] is True
-    assert "principal_cap_exceeded" in stats["skipped_reason"]
+
+    assert g.nodes["role:restricted"].attributes.get("admin_equivalent") is not True
+    assert g.nodes["role:restricted"].attributes.get("admin_equivalence_basis") == "policy_evaluation"
+    assert g.nodes["user:alice"].attributes.get("escalates_to_admin") is not True
+    assert stats["admin_via_scanner"] == 0
+    assert all("admin-privileged" not in risk.description for risk in g.interaction_risks)
 
 
-def test_capped_graph_persists_skipped_analysis_status_on_graph():
-    # The capped result must ALSO be persisted on the graph's analysis_status map
-    # (the same honest SKIPPED contract fusion uses) so the read API can report
-    # "escalation NOT computed" rather than letting 0 escalations read as clean.
-    from agent_bom.graph.effective_permissions import _MAX_PRINCIPALS
-
+def test_partial_policy_retains_degraded_scanner_admin_classification():
     g = UnifiedGraph(scan_id="s", tenant_id="t")
-    for i in range(_MAX_PRINCIPALS + 1):
-        g.add_node(UnifiedNode(id=f"user:{i}", entity_type=EntityType.USER, label=f"u{i}"))
+    g.add_node(UnifiedNode(id="role:svc", entity_type=EntityType.ROLE, label="svc"))
+    g.add_node(
+        UnifiedNode(
+            id="pol:partial",
+            entity_type=EntityType.POLICY,
+            label="partial",
+            attributes={"privilege_level": "admin", "policy_document": _PARTIAL_DOC},
+        )
+    )
+    g.add_edge(UnifiedEdge(source="role:svc", target="pol:partial", relationship=RelationshipType.ATTACHED))
+
     apply_effective_permissions(g)
-    status = g.analysis_status.get("effective_permissions")
-    assert status is not None
-    assert status.status.value == "skipped"
-    assert "principal_cap_exceeded" in status.reason_codes
-    # surfaces through stats() the API already serializes
-    assert g.stats()["analysis_status"]["effective_permissions"]["status"] == "skipped"
+
+    assert g.nodes["role:svc"].attributes.get("admin_equivalent") is True
+    assert g.nodes["role:svc"].attributes.get("admin_equivalence_basis") == "scanner_actions"
+
+
+@pytest.mark.parametrize("effect,expected_admin", [("Allow", True), ("Deny", False)])
+def test_unfetched_admin_policy_is_suppressed_only_by_explicit_deny(effect, expected_admin):
+    g = UnifiedGraph(scan_id="s", tenant_id="t")
+    g.add_node(UnifiedNode(id="role:svc", entity_type=EntityType.ROLE, label="svc"))
+    for policy_id, attrs in [
+        ("pol:unfetched", {"privilege_level": "admin"}),
+        (
+            "pol:fetched",
+            {
+                "policy_document": {
+                    "Statement": [{"Effect": effect, "Action": "*" if effect == "Deny" else "s3:GetObject", "Resource": "*"}]
+                }
+            },
+        ),
+    ]:
+        g.add_node(UnifiedNode(id=policy_id, entity_type=EntityType.POLICY, label=policy_id, attributes=attrs))
+        g.add_edge(UnifiedEdge(source="role:svc", target=policy_id, relationship=RelationshipType.ATTACHED))
+
+    apply_effective_permissions(g)
+
+    assert (g.nodes["role:svc"].attributes.get("admin_equivalent") is True) is expected_admin
+    assert g.nodes["role:svc"].attributes.get("admin_equivalence_basis") == ("scanner_actions" if expected_admin else "policy_evaluation")
+
+
+def test_sparse_inventory_does_not_suppress_late_authority():
+    g = UnifiedGraph(scan_id="s", tenant_id="t")
+    for i in range(5100):
+        g.add_node(UnifiedNode(id=f"user:{i}", entity_type=EntityType.USER, label=f"u{i}"))
+    g.add_node(UnifiedNode(id="role:b", entity_type=EntityType.ROLE, label="b"))
+    g.add_node(UnifiedNode(id="cloud:r", entity_type=EntityType.CLOUD_RESOURCE, label="r"))
+    g.add_edge(UnifiedEdge(source="user:5099", target="role:b", relationship=RelationshipType.ASSUMES))
+    g.add_edge(UnifiedEdge(source="role:b", target="cloud:r", relationship=RelationshipType.CAN_ACCESS))
+
+    stats = apply_effective_permissions(g)
+    assert stats["privilege_escalations"] == 1
+    assert _perm(g, "user:5099") == {"cloud:r": "assume_chain"}
+    status = g.stats()["analysis_status"]["effective_permissions"]
+    assert status["status"] == "complete"
+    assert status["observed"]["principal_count"] == 5101
 
 
 def test_computed_graph_persists_complete_analysis_status_on_graph():
@@ -399,3 +469,262 @@ def test_computed_graph_persists_complete_analysis_status_on_graph():
     status = g.analysis_status.get("effective_permissions")
     assert status is not None
     assert status.status.value == "complete"
+
+
+def test_nontraversable_access_cannot_become_traversable_permission():
+    graph = UnifiedGraph(scan_id="context-only")
+    graph.add_node(UnifiedNode(id="user:a", entity_type=EntityType.USER, label="user"))
+    graph.add_node(UnifiedNode(id="resource:a", entity_type=EntityType.RESOURCE, label="resource"))
+    graph.add_edge(UnifiedEdge(source="user:a", target="resource:a", relationship=RelationshipType.CAN_ACCESS, traversable=False))
+    apply_effective_permissions(graph)
+    assert _perm(graph, "user:a") == {}
+
+
+def test_nontraversable_membership_and_delegation_cannot_confer_authority():
+    for relationship, kind in [
+        (RelationshipType.MEMBER_OF, EntityType.GROUP),
+        (RelationshipType.ASSUMES, EntityType.ROLE),
+        (RelationshipType.INHERITS, EntityType.ROLE),
+    ]:
+        graph = UnifiedGraph(scan_id="context-only")
+        for ident, entity_type in [("user:a", EntityType.USER), ("principal:b", kind), ("resource:a", EntityType.RESOURCE)]:
+            graph.add_node(UnifiedNode(id=ident, entity_type=entity_type, label=ident))
+        graph.add_edge(UnifiedEdge(source="user:a", target="principal:b", relationship=relationship, traversable=False))
+        graph.add_edge(UnifiedEdge(source="principal:b", target="resource:a", relationship=RelationshipType.CAN_ACCESS))
+        apply_effective_permissions(graph)
+        assert _perm(graph, "user:a") == {}, relationship
+        assert _perm(graph, "principal:b") == {"resource:a": "direct"}
+        assert not graph.nodes["user:a"].attributes.get("can_escalate_privilege")
+
+
+def test_malformed_inline_condition_does_not_prove_admin_equivalence():
+    g = UnifiedGraph(scan_id="invalid-policy-condition", tenant_id="tenant")
+    g.add_node(
+        UnifiedNode(
+            id="role:helper",
+            entity_type=EntityType.ROLE,
+            label="helper",
+            attributes={
+                "policy_document": {
+                    "Statement": [
+                        {"Effect": "Allow", "Action": "*", "Resource": "*", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": []}}}
+                    ]
+                }
+            },
+        )
+    )
+    stats = apply_effective_permissions(g)
+    assert stats["admin_via_evaluation"] == 0
+    assert g.nodes["role:helper"].attributes.get("admin_equivalent") is not True
+
+
+@pytest.mark.parametrize("operator", ["StringEqualsIfExists", "BogusIfExists", "Null"])
+def test_missing_condition_context_does_not_prove_admin_equivalence(operator):
+    g = UnifiedGraph(scan_id="missing-policy-context", tenant_id="tenant")
+    g.add_node(
+        UnifiedNode(
+            id="role:helper",
+            entity_type=EntityType.ROLE,
+            label="helper",
+            attributes={
+                "policy_document": {
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": "*",
+                            "Resource": "*",
+                            "Condition": {operator: {"aws:PrincipalTag/team": "true" if operator == "Null" else "team"}},
+                        }
+                    ]
+                }
+            },
+        )
+    )
+    stats = apply_effective_permissions(g)
+    assert stats["admin_via_evaluation"] == 0
+    assert g.nodes["role:helper"].attributes.get("admin_equivalent") is not True
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"Bool": {"aws:MultiFactorAuthPresent": "true"}},
+        {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}},
+        {"StringEquals": {"aws:RequestedRegion": "us-east-1"}},
+    ],
+)
+def test_conditioned_admin_is_distinct_from_denied_authority(condition):
+    g = UnifiedGraph(scan_id="conditional", tenant_id="t")
+    g.add_node(
+        UnifiedNode(
+            id="role:r",
+            entity_type=EntityType.ROLE,
+            label="r",
+            attributes={"policy_document": {"Statement": [{"Effect": "Allow", "Action": "*:*", "Resource": "*", "Condition": condition}]}},
+        )
+    )
+    apply_effective_permissions(g)
+    attrs = g.nodes["role:r"].attributes
+    assert attrs["admin_equivalence_status"] == "conditional_admin"
+    assert attrs.get("admin_equivalent") is not True
+
+
+def test_account_wide_iam_admin_is_detected_with_scope():
+    g = UnifiedGraph(scan_id="account-admin", tenant_id="t")
+    g.add_node(
+        UnifiedNode(
+            id="role:r",
+            entity_type=EntityType.ROLE,
+            label="r",
+            attributes={
+                "policy_document": {"Statement": [{"Effect": "Allow", "Action": "iam:*", "Resource": "arn:aws:iam::123456789012:*"}]}
+            },
+        )
+    )
+    apply_effective_permissions(g)
+    attrs = g.nodes["role:r"].attributes
+    assert attrs["admin_equivalence_status"] == "admin"
+    assert attrs["admin_equivalent"] is True
+    assert attrs["admin_equivalence_resource_scopes"] == ["arn:aws:iam::123456789012:*"]
+    # Rebuilding a changed policy cannot leave the original positive flag behind.
+    g.nodes["role:r"].attributes["policy_document"]["Statement"][0]["Effect"] = "Deny"
+    apply_effective_permissions(g)
+    assert g.nodes["role:r"].attributes["admin_equivalence_status"] == "not_admin"
+    assert g.nodes["role:r"].attributes.get("admin_equivalent") is not True
+
+
+def test_explicit_deny_cannot_become_conditional_admin():
+    g = UnifiedGraph(scan_id="denied-admin", tenant_id="t")
+    g.add_node(
+        UnifiedNode(
+            id="role:r",
+            entity_type=EntityType.ROLE,
+            label="r",
+            attributes={
+                "policy_document": {
+                    "Statement": [
+                        {"Effect": "Allow", "Action": "*", "Resource": "*", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}}},
+                        {"Effect": "Deny", "Action": "*", "Resource": "*"},
+                    ]
+                }
+            },
+        )
+    )
+    apply_effective_permissions(g)
+    assert g.nodes["role:r"].attributes["admin_equivalence_status"] == "not_admin"
+
+
+def _policy_role(role_id, statements):
+    return UnifiedNode(id=role_id, entity_type=EntityType.ROLE, label=role_id, attributes={"policy_document": {"Statement": statements}})
+
+
+@pytest.mark.parametrize(
+    ("resource", "expected_status"),
+    [
+        # iam:* over every IAM resource in any account can attach AdministratorAccess to itself.
+        ("arn:aws:iam::*:*", "admin"),
+        ("arn:aws:iam::111122223333:*", "admin"),
+        ("arn:aws-us-gov:iam::*:*", "admin"),
+        # A path-scoped wildcard is not account-wide IAM authority.
+        ("arn:aws:iam::*:role/app/*", "not_admin"),
+        ("arn:aws:iam::111122223333:user/dev", "not_admin"),
+    ],
+)
+def test_iam_wildcard_account_scope_is_admin_equivalent(resource, expected_status):
+    g = UnifiedGraph(scan_id="wildcard-account", tenant_id="t")
+    g.add_node(_policy_role("role:r", [{"Effect": "Allow", "Action": "iam:*", "Resource": resource}]))
+    apply_effective_permissions(g)
+    attrs = g.nodes["role:r"].attributes
+    assert attrs["admin_equivalence_status"] == expected_status
+    assert (attrs.get("admin_equivalent") is True) is (expected_status == "admin")
+
+
+def test_wildcard_account_iam_scope_still_honors_explicit_deny():
+    g = UnifiedGraph(scan_id="wildcard-deny", tenant_id="t")
+    g.add_node(
+        _policy_role(
+            "role:r",
+            [
+                {"Effect": "Allow", "Action": "iam:*", "Resource": "arn:aws:iam::*:*"},
+                {"Effect": "Deny", "Action": "iam:*", "Resource": "*"},
+            ],
+        )
+    )
+    apply_effective_permissions(g)
+    assert g.nodes["role:r"].attributes["admin_equivalence_status"] == "not_admin"
+    assert g.nodes["role:r"].attributes.get("admin_equivalent") is not True
+
+
+def test_read_only_iam_wildcard_is_not_admin():
+    g = UnifiedGraph(scan_id="read-only", tenant_id="t")
+    g.add_node(_policy_role("role:r", [{"Effect": "Allow", "Action": "iam:Get*", "Resource": "*"}]))
+    apply_effective_permissions(g)
+    assert g.nodes["role:r"].attributes["admin_equivalence_status"] == "not_admin"
+    assert g.nodes["role:r"].attributes.get("admin_equivalent") is not True
+
+
+def _escalation_graph(target):
+    g = UnifiedGraph(scan_id="escalation", tenant_id="t")
+    g.add_node(UnifiedNode(id="user:dev", entity_type=EntityType.USER, label="dev"))
+    g.add_node(target)
+    g.add_node(UnifiedNode(id="cloud:x", entity_type=EntityType.CLOUD_RESOURCE, label="x"))
+    g.add_edge(UnifiedEdge(source="user:dev", target=target.id, relationship=RelationshipType.ASSUMES))
+    g.add_edge(UnifiedEdge(source=target.id, target="cloud:x", relationship=RelationshipType.CAN_ACCESS))
+    return g
+
+
+def test_escalation_to_conditional_admin_is_reported_as_conditional():
+    mfa = {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+    g = _escalation_graph(_policy_role("role:breakglass", [{"Effect": "Allow", "Action": "*:*", "Resource": "*", "Condition": mfa}]))
+    stats = apply_effective_permissions(g)
+
+    target = g.nodes["role:breakglass"].attributes
+    assert target["admin_equivalence_status"] == "conditional_admin"
+    assert target.get("admin_equivalent") is not True
+
+    dev = g.nodes["user:dev"].attributes
+    # Conditional authority participates in escalation analysis, but is never
+    # reported as a confirmed admin escalation.
+    assert dev.get("escalates_to_admin") is not True
+    assert dev["escalates_to_conditional_admin"] is True
+    assert dev["admin_escalation_confidence"] == "conditional"
+    assert dev["admin_escalation_targets"] == [{"principal_id": "role:breakglass", "admin_equivalence_status": "conditional_admin"}]
+    assert stats["conditional_admin_principals"] == 1
+
+    esc = [r for r in g.interaction_risks if r.pattern == "privilege_escalation"]
+    assert len(esc) == 1
+    assert 8.5 < esc[0].risk_score < 9.0
+    assert "conditional" in esc[0].description
+
+
+def test_confirmed_admin_escalation_wins_over_conditional():
+    g = _escalation_graph(_policy_role("role:admin", [{"Effect": "Allow", "Action": "*", "Resource": "*"}]))
+    g.add_node(
+        _policy_role(
+            "role:cond",
+            [{"Effect": "Allow", "Action": "*", "Resource": "*", "Condition": {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}}}],
+        )
+    )
+    g.add_edge(UnifiedEdge(source="user:dev", target="role:cond", relationship=RelationshipType.ASSUMES))
+    apply_effective_permissions(g)
+    dev = g.nodes["user:dev"].attributes
+    assert dev["escalates_to_admin"] is True
+    assert dev.get("escalates_to_conditional_admin") is not True
+    assert dev["admin_escalation_confidence"] == "confirmed"
+    assert dev["admin_escalation_targets"] == [
+        {"principal_id": "role:admin", "admin_equivalence_status": "admin"},
+        {"principal_id": "role:cond", "admin_equivalence_status": "conditional_admin"},
+    ]
+    esc = [r for r in g.interaction_risks if r.pattern == "privilege_escalation"]
+    assert esc[0].risk_score == 9.0
+
+
+def test_escalation_to_non_admin_role_has_no_admin_targets():
+    g = _escalation_graph(_policy_role("role:reader", [{"Effect": "Allow", "Action": "iam:Get*", "Resource": "*"}]))
+    apply_effective_permissions(g)
+    dev = g.nodes["user:dev"].attributes
+    assert dev["can_escalate_privilege"] is True
+    assert dev.get("escalates_to_admin") is not True
+    assert dev.get("escalates_to_conditional_admin") is not True
+    assert "admin_escalation_targets" not in dev
+    assert [r.risk_score for r in g.interaction_risks if r.pattern == "privilege_escalation"] == [8.5]

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 from unittest.mock import patch
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from agent_bom.mcp_server import (
     _caller_rate_windows,
@@ -201,6 +202,52 @@ class TestToolMetrics:
         assert payload["timed_out"] is True
 
     @pytest.mark.asyncio
+    async def test_execute_tool_sync_async_blocks_destructive_without_operator(self, monkeypatch):
+        from agent_bom import mcp_server as mod
+
+        called = False
+
+        def _must_not_run():
+            nonlocal called
+            called = True
+            return "unexpected"
+
+        monkeypatch.setattr(
+            mod,
+            "_current_tool_request",
+            lambda: {
+                "caller": "read-client",
+                "client_id": "read-client",
+                "request_id": "request-1",
+                "auth_scopes": "read",
+            },
+        )
+
+        result = await _execute_tool_sync_async("runtime_process", _must_not_run, destructive=True)
+
+        assert json.loads(result)["status"] == "blocked"
+        assert called is False
+
+    @pytest.mark.asyncio
+    async def test_execute_tool_sync_async_allows_authenticated_operator(self, monkeypatch):
+        from agent_bom import mcp_server as mod
+
+        monkeypatch.setattr(
+            mod,
+            "_current_tool_request",
+            lambda: {
+                "caller": "operator-client",
+                "client_id": "operator-client",
+                "request_id": "request-2",
+                "auth_scopes": "admin",
+            },
+        )
+
+        result = await _execute_tool_sync_async("runtime_process", lambda **_: "ok", destructive=True)
+
+        assert result == "ok"
+
+    @pytest.mark.asyncio
     async def test_execute_tool_async_returns_sanitized_error_payload(self):
         async def _boom():
             raise RuntimeError("failed token=abc123 at /tmp/private/path")
@@ -244,7 +291,7 @@ class TestToolMetrics:
 
     @pytest.mark.asyncio
     async def test_execute_tool_logs_single_line_caller(self, caplog, monkeypatch):
-        import agent_bom.mcp_server as mod
+        from agent_bom import mcp_server as mod
 
         _caller_rate_windows.clear()
         monkeypatch.setattr(
@@ -279,13 +326,17 @@ class TestToolMetrics:
         """
         from types import SimpleNamespace
 
+        from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+        from mcp.server.auth.provider import AccessToken
+        from starlette.requests import Request
+
         from agent_bom import mcp_server_runtime as runtime
 
-        token_a = SimpleNamespace(client_id="oauth-client-9", scopes=["read"])
-        token_b = SimpleNamespace(client_id="oauth-client-9", scopes=["read"])
+        token_a = AccessToken(token="token-a", client_id="oauth-client-9", scopes=["read"])
+        token_b = AccessToken(token="token-b", client_id="oauth-client-9", scopes=["read"])
         # Two distinct connections (distinct session objects), same verified token.
-        req1 = SimpleNamespace(access_token=token_a, session=object(), meta=None, request_id="r1")
-        req2 = SimpleNamespace(access_token=token_b, session=object(), meta=None, request_id="r2")
+        req1 = SimpleNamespace(request=Request({"type": "http", "user": AuthenticatedUser(token_a)}), session=object(), meta=None)
+        req2 = SimpleNamespace(request=Request({"type": "http", "user": AuthenticatedUser(token_b)}), session=object(), meta=None)
 
         caller1 = runtime.current_tool_request(lambda: req1)["caller"]
         caller2 = runtime.current_tool_request(lambda: req2)["caller"]
@@ -294,10 +345,15 @@ class TestToolMetrics:
     def test_caller_falls_back_to_token_hash_without_client_id(self):
         from types import SimpleNamespace
 
+        from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+        from mcp.server.auth.provider import AccessToken
+        from starlette.requests import Request
+
         from agent_bom import mcp_server_runtime as runtime
 
-        req1 = SimpleNamespace(access_token=SimpleNamespace(token="bearer-secret-xyz"), session=object(), meta=None)
-        req2 = SimpleNamespace(access_token=SimpleNamespace(token="bearer-secret-xyz"), session=object(), meta=None)
+        token = AccessToken(token="bearer-secret-xyz", client_id="", scopes=["read"])
+        req1 = SimpleNamespace(request=Request({"type": "http", "user": AuthenticatedUser(token)}), session=object(), meta=None)
+        req2 = SimpleNamespace(request=Request({"type": "http", "user": AuthenticatedUser(token)}), session=object(), meta=None)
         caller1 = runtime.current_tool_request(lambda: req1)["caller"]
         caller2 = runtime.current_tool_request(lambda: req2)["caller"]
         assert caller1 == caller2
@@ -324,12 +380,13 @@ class TestToolMetrics:
         assert runtime.check_caller_rate_limit(windows, "caller-2", **kwargs) is not None
 
     def test_check_caller_rate_limit_enforces_window(self, monkeypatch):
-        import agent_bom.mcp_server as mod
+        from agent_bom import mcp_server as mod
 
         _caller_rate_windows.clear()
         monkeypatch.setattr(mod, "_MCP_CALLER_RATE_LIMIT", 2)
         monkeypatch.setattr(mod, "_MCP_CALLER_WINDOW_SECONDS", 60.0)
-        times = iter([100.0, 100.5, 101.0])
+        # Never exhausts: a stray read from another thread must not crash teardown.
+        times = itertools.chain([100.0, 100.5, 101.0], itertools.repeat(101.0))
         monkeypatch.setattr(mod.time, "monotonic", lambda: next(times))
 
         assert _check_caller_rate_limit("caller-a") is None

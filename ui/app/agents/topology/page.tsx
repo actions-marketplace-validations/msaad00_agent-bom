@@ -13,26 +13,30 @@ import { api, type Agent } from "@/lib/api";
 import { AgentTopology } from "@/components/agent-topology";
 import { useAuthState } from "@/components/auth-provider";
 import { PageEmptyState, PageErrorState, PageLoadingState } from "@/components/states/page-state";
-import { FIRST_SCAN_ACTIONS } from "@/lib/empty-state-actions";
+import { TOPOLOGY_AGENT_LIMIT } from "../agents-list-state";
 
 export default function AgentTopologyPage() {
   const { session } = useAuthState();
   const [agents, setAgents] = useState<Agent[] | null>(null);
+  const [sourceScope, setSourceScope] = useState<string>();
+  const [total, setTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     api
-      .listAgents()
+      .listAgents({ limit: TOPOLOGY_AGENT_LIMIT }, controller.signal)
       .then((res) => {
-        if (!cancelled) setAgents(Array.isArray(res?.agents) ? res.agents : []);
+        if (controller.signal.aborted) return;
+        const page = Array.isArray(res?.agents) ? res.agents : [];
+        setAgents(page);
+        setTotal(typeof res?.total === "number" ? res.total : page.length);
+        setSourceScope(res.scope);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load agents");
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Failed to load agents");
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, []);
 
   if (error) {
@@ -42,16 +46,16 @@ export default function AgentTopologyPage() {
     return (
       <PageLoadingState
         title="Loading agent topology"
-        detail="Building the trust mesh from scanned AI runtimes and MCP services."
+        detail="Loading configured agent-to-service relationships."
       />
     );
   }
   if (agents.length === 0) {
     return (
       <PageEmptyState
-        title="No agents to map yet"
-        detail="Run a local or repo scan to inventory AI runtimes and MCP services, then open the trust mesh."
-        actions={FIRST_SCAN_ACTIONS}
+        title="No agent configurations to map"
+        detail="This view reads client configuration on the API host. Scanned-estate evidence is available in Asset Inventory."
+        actions={[{ label: "Open asset inventory", href: "/inventory", variant: "primary" }]}
       />
     );
   }
@@ -68,8 +72,7 @@ export default function AgentTopologyPage() {
           </Link>
           <h1 className="text-lg font-semibold text-[color:var(--foreground)]">Agent topology</h1>
           <p className="mt-1 max-w-2xl text-sm text-[color:var(--text-secondary)]">
-            Trust mesh of scanned AI runtimes and MCP services. Amber edges are credentials; red edges
-            are CVE evidence. Overview stays the exec briefing — this page is for engineer drill-down.
+            Explore configured agent-to-service relationships, review attention signals, and inspect the underlying inventory.
           </p>
         </div>
         <Link
@@ -79,7 +82,16 @@ export default function AgentTopologyPage() {
           Context map →
         </Link>
       </div>
-      <AgentTopology agents={agents} session={session} />
+      {total != null && total > agents.length ? (
+        <p
+          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-xs text-[color:var(--text-secondary)]"
+          data-testid="topology-truncated"
+        >
+          Showing {agents.length.toLocaleString()} of {total.toLocaleString()} agents in this map. Search and filter the{" "}
+          <Link href="/agents" className="underline">Agents list</Link> to reach the rest.
+        </p>
+      ) : null}
+      <AgentTopology agents={agents} session={session} sourceScope={sourceScope} />
     </div>
   );
 }

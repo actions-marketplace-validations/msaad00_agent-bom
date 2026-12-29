@@ -24,7 +24,7 @@ def tmp_tf(tmp_path: Path):
 
 
 class TestS3Encryption:
-    """TF-SEC-001: S3 bucket without encryption."""
+    """S3 implicit SSE-S3 must not be reported as missing encryption."""
 
     def test_no_encryption(self, tmp_tf):
         content = """\
@@ -35,8 +35,7 @@ resource "aws_s3_bucket" "data" {
 """
         findings = scan_terraform_security(tmp_tf(content))
         tf001 = [f for f in findings if f.rule_id == "TF-SEC-001"]
-        assert len(tf001) == 1
-        assert tf001[0].severity == "high"
+        assert tf001 == []
 
     def test_with_encryption_ok(self, tmp_tf):
         content = """\
@@ -344,7 +343,7 @@ resource "aws_s3_bucket" "data" {
         findings = scan_terraform_security(tmp_tf(content))
         hits = [f for f in findings if f.rule_id == "TF-SEC-021"]
         assert len(hits) == 1
-        assert hits[0].severity == "medium"
+        assert hits[0].severity == "low"  # hygiene control, not an exposure
 
     def test_versioning_enabled_ok(self, tmp_tf):
         content = """\
@@ -411,7 +410,7 @@ resource "aws_s3_bucket" "data" {
         findings = scan_terraform_security(tmp_tf(content))
         hits = [f for f in findings if f.rule_id == "TF-SEC-023"]
         assert len(hits) == 1
-        assert hits[0].severity == "medium"
+        assert hits[0].severity == "low"  # hygiene control, not an exposure
 
     def test_with_logging_ok(self, tmp_tf):
         content = """\
@@ -1136,6 +1135,43 @@ resource "aws_lambda_function" "fn" {
         findings = scan_terraform_security(tmp_tf(content))
         hits = [f for f in findings if f.rule_id == "TF-SEC-046"]
         assert len(hits) == 0
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "arn:aws:secretsmanager:us-east-1:111122223333:secret:app-db",
+            "${aws_secretsmanager_secret.db.arn}",
+            "${data.aws_ssm_parameter.token.arn}",
+        ],
+    )
+    def test_secret_reference_is_not_a_plaintext_secret(self, tmp_tf, value):
+        content = f"""\
+resource "aws_lambda_function" "fn" {{
+  function_name = "my-fn"
+  environment {{
+    variables = {{
+      DB_SECRET = "{value}"
+    }}
+  }}
+}}
+"""
+        findings = scan_terraform_security(tmp_tf(content))
+        assert [f for f in findings if f.rule_id == "TF-SEC-046"] == []
+
+    def test_plaintext_secret_beside_a_reference_is_still_flagged(self, tmp_tf):
+        content = """\
+resource "aws_lambda_function" "fn" {
+  function_name = "my-fn"
+  environment {
+    variables = {
+      DB_SECRET = "arn:aws:secretsmanager:us-east-1:111122223333:secret:app-db"
+      PASSWORD  = "Hunter2Hunter2!"
+    }
+  }
+}
+"""
+        findings = scan_terraform_security(tmp_tf(content))
+        assert len([f for f in findings if f.rule_id == "TF-SEC-046"]) == 1
 
 
 class TestRedshiftEncryption:

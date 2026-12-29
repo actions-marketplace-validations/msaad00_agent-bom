@@ -11,6 +11,7 @@ from __future__ import annotations
 import re as _re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -196,6 +197,10 @@ DANGEROUS_COMBOS: list[tuple[set[ToolCapability], str]] = [
 
 # ─── Classification ──────────────────────────────────────────────────────────
 
+_PATTERN_PREFIXES: tuple[tuple[ToolCapability, tuple[str, ...]], ...] = tuple(
+    (capability, tuple(patterns)) for capability, patterns in CAPABILITY_PATTERNS.items()
+)
+
 
 def _tokenize(text: str) -> set[str]:
     """Split tool name + description into semantic tokens.
@@ -226,16 +231,24 @@ def classify_tool(tool_name: str, description: str = "") -> list[ToolCapability]
 
     Returns a deduplicated, sorted list of ToolCapability values.
     """
-    tokens = _tokenize(tool_name + " " + description)
+    return list(_classify_cached(tool_name, description))
+
+
+# Estates repeat the same tools across many agents and every current-graph
+# build reclassifies all of them; the result depends only on the two strings.
+# Unique names ("server-4821-tool-03") still reuse a few words, and a capability
+# matches when any token starts with one of its prefixes, so tokens cache too.
+@lru_cache(maxsize=16384)
+def _classify_cached(tool_name: str, description: str) -> tuple[ToolCapability, ...]:
     caps: set[ToolCapability] = set()
+    for token in _tokenize(tool_name + " " + description):
+        caps.update(_token_capabilities(token))
+    return tuple(sorted(caps, key=lambda c: c.value))
 
-    for capability, patterns in CAPABILITY_PATTERNS.items():
-        for pattern in patterns:
-            if any(token.startswith(pattern) for token in tokens):
-                caps.add(capability)
-                break  # One match per capability is enough
 
-    return sorted(caps, key=lambda c: c.value)
+@lru_cache(maxsize=65536)
+def _token_capabilities(token: str) -> frozenset[ToolCapability]:
+    return frozenset(capability for capability, prefixes in _PATTERN_PREFIXES if token.startswith(prefixes))
 
 
 _DECLARED_CAPABILITY_ALIASES: dict[str, ToolCapability] = {
@@ -451,17 +464,12 @@ def score_server_risk(
     combo_factor = min(len(combos_found) * SERVER_RISK_COMBO_WEIGHT, SERVER_RISK_COMBO_CAP)
     profile.dangerous_combinations = combos_found
 
-    # Registry override: if registry says high, enforce minimum floor
-    registry_floor = 0.0
-    if registry_entry:
-        rl = registry_entry.get("risk_level", "")
-        if rl == "high":
-            registry_floor = SERVER_RISK_REGISTRY_HIGH_FLOOR
-        elif rl == "medium":
-            registry_floor = SERVER_RISK_REGISTRY_MEDIUM_FLOOR
-
+    registry_floor = {"high": SERVER_RISK_REGISTRY_HIGH_FLOOR, "medium": SERVER_RISK_REGISTRY_MEDIUM_FLOOR}.get(
+        (registry_entry or {}).get("risk_level", ""), 0.0
+    )
+    execution_floor = SERVER_RISK_HIGH_THRESHOLD if ToolCapability.EXECUTE in present_caps and credentials else 0.0
     raw_score = base_score + tool_factor + cred_factor + combo_factor
-    profile.risk_score = min(max(raw_score, registry_floor), 10.0)
+    profile.risk_score = min(max(raw_score, registry_floor, execution_floor), 10.0)
 
     # Risk level thresholds
     if profile.risk_score >= SERVER_RISK_HIGH_THRESHOLD:
@@ -497,6 +505,9 @@ def _generate_justification(
     # Credentials
     if credentials:
         parts.append(f"{len(credentials)} credential(s) exposed ({', '.join(credentials[:3])}).")
+
+    if ToolCapability.EXECUTE in present_caps and credentials:
+        parts.append("High-risk floor: command execution capability combined with exposed credentials.")
 
     # Specific high-risk tools
     high_risk_caps = {ToolCapability.EXECUTE, ToolCapability.DELETE, ToolCapability.ADMIN}

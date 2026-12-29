@@ -58,6 +58,7 @@ class TestWandbDiscover:
             agents, warnings = wandb_provider.discover(api_key="test-key", entity="testuser", project="testproj")
             assert len(agents) >= 1
             assert agents[0].name == "wandb-run:test-run"
+            assert agents[0].mcp_servers[0].is_mcp_surface is False
             origin = agents[0].metadata["cloud_origin"]
             assert origin["provider"] == "wandb"
             assert origin["resource_type"] == "run"
@@ -93,7 +94,12 @@ class TestWandbDiscover:
 
         mock_api = MagicMock()
         mock_api.runs.return_value = []
-        mock_api.artifact_versions.return_value = [mock_artifact]
+        mock_collection = MagicMock()
+        mock_collection.artifacts.return_value = [mock_artifact]
+        mock_type = MagicMock()
+        mock_type.name = "model"
+        mock_type.collections.return_value = [mock_collection]
+        mock_api.artifact_types.return_value = [mock_type]
         mock_wandb.Api.return_value = mock_api
 
         with patch.dict(sys.modules, {"wandb": mock_wandb}):
@@ -109,7 +115,7 @@ class TestWandbDiscover:
     def test_run_discovery_exception(self):
         mock_wandb = MagicMock()
         mock_api = MagicMock()
-        mock_api.runs.side_effect = RuntimeError("API error")
+        mock_api.runs.side_effect = OSError("API error")
         mock_wandb.Api.return_value = mock_api
 
         with patch.dict(sys.modules, {"wandb": mock_wandb}):
@@ -244,6 +250,7 @@ class TestMlflowDiscover:
             agents, warnings = mlflow_provider.discover(tracking_uri="http://localhost:5000")
             model_agents = [a for a in agents if "mlflow-model:" in a.name]
             assert len(model_agents) >= 1
+            assert model_agents[0].mcp_servers[0].is_mcp_surface is False
             origin = model_agents[0].metadata["cloud_origin"]
             assert origin["provider"] == "mlflow"
             assert origin["resource_type"] == "model"
@@ -373,43 +380,18 @@ class TestOpenAIDiscover:
             agents, warnings = openai_provider.discover(api_key="")
             assert any("OPENAI_API_KEY" in w for w in warnings)
 
-    def test_discover_assistants(self):
+    def test_retired_assistants_are_not_inventoried(self):
         mock_openai = MagicMock()
-
-        mock_tool_ci = MagicMock()
-        mock_tool_ci.type = "code_interpreter"
-        mock_tool_fs = MagicMock()
-        mock_tool_fs.type = "file_search"
-        mock_tool_fn = MagicMock()
-        mock_tool_fn.type = "function"
-        mock_tool_fn.function.name = "my_func"
-        mock_tool_fn.function.description = "Does something"
-
-        mock_asst = MagicMock()
-        mock_asst.id = "asst_123"
-        mock_asst.name = "Test Assistant"
-        mock_asst.model = "gpt-4"
-        mock_asst.tools = [mock_tool_ci, mock_tool_fs, mock_tool_fn]
-
-        mock_list = MagicMock()
-        mock_list.data = [mock_asst]
-        mock_list.has_more = False
-
-        mock_client = MagicMock()
-        mock_client.beta.assistants.list.return_value = mock_list
-        mock_client.fine_tuning.jobs.list.return_value = MagicMock(data=[], has_more=False)
-        mock_openai.OpenAI.return_value = mock_client
-
+        client = mock_openai.OpenAI.return_value
+        client.fine_tuning.jobs.list.return_value = MagicMock(data=[], has_more=False)
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from agent_bom.cloud import openai_provider
 
-            agents, warnings = openai_provider.discover(api_key="sk-test")
-            asst_agents = [a for a in agents if "openai-asst:" in a.name]
-            assert len(asst_agents) >= 1
-            assert asst_agents[0].name == "openai-asst:Test Assistant"
-            origin = asst_agents[0].metadata["cloud_origin"]
-            assert origin["provider"] == "openai"
-            assert origin["resource_type"] == "assistant"
+            agents, warnings = openai_provider.discover(api_key="fixture-credential")
+        assert agents == []
+        assert any("retired" in warning for warning in warnings)
+        client.beta.assistants.list.assert_not_called()
+        client.models.list.assert_not_called()
 
     def test_discover_fine_tunes(self):
         mock_openai = MagicMock()
@@ -440,14 +422,16 @@ class TestOpenAIDiscover:
             agents, warnings = openai_provider.discover(api_key="sk-test")
             ft_agents = [a for a in agents if "openai-ft:" in a.name]
             assert len(ft_agents) >= 1
+            assert ft_agents[0].mcp_servers[0].is_mcp_surface is False
             origin = ft_agents[0].metadata["cloud_origin"]
             assert origin["provider"] == "openai"
             assert origin["resource_type"] == "job"
 
-    def test_assistant_discovery_exception(self):
+    def test_fine_tune_discovery_exception(self):
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_client.beta.assistants.list.side_effect = RuntimeError("API down")
+        mock_openai.APIError = type("APIError", (Exception,), {})
+        mock_client.fine_tuning.jobs.list.side_effect = mock_openai.APIError("API down")
         mock_client.fine_tuning.jobs.list.return_value = MagicMock(data=[], has_more=False)
         mock_openai.OpenAI.return_value = mock_client
 
@@ -760,3 +744,31 @@ def test_cloud_container_image_autoscan_skips_already_populated():
 
     mock_scan.assert_not_called()
     assert server.packages == [existing_pkg]  # unchanged
+
+
+def test_requested_provider_warning_is_not_recorded_as_complete():
+    """A warning-bearing requested collector cannot claim factual-zero success."""
+    from unittest.mock import patch
+
+    from rich.console import Console
+
+    from agent_bom.cli.agents._cloud import run_cloud_discovery
+    from agent_bom.cli.agents._context import ScanContext
+
+    ctx = ScanContext(con=Console(quiet=True))
+
+    with patch(
+        "agent_bom.cloud.discover_from_provider",
+        return_value=([], ["Could not list OpenAI assistants"]),
+    ):
+        run_cloud_discovery(ctx, **{**_CLOUD_DISCOVERY_NO_PROVIDERS, "openai_flag": True})
+
+    assert ctx.cloud_provider_successes == []
+    assert [failure["provider"] for failure in ctx.cloud_provider_failures] == ["openai"]
+    assert ctx.cloud_provider_warnings == [
+        {
+            "provider": "openai",
+            "stage": "discovery",
+            "warning": "Could not list OpenAI assistants",
+        }
+    ]

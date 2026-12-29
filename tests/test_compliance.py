@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import fields
+from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from starlette.testclient import TestClient
 
-from agent_bom.api.server import JobStatus, _get_store, app
-from agent_bom.api.store import InMemoryJobStore
+from agent_bom.api.server import JobStatus, _get_store, app, set_job_store
+from agent_bom.api.store import InMemoryJobStore, SQLiteJobStore
 from agent_bom.compliance_coverage import TAG_MAPPED_FRAMEWORKS
 from agent_bom.finding import Asset, Finding, FindingSource, FindingType
 from agent_bom.models import BlastRadius
@@ -115,6 +117,31 @@ def test_evidence_index_preserves_all_framework_tags() -> None:
         assert f"tag:{field}" in index
 
 
+def test_evidence_index_uses_canonical_findings_when_blast_radius_is_empty() -> None:
+    from agent_bom.api.routes import compliance as route
+
+    finding = {
+        "id": "finding-only",
+        "finding_id": "finding-only",
+        "vulnerability_id": "CVE-2026-FINDING-ONLY",
+        "package": "demo@1.0.0",
+        "severity": "critical",
+        "soc2_tags": ["CC6.1"],
+    }
+    job = SimpleNamespace(
+        status=JobStatus.DONE,
+        job_id="scan-findings-only",
+        result={"findings": [finding], "blast_radius": []},
+        request={},
+        created_at="2026-08-27T00:00:00Z",
+        completed_at="2026-08-27T00:01:00Z",
+    )
+
+    index = route._index_blast_radii_by_tag([job])
+
+    assert index["CC6.1"][0]["finding_id"] == "finding-only"
+
+
 # ─── Tests ───────────────────────────────────────────────────────────────────
 
 
@@ -158,6 +185,182 @@ def test_compliance_no_scans():
     _clear_jobs()
 
 
+@pytest.mark.parametrize(
+    ("request_kwargs", "result_flags"),
+    [
+        ({}, {"scan_skipped": True}),
+        ({"dry_run": True}, {"dry_run": True}),
+        ({"no_scan": True}, {"no_scan": True}),
+    ],
+    ids=["scan-skipped", "dry-run", "no-scan"],
+)
+def test_non_scan_jobs_do_not_become_authoritative_control_evidence(
+    request_kwargs: dict,
+    result_flags: dict,
+) -> None:
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    job = ScanJob(
+        job_id="not-a-scan",
+        tenant_id="default",
+        created_at=_recent_iso(hours=1),
+        completed_at=_recent_iso(),
+        status=JobStatus.DONE,
+        request=ScanRequest(**request_kwargs),
+    )
+    job.result = {
+        **result_flags,
+        "scan_run": {"outcome": "complete"},
+        "summary": {"total_packages": 10},
+        "findings": [],
+        "blast_radius": [],
+    }
+
+    posture = _build_compliance([job])
+
+    assert posture["scan_count"] == 0
+    assert posture["latest_scan"] is None
+    assert posture["overall_status"] == "no_data"
+
+
+def test_newer_same_scope_dry_run_does_not_retire_real_control_evidence() -> None:
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    request = ScanRequest(repo_url="https://example.test/acme/repo.git")
+    real_scan = ScanJob(
+        job_id="real-scan",
+        tenant_id="default",
+        created_at="2026-08-27T00:00:00Z",
+        completed_at="2026-08-27T00:01:00Z",
+        status=JobStatus.DONE,
+        request=request,
+    )
+    real_scan.result = {
+        "findings": [
+            {
+                "finding_id": "real-finding",
+                "vulnerability_id": "CVE-2026-REAL",
+                "package": "demo@1.0.0",
+                "severity": "critical",
+                "soc2_tags": ["CC6.1"],
+            }
+        ],
+        "blast_radius": [],
+    }
+    dry_run = ScanJob(
+        job_id="newer-dry-run",
+        tenant_id="default",
+        created_at="2026-08-27T01:00:00Z",
+        completed_at="2026-08-27T01:01:00Z",
+        status=JobStatus.DONE,
+        request=request.model_copy(update={"dry_run": True}),
+    )
+    dry_run.result = {
+        "dry_run": True,
+        "scan_skipped": True,
+        "findings": [],
+        "blast_radius": [],
+    }
+
+    posture = _build_compliance([dry_run, real_scan])
+
+    assert posture["scan_count"] == 1
+    assert posture["latest_scan"] == "2026-08-27T00:01:00Z"
+    soc2_control = next(control for control in posture["soc2"] if control["control_id"] == "CC6.1")
+    assert soc2_control["findings"] == 1
+    assert soc2_control["status"] == "fail"
+
+
+def test_failed_scan_outcome_cannot_operate_detective_controls() -> None:
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    failed = ScanJob(
+        job_id="failed-outcome",
+        tenant_id="default",
+        created_at=_recent_iso(hours=1),
+        completed_at=_recent_iso(),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/repo.git"),
+    )
+    failed.result = {
+        "scan_run": {
+            "outcome": "failed",
+            "issues": [{"severity": "error", "affects_coverage": True}],
+            "requested_scope_count": 1,
+            "complete_scope_count": 0,
+            "incomplete_scope_count": 1,
+        },
+        "summary": {"total_packages": 1},
+        "findings": [],
+    }
+
+    posture = _build_compliance([failed])
+    detective = [
+        control
+        for controls in (posture["soc2"], posture["nist_csf"], posture["cis_controls"])
+        for control in controls
+        if control.get("evaluation_mode") == "detective"
+    ]
+
+    assert posture["scan_count"] == 0
+    assert all(control["status"] != "pass" for control in detective)
+
+
+def test_compliance_latest_scan_normalizes_offsets_before_comparison() -> None:
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    later = ScanJob(
+        job_id="later-utc",
+        tenant_id="default",
+        created_at="2026-08-21T00:00:00+00:00",
+        completed_at="2026-08-21T00:00:00+00:00",
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/later.git"),
+        result={"findings": []},
+    )
+    earlier = ScanJob(
+        job_id="earlier-offset",
+        tenant_id="default",
+        created_at="2026-08-21T01:00:00+02:00",
+        completed_at="2026-08-21T01:00:00+02:00",
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/earlier.git"),
+        result={"findings": []},
+    )
+
+    posture = _build_compliance([later, earlier])
+
+    assert posture["latest_scan"] == "2026-08-21T00:00:00+00:00"
+
+
+def test_compliance_scan_id_matches_nested_scan_run_identifier() -> None:
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    job = ScanJob(
+        job_id="queue-job",
+        tenant_id="default",
+        created_at=_recent_iso(hours=1),
+        completed_at=_recent_iso(),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/repo.git"),
+    )
+    job.result = {
+        "scan_run": {"scan_id": "reported-scan", "outcome": "complete"},
+        "summary": {"total_packages": 1},
+        "findings": [],
+        "blast_radius": [],
+    }
+
+    posture = _build_compliance([job], scan_id="reported-scan")
+
+    assert posture["scan_count"] == 1
+
+
 def test_compliance_can_scope_posture_to_a_selected_scan():
     _clear_jobs()
     _add_done_job(
@@ -178,6 +381,402 @@ def test_compliance_can_scope_posture_to_a_selected_scan():
     llm02 = next(control for control in data["owasp_llm_top10"] if control["code"] == "LLM02")
     assert llm01["findings"] == 1
     assert llm02["findings"] == 0
+
+
+def test_compliance_can_scope_posture_to_report_scan_id():
+    """Persisted job ids and report scan ids are both supported selectors."""
+    _clear_jobs()
+    _add_done_job(
+        [{"vulnerability_id": "CVE-REPORT", "severity": "critical", "owasp_tags": ["LLM01"]}],
+        job_id="job-wrapper",
+        result_extra={"scan_id": "report-scan-id"},
+    )
+
+    response = TestClient(app).get("/v1/compliance?scan_id=report-scan-id", headers=_AUTH_HEADERS)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["scan_count"] == 1
+    llm01 = next(control for control in data["owasp_llm_top10"] if control["code"] == "LLM01")
+    assert llm01["findings"] == 1
+    _clear_jobs()
+
+
+def test_agentic_context_is_inferred_from_canonical_agent_evidence_without_mcp() -> None:
+    _clear_jobs()
+    _add_done_job(
+        [
+            {
+                "vulnerability_id": "CVE-AGENT-ONLY",
+                "severity": "high",
+                "affected_agents": ["cursor"],
+                "affected_servers": [],
+                "owasp_agentic_tags": ["ASI04"],
+            }
+        ],
+        result_extra={"has_mcp_context": False, "has_agent_context": False},
+    )
+
+    data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+
+    assert data["has_mcp_context"] is False
+    assert data["has_agent_context"] is True
+    agentic = next(control for control in data["owasp_agentic_top10"] if control["code"] == "ASI04")
+    assert agentic["status"] == "applicable"
+    assert agentic["findings"] == 1
+    _clear_jobs()
+
+
+def test_unified_findings_drive_agentic_and_mcp_applicability_without_blast_duplicates() -> None:
+    _clear_jobs()
+    _add_done_job(
+        [],
+        result_extra={
+            "has_mcp_context": False,
+            "has_agent_context": False,
+            "findings": [
+                {
+                    "id": "agent-occurrence",
+                    "severity": "high",
+                    "affected_agents": ["cursor"],
+                    "owasp_agentic_tags": ["ASI04"],
+                },
+                {
+                    "id": "mcp-occurrence",
+                    "severity": "high",
+                    "affected_servers": ["payments"],
+                    "owasp_mcp_tags": ["MCP04"],
+                },
+            ],
+        },
+    )
+
+    data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+
+    assert data["has_agent_context"] is True
+    assert data["has_mcp_context"] is True
+    agentic = next(control for control in data["owasp_agentic_top10"] if control["code"] == "ASI04")
+    mcp = next(control for control in data["owasp_mcp_top10"] if control["code"] == "MCP04")
+    assert (agentic["status"], agentic["findings"]) == ("applicable", 1)
+    assert (mcp["status"], mcp["findings"]) == ("applicable", 1)
+    _clear_jobs()
+
+
+def test_unified_finding_occurrence_is_not_double_counted_across_scans() -> None:
+    _clear_jobs()
+    finding = {
+        "id": "same-occurrence",
+        "severity": "high",
+        "affected_agents": ["cursor"],
+        "owasp_agentic_tags": ["ASI04"],
+    }
+    _add_done_job([], job_id="scan-a", result_extra={"findings": [finding]})
+    _add_done_job([], job_id="scan-b", result_extra={"findings": [dict(finding)]})
+
+    data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+    agentic = next(control for control in data["owasp_agentic_top10"] if control["code"] == "ASI04")
+    assert agentic["findings"] == 1
+    _clear_jobs()
+
+
+@pytest.mark.parametrize("reverse_put_order", [False, True])
+def test_newest_unified_finding_occurrence_wins_independent_of_backend_order(
+    tmp_path: Path,
+    reverse_put_order: bool,
+) -> None:
+    """The authoritative occurrence is selected by evidence time, not store order.
+
+    In-memory jobs retain insertion order while SQLite returns newest-created
+    jobs first. A re-scan that clears a mapped high finding must therefore
+    produce the same control posture on both backends.
+    """
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    def _job(job_id: str, *, generated_at: str, completed_at: str, finding: dict) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="default",
+            created_at=completed_at,
+            request=ScanRequest(),
+        )
+        job.status = JobStatus.DONE
+        job.completed_at = completed_at
+        job.result = {"generated_at": generated_at, "findings": [finding]}
+        return job
+
+    old = _job(
+        "scan-old",
+        generated_at="2026-08-20T00:00:00Z",
+        # A delayed persistence completion must not outrank fresher evidence.
+        completed_at="2026-08-22T00:01:00Z",
+        finding={
+            "id": "same-occurrence",
+            "severity": "critical",
+            "soc2_tags": ["CC8.1"],
+        },
+    )
+    newest = _job(
+        "scan-new",
+        generated_at="2026-08-21T00:00:00Z",
+        completed_at="2026-08-21T00:01:00Z",
+        finding={
+            "id": "same-occurrence",
+            "severity": "low",
+            "soc2_tags": [],
+        },
+    )
+    jobs = [newest, old] if reverse_put_order else [old, newest]
+    results = []
+    try:
+        for store in (InMemoryJobStore(), SQLiteJobStore(str(tmp_path / f"jobs-{reverse_put_order}.db"))):
+            set_job_store(store)
+            for job in jobs:
+                store.put(job)
+            data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+            cc81 = next(control for control in data["soc2"] if control["code"] == "CC8.1")
+            results.append((cc81["status"], cc81["findings"]))
+    finally:
+        _clear_jobs()
+
+    assert results == [("not_evaluated", 0), ("not_evaluated", 0)]
+
+
+@pytest.mark.parametrize("reverse_put_order", [False, True])
+def test_newest_empty_scan_retires_absent_findings_only_in_same_scope(
+    tmp_path: Path,
+    reverse_put_order: bool,
+) -> None:
+    """A successful empty re-scan is authoritative evidence, not missing data.
+
+    The latest completed scan for one target scope replaces that scope's prior
+    finding set even when the replacement set is empty.  Evidence from another
+    target scope remains current.  Selection is independent of backend return
+    order (in-memory insertion order versus SQLite newest-first order).
+    """
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    def _job(
+        job_id: str,
+        *,
+        repo_url: str,
+        generated_at: str,
+        findings: list[dict],
+    ) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="default",
+            created_at=generated_at,
+            request=ScanRequest(repo_url=repo_url),
+        )
+        job.status = JobStatus.DONE
+        job.completed_at = generated_at
+        job.result = {
+            "generated_at": generated_at,
+            "scan_sources": ["repo_tree"],
+            "findings": findings,
+        }
+        return job
+
+    old_scope_a = _job(
+        "scope-a-old",
+        repo_url="https://example.test/acme/a.git",
+        generated_at="2026-08-20T00:00:00Z",
+        findings=[{"id": "a-critical", "severity": "critical", "soc2_tags": ["CC8.1"]}],
+    )
+    new_scope_a = _job(
+        "scope-a-new-empty",
+        repo_url="https://example.test/acme/a.git",
+        generated_at="2026-08-21T00:00:00Z",
+        findings=[],
+    )
+    scope_b = _job(
+        "scope-b-current",
+        repo_url="https://example.test/acme/b.git",
+        generated_at="2026-08-20T12:00:00Z",
+        findings=[{"id": "b-critical", "severity": "critical", "soc2_tags": ["CC8.1"]}],
+    )
+    jobs = [new_scope_a, scope_b, old_scope_a] if reverse_put_order else [old_scope_a, scope_b, new_scope_a]
+
+    results = []
+    try:
+        stores = (
+            InMemoryJobStore(),
+            SQLiteJobStore(str(tmp_path / f"empty-scope-{reverse_put_order}.db")),
+        )
+        for store in stores:
+            set_job_store(store)
+            for job in jobs:
+                store.put(job)
+            data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+            cc81 = next(control for control in data["soc2"] if control["code"] == "CC8.1")
+            results.append((cc81["status"], cc81["findings"]))
+    finally:
+        _clear_jobs()
+
+    # Scope A's old finding is retired by its empty successor; scope B remains.
+    assert results == [("fail", 1), ("fail", 1)]
+
+
+@pytest.mark.parametrize("reverse_put_order", [False, True])
+def test_min_severity_change_does_not_split_target_scope(
+    tmp_path: Path,
+    reverse_put_order: bool,
+) -> None:
+    """Result filtering is not target identity and cannot retain retired rows."""
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    def _job(job_id: str, *, at: str, min_severity: str, findings: list[dict]) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="default",
+            created_at=at,
+            request=ScanRequest(
+                repo_url="https://example.test/acme/repo.git",
+                min_severity=min_severity,
+            ),
+        )
+        job.status = JobStatus.DONE
+        job.completed_at = at
+        job.result = {"generated_at": at, "scan_sources": ["repo_tree"], "findings": findings}
+        return job
+
+    old = _job(
+        "scope-old-low",
+        at="2026-08-20T00:00:00Z",
+        min_severity="low",
+        findings=[{"id": "retired-critical", "severity": "critical", "soc2_tags": ["CC8.1"]}],
+    )
+    newest = _job(
+        "scope-new-high-empty",
+        at="2026-08-21T00:00:00Z",
+        min_severity="high",
+        findings=[],
+    )
+    jobs = [newest, old] if reverse_put_order else [old, newest]
+
+    results = []
+    try:
+        stores = (
+            InMemoryJobStore(),
+            SQLiteJobStore(str(tmp_path / f"min-severity-scope-{reverse_put_order}.db")),
+        )
+        for store in stores:
+            set_job_store(store)
+            for job in jobs:
+                store.put(job)
+            data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+            cc81 = next(control for control in data["soc2"] if control["code"] == "CC8.1")
+            results.append((cc81["status"], cc81["findings"]))
+    finally:
+        _clear_jobs()
+
+    assert results == [("not_evaluated", 0), ("not_evaluated", 0)]
+
+
+@pytest.mark.parametrize("reverse_put_order", [False, True])
+def test_posture_uses_canonical_newest_success_independent_of_store_order(
+    tmp_path: Path,
+    reverse_put_order: bool,
+) -> None:
+    """The primary posture API must not trust backend-specific list ordering."""
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    def _job(job_id: str, *, at: str, grade: str, score: int) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="default",
+            created_at=at,
+            request=ScanRequest(repo_url="https://example.test/acme/repo.git"),
+        )
+        job.status = JobStatus.DONE
+        job.completed_at = at
+        job.result = {
+            "generated_at": at,
+            "summary": {"total_packages": 1},
+            "posture_scorecard": {"grade": grade, "score": score, "summary": job_id},
+        }
+        return job
+
+    old = _job("old-posture", at="2026-08-20T00:00:00Z", grade="F", score=10)
+    newest = _job("new-posture", at="2026-08-21T00:00:00Z", grade="A", score=95)
+    jobs = [newest, old] if reverse_put_order else [old, newest]
+
+    results = []
+    try:
+        stores = (
+            InMemoryJobStore(),
+            SQLiteJobStore(str(tmp_path / f"posture-order-{reverse_put_order}.db")),
+        )
+        for store in stores:
+            set_job_store(store)
+            for job in jobs:
+                store.put(job)
+            response = TestClient(app).get("/v1/posture", headers=_AUTH_HEADERS)
+            assert response.status_code == 200
+            results.append((response.json()["grade"], response.json()["scan_scorecard"]["summary"]))
+    finally:
+        _clear_jobs()
+
+    assert results == [("A", "new-posture"), ("A", "new-posture")]
+
+
+def test_unified_finding_authority_uses_stable_job_id_tie_break() -> None:
+    """Equal evidence/completion timestamps have one deterministic winner."""
+    from agent_bom.api.routes import compliance as route
+
+    row = {"id": "same-occurrence"}
+    common = {
+        "status": JobStatus.DONE,
+        "completed_at": "2026-08-21T00:01:00Z",
+        "created_at": "2026-08-21T00:00:00Z",
+        "result": {"generated_at": "2026-08-21T00:00:30Z"},
+    }
+    job_a = SimpleNamespace(job_id="scan-a", **common)
+    job_z = SimpleNamespace(job_id="scan-z", **common)
+
+    assert route._compliance_evidence_authority_key(job_z, row) > route._compliance_evidence_authority_key(job_a, row)
+
+
+def test_fedramp_rest_and_narrative_reconcile_namespaced_scanner_tags():
+    """The REST score and narrative must join the same emitted FedRAMP tag."""
+    _clear_jobs()
+    _add_done_job(
+        [
+            {
+                "vulnerability_id": "CVE-2026-FEDRAMP",
+                "severity": "critical",
+                "package": "demo",
+                "fedramp_tags": ["FedRAMP-SI-10"],
+            }
+        ]
+    )
+    client = TestClient(app)
+
+    posture = client.get("/v1/compliance", headers=_AUTH_HEADERS).json()
+    narrative = client.get("/v1/compliance/narrative/fedramp", headers=_AUTH_HEADERS).json()
+
+    rest_control = next(control for control in posture["fedramp"] if control["code"] == "SI-10")
+    narrative_framework = narrative["framework_narratives"][0]
+    assert rest_control["findings"] == 1
+    assert rest_control["status"] == "fail"
+    assert posture["summary"]["fedramp_fail"] == 1
+    assert {control["control_id"] for control in narrative_framework["failing_controls"]} == {"SI-10"}
+    _clear_jobs()
+
+
+def test_compliance_serializes_framework_kinds_for_every_framework():
+    """Clients must not infer whether a catalog is scored from its display name."""
+    _clear_jobs()
+    data = TestClient(app).get("/v1/compliance", headers=_AUTH_HEADERS).json()
+
+    assert data["framework_kinds"] == {
+        metadata.output_key: ("scored" if metadata.scored else "applicability") for metadata in TAG_MAPPED_FRAMEWORKS
+    }
+    serialized_fixture = json.loads((Path(__file__).parents[1] / "ui/tests/fixtures/compliance-overlay-response.json").read_text())
+    assert serialized_fixture["framework_kinds"] == data["framework_kinds"]
+    for output_key in ("owasp_llm_top10", "owasp_mcp_top10", "owasp_agentic_top10", "mitre_atlas"):
+        assert data["framework_kinds"][output_key] == "applicability"
+    _clear_jobs()
     _clear_jobs()
 
 
@@ -258,22 +857,70 @@ def test_compliance_includes_latest_aisvs_benchmark():
     assert data["summary"]["aisvs_pass"] == 1
     assert data["summary"]["aisvs_fail"] == 1
     assert data["summary"]["aisvs_not_applicable"] == 1
-    # This scan produced only AISVS-benchmark results and no CVE findings, so
-    # every CORRECTIVE control stays not_evaluated. Two things are still real
-    # evidence and are scored:
-    #   * the 8 DETECTIVE controls — a completed, in-window scan IS the evidence
-    #     "we monitor / inventory" operates (pass);
-    #   * the AISVS benchmark's directly-evaluated checks (1 pass / 1 fail).
-    # 9 pass over 10 evaluated = 90.0, and the failing AISVS check drives the
-    # top line to "fail" — a directly-evaluated failure can never read compliant.
-    assert data["overall_score"] == 90.0
+    # This scan produced only AISVS-benchmark results: no CVE findings, no
+    # inventoried packages and no vulnerability lane. Every CORRECTIVE control
+    # stays not_evaluated, and the 12 DETECTIVE controls read not_assessed — the
+    # scan never inventoried components or scanned for vulnerabilities, so it is
+    # not evidence that either operates. Only the AISVS benchmark's
+    # directly-evaluated checks are scored: 1 pass over 2 evaluated = 50.0, and
+    # the failing check drives the top line to "fail".
+    assert data["overall_score"] == 50.0
     assert data["overall_status"] == "fail"
-    # The percentage always ships its denominator: 10 evaluated of a much larger
-    # catalog, so 90% cannot be misread as "90% of the estate is compliant".
-    assert data["evaluated_controls"] == 10
+    # The percentage always ships its denominator: 2 evaluated of a much larger
+    # catalog, so 50.0% cannot be misread as "half the estate is compliant".
+    assert data["evaluated_controls"] == 2
     assert data["total_controls"] > data["evaluated_controls"]
 
     _clear_jobs()
+
+
+def test_latest_aisvs_excludes_newer_skipped_scan_and_is_order_independent() -> None:
+    from agent_bom.api.routes.compliance import _latest_aisvs_benchmark_from_jobs
+
+    def _job(job_id: str, completed_at: str, *, request: dict | None = None, result: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            job_id=job_id,
+            status=JobStatus.DONE,
+            request=request or {},
+            result=result,
+            created_at=completed_at,
+            completed_at=completed_at,
+            child_job_ids=[],
+        )
+
+    real = _job(
+        "real",
+        "2026-08-27T00:00:00Z",
+        result={"aisvs_benchmark": {"checks": [{"status": "pass"}]}},
+    )
+    skipped = _job(
+        "skipped",
+        "2026-08-27T01:00:00Z",
+        request={"dry_run": True},
+        result={
+            "scan_skipped": True,
+            "dry_run": True,
+            "aisvs_benchmark": {"checks": [{"status": "fail"}]},
+        },
+    )
+    scan_a = _job(
+        "scan-a",
+        "2026-08-27T02:00:00Z",
+        request={"repo_url": "https://example.test/a.git"},
+        result={"aisvs_benchmark": {"checks": [{"status": "pass"}]}},
+    )
+    scan_z = _job(
+        "scan-z",
+        "2026-08-27T02:00:00Z",
+        request={"repo_url": "https://example.test/z.git"},
+        result={"aisvs_benchmark": {"checks": [{"status": "fail"}]}},
+    )
+
+    assert _latest_aisvs_benchmark_from_jobs([real, skipped])["scan_id"] == "real"
+    forward = _latest_aisvs_benchmark_from_jobs([scan_a, scan_z])
+    reverse = _latest_aisvs_benchmark_from_jobs([scan_z, scan_a])
+    assert forward == reverse
+    assert forward["scan_id"] == "scan-z"
 
 
 def test_aisvs_compliance_endpoint_is_tenant_scoped():
@@ -376,7 +1023,7 @@ def test_compliance_severity_breakdown():
                 "affected_agents": ["cursor"],
                 "owasp_tags": ["LLM05", "LLM04"],
                 "atlas_tags": ["AML.T0010", "AML.T0020"],
-                "nist_ai_rmf_tags": ["GOVERN-1.7", "MAP-3.5"],
+                "nist_ai_rmf_tags": ["GOVERN-6.1", "MAP-4.1"],
             },
         ]
     )
@@ -437,11 +1084,11 @@ def test_compliance_atlas_catalog_complete():
 
 
 def test_compliance_nist_catalog_complete():
-    """All 14 NIST AI RMF subcategories are present."""
+    """All 10 bundled NIST AI RMF subcategories are present."""
     _clear_jobs()
     client = TestClient(app)
     data = client.get("/v1/compliance", headers=_AUTH_HEADERS).json()
-    assert len(data["nist_ai_rmf"]) == 14
+    assert len(data["nist_ai_rmf"]) == 10
     _clear_jobs()
 
 
@@ -457,7 +1104,7 @@ def test_compliance_summary_counts():
                 "affected_agents": ["claude-desktop"],
                 "owasp_tags": ["LLM05"],
                 "atlas_tags": ["AML.T0010"],
-                "nist_ai_rmf_tags": ["MAP-3.5", "GOVERN-1.7"],
+                "nist_ai_rmf_tags": ["MAP-4.1", "GOVERN-6.1"],
             },
         ]
     )
@@ -567,6 +1214,7 @@ def test_compliance_surfaces_cis_foundations_benchmark_line():
         "fail": 1,
         "error": 1,
         "not_applicable": 1,
+        "not_evaluated": 0,
         "evaluated": 3,
         "score": 33.3,
     }
@@ -838,6 +1486,7 @@ def _nist_catalog_scenario() -> None:
                 "severity": "high",
                 "package": "flask",
                 "nist_800_53_tags": ["SI-10"],
+                "cwe_ids": ["CWE-20"],  # the curated check that evidences SI-10
             },
             {
                 "vulnerability_id": "CVE-2025-2000",
@@ -959,16 +1608,17 @@ def test_nist_catalog_line_is_independent_and_does_not_move_overall():
         "fail": 2,
         "error": 1,
         "not_applicable": 1,
+        "not_evaluated": 0,
         "evaluated": 4,
         "score": 25.0,
     }
     assert data["overall_status"] == "fail"
-    # CIS Foundations contributes pass=1 / fail=2 / error=1; the 8 DETECTIVE
-    # controls also pass because a completed in-window scan evidences them.
-    # 9 pass over 12 evaluated = 75.0. The NIST catalog line's own failures are
-    # still NOT folded in — if they were, aggregate_fail would exceed 2 and the
-    # score would drop below 75.
-    assert data["overall_score"] == 75.0
+    # CIS Foundations contributes pass=1 / fail=2 / error=1. The 12 DETECTIVE
+    # controls are not_assessed: a CIS-only cloud scan inventoried no components
+    # and ran no vulnerability lane. 1 pass over 4 evaluated = 25.0. The NIST
+    # catalog line's own failures are still NOT folded in — if they were,
+    # aggregate_fail would exceed 2 and the score would drop below 25.0.
+    assert data["overall_score"] == 25.0
 
     # The NIST catalog line still reports its own (independent) failing controls.
     nist_line = data["nist_800_53_catalog"]
@@ -1136,3 +1786,104 @@ def test_posture_has_proxy_flips_on_proxy_alert_ingest():
 
     _proxy_alerts.clear()
     _clear_jobs()
+
+
+def test_posture_counts_warm_read_reuses_the_evidence_revision_aggregates(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api import exec_posture
+    from agent_bom.api.posture_counts_cache import clear_posture_counts_cache
+    from agent_bom.api.routes import overview as overview_routes
+
+    _clear_jobs()
+    clear_posture_counts_cache()
+    _add_done_job(
+        [{"vulnerability_id": "CVE-2026-0001", "package": "a@1", "severity": "critical", "is_kev": True, "exposed_credentials": ["K"]}],
+        job_id="first",
+    )
+    client = TestClient(app)
+    cold = client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()
+
+    real_exec = overview_routes.exec_severity_counts
+    real_compound = exec_posture.compound_issue_count
+    calls = {"exec": 0, "compound": 0}
+
+    def counting_exec(*args, **kwargs):
+        calls["exec"] += 1
+        return real_exec(*args, **kwargs)
+
+    def counting_compound(*args, **kwargs):
+        calls["compound"] += 1
+        return real_compound(*args, **kwargs)
+
+    monkeypatch.setattr(overview_routes, "exec_severity_counts", counting_exec)
+    monkeypatch.setattr(exec_posture, "compound_issue_count", counting_compound)
+
+    warm = client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()
+    assert warm == cold
+    assert calls == {"exec": 0, "compound": 0}
+
+    _add_done_job(
+        [{"vulnerability_id": "CVE-2026-0002", "package": "b@1", "severity": "high"}],
+        job_id="second",
+    )
+    refreshed = client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()
+    assert calls == {"exec": 1, "compound": 1}
+    assert refreshed["total"] >= cold["total"]
+    assert refreshed != cold
+
+    clear_posture_counts_cache()
+    _clear_jobs()
+
+
+def test_control_rollup_matches_a_per_control_scan_of_every_row() -> None:
+    """Indexed control rollups equal the naive every-control x every-row scan."""
+    from agent_bom.api.routes.compliance import _build_compliance
+    from agent_bom.api.server import ScanJob, ScanRequest
+    from agent_bom.compliance_coverage import control_key_for_tag
+
+    rows = []
+    severities = ["critical", "high", "medium", "low", "unknown", None]
+    for metadata in TAG_MAPPED_FRAMEWORKS:
+        codes = sorted(metadata.catalog)
+        for index, code in enumerate(codes[:6]):
+            prefixed = f"NIST-{code}" if index % 3 == 0 else code
+            rows.append(
+                {
+                    "id": f"{metadata.tag_field}-{index}",
+                    "vulnerability_id": f"CVE-2026-{index:04d}",
+                    "package": f"pkg-{index % 4}@1.{index}",
+                    "severity": severities[index % len(severities)],
+                    "affected_agents": [f"agent-{index % 3}", "agent-shared"],
+                    metadata.tag_field: [prefixed, code, "unmapped-tag"],
+                }
+            )
+    job = ScanJob(
+        job_id="indexed-rollup",
+        tenant_id="default",
+        created_at=_recent_iso(hours=1),
+        completed_at=_recent_iso(),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/rollup.git"),
+    )
+    job.result = {"scan_run": {"outcome": "complete"}, "findings": rows, "blast_radius": []}
+
+    posture = _build_compliance([job])
+
+    checked = 0
+    for metadata in TAG_MAPPED_FRAMEWORKS:
+        catalog = dict(metadata.catalog)
+        for control in posture[metadata.output_key]:
+            code = control["code"]
+            matched = [
+                row for row in rows if any(control_key_for_tag(str(tag), catalog) == code for tag in row.get(metadata.tag_field, []))
+            ]
+            assert control["findings"] == len(matched), (metadata.output_key, code)
+            expected_sev = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+            for row in matched:
+                sev = (row.get("severity") or "").lower()
+                if sev in expected_sev:
+                    expected_sev[sev] += 1
+            assert control["severity_breakdown"] == expected_sev
+            assert control["affected_packages"] == sorted({row["package"] for row in matched})
+            assert control["affected_agents"] == sorted({agent for row in matched for agent in row["affected_agents"]})
+            checked += bool(matched)
+    assert checked >= len(TAG_MAPPED_FRAMEWORKS)

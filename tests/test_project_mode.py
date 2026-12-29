@@ -193,9 +193,19 @@ class TestScanProjectDirectory:
         assert summary["directories"][0]["lockfile_files"] == ["package-lock.json"]
         assert summary["directories"][0]["advisory_evidence"] == "lockfile_backed"
 
-    def test_workspace_package_lock_fixture_keeps_nested_manifest_context(self):
+    def test_workspace_fixture_keeps_npm_inputs_out_of_repository_scans(self):
         fixture_root = FIXTURES / "npm-workspace-package-lock"
+        for name in ("package.json", "package-lock.json"):
+            assert not list(fixture_root.rglob(name))
+            assert (fixture_root / "apps" / "web" / f"{name}.fixture").is_file()
+
+    def test_workspace_package_lock_fixture_keeps_nested_manifest_context(self, tmp_path):
+        source = FIXTURES / "npm-workspace-package-lock"
+        fixture_root = tmp_path / source.name
         web_dir = fixture_root / "apps" / "web"
+        web_dir.mkdir(parents=True)
+        for name in ("package.json", "apps/web/package.json", "apps/web/package-lock.json"):
+            (fixture_root / name).write_bytes((source / f"{name}.fixture").read_bytes())
 
         result = scan_project_directory(fixture_root)
         assert web_dir in result
@@ -205,7 +215,7 @@ class TestScanProjectDirectory:
         assert packages["react"].is_direct is True
         assert packages["@sample/ui"].version == "1.0.0"
         assert packages["@sample/ui"].is_direct is True
-        assert packages["vite"].version == "8.0.16"
+        assert packages["vite"].version == "8.3.4"
         assert packages["vite"].is_direct is True
         assert packages["rollup"].version == "4.59.0"
         assert packages["rollup"].is_direct is False
@@ -234,6 +244,8 @@ class TestScanProjectDirectory:
 
 
 CYCLONEDX_WITH_NAME = {
+    # Naming tests use an explicitly complete (empty) inventory.
+    "compositions": [{"aggregate": "complete"}],
     "bomFormat": "CycloneDX",
     "specVersion": "1.5",
     "metadata": {
@@ -547,6 +559,8 @@ def test_cargo_lockfile_preferred_over_manifest(tmp_path):
     from agent_bom.parsers.compiled_parsers import parse_cargo_packages
 
     (tmp_path / "Cargo.toml").write_text('[dependencies]\ntime = "0.1.42"\n')
-    (tmp_path / "Cargo.lock").write_text('[[package]]\nname = "time"\nversion = "0.1.45"\n')
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "time"\nversion = "0.1.45"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    )
     pkgs = parse_cargo_packages(tmp_path)
     assert len(pkgs) == 1 and pkgs[0].version == "0.1.45"  # exact lockfile pin wins

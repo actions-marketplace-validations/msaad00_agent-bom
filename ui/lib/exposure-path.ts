@@ -1,4 +1,7 @@
+import { severityRank, SEVERITY_ORDER } from "@/lib/severity";
 import { formatExposureEntityTitle, formatExposurePathSequence } from "@/lib/entity-display";
+import type { GraphHopEvidence } from "@/lib/graph-schema";
+import type { AssetKind } from "@/lib/asset-icon-registry";
 
 export type ExposureSeverity = "critical" | "high" | "medium" | "low" | "none" | string;
 
@@ -14,9 +17,16 @@ export type ExposureEntityRole =
   | "unknown";
 
 export interface ExposureEntityRef {
+  /** Canonical type and recorded name, independent of presentation. */
+  entityType?: string | undefined;
+  rawLabel?: string | undefined;
   id: string;
   label: string;
   subtitle?: string | undefined;
+  /** More specific presentation kind when canonical graph taxonomy is broader. */
+  kindLabel?: string | undefined;
+  /** Registry kind resolved from the entity type and its recorded subtype; drives the hop glyph. */
+  assetKind?: AssetKind | undefined;
   role: ExposureEntityRole;
   severity?: ExposureSeverity | undefined;
   riskScore?: number | undefined;
@@ -47,6 +57,12 @@ export interface ExposureFixTarget {
 }
 
 export interface ExposureEvidenceSummary {
+  cvssVector?: string | undefined;
+  attackVector?: string | undefined;
+  attackComplexity?: string | undefined;
+  privilegesRequired?: string | undefined;
+  userInteraction?: string | undefined;
+  networkExploitable?: boolean | undefined;
   cvssScore?: number | undefined;
   epssScore?: number | undefined;
   isKev?: boolean | undefined;
@@ -54,6 +70,22 @@ export interface ExposureEvidenceSummary {
   attackVectorSummary?: string | undefined;
   source?: string | undefined;
 }
+
+export interface ExposureEvidenceDimension {
+  status: string;
+  verdict?: string | null | undefined;
+  category?: string | null | undefined;
+  actionable?: boolean | null | undefined;
+  basis?: string[] | undefined;
+  reasonCodes?: string[] | undefined;
+  expectedHops?: number | undefined;
+  evidencedHops?: number | undefined;
+}
+
+export type ExposureEvidenceDimensions = Record<
+  "reachability" | "exploitability" | "impact" | "actionability" | "completeness",
+  ExposureEvidenceDimension
+>;
 
 export interface ExposurePath {
   id: string;
@@ -73,6 +105,10 @@ export interface ExposurePath {
   affectedServers: string[];
   reachableTools: string[];
   exposedCredentials: string[];
+  reachability?: string | undefined;
+  reachabilityBasis?: string[] | undefined;
+  hopEvidence?: GraphHopEvidence[] | undefined;
+  evidenceDimensions?: ExposureEvidenceDimensions | undefined;
   dependencyContext?: ExposureDependencyContext | undefined;
   fix?: ExposureFixTarget | undefined;
   evidence?: ExposureEvidenceSummary | undefined;
@@ -86,21 +122,15 @@ export interface ExposurePath {
   } | undefined;
 }
 
-const SEVERITY_RANK: Record<string, number> = {
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-  none: 0,
-};
+
 
 export function exposureSeverityRank(severity: ExposureSeverity | undefined): number {
-  return SEVERITY_RANK[String(severity ?? "none").toLowerCase()] ?? 0;
+  return severityRank(severity);
 }
 
 export function normalizeExposureSeverity(severity: ExposureSeverity | undefined): ExposureSeverity {
   const normalized = String(severity ?? "none").toLowerCase();
-  return normalized in SEVERITY_RANK ? normalized : severity ?? "none";
+  return Object.hasOwn(SEVERITY_ORDER, normalized) ? normalized : severity ?? "none";
 }
 
 export function uniqueExposureValues(values: (string | undefined | null)[]): string[] {

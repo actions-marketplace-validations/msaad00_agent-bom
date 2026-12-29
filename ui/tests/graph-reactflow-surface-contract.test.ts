@@ -6,26 +6,19 @@ const source = (path: string) => readFileSync(join(process.cwd(), path), "utf8")
 
 describe("interactive React Flow surface contract", () => {
   it.each([
-    "app/graph/graph-page-client.tsx",
-    "components/mesh-lens-view.tsx",
-    "components/context-lens-view.tsx",
-    "components/scan-mesh.tsx",
-    "components/attack-flow.tsx",
+    "components/graph-flow-canvas.tsx",
     "components/security-graph-investigation.tsx",
-    "app/agents/page.tsx",
+    "components/attack-path-graph.tsx",
   ])("keeps evidence topology immutable in %s", (path) => {
     expect(source(path)).toContain("deleteKeyCode={null}");
   });
 
   it.each([
-    "components/context-lens-view.tsx",
-    "components/scan-mesh.tsx",
-    "components/attack-flow.tsx",
-    "app/agents/page.tsx",
+    "components/security-graph-investigation.tsx",
   ])("persists personal node positions and viewport in %s", (path) => {
     const content = source(path);
     expect(content).toContain("useGraphPresentation");
-    expect(content).toContain("defaultViewport={presentation.viewport}");
+    expect(content).toContain("defaultViewport={presentation.restoredViewport ?? presentation.viewport}");
     expect(content).toContain("nodesDraggable=");
     expect(content).toContain("presentation.editing");
     expect(content).toContain("onNodesChange={presentation.onNodesChange}");
@@ -35,7 +28,8 @@ describe("interactive React Flow surface contract", () => {
   it("keeps investigation controls interactive without overlaying evidence nodes", () => {
     const content = source("components/security-graph-investigation.tsx");
     expect(content).toContain('data-testid="security-graph-legend-band"');
-    expect(content).toContain('data-testid="security-graph-interaction-band"');
+    expect(content).toContain("<InvestigationToolbar");
+    expect(source("components/investigation-toolbar.tsx")).toContain('data-testid="security-graph-interaction-band"');
     expect(content).not.toContain('className="pointer-events-auto absolute left-3 top-3');
   });
 
@@ -63,12 +57,7 @@ describe("interactive React Flow surface contract", () => {
   });
 
   it.each([
-    "app/graph/graph-page-client.tsx",
-    "components/mesh-lens-view.tsx",
-    "components/context-lens-view.tsx",
-    "components/scan-mesh.tsx",
-    "components/attack-flow.tsx",
-    "app/agents/page.tsx",
+    "hooks/use-graph-canvas-model.tsx",
   ])("does not treat transient auth loading as logout in %s", (path) => {
     const content = source(path);
     expect(content).toContain("ownerActive: Boolean(session)");
@@ -82,17 +71,35 @@ describe("interactive React Flow surface contract", () => {
     expect(content).toContain('localMode={session?.recommended_ui_mode === "no_auth"}');
   });
 
+  it("delegates lifecycle interactions to the shared evidence renderer", () => {
+    const content = source("app/agents/agent-lifecycle.tsx");
+    expect(content).toContain("<SecurityGraphInvestigation");
+    expect(content).toContain("lifecycleInventoryView(data.graph");
+    expect(content).not.toContain("<ReactFlow");
+  });
+
   it("bounds the agent lifecycle canvas inside the application shell", () => {
-    const content = source("app/agents/page.tsx");
+    const content = source("app/agents/agent-lifecycle.tsx");
     expect(content).toContain('className="h-[calc(100dvh-6rem)] w-full');
     expect(content).not.toContain('className="h-screen w-screen');
   });
 
   it.each([
-    "app/graph/graph-page-client.tsx",
-    "components/mesh-lens-view.tsx",
-    "components/context-lens-view.tsx",
+    "hooks/use-graph-canvas-model.tsx",
   ])("enables persistence only for an explicit no-auth local session in %s", (path) => {
     expect(source(path)).toContain('localMode: session?.recommended_ui_mode === "no_auth"');
   });
+});
+
+ it("fits proposed scenarios after measured layout settles with one camera owner", () => {
+ const content = source("components/graph-flow-canvas.tsx");
+ expect(content).toContain("fitView={false}");
+ expect(content).toContain("enabled={!layoutPending && !motion.animating}");
+ expect(content).toContain("${selectedScenarioId ??");
+ });
+
+it("uses the readable phone framing in capture and interactive modes", () => {
+  const content = source("hooks/use-graph-canvas-model.tsx");
+  expect(content).not.toContain("captureMode ? whole : legibleFit");
+  expect(content).toContain("graphReadableFitViewOptions(reactFlow.getNodes(), viewportOptions");
 });

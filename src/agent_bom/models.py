@@ -2,905 +2,44 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Optional, Union
+
+from agent_bom.core.reachability import assess_reachability
+from agent_bom.core.severity import severity_rank
+from agent_bom.domain.agent_model import Agent as Agent
+from agent_bom.domain.mcp_model import MCPServer, MCPTool
+from agent_bom.domain.package_model import Package, PackageOccurrence
+from agent_bom.domain.report_payloads import (
+    BenchmarkPayload,
+    LicenseReportPayload,
+    RuntimeCorrelationPayload,
+    VexReportPayload,
+    VulnerabilityFreshnessPayload,
+)
+from agent_bom.domain.vulnerability_model import Vulnerability
 
 if TYPE_CHECKING:
     from agent_bom.ai_schemas import AIFindingAssessment
+    from agent_bom.domain.agent_model import classify_agent_kind as classify_agent_kind
+    from agent_bom.domain.inventory_types import AgentStatus, ServerSurface, TransportType, _utc_now_iso
+    from agent_bom.domain.inventory_types import AgentType as AgentType
+    from agent_bom.domain.mcp_model import CredentialIdentityBinding, MCPPrompt, MCPResource, PermissionProfile
+    from agent_bom.domain.mcp_model import MCPServer as MCPServer
+    from agent_bom.domain.mcp_model import MCPTool as MCPTool
+    from agent_bom.domain.package_model import Package as Package
+    from agent_bom.domain.package_model import PackageOccurrence as PackageOccurrence
+    from agent_bom.domain.vulnerability_model import Vulnerability as Vulnerability
+    from agent_bom.domain.vulnerability_model import compute_confidence
     from agent_bom.finding import Finding
 
-from agent_bom.advisory_sources import merge_advisory_sources
-from agent_bom.canonical_ids import (
-    canonical_agent_id,
-    canonical_mcp_prompt_id,
-    canonical_mcp_resource_id,
-    canonical_mcp_server_id,
-    canonical_mcp_tool_id,
-    canonical_package_id,
-    legacy_agent_id_v1,
-)
+from agent_bom.core.packages import normalize_package_name
+from agent_bom.core.severity import Severity as Severity
+from agent_bom.domain.codeowners import apply_codeowners
 from agent_bom.evidence.scan_run import ScanRun
-from agent_bom.package_utils import (
-    host_matches_domain as _host_matches_domain,
-)
-from agent_bom.package_utils import (
-    normalize_package_name,
-)
-from agent_bom.package_utils import parse_debian_source_name as parse_debian_source_name  # noqa: F401
-from agent_bom.package_utils import (
-    reference_host_and_path as _reference_host_and_path,
-)
-
-
-def _utc_now_iso() -> str:
-    """Return a UTC ISO-8601 timestamp for discovery lifecycle defaults."""
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-class Severity(str, Enum):
-    CRITICAL = "critical"
-    HIGH = "high"
-    MEDIUM = "medium"
-    LOW = "low"
-    NONE = "none"
-    UNKNOWN = "unknown"  # No CVSS/severity data available — not the same as NONE (no vulnerability)
-
-
-class AgentType(str, Enum):
-    CLAUDE_DESKTOP = "claude-desktop"
-    CLAUDE_CODE = "claude-code"
-    CURSOR = "cursor"
-    WINDSURF = "windsurf"
-    CLINE = "cline"
-    VSCODE_COPILOT = "vscode-copilot"
-    CORTEX_CODE = "cortex-code"  # Snowflake Cortex Code CLI (CoCo)
-    CODEX_CLI = "codex-cli"  # OpenAI Codex CLI
-    GEMINI_CLI = "gemini-cli"  # Google Gemini CLI
-    GOOSE = "goose"  # Block Goose AI agent
-    SNOWFLAKE_CLI = "snowflake-cli"  # Snowflake CLI (snow)
-    CONTINUE = "continue"  # Continue.dev
-    ZED = "zed"  # Zed editor
-    OPENCLAW = "openclaw"  # OpenClaw AI agent
-    ROO_CODE = "roo-code"  # Roo Code (VS Code extension)
-    AMAZON_Q = "amazon-q"  # Amazon Q Developer (VS Code)
-    DOCKER_MCP = "docker-mcp"  # Docker Desktop MCP Toolkit
-    JETBRAINS_AI = "jetbrains-ai"  # JetBrains AI Assistant (IntelliJ, PyCharm, etc.)
-    JUNIE = "junie"  # JetBrains Junie coding agent
-    COPILOT_CLI = "copilot-cli"  # GitHub Copilot CLI (standalone)
-    TABNINE = "tabnine"  # Tabnine AI assistant
-    SOURCEGRAPH_CODY = "sourcegraph-cody"  # Sourcegraph Cody AI assistant
-    AIDER = "aider"  # Aider AI pair programming
-    REPLIT_AGENT = "replit-agent"  # Replit Agent
-    VOID_EDITOR = "void"  # Void editor (open-source Cursor alternative)
-    AIDE = "aide"  # Aide AI IDE (VS Code fork)
-    TRAE = "trae"  # Trae AI IDE (ByteDance)
-    PIECES = "pieces"  # Pieces for Developers
-    MCP_CLI = "mcp-cli"  # mcp-cli standalone tool
-    CUSTOM = "custom"
-
-
-class TransportType(str, Enum):
-    STDIO = "stdio"
-    SSE = "sse"
-    STREAMABLE_HTTP = "streamable-http"
-    UNKNOWN = "unknown"
-
-
-class ServerSurface(str, Enum):
-    MCP = "mcp-server"
-    CONTAINER_IMAGE = "container-image"
-    OCI_TARBALL = "oci-tarball"
-    FILESYSTEM = "filesystem"
-    SBOM = "sbom"
-    EXTERNAL_SCAN = "external-scan"
-    OS_PACKAGES = "os-packages"
-    SAST = "sast"
-    AI_INVENTORY = "ai-inventory"
-    OTHER = "other"
-
-
-class AgentStatus(str, Enum):
-    CONFIGURED = "configured"
-    INSTALLED_NOT_CONFIGURED = "installed-not-configured"
-
-
-@dataclass
-class Vulnerability:
-    """A known vulnerability in a package."""
-
-    id: str  # CVE or OSV ID
-    summary: str
-    severity: Severity
-    severity_source: Optional[str] = None  # "cvss", "osv_database", "osv_ecosystem", "ghsa_heuristic", etc.
-    confidence: float | None = None  # Data quality confidence score (0.0-1.0)
-    cvss_score: Optional[float] = None
-    fixed_version: Optional[str] = None
-    references: list[str] = field(default_factory=list)
-
-    # Enhanced metadata
-    epss_score: Optional[float] = None  # EPSS probability (0.0-1.0)
-    epss_percentile: Optional[float] = None  # EPSS percentile (0.0-100.0)
-    is_kev: bool = False  # CISA Known Exploited Vulnerability
-    kev_date_added: Optional[str] = None  # Date added to KEV catalog
-    kev_due_date: Optional[str] = None  # Remediation due date
-    published_at: Optional[str] = None  # Canonical advisory publish date
-    modified_at: Optional[str] = None  # Canonical advisory modified date
-    nvd_published: Optional[str] = None  # NVD publish date
-    nvd_modified: Optional[str] = None  # NVD last modified date
-    nvd_status: Optional[str] = (
-        None  # NVD review status: RECEIVED, AWAITING_ANALYSIS, UNDERGOING_ANALYSIS, ANALYZED, MODIFIED, DEFERRED, REJECTED
-    )
-    cwe_ids: list[str] = field(default_factory=list)  # CWE weakness types
-    aliases: list[str] = field(default_factory=list)  # Cross-source aliases (e.g. GHSA↔CVE)
-    exploitability: Optional[str] = None  # "HIGH", "MEDIUM", "LOW" based on EPSS
-    vex_status: Optional[str] = None  # VEX status: affected, not_affected, fixed, under_investigation
-    vex_justification: Optional[str] = None  # VEX justification when not_affected
-    compliance_tags: dict[str, list[str]] = field(
-        default_factory=dict
-    )  # CVE-level framework tags, e.g. {"nist_csf": ["ID.RA-01"], "cis": ["CIS-02.3"]}
-    advisory_sources: list[str] = field(default_factory=list)  # osv / ghsa / nvidia_csaf / nvd / epss / cisa_kev
-    # distro_confirmed | osv_range | osv_ecosystem | unfixed_distro |
-    # ambiguous_distro_release | nvd_cpe_candidate
-    match_confidence_tier: Optional[str] = None
-    cvss_vector: Optional[str] = None
-    attack_vector: Optional[str] = None
-    attack_complexity: Optional[str] = None
-    privileges_required: Optional[str] = None
-    user_interaction: Optional[str] = None
-    network_exploitable: bool = False
-    # Affected functions/symbols the advisory names (OSV/GHSA
-    # ecosystem_specific.imports[].symbols). Optional — most advisories carry
-    # none. Consumed by agent_bom.reachability_cve to upgrade a finding to
-    # function-level reachability when one of these symbols is actually reached.
-    affected_symbols: list[str] = field(default_factory=list)
-    # Same affected symbols grouped by the advisory's import sub-package
-    # (OSV ``ecosystem_specific.imports[].path``), e.g.
-    # {"github.com/aws/aws-sdk-go/service/s3/s3crypto": ["Client.Do"]}.
-    # Populated only when the advisory carries import-path data (Go). Lets
-    # agent_bom.reachability_cve constrain a ``function_reachable`` upgrade to
-    # the sub-package the advisory names, instead of unioning identically
-    # named symbols across every sub-package of a large module.
-    affected_symbols_by_path: dict[str, list[str]] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        """Sanitize fixed_version — filter git SHAs and non-version strings."""
-        self.advisory_sources = merge_advisory_sources(*self.advisory_sources)
-        from agent_bom.exploitability import parse_cvss_vector_signals
-
-        signals = parse_cvss_vector_signals(self.cvss_vector)
-        self.attack_vector = self.attack_vector or signals.attack_vector
-        self.attack_complexity = self.attack_complexity or signals.attack_complexity
-        self.privileges_required = self.privileges_required or signals.privileges_required
-        self.user_interaction = self.user_interaction or signals.user_interaction
-        self.network_exploitable = bool(self.network_exploitable or signals.network_exploitable)
-        if self.fixed_version:
-            v = self.fixed_version.lstrip("v")
-            # Git SHA (40 hex chars)
-            if len(v) == 40 and all(c in "0123456789abcdef" for c in v):
-                self.fixed_version = None
-            # Short SHA (7-12 hex only, no dots/dashes)
-            elif 7 <= len(v) <= 12 and all(c in "0123456789abcdef" for c in v):
-                self.fixed_version = None
-            # No digits at all
-            elif not any(c.isdigit() for c in v):
-                self.fixed_version = None
-
-    @property
-    def is_actively_exploited(self) -> bool:
-        """Check if vulnerability is being actively exploited.
-
-        True when in CISA KEV catalog or EPSS score exceeds the active
-        exploitation threshold (default 0.5, configurable via
-        AGENT_BOM_EPSS_ACTIVE_THRESHOLD).
-        """
-        from agent_bom.config import EPSS_ACTIVE_EXPLOITATION_THRESHOLD
-
-        return self.is_kev or (self.epss_score is not None and self.epss_score > EPSS_ACTIVE_EXPLOITATION_THRESHOLD)
-
-    @property
-    def exploit_likelihood(self) -> str:
-        """Graded exploit-likelihood signal derived from CISA KEV + EPSS
-        percentile + EPSS probability (issue #486 scope-cut).
-
-        Returns one of:
-
-        - ``"actively_exploited"`` — present in CISA KEV (observed
-          exploitation in the wild).
-        - ``"likely_exploited"`` — EPSS probability at or above the
-          ``EPSS_ACTIVE_EXPLOITATION_THRESHOLD`` (default 0.5) OR EPSS
-          percentile ≥ 95. Sophisticated attackers are known to be
-          working on (or using) exploits.
-        - ``"public_exploit"`` — EPSS percentile ≥ 80. Public exploit
-          code exists but widespread exploitation not yet observed.
-        - ``"theoretical"`` — no KEV, but EPSS *is* present and low.
-          Exploitation is assessed as possible-but-not-evidenced.
-        - ``"unassessed"`` — no KEV, no EPSS score, and no EPSS
-          percentile. There is no basis for any exploit assessment, so
-          no assessed-sounding label is fabricated from absent signal.
-
-        The monotonic ordering means the highest-severity signal wins
-        (KEV always beats EPSS-only signals) and never double-counts.
-
-        Not a replacement for ``is_actively_exploited`` (boolean); this
-        property provides the four-level gradation downstream consumers
-        (HTML, SARIF, dashboards) use for prioritization and
-        triage-ordering.
-        """
-        from agent_bom.config import EPSS_ACTIVE_EXPLOITATION_THRESHOLD
-
-        if self.is_kev:
-            return "actively_exploited"
-        if self.epss_score is None and self.epss_percentile is None:
-            return "unassessed"  # no signal → no fabricated assessment
-        epss = self.epss_score or 0.0
-        pct = self.epss_percentile or 0.0
-        if epss >= EPSS_ACTIVE_EXPLOITATION_THRESHOLD or pct >= 95.0:
-            return "likely_exploited"
-        if pct >= 80.0:
-            return "public_exploit"
-        return "theoretical"
-
-    @property
-    def all_advisory_sources(self) -> list[str]:
-        """Return advisory + enrichment sources that contributed to this finding."""
-        derived_sources: list[str | None] = []
-        if self.id.startswith("GHSA-") or any(alias.startswith("GHSA-") for alias in self.aliases):
-            derived_sources.append("ghsa")
-        if self.references:
-            ref_hosts_paths = [_reference_host_and_path(ref) for ref in self.references]
-            if any(
-                host == "github.com" and (path.startswith("/advisories/") or path.startswith("/advisory/"))
-                for host, path in ref_hosts_paths
-            ):
-                derived_sources.append("ghsa")
-            if any(
-                _host_matches_domain(host, "nvidia.com") or _host_matches_domain(host, "nvidia.github.io")
-                for host, _path in ref_hosts_paths
-            ):
-                derived_sources.append("nvidia_csaf")
-            if any(host == "nvd.nist.gov" for host, _path in ref_hosts_paths):
-                derived_sources.append("nvd")
-        if self.nvd_status or self.nvd_published or self.nvd_modified:
-            derived_sources.append("nvd")
-        if self.epss_score is not None:
-            derived_sources.append("epss")
-        if self.is_kev:
-            derived_sources.append("cisa_kev")
-        return merge_advisory_sources(*self.advisory_sources, *derived_sources)
-
-    @property
-    def advisory_coverage_state(self) -> str:
-        """Summarize whether the finding is primary-only or enrichment-backed."""
-        sources = self.all_advisory_sources
-        has_primary = any(source in {"osv", "ghsa", "nvidia_csaf"} for source in sources)
-        has_enrichment = any(source in {"nvd", "epss", "cisa_kev"} for source in sources)
-        if has_primary and has_enrichment:
-            return "enriched"
-        if has_primary:
-            return "primary_only"
-        if has_enrichment:
-            return "enrichment_only"
-        return "unknown"
-
-    @property
-    def risk_level(self) -> str:
-        """Calculate overall risk level using configurable EPSS thresholds."""
-        from agent_bom.config import EPSS_CRITICAL_THRESHOLD, EPSS_HIGH_LIKELY_THRESHOLD
-
-        if self.is_kev:
-            return "CRITICAL - Active Exploitation"
-        if self.epss_score and self.epss_score > EPSS_CRITICAL_THRESHOLD:
-            return "CRITICAL - High Exploit Probability"
-        if self.severity == Severity.CRITICAL:
-            return "CRITICAL"
-        if self.severity == Severity.HIGH and self.epss_score and self.epss_score > EPSS_HIGH_LIKELY_THRESHOLD:
-            return "HIGH - Likely Exploitable"
-        if self.severity == Severity.HIGH:
-            return "HIGH"
-        if self.severity == Severity.MEDIUM:
-            return "MEDIUM"
-        return "LOW"
-
-
-def compute_confidence(vuln: Vulnerability) -> float:
-    """Compute 0.0-1.0 data quality confidence for a vulnerability."""
-    score = 0.0
-    if vuln.cvss_score is not None:
-        score += 0.25
-    if vuln.cvss_vector:
-        score += 0.05
-    if vuln.epss_score is not None:
-        score += 0.20
-    if vuln.severity_source and vuln.severity_source != "unknown":
-        score += 0.15
-    if getattr(vuln, "cwe_ids", None):
-        score += 0.15
-    if vuln.fixed_version:
-        score += 0.10
-    if vuln.cvss_score is not None and vuln.severity_source == "cvss":
-        score += 0.15  # NVD-analyzed quality
-    return min(score, 1.0)
-
-
-@dataclass
-class PackageOccurrence:
-    """Concrete package observation metadata for layered/container surfaces."""
-
-    layer_index: int
-    layer_id: str
-    package_path: Optional[str] = None
-    layer_path: Optional[str] = None
-    created_by: Optional[str] = None
-    dockerfile_instruction: Optional[str] = None
-
-    def to_dict(self) -> dict[str, object]:
-        """Return a JSON-serializable representation."""
-        return {
-            "layer_index": self.layer_index,
-            "layer_id": self.layer_id,
-            "layer_path": self.layer_path,
-            "package_path": self.package_path,
-            "created_by": self.created_by,
-            "dockerfile_instruction": self.dockerfile_instruction,
-        }
-
-
-@dataclass
-class Package:
-    """A software package dependency."""
-
-    name: str
-    version: str
-    ecosystem: str  # npm, pypi, cargo, go, etc.
-    purl: Optional[str] = None  # Package URL
-    source_package: Optional[str] = None  # Debian/OS source package name for advisory matching
-    distro_name: Optional[str] = None  # OS distribution family for OS packages (e.g. debian, ubuntu, alpine)
-    distro_version: Optional[str] = None  # OS distribution version for OS packages (e.g. 13, 24.04, 3.21)
-    vulnerabilities: list[Vulnerability] = field(default_factory=list)
-    is_direct: bool = True  # vs transitive dependency
-    parent_package: Optional[str] = None  # Name of parent package (for transitive deps)
-    dependency_depth: int = 0  # 0 for direct, 1+ for transitive
-    dependency_scope: str = "runtime"  # runtime, optional, peer, extra, conditional, dev, unknown
-    reachability_evidence: str = "runtime_dependency"  # runtime_dependency, declaration_only, lockfile, unknown
-    resolved_from_registry: bool = False  # True if resolved dynamically vs from lock file
-    registry_version: Optional[str] = None  # Latest version from registry (for drift comparison)
-    version_source: str = "detected"  # "detected" | "manifest" | "registry_fallback"
-    declared_version: Optional[str] = None  # Version/ref declared by command or manifest (may be latest/floating)
-    resolved_version: Optional[str] = None  # Exact version selected after resolution, when known
-    version_confidence: Optional[str] = None  # ADR-007 confidence enum for the resolved version
-    version_resolved_at: Optional[str] = None  # Timestamp when version was resolved
-    version_evidence: list[dict[str, Any]] = field(default_factory=list)  # Structured evidence for version source
-    version_conflicts: list[dict[str, Any]] = field(default_factory=list)  # Conflicting source/version observations
-    floating_reference: bool = False  # True when the package/source ref is mutable (latest/main/no digest)
-    floating_reference_reason: Optional[str] = None  # Why the ref is mutable
-    is_malicious: bool = False  # True if flagged as known malicious (MAL- prefix in OSV)
-    malicious_reason: Optional[str] = None  # Why this package is flagged (e.g. "MAL-2024-1234")
-    license: Optional[str] = None  # SPDX license identifier (e.g. "MIT", "Apache-2.0")
-    license_expression: Optional[str] = None  # Full SPDX expression (e.g. "Apache-2.0 AND MIT")
-    deps_dev_resolved: bool = False  # True if resolved via deps.dev API
-
-    # Supply chain metadata (populated by deps.dev enrichment or SBOM ingestion)
-    supplier: Optional[str] = None  # Organization or individual that supplied the package
-    author: Optional[str] = None  # Package author (name or email)
-    description: Optional[str] = None  # Short package description
-    homepage: Optional[str] = None  # Project homepage URL
-    repository_url: Optional[str] = None  # Source repository URL (git, svn)
-    download_url: Optional[str] = None  # Artifact download location
-    copyright_text: Optional[str] = None  # Copyright notice
-
-    # OpenSSF Scorecard enrichment (populated by --scorecard flag)
-    scorecard_score: Optional[float] = None  # 0.0-10.0 overall score
-    scorecard_checks: dict[str, int] = field(default_factory=dict)  # check_name -> score (-1 to 10)
-    scorecard_repo: Optional[str] = None  # Resolved GitHub owner/repo when available
-    scorecard_lookup_state: Optional[str] = None  # enriched | unresolved | failed
-    scorecard_lookup_reason: Optional[str] = None  # why enrichment did not succeed
-
-    # Per-component checksums keyed by canonical algorithm (e.g. "SHA-512"),
-    # value is lowercase hex. Populated from lockfile integrity / registry
-    # digests where the source provides them; surfaced in SBOM output.
-    checksums: dict[str, str] = field(default_factory=dict)
-
-    # Provenance / supply chain attestation (populated by --verify-integrity)
-    integrity_verified: Optional[bool] = None  # SHA256/SRI verified against registry
-    # ``None`` = the registry never answered (not asked, or asked and it was
-    # unreachable). ``provenance_status`` says which; see
-    # ``integrity.PROVENANCE_UNKNOWN_STATUSES``.
-    provenance_attested: Optional[bool] = None  # SLSA/PEP740/sum.golang.org attestation found
-    provenance_source: Optional[str] = None  # "npm_slsa", "pypi_pep740", "go_sumdb"
-    # Registry's own answer: verified | not_published | not_provenance | partial | unavailable
-    provenance_status: Optional[str] = None
-
-    # Auto-discovery metadata (populated when not in bundled registry)
-    auto_risk_level: Optional[str] = None
-    auto_risk_justification: Optional[str] = None
-    maintainer_count: Optional[int] = None
-    source_repo: Optional[str] = None
-    occurrences: list[PackageOccurrence] = field(default_factory=list)  # Layer/file provenance for concrete package observations
-    discovery_provenance: Optional[dict[str, Any]] = None  # Sanitized discovery provenance contract for this package asset
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this package instance.
-
-        Same ecosystem/name/version (or purl when available) always produces
-        the same ID across scans — enables first-seen/last-seen tracking.
-        """
-        return canonical_package_id(self.name, self.version, self.ecosystem, self.purl)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def lookup_names(self) -> list[str]:
-        """Candidate package names for vulnerability matching."""
-        names: list[str] = []
-
-        def add_name(candidate: str | None) -> None:
-            candidate = (candidate or "").strip()
-            if not candidate:
-                return
-            norm_candidate = normalize_package_name(candidate, self.ecosystem)
-            if all(normalize_package_name(existing, self.ecosystem) != norm_candidate for existing in names):
-                names.append(candidate)
-
-        add_name(self.name)
-        if self.ecosystem.lower() == "maven" and self.purl:
-            try:
-                from packageurl import PackageURL
-
-                parsed = PackageURL.from_string(self.purl)
-            except Exception:
-                parsed = None
-            if parsed is not None and (parsed.type or "").lower() == "maven" and parsed.namespace and parsed.name:
-                add_name(f"{parsed.namespace}:{parsed.name}")
-        if self.source_package:
-            source_name = self.source_package.strip()
-            if source_name and normalize_package_name(source_name, self.ecosystem) != normalize_package_name(self.name, self.ecosystem):
-                add_name(source_name)
-        return names
-
-    @property
-    def has_vulnerabilities(self) -> bool:
-        return len(self.vulnerabilities) > 0
-
-    @property
-    def primary_occurrence(self) -> Optional[PackageOccurrence]:
-        """First observed occurrence in deterministic layer order."""
-        if not self.occurrences:
-            return None
-        return min(self.occurrences, key=lambda occ: (occ.layer_index, occ.layer_id, occ.package_path or ""))
-
-    @property
-    def layer_count(self) -> int:
-        """Number of unique image layers that contributed this package."""
-        return len({(occ.layer_index, occ.layer_id) for occ in self.occurrences})
-
-    @property
-    def max_severity(self) -> Severity:
-        if not self.vulnerabilities:
-            return Severity.NONE
-        severity_order = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW]
-        for sev in severity_order:
-            if any(v.severity == sev for v in self.vulnerabilities):
-                return sev
-        return Severity.NONE
-
-
-@dataclass
-class MCPTool:
-    """A tool exposed by an MCP server."""
-
-    name: str
-    description: str
-    discovery_source: Optional[str] = None
-    discovery_confidence: Optional[str] = None
-    input_schema: Optional[dict[str, Any]] = None
-    declared_capabilities: list[str] = field(default_factory=list)
-    schema_findings: list[str] = field(default_factory=list)
-    schema_rule_findings: list[dict[str, Any]] = field(default_factory=list)
-    server_canonical_id: Optional[str] = None  # Owning server scope (stamped by MCPServer)
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this MCP tool, scoped to its owning server."""
-        return canonical_mcp_tool_id(self.name, self.input_schema, server_id=self.server_canonical_id)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def fingerprint(self) -> str:
-        return self.stable_id
-
-    @property
-    def risk_score(self) -> int:
-        """Heuristic risk score for the tool based on schema findings."""
-        score = 0
-        for finding in self.schema_findings:
-            if "shell-execution-capability" in finding:
-                score += 4
-            elif "network-egress-capability" in finding:
-                score += 3
-            elif "filesystem-capability" in finding:
-                score += 2
-            else:
-                score += 1
-        return min(score, 10)
-
-
-@dataclass
-class MCPResource:
-    """A resource exposed by an MCP server."""
-
-    uri: str
-    name: str
-    description: str = ""
-    mime_type: Optional[str] = None
-    content_findings: list[str] = field(default_factory=list)
-    server_canonical_id: Optional[str] = None  # Owning server scope (stamped by MCPServer)
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this MCP resource, scoped to its owning server."""
-        return canonical_mcp_resource_id(self.uri, self.mime_type, server_id=self.server_canonical_id)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def fingerprint(self) -> str:
-        return self.stable_id
-
-    @property
-    def risk_score(self) -> int:
-        """Heuristic risk score for the resource based on content findings."""
-        score = 0
-        for finding in self.content_findings:
-            if "hidden-instruction-surface" in finding or "prompt-bearing-resource" in finding:
-                score += 3
-            elif "mutable-resource" in finding:
-                score += 2
-            else:
-                score += 1
-        return min(score, 10)
-
-
-@dataclass
-class MCPPrompt:
-    """A prompt template exposed by an MCP server."""
-
-    name: str
-    description: str = ""
-    arguments: list[dict[str, object]] = field(default_factory=list)
-    content_findings: list[str] = field(default_factory=list)
-    server_canonical_id: Optional[str] = None  # Owning server scope (stamped by MCPServer)
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this MCP prompt descriptor, scoped to its owning server."""
-        return canonical_mcp_prompt_id(self.name, self.arguments, server_id=self.server_canonical_id)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def fingerprint(self) -> str:
-        return self.stable_id
-
-    @property
-    def risk_score(self) -> int:
-        """Heuristic risk score for prompt metadata findings."""
-        score = 0
-        for finding in self.content_findings:
-            if "system-prompt-surface" in finding or "hidden-instruction-surface" in finding:
-                score += 3
-            elif "required-freeform-argument" in finding:
-                score += 2
-            else:
-                score += 1
-        return min(score, 10)
-
-
-@dataclass
-class PermissionProfile:
-    """Privilege and permission profile for an MCP server or container."""
-
-    runs_as_root: bool = False
-    container_privileged: bool = False
-    tool_permissions: dict[str, str] = field(default_factory=dict)  # tool -> "read"|"write"|"execute"|"destructive"
-    capabilities: list[str] = field(default_factory=list)  # Linux caps: CAP_SYS_ADMIN, etc.
-    network_access: bool = False
-    filesystem_write: bool = False
-    shell_access: bool = False
-    security_opt: list[str] = field(default_factory=list)
-
-    @property
-    def is_elevated(self) -> bool:
-        """True if server has any elevated privileges."""
-        return self.runs_as_root or self.container_privileged or self.shell_access or bool(self.capabilities)
-
-    @property
-    def privilege_level(self) -> str:
-        """Summarize privilege level as critical/high/medium/low."""
-        if self.container_privileged or "CAP_SYS_ADMIN" in self.capabilities:
-            return "critical"
-        if self.runs_as_root or self.shell_access:
-            return "high"
-        if self.filesystem_write or self.network_access or self.capabilities:
-            return "medium"
-        return "low"
-
-
-@dataclass(frozen=True)
-class CredentialIdentityBinding:
-    """Explicit, non-secret evidence joining a credential slot to an identity.
-
-    Environment-variable names alone are not identity evidence.  Producers may
-    populate this contract only when a configuration or provider observation
-    names both sides of the relationship.
-    """
-
-    credential_ref: str
-    identity_canonical_id: str
-    evidence_source: str
-    provider: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        for field_name in ("credential_ref", "identity_canonical_id", "evidence_source"):
-            normalized = str(getattr(self, field_name) or "").strip()
-            if not normalized:
-                raise ValueError(f"{field_name} is required")
-            object.__setattr__(self, field_name, normalized)
-        if self.provider is not None:
-            object.__setattr__(self, "provider", str(self.provider).strip().lower() or None)
-
-    def to_dict(self) -> dict[str, str | None]:
-        return {
-            "credential_ref": self.credential_ref,
-            "identity_canonical_id": self.identity_canonical_id,
-            "evidence_source": self.evidence_source,
-            "provider": self.provider,
-        }
-
-
-@dataclass
-class MCPServer:
-    """An MCP server with its tools, resources, and dependencies."""
-
-    name: str
-    command: str = ""
-    args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
-    transport: TransportType = TransportType.STDIO
-    url: Optional[str] = None  # For SSE/HTTP transports
-    tools: list[MCPTool] = field(default_factory=list)
-    resources: list[MCPResource] = field(default_factory=list)
-    prompts: list[MCPPrompt] = field(default_factory=list)
-    packages: list[Package] = field(default_factory=list)
-    config_path: Optional[str] = None  # Where this server was discovered
-    working_dir: Optional[str] = None  # Server's working directory
-    mcp_version: Optional[str] = None  # MCP protocol version (e.g. "2024-11-05")
-    registry_verified: bool = False  # True if found in agent-bom MCP registry
-    registry_id: Optional[str] = None  # Registry entry ID, e.g. "modelcontextprotocol/filesystem"
-    permission_profile: Optional[PermissionProfile] = None
-    security_blocked: bool = False  # True if server was rejected for security reasons
-    security_warnings: list[str] = field(default_factory=list)  # Security issues found during discovery
-    security_intelligence: list[dict[str, object]] = field(default_factory=list)
-    surface: ServerSurface = ServerSurface.MCP
-    discovery_sources: list[str] = field(default_factory=list)
-    discovery_provenance: Optional[dict[str, Any]] = None  # Sanitized discovery provenance contract for this server asset
-    identity_bindings: list[CredentialIdentityBinding] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        """Scope child tool/resource/prompt identities to this server."""
-        self.stamp_child_identities()
-
-    def stamp_child_identities(self) -> None:
-        """Stamp owned tools/resources/prompts with this server's canonical id.
-
-        Child ids are scoped to their owning server so a same-named tool on two
-        different servers never collides onto one identity. Call again after
-        mutating ``command``/``url``/``registry_id`` or appending children.
-        """
-        scope = self.canonical_id
-        for child in (*self.tools, *self.resources, *self.prompts):
-            # Some legacy paths populate these lists with plain dicts; only model
-            # objects carry the scope field.
-            if hasattr(child, "server_canonical_id"):
-                child.server_canonical_id = scope
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this MCP server.
-
-        Uses registry_id when available (most stable identifier), otherwise
-        falls back to a url/command/args discriminator that mirrors discovery's
-        dedup identity so distinct servers (e.g. two remote SSE servers with no
-        command but different urls) never collapse onto one ID.
-        """
-        return canonical_mcp_server_id(
-            self.name,
-            self.command,
-            registry_id=self.registry_id,
-            url=self.url,
-            args=self.args,
-        )
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def auth_mode(self) -> str:
-        """Best-effort auth posture classification for the server."""
-        credential_names = self.credential_names
-        if credential_names:
-            return "env-credentials"
-        if self.url and "@" in self.url:
-            return "url-embedded-credentials"
-        if self.url:
-            return "network-no-auth-observed"
-        return "local-stdio"
-
-    @property
-    def fingerprint(self) -> str:
-        """Deterministic runtime/config fingerprint for the server."""
-        import uuid as _uuid
-
-        _ns = _uuid.UUID("7f3e4b2a-9c1d-5f8e-a0b4-12c3d4e5f6a7")
-        tool_ids = sorted(t.stable_id for t in self.tools)
-        resource_ids = sorted(r.stable_id for r in self.resources)
-        prompt_ids = sorted(p.stable_id for p in self.prompts)
-        env_keys = sorted(self.credential_names)
-        raw = json.dumps(
-            {
-                "registry_id": self.registry_id,
-                "name": self.name,
-                "command": self.command,
-                "args": self.args,
-                "url": self.url,
-                "transport": self.transport.value,
-                "auth_mode": self.auth_mode,
-                "credential_refs": env_keys,
-                "tool_ids": tool_ids,
-                "resource_ids": resource_ids,
-                "prompt_ids": prompt_ids,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return str(_uuid.uuid5(_ns, f"mcp_server_fingerprint:{raw}"))
-
-    @property
-    def vulnerable_packages(self) -> list[Package]:
-        return [p for p in self.packages if p.has_vulnerabilities]
-
-    @property
-    def total_vulnerabilities(self) -> int:
-        return sum(len(p.vulnerabilities) for p in self.packages)
-
-    @property
-    def has_credentials(self) -> bool:
-        """Check if env vars suggest credentials are present."""
-        from agent_bom.constants import is_credential_key
-
-        return any(is_credential_key(key) for key in self.env)
-
-    @property
-    def credential_names(self) -> list[str]:
-        """Return names of env vars that look like credentials."""
-        from agent_bom.constants import is_credential_key
-
-        return [key for key in self.env if is_credential_key(key)]
-
-    @property
-    def is_mcp_surface(self) -> bool:
-        """True only for real MCP servers, not synthetic scan wrappers."""
-        return self.surface == ServerSurface.MCP
-
-    @property
-    def allows_registry_resolution(self) -> bool:
-        """Whether MCP registry/marketplace fallback is valid for this surface."""
-        return self.surface == ServerSurface.MCP
-
-
-@dataclass
-class Agent:
-    """An AI agent (client) that connects to MCP servers."""
-
-    name: str
-    agent_type: AgentType
-    config_path: str
-    mcp_servers: list[MCPServer] = field(default_factory=list)
-    version: Optional[str] = None
-    source: Optional[str] = None  # Inventory source (e.g. "snowflake", "aws", "local")
-    status: AgentStatus = AgentStatus.CONFIGURED
-    discovered_at: str = field(default_factory=_utc_now_iso)
-    last_seen: Optional[str] = None
-    parent_agent: Optional[str] = None  # Parent agent name (for spawn tree / delegation)
-    metadata: dict[str, object] = field(default_factory=dict)  # Extra config data (permissions, hooks, etc.)
-    automation_settings: list[Any] = field(default_factory=list)  # Risky automation settings (scheduled tasks, etc.)
-    discovery_provenance: Optional[dict[str, Any]] = None  # Sanitized discovery provenance contract for this agent asset
-    # Per-run discovery envelope (#2083): trust contract for THIS scan run
-    # -- scan_mode, discovery_scope, permissions_used, redaction_status.
-    # Stored as a dict so the model stays JSON-friendly without dragging
-    # `discovery_envelope.DiscoveryEnvelope` into the import path; producers
-    # populate via `DiscoveryEnvelope.to_dict()` and consumers can re-hydrate
-    # via `DiscoveryEnvelope.from_dict()`.
-    discovery_envelope: Optional[dict[str, Any]] = None
-    # Strong external/device identities are distinct from ``source``, which is
-    # only collector/provider provenance (for example ``aws-bedrock``).
-    source_id: Optional[str] = None
-    device_fingerprint: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        """Backfill lifecycle fields for legacy Agent construction paths."""
-        if not self.discovered_at:
-            self.discovered_at = _utc_now_iso()
-        if not self.last_seen:
-            self.last_seen = self.discovered_at
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic ID for this agent.
-
-        Device evidence wins over an explicit endpoint/source ID. Otherwise,
-        identity is agent_type + name + install location. Collector provenance
-        is deliberately excluded because one provider scan returns many agents.
-        """
-        return canonical_agent_id(
-            self.agent_type.value,
-            self.name,
-            source_id=self.source_id or "",
-            device_fingerprint=self.device_fingerprint or "",
-            config_path=self.config_path,
-        )
-
-    @property
-    def previous_canonical_ids(self) -> list[str]:
-        """Pre-v2 aliases used to migrate persisted rows and historical joins."""
-        if self.source_id or self.device_fingerprint:
-            return []
-        legacy_id = legacy_agent_id_v1(
-            self.agent_type.value,
-            self.name,
-            source=self.source or "",
-            config_path=self.config_path,
-        )
-        return [] if legacy_id == self.stable_id else [legacy_id]
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by report and graph consumers."""
-        return self.stable_id
-
-    @property
-    def total_packages(self) -> int:
-        return sum(len(s.packages) for s in self.mcp_servers)
-
-    @property
-    def total_vulnerabilities(self) -> int:
-        return sum(s.total_vulnerabilities for s in self.mcp_servers)
-
-    @property
-    def affected_servers(self) -> list[MCPServer]:
-        return [s for s in self.mcp_servers if s.vulnerable_packages]
-
-    @property
-    def servers_with_credentials(self) -> list[MCPServer]:
-        return [s for s in self.mcp_servers if s.has_credentials]
+from agent_bom.package_utils import parse_debian_source_name  # noqa: F401
 
 
 @dataclass
@@ -914,12 +53,13 @@ class BlastRadius:
     exposed_credentials: list[str]  # Credential env var names at risk
     exposed_tools: list[MCPTool]  # Introspected / confirmed tools on the impacted path
     phantom_tools: list[MCPTool] = field(default_factory=list)  # Registry-only, unverified tools (listed, not scored)
-    risk_score: float = 0.0  # 0-10
+    risk_score: Optional[float] = None  # 0-10; None until calculate_risk_score() assesses it
     ai_risk_context: Optional[str] = None  # AI-native risk explanation when relevant
-    owasp_tags: list[str] = field(default_factory=list)  # OWASP LLM Top 10 codes, e.g. ["LLM05", "LLM06"]
+    owasp_tags: list[str] = field(default_factory=list)  # OWASP LLM Top 10 codes, e.g. ["LLM03", "LLM02"]
     atlas_tags: list[str] = field(default_factory=list)  # MITRE ATLAS technique IDs (AI/ML-specific), e.g. ["AML.T0010"]
+    atlas_mapping_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)  # Catalog receipts frozen when tags are assigned
     attack_tags: list[str] = field(default_factory=list)  # MITRE ATT&CK Enterprise technique IDs, e.g. ["T1059", "T1190"]
-    nist_ai_rmf_tags: list[str] = field(default_factory=list)  # NIST AI RMF subcategories, e.g. ["MAP-3.5"]
+    nist_ai_rmf_tags: list[str] = field(default_factory=list)  # NIST AI RMF subcategories, e.g. ["MAP-4.1"]
     owasp_mcp_tags: list[str] = field(default_factory=list)  # OWASP MCP Top 10 codes, e.g. ["MCP04", "MCP01"]
     owasp_agentic_tags: list[str] = field(default_factory=list)  # OWASP Agentic Top 10, e.g. ["ASI04"]
     eu_ai_act_tags: list[str] = field(default_factory=list)  # EU AI Act articles, e.g. ["ART-15"]
@@ -939,12 +79,13 @@ class BlastRadius:
     unsuppressed_risk_score: Optional[float] = None
 
     # CWE-aware impact context
-    impact_category: str = "code-execution"  # CWE-derived: code-execution, file-access, availability, etc.
+    impact_category: str = "unknown"  # CWE-derived: code-execution, file-access, availability, etc.
     all_server_credentials: list[str] = field(default_factory=list)  # Full credential set before CWE filtering
     all_server_tools: list[MCPTool] = field(default_factory=list)  # Full tool set before CWE filtering
     attack_vector_summary: Optional[str] = None  # Human-readable attack path description
 
-    # Multi-hop delegation fields
+    # Legacy multi-hop fields retained for stored-report compatibility.
+    # Inventory-only scans do not populate these as access or execution proof.
     hop_depth: int = 1  # How many hops from the vulnerable package (1 = direct)
     delegation_chain: list[str] = field(default_factory=list)  # e.g. ["server1→agent1→server2→agent2"]
     transitive_agents: list[dict[str, Any]] = field(default_factory=list)  # Agents reached via delegation
@@ -976,25 +117,28 @@ class BlastRadius:
     dependency_min_hop_distance: Optional[int] = None
     dependency_reachable_from_agents: list[str] = field(default_factory=list)
 
+    # One-hop taint evidence on a function_reachable verdict: True when the
+    # call site's argument traces to a parameter of the calling function, or
+    # to a direct untrusted-source call (agent_bom.reachability_cve.classify_
+    # reachability / ReachabilitySignal.tainted_argument). Additive evidence
+    # only — never upgrades/downgrades symbol_reachability or risk scoring.
+    # None means not assessed; False means the bounded analysis found no taint.
+    # Python-only today; unsupported ecosystems remain unassessed.
+    # Appended after the existing reachability fields to preserve positional
+    # construction compatibility (see the comment above dependency_reachable).
+    symbol_reachability_tainted_argument: Optional[bool] = None
+
     def calculate_risk_score(self) -> float:
         """Calculate contextual risk score based on blast radius.
 
         All weights and thresholds are configurable via ``AGENT_BOM_RISK_*``
         environment variables.  See :mod:`agent_bom.config` for defaults and
         documentation.
+
+        A suppressed finding is scored like any other: suppression is a
+        decision recorded beside the score (``agent_bom.core.suppression_score``),
+        never a score of 0.
         """
-        from agent_bom.vex import is_vex_suppressed
-
-        if self.suppressed:
-            self.risk_score = 0.0
-            self.transitive_risk_score = 0.0
-            return self.risk_score
-
-        if is_vex_suppressed(self.vulnerability):
-            self.risk_score = 0.0
-            self.transitive_risk_score = 0.0
-            return self.risk_score
-
         from agent_bom.config import (
             EPSS_CRITICAL_THRESHOLD,
             RISK_AGENT_CAP,
@@ -1064,7 +208,6 @@ class BlastRadius:
             RISK_REACHABLE_BOOST,
             RISK_UNREACHABLE_PENALTY,
         )
-        from agent_bom.graph.reachability_truth import assess_reachability
 
         reach = assess_reachability(
             graph_reachable=self.graph_reachable,
@@ -1075,9 +218,10 @@ class BlastRadius:
             exposed_credentials=bool(self.exposed_credentials),
             exposed_tools=bool(self.exposed_tools),
             declaration_only=self.package.reachability_evidence == "declaration_only",
+            match_confidence_tier=self.vulnerability.match_confidence_tier,
         )
         reach_adjustment = 0.0
-        if reach.verdict == "confirmed":
+        if reach.verdict == "confirmed" or "graph_path" in reach.basis:
             reach_adjustment = RISK_REACHABLE_BOOST
         elif reach.verdict == "unlikely":
             reach_adjustment = -RISK_UNREACHABLE_PENALTY
@@ -1096,13 +240,11 @@ class BlastRadius:
         """Classify how reachable this vulnerability is through the blast radius.
 
         Returns:
-            "confirmed"  — graph-path or function-level evidence proves reach
-            "likely"     — package/dependency evidence supports reach
+            "confirmed"  — function-level (or runtime) evidence proves reach
+            "likely"     — a graph path or package/dependency evidence supports reach
             "unlikely"   — graph/symbol/dependency evidence disproves reach
             "unknown"    — structural or exposure context without path proof
         """
-        from agent_bom.graph.reachability_truth import assess_reachability
-
         return assess_reachability(
             graph_reachable=self.graph_reachable,
             symbol_reachability=self.symbol_reachability,
@@ -1112,6 +254,7 @@ class BlastRadius:
             exposed_credentials=bool(self.exposed_credentials),
             exposed_tools=bool(self.exposed_tools),
             declaration_only=self.package.reachability_evidence == "declaration_only",
+            match_confidence_tier=self.vulnerability.match_confidence_tier,
         ).verdict
 
     @property
@@ -1123,9 +266,7 @@ class BlastRadius:
         """
         from agent_bom.vex import is_vex_suppressed
 
-        if self.suppressed:
-            return False
-        if is_vex_suppressed(self.vulnerability):
+        if self.suppressed or is_vex_suppressed(self.vulnerability):
             return False
         if self.vulnerability.is_kev:
             return True  # KEV = always actionable
@@ -1145,30 +286,6 @@ class BlastRadius:
         return sorted(self.package.occurrences, key=lambda occ: (occ.layer_index, occ.layer_id, occ.package_path or ""))
 
 
-def classify_agent_kind(agent: "Agent") -> str:
-    """Display-only classification of a discovered agent record.
-
-    Distinguishes what "agent" actually means to avoid overstating autonomy:
-
-    - ``"client"`` — an AI **client/host** application discovered from config
-      (Cursor, Claude Desktop, VS Code/Copilot, Codex CLI, …). Signalled by a
-      specific ``agent_type`` (not ``CUSTOM``).
-    - ``"background"`` — a **framework/service agent** *definition* discovered
-      from code (CrewAI/LangChain/LangGraph, ``agent_type == CUSTOM`` with a
-      ``source``/name shaped like ``"langchain:orders"``).
-    - ``"synthetic"`` — an SBOM/image ingest wrapper (``agent_type == CUSTOM``
-      with a ``sbom:``/``image:`` name), not a real agent at all.
-
-    Layers vocabulary on top of the existing ``agent_type`` field; changes no
-    stored data, enum value, route, or API key.
-    """
-    if agent.agent_type != AgentType.CUSTOM:
-        return "client"
-    if (agent.name or "").startswith(("sbom:", "image:")):
-        return "synthetic"
-    return "background"
-
-
 @dataclass
 class AIBOMReport:
     """Complete AI-BOM report."""
@@ -1186,6 +303,7 @@ class AIBOMReport:
     skill_audit_data: Optional[dict[str, Any]] = None  # Serialized SkillAuditResult (set by CLI)
     trust_assessment_data: Optional[dict[str, Any]] = None  # Serialized TrustAssessmentResult (set by CLI)
     prompt_scan_data: Optional[dict[str, Any]] = None  # Serialized PromptScanResult (set by CLI)
+    delta_pruned_finding_ids: set[str] = field(default_factory=set)  # Pre-existing findings --delta removed from every projection
     model_files: list[dict[str, Any]] = field(default_factory=list)
     model_manifests: list[dict[str, Any]] = field(default_factory=list)
     model_provenance: list[dict[str, Any]] = field(default_factory=list)  # HuggingFace provenance results
@@ -1193,14 +311,15 @@ class AIBOMReport:
     model_supply_chain_data: Optional[dict[str, Any]] = None  # Consolidated model file/provenance/hash summary
     enforcement_data: Optional[dict[str, Any]] = None  # Serialized EnforcementReport (set by CLI)
     context_graph_data: Optional[dict[str, Any]] = None  # Serialized context graph (set by CLI)
-    license_report: Optional[dict[str, Any]] = None  # Serialized license compliance report
-    vex_data: Optional[dict[str, Any]] = None  # Serialized VEX document
+    license_report: Optional[LicenseReportPayload] = None  # Serialized license compliance report
+    vex_data: Optional[VexReportPayload] = None  # Serialized VEX document
     toxic_combinations: Optional[list[Any]] = None  # Serialized ToxicCombination list
     prioritized_findings: Optional[list[Any]] = None  # Priority-ordered findings
     sast_data: Optional[dict[str, Any]] = None  # Serialized SAST scan results (Semgrep)
     aws_organization_data: Optional[dict[str, Any]] = None  # AWS Organizations: org/OUs/accounts/SCPs hierarchy
-    cis_benchmark_data: Optional[dict[str, Any]] = None  # Serialized CIS AWS Benchmark results
-    snowflake_cis_benchmark_data: Optional[dict[str, Any]] = None  # Serialized CIS Snowflake Benchmark results
+    side_scan_results_data: Optional[list[dict[str, Any]]] = None  # Disk/image side-scan packages + CVEs per VM
+    cis_benchmark_data: Optional[BenchmarkPayload] = None  # Serialized CIS AWS Benchmark results
+    snowflake_cis_benchmark_data: Optional[BenchmarkPayload] = None  # Serialized CIS Snowflake Benchmark results
     snowflake_object_graph_data: Optional[dict[str, Any]] = None  # Snowflake tables/views + OBJECT_DEPENDENCIES lineage
     snowflake_login_anomalies_data: Optional[dict[str, Any]] = None  # Snowflake impossible-travel / login-anomaly detection
     snowflake_exfil_graph_data: Optional[dict[str, Any]] = None  # Snowflake egress: outbound shares, external stages, sensitive objects
@@ -1219,10 +338,10 @@ class AIBOMReport:
     snowflake_activity_data: Optional[dict[str, Any]] = (
         None  # Snowflake activity timeline: QUERY_HISTORY (365d) + AI observability events (summarized)
     )
-    azure_cis_benchmark_data: Optional[dict[str, Any]] = None  # Serialized CIS Azure Benchmark results
-    gcp_cis_benchmark_data: Optional[dict[str, Any]] = None  # Serialized CIS GCP Benchmark results
+    azure_cis_benchmark_data: Optional[BenchmarkPayload] = None  # Serialized CIS Azure Benchmark results
+    gcp_cis_benchmark_data: Optional[BenchmarkPayload] = None  # Serialized CIS GCP Benchmark results
     databricks_security_data: Optional[dict[str, Any]] = None  # Serialized Databricks Security Best Practices results (canonical)
-    aisvs_benchmark_data: Optional[dict[str, Any]] = None  # Serialized AISVS compliance results
+    aisvs_benchmark_data: Optional[BenchmarkPayload] = None  # Serialized AISVS compliance results
     vector_db_scan_data: Optional[list[Any]] = None  # Serialized vector DB security assessments
     gpu_infra_data: Optional[dict[str, Any]] = None  # Serialized GPU/AI compute infra scan results
     # Serialized IaC misconfiguration findings. Set by the CLI scan path and by the
@@ -1230,6 +349,7 @@ class AIBOMReport:
     # local-estate/inventory scans or the MCP scan tool — those surfaces do not run
     # the IaC scanner, so /v1/findings shows the IaC category only for repo scans.
     iac_findings_data: Optional[dict[str, Any]] = None
+    kubernetes_inventory_data: Optional[dict[str, Any]] = None  # namespace → workload → image, service accounts, RBAC
     # Graph toxic-combination findings (serialized Finding dicts; set at the graph-build call site).
     # Rehydrated into the unified Finding stream by to_findings() so they reach --fail-on-severity.
     toxic_combination_findings_data: Optional[list[Any]] = None
@@ -1247,10 +367,11 @@ class AIBOMReport:
     # Cloud audit-trail behavioral payload(s); per-provider list of aggregated
     # (principal, resource, action) edges + findings (opt-in AGENT_BOM_AUDIT_TRAIL, read-only)
     cloud_audit_trail_data: Optional[Union[dict[str, Any], list[Any]]] = None
-    runtime_correlation: Optional[dict[str, Any]] = None  # Runtime ↔ scan correlation (proxy audit vs CVE findings)
+    runtime_correlation: Optional[RuntimeCorrelationPayload] = None  # Runtime ↔ scan correlation (proxy audit vs CVE findings)
     delta_data: Optional[dict[str, Any]] = None  # Baseline/delta comparison metadata for CI gate outputs
+    since_last_scan: Optional[dict[str, Any]] = None  # Local trend vs this target's previous scan; human outputs only
     scan_performance_data: Optional[dict[str, Any]] = None  # Cache coverage / scan latency metadata
-    vuln_data_freshness: Optional[dict[str, Any]] = None  # Vuln-data source/age/staleness snapshot (set by CLI; surfaced to API/MCP)
+    vuln_data_freshness: Optional[VulnerabilityFreshnessPayload] = None  # Vuln-data age/staleness (CLI-set; API/MCP-surfaced)
     training_pipelines: Optional[dict[str, Any]] = None  # Serialized TrainingPipelineScanResult
     dataset_cards: Optional[dict[str, Any]] = None  # Serialized DatasetScanResult
     serving_configs: Optional[list[Any]] = None  # Serialized ServingConfig list
@@ -1272,9 +393,9 @@ class AIBOMReport:
     health_check_data: Optional[dict[str, Any]] = None  # MCP server reachability/health results
     runtime_session_graph: Optional[dict[str, Any]] = None  # Structured runtime session graph/timeline evidence
 
-    # Unified Finding stream (issue #566 — Phase 1).
-    # Populated alongside blast_radii for backward compatibility.
-    # Future phases will migrate cloud_reports and proxy alerts here too.
+    # Explicit unified findings coexist with the legacy blast-radius projection.
+    # to_findings() reconciles CVE representations and appends scanner payload
+    # findings, including secrets, cloud controls and governance evidence.
     findings: list["Finding"] = field(default_factory=list)
 
     # Scan context metadata — what input sources were actually processed.
@@ -1335,13 +456,7 @@ class AIBOMReport:
 
     @property
     def databricks_cis_benchmark_data(self) -> Optional[dict[str, Any]]:
-        """Deprecated alias for ``databricks_security_data``.
-
-        Databricks has no official CIS benchmark; the canonical field is
-        ``databricks_security_data`` (vendor security best practices). This
-        CIS-named property is retained for backward compatibility with existing
-        clients and delegates both read and write to the canonical field.
-        """
+        """Legacy read/write alias for Databricks vendor security best practices, not an official CIS benchmark."""
         return self.databricks_security_data
 
     @databricks_cis_benchmark_data.setter
@@ -1350,22 +465,28 @@ class AIBOMReport:
 
     @property
     def total_agents(self) -> int:
-        return len(self.agents)
+        return sum(1 for agent in self.agents if agent.counts_as_agent)
 
     @property
     def total_servers(self) -> int:
         # Package manifests, SBOMs, and container layers reuse MCPServer as a
         # dependency-bearing surface model. They are not MCP servers and must
         # not inflate the public MCP inventory count.
-        return sum(1 for agent in self.agents for server in agent.mcp_servers if server.is_mcp_surface)
+        return sum(agent.total_mcp_servers for agent in self.agents)
 
     @property
     def total_packages(self) -> int:
-        return sum(a.total_packages for a in self.agents)
+        return sum(len(s.packages) for a in self.agents for s in a.mcp_servers if not s.package_binding_of)
 
     @property
     def total_vulnerabilities(self) -> int:
-        return sum(a.total_vulnerabilities for a in self.agents)
+        return sum(s.total_vulnerabilities for a in self.agents for s in a.mcp_servers if not s.package_binding_of)
+
+    @property
+    def total_possibly_affected(self) -> int:
+        from agent_bom.domain.possibly_affected import count_possibly_affected
+
+        return count_possibly_affected(self.agents)
 
     @property
     def critical_vulns(self) -> list[BlastRadius]:
@@ -1374,17 +495,17 @@ class AIBOMReport:
         return [br for br in active_blast_radii(self.blast_radii) if br.vulnerability.severity == Severity.CRITICAL]
 
     def _secret_findings(self) -> "list[Finding]":
-        """Hardcoded-secret findings, lifted from ``ai_inventory_data['secrets']``.
+        """Hardcoded-secret findings from ``ai_inventory_data['secrets']`` and each image's layers/config.
 
-        The secret scanner stores its results in a side block; surface them in the
-        unified stream so they reach JSON/SARIF/CSV — redacted, never the value.
+        Both scanners keep results in side blocks; surface them in the unified
+        stream so they reach JSON/SARIF/CSV — redacted, never the value.
         """
         block = (self.ai_inventory_data or {}).get("secrets") if self.ai_inventory_data else None
-        if not isinstance(block, dict):
-            return []
-        from agent_bom.finding import secret_dict_to_finding
+        from agent_bom.image_evidence.findings import image_secret_findings, secret_dict_to_finding
 
-        return [secret_dict_to_finding(s) for s in block.get("findings", []) if isinstance(s, dict)]
+        rows = block.get("findings", []) if isinstance(block, dict) else []
+        side = [secret_dict_to_finding(s) for s in rows if isinstance(s, dict)]
+        return side + [finding for agent in self.agents for finding in image_secret_findings(agent)]
 
     def _ast_flow_findings(self) -> "list[Finding]":
         """Native AST flow risks promoted from the source-analysis side block."""
@@ -1394,7 +515,6 @@ class AIBOMReport:
             return []
         from agent_bom.finding import ast_flow_dict_to_finding, is_ast_security_flow
 
-        severity_rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
         by_sink: dict[tuple[object, ...], Finding] = {}
         for raw in block.get("flow_findings", []):
             if not isinstance(raw, dict) or not is_ast_security_flow(raw):
@@ -1412,7 +532,7 @@ class AIBOMReport:
                 categories.add(str(current.evidence.get("category", "")))
                 categories.update(str(item) for item in current.evidence.get("detector_categories", []))
             categories.discard("")
-            if current is None or severity_rank.get(finding.severity, 0) > severity_rank.get(current.severity, 0):
+            if current is None or severity_rank(finding.severity) > severity_rank(current.severity):
                 finding.evidence["detector_categories"] = sorted(categories)
                 by_sink[key] = finding
             else:
@@ -1420,18 +540,12 @@ class AIBOMReport:
         return list(by_sink.values())
 
     def _toxic_combination_findings(self) -> "list[Finding]":
-        """Graph toxic-combination findings, rehydrated from the side block.
-
-        The graph evaluator (``graph.toxic_findings``) stores serialized Finding
-        dicts on ``toxic_combination_findings_data`` at the graph-build call site.
-        Surfacing them here routes them through ``--fail-on-severity`` and every
-        machine output (JSON/SARIF/CSV), mirroring the secret-finding side block.
-        """
+        """Rehydrate graph toxic findings for severity gates and JSON/SARIF/CSV."""
         if not self.toxic_combination_findings_data:
             return []
-        from agent_bom.graph.toxic_findings import toxic_combination_findings_from_data
+        from agent_bom.domain.finding_rehydrate import findings_from_dicts
 
-        return toxic_combination_findings_from_data(self.toxic_combination_findings_data)
+        return findings_from_dicts(self.toxic_combination_findings_data)
 
     def _nhi_governance_findings(self) -> "list[Finding]":
         """NHI/CIEM governance findings, surfaced from the graph-derived side block.
@@ -1476,18 +590,12 @@ class AIBOMReport:
         return findings
 
     def _ciem_over_privilege_findings(self) -> "list[Finding]":
-        """CIEM over-privilege findings, rehydrated from the side block.
-
-        Access-Advisor right-sizing findings are serialized on
-        ``ciem_over_privilege_findings_data`` at the graph-build call site;
-        surfacing them here routes them through ``--fail-on-severity`` and every
-        machine output (JSON/SARIF/CSV), mirroring the toxic-combination block.
-        """
+        """Rehydrate CIEM right-sizing findings for severity gates and JSON/SARIF/CSV."""
         if not self.ciem_over_privilege_findings_data:
             return []
-        from agent_bom.graph.nhi_governance import ciem_over_privilege_findings_from_data
+        from agent_bom.domain.finding_rehydrate import findings_from_dicts
 
-        return ciem_over_privilege_findings_from_data(self.ciem_over_privilege_findings_data)
+        return findings_from_dicts(self.ciem_over_privilege_findings_data)
 
     def _enforcement_findings(self) -> "list[Finding]":
         """MCP description/enforcement findings promoted from the side block."""
@@ -1498,12 +606,10 @@ class AIBOMReport:
         return [enforcement_dict_to_finding(raw) for raw in self.enforcement_data.get("findings", []) or [] if isinstance(raw, dict)]
 
     def to_findings(self) -> "list[Finding]":
-        """Return the unified findings list, auto-populating from blast_radii if empty.
+        """Return unified findings reconciled with legacy and scanner evidence.
 
-        Phase 1 shim: if ``self.findings`` is already populated (dual-write path),
-        use it directly.  Otherwise convert ``blast_radii`` on the fly. Hardcoded-
-        secret findings are always appended so machine consumers (JSON/SARIF/CSV)
-        see them, not just the console.
+        Reconcile explicit findings with the legacy blast-radius projection, retaining non-CVE findings when
+        both are present, and append scanner side blocks so JSON/SARIF/CSV share one finding stream.
         """
         from agent_bom.finding import FindingType, blast_radius_to_finding
 
@@ -1552,29 +658,34 @@ class AIBOMReport:
         base.extend(finding for finding in self._ast_flow_findings() if finding.id not in ast_existing)
         cis_existing = existing_ids | {getattr(f, "id", None) for f in base}
         base.extend(finding for finding in self._cloud_cis_findings() if finding.id not in cis_existing)
-        toxic_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._toxic_combination_findings() if finding.id not in toxic_existing)
-        nhi_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._nhi_governance_findings() if finding.id not in nhi_existing)
-        ciem_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._ciem_over_privilege_findings() if finding.id not in ciem_existing)
-        enforcement_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._enforcement_findings() if finding.id not in enforcement_existing)
-        mcp_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._mcp_tool_rule_findings() if finding.id not in mcp_existing)
-        iac_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._iac_findings() if finding.id not in iac_existing)
-        gov_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._snowflake_governance_findings() if finding.id not in gov_existing)
-        org_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._cloud_org_architecture_findings() if finding.id not in org_existing)
-        malicious_existing = {getattr(f, "id", None) for f in base}
-        base.extend(finding for finding in self._malicious_package_findings() if finding.id not in malicious_existing)
-        if self.codeowners:
-            from agent_bom.graph.codeowners import apply_codeowners
+        for producer in (
+            self._toxic_combination_findings,
+            self._nhi_governance_findings,
+            self._ciem_over_privilege_findings,
+            self._enforcement_findings,
+            self._mcp_tool_rule_findings,
+            self._iac_findings,
+            self._snowflake_governance_findings,
+            self._cloud_org_architecture_findings,
+            self._malicious_package_findings,
+            self._inventory_side_findings,
+        ):
+            present = {getattr(f, "id", None) for f in base}
+            base.extend(finding for finding in producer() if finding.id not in present)
+        from agent_bom.domain.finding_merge import merge_external_code_findings
 
+        base = merge_external_code_findings(base)
+        base = [finding for finding in base if str(finding.id) not in self.delta_pruned_finding_ids]
+        if self.codeowners:
             apply_codeowners(base, self.codeowners)
         return base
+
+    def _inventory_side_findings(self) -> "list[Finding]":
+        """Findings derived from AI-inventory side blocks: safety-eval coverage gaps and the crypto inventory."""
+        from agent_bom.cbom.findings import crypto_findings
+        from agent_bom.domain.eval_coverage import eval_coverage_findings
+
+        return eval_coverage_findings(self.ai_inventory_data) + crypto_findings(self.ai_inventory_data, self.agents)
 
     def _malicious_package_findings(self) -> "list[Finding]":
         """Malicious/typosquat packages with no CVE BlastRadius row."""
@@ -1695,6 +806,8 @@ class AIBOMReport:
             for check in data.get("checks", []) or []:
                 if isinstance(check, dict) and str(check.get("status", "")).upper() in {"FAIL", "ERROR"}:
                     check_with_version = {**check, "benchmark_version": data.get("benchmark_version")}
+                    if provider == "databricks" and not check.get("account_id"):
+                        check_with_version["account_id"] = data.get("workspace_host") or ""
                     findings.append(cloud_cis_check_to_finding(check_with_version, provider))
         return findings
 
@@ -1703,3 +816,34 @@ class AIBOMReport:
         from agent_bom.finding import FindingType
 
         return [f for f in self.to_findings() if f.finding_type == FindingType.CVE]
+
+
+_MODEL_EXPORTS = {
+    "_utc_now_iso": "agent_bom.domain.inventory_types",
+    "AgentType": "agent_bom.domain.inventory_types",
+    "TransportType": "agent_bom.domain.inventory_types",
+    "ServerSurface": "agent_bom.domain.inventory_types",
+    "AgentStatus": "agent_bom.domain.inventory_types",
+    "Vulnerability": "agent_bom.domain.vulnerability_model",
+    "compute_confidence": "agent_bom.domain.vulnerability_model",
+    "PackageOccurrence": "agent_bom.domain.package_model",
+    "Package": "agent_bom.domain.package_model",
+    "MCPTool": "agent_bom.domain.mcp_model",
+    "MCPResource": "agent_bom.domain.mcp_model",
+    "MCPPrompt": "agent_bom.domain.mcp_model",
+    "PermissionProfile": "agent_bom.domain.mcp_model",
+    "CredentialIdentityBinding": "agent_bom.domain.mcp_model",
+    "MCPServer": "agent_bom.domain.mcp_model",
+    "classify_agent_kind": "agent_bom.domain.agent_model",
+}
+__all__ = ["AgentStatus", "CredentialIdentityBinding", "MCPPrompt", "MCPResource", "PermissionProfile", "ServerSurface",
+    "TransportType", "_utc_now_iso", "compute_confidence", "normalize_package_name", "parse_debian_source_name"]  # fmt: skip
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _MODEL_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name), name)
+    globals()[name] = value
+    return value

@@ -1,32 +1,25 @@
-"""Cloud command group — scan cloud infrastructure.
+"""Cloud inventory, scan and runtime-evidence commands.
 
-Cloud providers: AWS, Azure, GCP (real infrastructure with fleets, IAM, services).
-AI platforms (Snowflake, Databricks, HuggingFace, etc.) are separate — not cloud infra.
-
-One cloud-aware command spans every provider — ``cloud scan`` auto-detects which
-clouds are configured and runs the same CIS + discovery work across them, instead
-of asking the user to remember a separate subcommand per cloud. The per-cloud
-``aws`` / ``azure`` / ``gcp`` commands remain as thin aliases that scope the
-unified path to a single provider, so existing invocations keep working.
-
-Usage::
-
-    agent-bom cloud scan                  # every configured cloud (auto-detect)
-    agent-bom cloud scan --provider aws   # one cloud, same as `cloud aws`
-    agent-bom cloud aws                   # alias → scan --provider aws
-    agent-bom cloud azure                 # alias → scan --provider azure
-    agent-bom cloud gcp                   # alias → scan --provider gcp
+``cloud scan`` discovers configured AWS/Azure/GCP credentials and runs shared
+inventory/CIS paths without ambient workstation discovery.
+``cloud supabase`` requires explicit projects and a private management token.
 """
 
 from __future__ import annotations
 
+import json
 import os
-from typing import TYPE_CHECKING, Optional, cast
+from typing import Optional
 
 import click
 
+from agent_bom.cli._cloud_context import active_cloud_target as _active_cloud_target
+from agent_bom.cli._cloud_context import print_provider_status
+from agent_bom.cli._cloud_sdk import exit_if_sdk_missing
 from agent_bom.cli._grouped_help import SuggestingGroup
-from agent_bom.cli._tenant import resolve_cli_tenant_id
+from agent_bom.cli._param_source import invoke_forwarding
+from agent_bom.core.settings import env_opt
+from agent_bom.evidence.cloud_scan import inventory_artifact
 
 
 def _auto_update_db_default() -> bool:
@@ -41,11 +34,6 @@ def _auto_update_db_default() -> bool:
         return False
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
-
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from rich.console import Console
-
-    from agent_bom.cloud.side_scan import SideScanResult
 
 # Deterministic provider catalogue. The order here drives auto-detect ordering,
 # per-provider sectioning, and `--provider all` fan-out so the same configuration
@@ -144,24 +132,10 @@ def _run_cloud_scan(
 
     from agent_bom.cli.agents import scan
 
-    providers = [p for p in _PROVIDER_ORDER if p in providers]
+    providers = exit_if_sdk_missing([p for p in _PROVIDER_ORDER if p in providers])
 
-    # Per-provider status: say exactly what was detected and why, so the operator
-    # (or a collector) knows which clouds are scanning and how their credentials
-    # were resolved. Only surfaced on console output and when not quiet.
-    show_status = not quiet and output_format == "console"
-    if show_status and (providers or skipped):
-        con = Console(stderr=True)
-        for prov in providers:
-            _has, source = _provider_status(prov)
-            line = f"  [green]{prov}[/green]: scanning [dim](creds via {source})[/dim]"
-            if verify:
-                ok, detail = _verify_provider(prov)
-                mark = "[green]verified[/green]" if ok else "[yellow]unverified[/yellow]"
-                line += f" · {mark} [dim]({detail})[/dim]"
-            con.print(line)
-        for prov in skipped or []:
-            con.print(f"  [yellow]{prov}[/yellow]: skipped — no credentials [dim](set up: {_PROVIDER_HINT[prov]})[/dim]")
+    if not quiet and output_format == "console":
+        print_provider_status(providers, skipped or [], _PROVIDER_HINT, _provider_status, _verify_provider, verify=verify)
 
     if not providers:
         con = Console(stderr=True)
@@ -174,6 +148,10 @@ def _run_cloud_scan(
     aws_on = "aws" in providers
     azure_on = "azure" in providers
     gcp_on = "gcp" in providers
+    if azure_on:
+        azure_subscription = azure_subscription or env_opt("AZURE_SUBSCRIPTION_ID") or _active_cloud_target("azure")
+    if gcp_on:
+        gcp_project = gcp_project or env_opt("GOOGLE_CLOUD_PROJECT") or _active_cloud_target("gcp")
 
     if not quiet and output_format == "console" and len(providers) > 1:
         Console(stderr=True).print(
@@ -187,15 +165,17 @@ def _run_cloud_scan(
 
     ctx = click.get_current_context()
     ctx.meta[CIS_SHOW_PASSED_META] = show_passed
-    ctx.invoke(
+    ctx.meta["cloud_inventory_providers"] = tuple(providers)
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         aws=aws_on,
         aws_region=aws_region,
         aws_profile=aws_profile,
-        # The target ``scan`` command exposes lambda discovery as the negative
-        # flag ``no_aws_lambda`` (--no-aws-lambda), not ``aws_include_lambda`` —
-        # passing the wrong keyword raised TypeError and broke every
-        # ``cloud scan/aws/azure/gcp`` invocation.
+        # ``scan`` exposes lambda discovery only as the negative flag --no-aws-lambda;
+        # an ``aws_include_lambda`` keyword raises TypeError there.
         no_aws_lambda=not aws_include_lambda,
         aws_include_eks=aws_include_eks,
         aws_include_ec2=aws_include_ec2,
@@ -237,6 +217,7 @@ def cloud_group(ctx: click.Context) -> None:
       gcp          Alias — scan --provider gcp (Vertex AI, Cloud Run + CIS)
       resilience   Provider pagination/retry/partial-failure evidence
     """
+    ctx.meta["cloud_inventory_providers"] = ()
     if ctx.invoked_subcommand is None:
         providers = _detect_configured_providers()
 
@@ -490,8 +471,6 @@ def resilience_cmd(output_format: str) -> None:
 
     summary = provider_resilience_summary()
     if output_format == "json":
-        import json
-
         click.echo(json.dumps(summary, indent=2, sort_keys=True))
         return
 
@@ -554,7 +533,6 @@ def registry_scan_cmd(
       agent-bom cloud registry-scan --provider acr --registry myacr.azurecr.io
       agent-bom cloud registry-scan --provider gar --project my-proj --location us
     """
-    import json as _json
 
     from agent_bom.cloud.registry_sweep import sweep_registry
 
@@ -569,7 +547,7 @@ def registry_scan_cmd(
     )
 
     if output_format == "json":
-        click.echo(_json.dumps(report, indent=2, sort_keys=True, default=str))
+        click.echo(json.dumps(report, indent=2, sort_keys=True, default=str))
         return
 
     from rich.console import Console
@@ -637,11 +615,9 @@ def inventory_cmd(
 ) -> None:
     """Show an estate-wide AWS / Azure / GCP asset summary (read-only).
 
-    Gated by ``AGENT_BOM_AWS_INVENTORY`` (AWS), ``AGENT_BOM_AZURE_INVENTORY``
-    (Azure), and ``AGENT_BOM_GCP_INVENTORY`` (GCP). A disabled provider reports a
-    ``disabled`` status and runs no network call. Reference only.
+    Enable each provider with its ``AGENT_BOM_<PROVIDER>_INVENTORY`` flag.
+    Disabled providers make no network calls; JSON includes execution coverage.
     """
-    import json as _json
 
     from agent_bom.cloud import aws_inventory, azure_inventory, gcp_inventory
 
@@ -656,7 +632,7 @@ def inventory_cmd(
     reports = [_project_authorization_posture(report) for report in reports]
 
     if output_format == "json":
-        click.echo(_json.dumps({"providers": reports}, indent=2, sort_keys=True, default=str))
+        click.echo(json.dumps(inventory_artifact(reports), indent=2, sort_keys=True, default=str))
         return
 
     from rich.console import Console
@@ -741,310 +717,7 @@ def _asset_summary(report: dict) -> str:
 cloud_group.add_command(inventory_cmd, "inventory")
 
 
-@click.command("side-scan")
-@click.option(
-    "--provider",
-    type=click.Choice(["aws", "azure", "gcp"], case_sensitive=False),
-    default="aws",
-    show_default=True,
-    help="Cloud provider. AWS EBS, Azure Managed Disk, and GCP Persistent Disk all ship a CLI executor.",
-)
-@click.option(
-    "--instance-id",
-    default=None,
-    help="AWS only: EC2 instance whose attached EBS volumes to scan.",
-)
-@click.option(
-    "--volume-id",
-    default=None,
-    help="Target disk to scan. AWS: EBS volume id. Azure/GCP: the managed/persistent disk resource id.",
-)
-@click.option(
-    "--collector-instance-id",
-    default=None,
-    help="In-account collector instance/VM the temp disk is attached to (no block data leaves the account).",
-)
-@click.option(
-    "--availability-zone",
-    default=None,
-    help="Location for the temp disk (must match the collector). AWS AZ / Azure location / GCP zone.",
-)
-@click.option("--region", default=None, help="AWS region (AWS only).")
-@click.option(
-    "--account-id",
-    default=None,
-    help="Azure subscription id / GCP project id that owns the disk and collector (Azure/GCP only).",
-)
-@click.option(
-    "--collector-resource-group",
-    default=None,
-    help="Azure only: resource group of the in-account collector VM.",
-)
-@click.option(
-    "--tenant-id",
-    default=None,
-    help="Tenant that owns the durable lifecycle state (Azure/GCP). Defaults to $AGENT_BOM_TENANT_ID or 'default'.",
-)
-@click.option("--no-secrets", is_flag=True, help="Skip the redacted secret scan (SBOM + CVEs only).")
-@click.option("--no-sweep-orphans", is_flag=True, help="AWS only: skip the pre-run sweep of stranded snapshots.")
-def side_scan_cmd(
-    provider: str,
-    instance_id: Optional[str],
-    volume_id: Optional[str],
-    collector_instance_id: Optional[str],
-    availability_zone: Optional[str],
-    region: Optional[str],
-    account_id: Optional[str],
-    collector_resource_group: Optional[str],
-    tenant_id: Optional[str],
-    no_secrets: bool,
-    no_sweep_orphans: bool,
-) -> None:
-    """Agentless disk side-scan — snapshot, mount read-only, SBOM + CVEs + redacted secrets.
-
-    Each provider takes a snapshot of the target disk, creates a temp disk from
-    it, attaches that to an *in-account collector* instance, mounts it read-only,
-    parses the package SBOM + secret type/location (never values, never file
-    contents), and tears everything down in a guaranteed cleanup. No disk image
-    or block data ever leaves the account.
-
-    AWS EBS, Azure Managed Disk, and GCP Persistent Disk all ship a CLI executor.
-    Credentials are never embedded — the Azure/GCP executors resolve read-only
-    credentials from the provider's default chain, and no live-cloud smoke is
-    claimed yet (``credentialed_smoke=false``). Use
-    ``agent-bom cloud side-scan-capabilities`` and cloud inventory
-    ``side_scan_targets`` for the honest surface.
-
-    Requires the scoped snapshot role and an in-account collector instance. Gated
-    by ``AGENT_BOM_SIDESCAN`` — OFF by default; an unset flag prints how to enable
-    it and exits non-zero.
-
-    \b
-    Examples:
-      AGENT_BOM_SIDESCAN=1 agent-bom cloud side-scan \\
-        --volume-id vol-0abc --collector-instance-id i-0def \\
-        --availability-zone us-east-1a --region us-east-1
-      AGENT_BOM_SIDESCAN=1 agent-bom cloud side-scan --provider azure \\
-        --volume-id /subscriptions/SUB/resourceGroups/RG/providers/Microsoft.Compute/disks/os \\
-        --account-id SUB --collector-instance-id collector-vm \\
-        --collector-resource-group collectors --availability-zone eastus
-      AGENT_BOM_SIDESCAN=1 agent-bom cloud side-scan --provider gcp \\
-        --volume-id projects/PROJ/zones/us-central1-a/disks/os --account-id PROJ \\
-        --collector-instance-id collector-vm --availability-zone us-central1-a
-      agent-bom cloud side-scan-capabilities -f json
-    """
-    import asyncio
-
-    from rich.console import Console
-
-    from agent_bom.cloud.base import CloudDiscoveryError
-    from agent_bom.cloud.side_scan import run_side_scan
-    from agent_bom.cloud.side_scan_lifecycle import (
-        SideScanProvider,
-        side_scan_provider_capabilities,
-    )
-    from agent_bom.cloud.side_scan_targets import run_provider_side_scan
-
-    con = Console()
-    provider_key = cast(SideScanProvider, provider.strip().lower())
-    capabilities = side_scan_provider_capabilities()
-    capability = capabilities.get(provider_key)
-    if capability is None or not capability.cli_available:
-        executor = capability.executor if capability is not None else "unknown"
-        con.print(f"\n  [yellow]side-scan executor unavailable for {provider_key}:[/yellow] executor={executor}, cli_available=false")
-        con.print("  [dim]See `agent-bom cloud side-scan-capabilities` and inventory `side_scan_targets`.[/dim]\n")
-        raise SystemExit(2)
-
-    try:
-        if provider_key == "aws":
-            results = asyncio.run(
-                run_side_scan(
-                    instance_id=instance_id,
-                    volume_id=volume_id,
-                    collector_instance_id=collector_instance_id,
-                    availability_zone=availability_zone,
-                    region=region,
-                    scan_secrets_enabled=not no_secrets,
-                    sweep_orphans=not no_sweep_orphans,
-                )
-            )
-            _render_side_scan_results(con, results)
-        else:
-            provider_results = asyncio.run(
-                run_provider_side_scan(
-                    provider=provider_key,
-                    target_id=volume_id or "",
-                    account_id=account_id or "",
-                    location=availability_zone or "",
-                    collector_id=collector_instance_id or "",
-                    tenant_id=resolve_cli_tenant_id(tenant_id),
-                    collector_resource_group=collector_resource_group,
-                    region=region,
-                    scan_secrets_enabled=not no_secrets,
-                )
-            )
-            _render_provider_side_scan_results(con, provider_key, provider_results)
-    except CloudDiscoveryError as exc:
-        # Actionable, user-safe opt-in / config guidance authored in the side-scan
-        # module — no exception internals, safe to surface directly.
-        con.print(f"\n  [yellow]side-scan unavailable:[/yellow] {exc}\n")
-        raise SystemExit(1) from None
-    except Exception as exc:  # noqa: BLE001 - never leak a raw traceback for a provider fault
-        from agent_bom.security import sanitize_text
-
-        con.print(f"\n  [red]side-scan failed for {provider_key}:[/red] [dim]{sanitize_text(exc)}[/dim]")
-        con.print("  [dim]Temporary snapshot/disk cleanup still ran; rerun to resume any partial teardown.[/dim]\n")
-        raise SystemExit(1) from None
-
-
-@click.command("side-scan-capabilities")
-@click.option(
-    "-f",
-    "--format",
-    "output_format",
-    type=click.Choice(["table", "json"], case_sensitive=False),
-    default="table",
-    show_default=True,
-    help="Output format.",
-)
-def side_scan_capabilities_cmd(output_format: str) -> None:
-    """Print honest CWPP side-scan provider capabilities (no cloud mutations).
-
-    AWS is the shipped CLI executor. Azure/GCP advertise target discovery and a
-    lifecycle contract only until credentialed smoke proves otherwise.
-    """
-    import json
-
-    from rich.console import Console
-    from rich.table import Table
-
-    from agent_bom.cloud.side_scan_lifecycle import side_scan_provider_capabilities
-
-    capabilities = [cap.to_dict() for cap in side_scan_provider_capabilities().values()]
-    con = Console()
-    if output_format.lower() == "json":
-        con.print_json(json.dumps(capabilities, sort_keys=True))
-        return
-
-    table = Table(title="CWPP side-scan capabilities")
-    table.add_column("Provider")
-    table.add_column("Target discovery")
-    table.add_column("Lifecycle contract")
-    table.add_column("Executor")
-    table.add_column("CLI")
-    table.add_column("Credentialed smoke")
-    for row in capabilities:
-        table.add_row(
-            str(row.get("provider") or ""),
-            "yes" if row.get("target_discovery") else "no",
-            "yes" if row.get("lifecycle_contract") else "no",
-            str(row.get("executor") or ""),
-            "yes" if row.get("cli_available") else "no",
-            "yes" if row.get("credentialed_smoke") else "no",
-        )
-    con.print(table)
-    con.print(
-        "\n  [dim]AWS EBS, Azure Managed Disk, and GCP Persistent Disk all ship a CLI executor. "
-        "No live credentialed smoke is claimed for any provider yet (credentialed_smoke=false).[/dim]\n"
-    )
-
-
-def _render_side_scan_results(con: Console, results: list[SideScanResult]) -> None:
-    """Render side-scan results in Rich tables — metadata only, no overflow."""
-    from rich.table import Table
-
-    con.print("\n  [bold]EBS side-scan[/bold] [dim]· agentless · read-only output · auto-cleaned[/dim]")
-
-    if not results:
-        con.print("  [yellow]No target volumes resolved.[/yellow] [dim]Pass --volume-id or --instance-id.[/dim]\n")
-        return
-
-    summary = Table()
-    summary.add_column("Volume")
-    summary.add_column("Instance")
-    summary.add_column("Snapshot")
-    summary.add_column("Packages", justify="right")
-    summary.add_column("Vuln pkgs", justify="right")
-    summary.add_column("Secrets", justify="right")
-    summary.add_column("Cleaned up")
-    for res in results:
-        summary.add_row(
-            str(res.volume_id or "—"),
-            str(res.instance_id or "—"),
-            str(res.snapshot_id or "—"),
-            str(len(res.packages)),
-            str(res.vulnerability_count),
-            str(len(res.secrets)),
-            "[green]yes[/green]" if res.cleaned_up else "[yellow]partial[/yellow]",
-        )
-    con.print(summary)
-
-    for res in results:
-        if res.secrets:
-            secrets = Table(title=f"Secrets · {res.volume_id} [dim](type + location only)[/dim]")
-            secrets.add_column("Type")
-            secrets.add_column("File", overflow="fold")
-            secrets.add_column("Line", justify="right")
-            secrets.add_column("Severity")
-            for sec in res.secrets:
-                secrets.add_row(sec.secret_type, sec.file_path, str(sec.line_number), sec.severity)
-            con.print(secrets)
-        for warning in res.warnings:
-            con.print(f"  [yellow]![/yellow] [dim]{warning}[/dim]")
-    con.print()
-
-
-def _render_provider_side_scan_results(con: Console, provider: str, results: list) -> None:
-    """Render Azure/GCP side-scan results — metadata only, cleanup + warnings honest."""
-    from rich.table import Table
-
-    label = "Azure Managed Disk" if provider == "azure" else "GCP Persistent Disk"
-    con.print(f"\n  [bold]{label} side-scan[/bold] [dim]· agentless · read-only output · auto-cleaned[/dim]")
-
-    if not results:
-        con.print("  [yellow]No target disks resolved.[/yellow] [dim]Pass --volume-id (disk resource id).[/dim]\n")
-        return
-
-    summary = Table()
-    summary.add_column("Execution")
-    summary.add_column("Status")
-    summary.add_column("Disk")
-    summary.add_column("Snapshot")
-    summary.add_column("Scan disk")
-    summary.add_column("Packages", justify="right")
-    summary.add_column("Vuln pkgs", justify="right")
-    summary.add_column("Secrets", justify="right")
-    summary.add_column("Cleanup")
-    for res in results:
-        execution_status = str(res.execution_status or "unknown").replace("_", " ")
-        cleanup_status = str(res.cleanup_status or ("complete" if res.cleaned_up else "partial")).replace("_", " ")
-        summary.add_row(
-            str(res.execution_id or "—"),
-            execution_status,
-            str(res.target_id or "—"),
-            str(res.snapshot_id or "—"),
-            str(res.scan_disk_id or "—"),
-            str(len(res.packages)),
-            str(res.vulnerability_count),
-            str(len(res.secrets)),
-            f"[green]{cleanup_status}[/green]" if res.cleaned_up else f"[yellow]{cleanup_status}[/yellow]",
-        )
-    con.print(summary)
-
-    for res in results:
-        if res.secrets:
-            secrets = Table(title=f"Secrets · {res.target_id} [dim](type + location only)[/dim]")
-            secrets.add_column("Type")
-            secrets.add_column("File", overflow="fold")
-            secrets.add_column("Line", justify="right")
-            secrets.add_column("Severity")
-            for sec in res.secrets:
-                secrets.add_row(sec.secret_type, sec.file_path, str(sec.line_number), sec.severity)
-            con.print(secrets)
-        for warning in res.warnings:
-            con.print(f"  [yellow]![/yellow] [dim]{warning}[/dim]")
-    con.print("  [dim]Zero findings are scoped to the scanned disk only — never a clean-workload assertion.[/dim]\n")
-
+from agent_bom.cli._cloud_side_scan import side_scan_capabilities_cmd, side_scan_cmd  # noqa: E402
 
 cloud_group.add_command(side_scan_cmd, "side-scan")
 cloud_group.add_command(side_scan_capabilities_cmd, "side-scan-capabilities")
@@ -1052,75 +725,57 @@ cloud_group.add_command(side_scan_capabilities_cmd, "side-scan-capabilities")
 
 @click.command("runtime-evidence-ingest")
 @click.option("--source-id", required=True, help="Pre-registered runtime evidence source id.")
-@click.option(
-    "--secret",
-    required=True,
-    envvar="AGENT_BOM_RUNTIME_EVIDENCE_SOURCE_SECRET",
-    help="Shared secret for the source (or set AGENT_BOM_RUNTIME_EVIDENCE_SOURCE_SECRET).",
-)
-@click.option(
-    "--file",
-    "signals_file",
-    type=click.Path(exists=True, dir_okay=False, path_type=str),
-    required=True,
-    help='JSON file: a list of signals, or {"signals": [...]}.',
-)
-@click.option("--no-persist", is_flag=True, help="Authenticate + validate only; do not write the durable store.")
-def runtime_evidence_ingest_cmd(source_id: str, secret: str, signals_file: str, no_persist: bool) -> None:
-    """Ingest CWPP runtime/EDR workload signals into the local evidence store.
+@click.option("--file", "signals_file", type=click.Path(exists=True, dir_okay=False), required=True, help="JSON signal file.")
+@click.option("--no-persist", is_flag=True, help="Authenticate and validate through the API without persisting evidence.")
+@click.option("--reason", default="Runtime evidence ingestion", help="Audit reason for ingestion.")
+def runtime_evidence_ingest_cmd(source_id: str, signals_file: str, no_persist: bool, reason: str) -> None:
+    """Ingest runtime evidence through the authenticated control-plane API.
 
-    Sources must already be registered via ``AGENT_BOM_RUNTIME_EVIDENCE_SOURCES``
-    (hashed shared secret). Read-only toward customer targets: agent-bom never
-    writes to a cloud workload; only redacted metadata is persisted. Fail-closed
-    authentication — unknown source or bad secret exits non-zero.
+    Configure AGENT_BOM_API_URL and AGENT_BOM_API_KEY or AGENT_BOM_API_TOKEN
+    outside the command. The credential requires an exact source scope and a
+    lifetime of at most one hour. The API owns source/tenant validation and storage.
 
-    \b
-    Examples:
-      agent-bom cloud runtime-evidence-ingest \\
-        --source-id edr-1 --secret \"$SECRET\" --file signals.json
+    Example: agent-bom cloud runtime-evidence-ingest --source-id edr-1 --file signals.json
     """
-    import json
     from pathlib import Path
 
     from rich.console import Console
 
-    from agent_bom.cloud.runtime_workload_evidence import (
-        SourceAuthenticationError,
-        ingest_runtime_signals_payload,
-    )
+    from agent_bom.cloud.runtime_evidence_client import push_runtime_evidence
+    from agent_bom.cloud.runtime_source_auth import SourceAuthenticationError
+    from agent_bom.security import sanitize_error
 
     con = Console()
     try:
         payload = json.loads(Path(signals_file).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        con.print(f"\n  [red]invalid signals file:[/red] {exc}\n")
+        summary = push_runtime_evidence(source_id=source_id, payload=payload, reason=reason, validate_only=no_persist)
+    except (OSError, ValueError) as exc:
+        con.print(f"Invalid runtime evidence: {sanitize_error(exc, generic=True)}")
         raise SystemExit(2) from exc
-
-    try:
-        result = ingest_runtime_signals_payload(
-            source_id=source_id,
-            secret=secret,
-            payload=payload,
-            persist=not no_persist,
-        )
-    except SourceAuthenticationError:
-        con.print("\n  [red]runtime evidence source authentication failed[/red]\n")
-        raise SystemExit(1)
-    except ValueError as exc:
-        con.print(f"\n  [red]invalid payload:[/red] {exc}\n")
-        raise SystemExit(2) from exc
-
-    summary = result.to_dict()
-    con.print("\n  [bold]runtime evidence ingest[/bold] [dim]· metadata only · additive[/dim]")
+    except SourceAuthenticationError as exc:
+        con.print("Runtime evidence source authentication failed; configure a source-scoped API credential")
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        con.print(f"Runtime evidence request failed: {sanitize_error(exc, generic=True)}")
+        raise SystemExit(1) from exc
+    con.print("Runtime evidence ingest · metadata only · additive")
     con.print(
-        f"  source={summary['source_id']} tenant={summary['tenant_id']} "
+        f"source={summary['source_id']} tenant={summary['tenant_id']} "
         f"accepted={summary['accepted']} persisted={summary['persisted']} "
-        f"deduped={summary['deduped']} stale={summary['rejected_stale']} "
-        f"incomplete={summary['rejected_incomplete']}"
+        f"deduped={summary['deduped']} stale={summary['rejected_stale']} incomplete={summary['rejected_incomplete']}"
     )
-    con.print()
+    if summary.get("status") == "partial" or summary.get("audit_status") == "unavailable":
+        con.print("Ingestion is partial: evidence counts are shown above; audit recording is unavailable.")
+        raise SystemExit(1)
     if summary["accepted"] == 0 and (summary["rejected_stale"] or summary["rejected_incomplete"]):
         raise SystemExit(2)
 
 
 cloud_group.add_command(runtime_evidence_ingest_cmd, "runtime-evidence-ingest")
+
+# Explicit-project platform inventory has its own bounded credential contract.
+from agent_bom.cli._supabase_inventory import supabase_cmd  # noqa: E402
+from agent_bom.cli._vercel_inventory import vercel_cmd  # noqa: E402
+
+cloud_group.add_command(supabase_cmd, "supabase")
+cloud_group.add_command(vercel_cmd, "vercel")

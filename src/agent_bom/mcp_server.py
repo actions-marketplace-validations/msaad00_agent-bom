@@ -1,11 +1,10 @@
 """agent-bom MCP Server — expose security scanning as MCP tools.
-
 Start with:
     agent-bom mcp server                          # stdio (for Claude Desktop, Cursor, etc.)
-    agent-bom mcp server --transport sse          # SSE transport (for remote clients)
-    agent-bom mcp server --transport streamable-http
+    agent-bom mcp server --transport sse          # or streamable-http, for remote clients
 
-Tools (84):
+Default: 8 focused tools; select a task profile with --profile.
+Full profile Tools (101):
     scan                — Full discovery → scan → output pipeline
     check               — Check a specific package for CVEs before installing
     intel_lookup        — Look up a CVE, GHSA, or OSV advisory from local threat intel
@@ -14,12 +13,22 @@ Tools (84):
     intel_daily_brief   — Return a local analyst threat brief from governed intel sources
     youcom_search       — Search You.com for current web/news context when YDC_API_KEY is configured
     blast_radius        — Look up blast radius for a specific CVE
+    executive_brief     — Current tenant posture, remediation and signed evidence-pack links
     exposure_paths      — Return ranked ExposurePath JSON for headless agents and MCP clients
-    should_i_deploy     — Return allow/warn/block from ExposurePath risk
+    graph_correlate     — Create an immutable correlation from exact snapshot receipts
+    graph_correlation_status — Read correlation state, receipts, and analysis bounds
+    should_i_deploy     — Return allow/warn/block from every matching ExposurePath
+    graph_reach         — Page what can reach a node (or what it reaches) over recorded edges
+    graph_diff          — What changed between two graph snapshots (summary or paged rows)
+    cross_vendor_paths  — Attack paths whose source and target sit in different vendors
+    agent_architecture  — Multi-agent harness layers, declared flow and security overlay
+    findings_query      — Query tenant findings exactly as /v1/findings, compact rows
+    finding_detail      — One finding with its graph paths, reachers and triage state
+    am_i_affected       — Am I affected: findings, exposure window and reach for an advisory or package
     policy_check        — Evaluate a policy against scan results
     registry_lookup     — Query the MCP server security metadata registry
     generate_sbom       — Generate CycloneDX or SPDX SBOM
-    compliance          — OWASP/ATLAS/NIST AI RMF compliance posture
+    compliance          — Persisted tenant compliance posture (labelled local scan fallback)
     remediate           — Generate actionable remediation plan
     skill_scan          — Scan instruction files for packages, servers, trust, and findings
     skill_verify        — Verify instruction file Sigstore provenance
@@ -27,7 +36,7 @@ Tools (84):
     verify              — Package integrity + SLSA provenance verification
     inventory_summary   — Unified asset-inventory counts by type and source group
     inventory_list      — Faceted, paginated asset rows across the unified graph
-    inventory_asset     — One asset's attributes, relationships, and impact
+    inventory_asset     — Asset attributes and bounded recorded relationships
     where               — Show all MCP discovery paths + existence status
     inventory           — List agents/servers without CVE scanning
     tool_risk_assessment — Score live MCP tool capabilities and server risk
@@ -39,6 +48,7 @@ Tools (84):
     analytics_query     — Query vulnerability trends and runtime events from ClickHouse
     cis_benchmark       — Run CIS benchmark checks against cloud accounts
     kspm_cluster_posture — Evaluate live Kubernetes cluster posture vs CIS Kubernetes Benchmark
+    kspm_workload_inventory — Live Kubernetes workloads, images, service accounts and RBAC grants
     fleet_scan          — Batch registry lookup for fleet inventories
     runtime_correlate   — Cross-reference runtime audit logs with CVE findings
     runtime_production_index — Runtime production posture summary
@@ -81,12 +91,15 @@ Tools (84):
     credential_expiry   — Expiring / overdue credential and rotation posture
     nhi_discover        — Discover non-human identities (Okta / Entra), reference-only
     cloud_inventory     — Estate-wide cloud asset inventory summary, opt-in per provider
+    endpoint_inventory  — Scoped Jamf/Falcon inventory with freshness and collection gaps
+    endpoint_sync       — Collect vendor inventory through stored credentials, admin-gated
     access_review       — List or get NHI access-review / recertification campaigns
     create_ticket       — File an ITSM ticket for a finding through a stored connector
     sync_ticket_status  — Refresh a filed ITSM ticket's status through the stored connector
 
-Resources (6):
-    registry://servers  — Browse the 1112-entry server security metadata registry
+Resources (7):
+    profiles://catalog — Task profiles and startup commands
+    registry://servers  — Browse the bundled server security metadata registry
     policy://template   — Default security policy template
     metrics://tools     — MCP tool execution metrics and limits
     schema://inventory-v1 — Canonical pushed-inventory schema contract
@@ -107,12 +120,11 @@ import os
 import re
 import time
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Optional, TypeVar
 
-from mcp.server.lowlevel.server import request_ctx as _mcp_request_ctx
-from mcp.types import ToolAnnotations
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from agent_bom import mcp_server_runtime as _mcp_runtime
@@ -151,64 +163,27 @@ from agent_bom.mcp_server_metadata import (
 from agent_bom.mcp_server_runtime_catalog import (
     register_runtime_catalog_tools as _register_runtime_catalog_tools,
 )
+from agent_bom.mcp_tools.analysis_registration import register_blast_radius_tool
+from agent_bom.mcp_tools.assessment_registration import register_assessment_tools
+from agent_bom.mcp_tools.graph_registration import register_graph_agent_tools
+from agent_bom.mcp_tools.intel_registration import register_intel_tools
+from agent_bom.mcp_tools.inventory_registration import register_inventory_asset_tool
+from agent_bom.mcp_tools.profiles import _GUIDED_TOOL_NAMES as _GUIDED_TOOL_NAMES
+from agent_bom.mcp_tools.public_tier import anonymous_tools_for, check_public_rate_limit, credential_required, public_readonly_enabled
+from agent_bom.mcp_tools.request_identity import request_context as _mcp_request_ctx
+from agent_bom.mcp_tools.result_store import scan_result_owner as _scan_result_owner
+from agent_bom.mcp_tools.scanning_registration import register_scanning_tools
 from agent_bom.security import sanitize_error
+from agent_bom.storage.state_home import activate_demo_state_dir, demo_estate_default_persist
 
 logger = logging.getLogger(__name__)
+__all__ = ["_GUIDED_TOOL_NAMES", "_SERVER_CARD_PROMPTS", "_SERVER_CARD_TOOLS", "build_server_card"]  # fmt: skip
 _ToolReturn = TypeVar("_ToolReturn")
 
 # Backward-compatible exports for tests and downstream imports that still
 # read metadata directly from `agent_bom.mcp_server`.
 _SERVER_CARD_PROMPTS = _METADATA_SERVER_CARD_PROMPTS
 _SERVER_CARD_TOOLS = _METADATA_SERVER_CARD_TOOLS
-
-# The guided profile is an explicit context-saving option. It contains every
-# tool referenced by the eight shipped workflow prompts plus the three asset
-# inventory drill-downs. CLI and programmatic callers default to the full
-# catalog so registry and local clients see the advertised surface unless they
-# deliberately request a smaller prompt-oriented profile.
-_GUIDED_TOOL_NAMES = frozenset(
-    {
-        "audit_integrity",
-        "check",
-        "cis_benchmark",
-        "cloud_inventory",
-        "compliance",
-        "context_graph",
-        "exposure_paths",
-        "firewall_check",
-        "fleet_scan",
-        "gateway_status",
-        "generate_sbom",
-        "graph_export",
-        "intel_lookup",
-        "inventory_asset",
-        "inventory_list",
-        "inventory_summary",
-        "policy_check",
-        "proxy_alerts",
-        "registry_lookup",
-        "remediate",
-        "runtime_correlate",
-        "scan",
-        "should_i_deploy",
-    }
-)
-_MCP_TOOL_PROFILES = {"guided": _GUIDED_TOOL_NAMES, "full": frozenset(str(tool["name"]) for tool in _SERVER_CARD_TOOLS)}
-
-
-def _apply_mcp_tool_profile(mcp: Any, profile: str) -> None:
-    """Limit the live FastMCP registry to one documented tool profile."""
-    selected = _MCP_TOOL_PROFILES.get(profile)
-    if selected is None:
-        choices = ", ".join(sorted(_MCP_TOOL_PROFILES))
-        raise ValueError(f"Unknown MCP tool profile {profile!r}; expected one of: {choices}")
-    if profile == "full":
-        return
-    registered = mcp._tool_manager._tools
-    for name in tuple(registered):
-        if name not in selected:
-            del registered[name]
-
 
 build_server_card = _metadata_build_server_card
 
@@ -238,49 +213,16 @@ class _StaticBearerTokenVerifier:
         token_expires_at: str | None = None,
         operator_token_expires_at: str | None = None,
     ):
+        if operator_token and hmac.compare_digest(token.encode(), operator_token.encode()):
+            raise ValueError("Read and operator MCP credentials must be distinct")
         self._token = token
         self._operator_token = operator_token
-        self._token_expires_at = _parse_mcp_token_expiry(token_expires_at, "AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT")
-        self._operator_token_expires_at = _parse_mcp_token_expiry(
-            operator_token_expires_at,
-            "AGENT_BOM_MCP_OPERATOR_TOKEN_EXPIRES_AT",
-        )
-        self._authorization_server: Any = None
-
-    def accept_tokens_issued_by(self, authorization_server: Any) -> None:
-        """Also honour access tokens minted by our own OAuth 2.1 AS.
-
-        A client that completes the PKCE flow holds a token this verifier has
-        never seen. Without this it authenticates successfully and then every
-        MCP call returns 401 — authorize succeeds on their side and fails a
-        moment later on ours, which is the shape of the reported Smithery
-        failure. Advertising an authorization server whose tokens we then
-        reject is worse than advertising none.
-        """
-        self._authorization_server = authorization_server
-
-    def _verify_issued_token(self, token: str):
-        """Validate an AS-issued RS256 token against our own signing key."""
-        from mcp.server.auth.provider import AccessToken
-
-        server = self._authorization_server
-        if server is None or not token:
-            return None
-        try:
-            claims = server.signing_key.verify(token, issuer=server.resolve_issuer())
-        except Exception:  # noqa: BLE001 - any failure is simply "not our token"
-            return None
-        # Scope comes from the token, never from the caller. The AS is pinned to
-        # ``read`` (see build_mcp_authorization_server), so a registered client
-        # cannot reach a write tool by asking for a broader scope.
-        scopes = [scope for scope in str(claims.get("scope") or "").split(" ") if scope]
-        expires_at = claims.get("exp")
-        return AccessToken(
-            token=token,
-            client_id=str(claims.get("client_id") or claims.get("sub") or "agent-bom-oauth-client"),
-            scopes=scopes or ["read"],
-            expires_at=int(expires_at) if isinstance(expires_at, int | float) else None,
-            resource=None,
+        now = datetime.now(timezone.utc)
+        self._token_expires_at = _parse_mcp_token_expiry(token_expires_at, "AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT", now=now)
+        self._operator_token_expires_at = (
+            _parse_mcp_token_expiry(operator_token_expires_at, "AGENT_BOM_MCP_OPERATOR_TOKEN_EXPIRES_AT", now=now)
+            if operator_token
+            else None
         )
 
     async def verify_token(self, token: str):
@@ -297,8 +239,10 @@ class _StaticBearerTokenVerifier:
                     "cloud:write",
                     "findings:write",
                     "identity:write",
+                    "scan:write",
                     "shield:write",
                     "ticketing:write",
+                    "connectors:write",
                 ],
                 expires_at=_mcp_token_expiry_epoch(self._operator_token_expires_at),
                 resource=None,
@@ -313,25 +257,30 @@ class _StaticBearerTokenVerifier:
                 expires_at=_mcp_token_expiry_epoch(self._token_expires_at),
                 resource=None,
             )
-        return self._verify_issued_token(token)
-
-
-def _parse_mcp_token_expiry(value: str | None, env_name: str) -> datetime | None:
-    """Parse an optional MCP token expiry timestamp from environment/config."""
-    if not value:
         return None
+
+
+def _parse_mcp_token_expiry(value: str | None, env_name: str, *, now: datetime) -> datetime:
+    """Require an absolute deadline that cannot renew when the process restarts."""
+    requirement = f"{env_name} must be a timezone-aware ISO-8601 expiry in the next hour"
+    if not value or not value.strip():
+        raise ValueError(requirement)
     cleaned = value.strip()
-    if not cleaned:
-        return None
     if cleaned.endswith("Z"):
         cleaned = f"{cleaned[:-1]}+00:00"
     try:
         parsed = datetime.fromisoformat(cleaned)
-    except ValueError as exc:
-        raise ValueError(f"{env_name} must be an ISO-8601 timestamp with timezone") from exc
+    except ValueError:
+        raise ValueError(requirement) from None
     if parsed.tzinfo is None:
-        raise ValueError(f"{env_name} must include timezone information")
-    return parsed.astimezone(timezone.utc)
+        raise ValueError(requirement)
+    try:
+        parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(requirement) from None
+    if not now < parsed <= now + timedelta(hours=1):
+        raise ValueError(requirement)
+    return parsed
 
 
 def _mcp_token_expired(expires_at: datetime | None) -> bool:
@@ -355,6 +304,19 @@ def _validate_cve_id(cve_id: str) -> str:
 def _truncate_response(response_str: str) -> str:
     """Truncate response if it exceeds _MAX_RESPONSE_CHARS."""
     return _mcp_runtime.truncate_response(response_str, _MAX_RESPONSE_CHARS)
+
+
+def _json_tool_result(text: str) -> CallToolResult:
+    """Wrap a JSON tool payload, flagging failed/incomplete calls with ``isError``.
+
+    The body stays the same JSON text (and ``{"result": text}`` structured
+    content, matching the tool's ``str`` output schema) either way.
+    """
+    return CallToolResult(
+        content=[TextContent(type="text", text=str(text))],
+        structured_content={"result": str(text)},
+        is_error=isinstance(text, _mcp_runtime.ToolErrorPayload),
+    )
 
 
 def _safe_path(path_str: str) -> Path:
@@ -411,6 +373,9 @@ def _current_tool_request() -> dict[str, str | None]:
 
 def _check_caller_rate_limit(caller: str) -> float | None:
     """Return retry-after seconds when a caller exceeds the bounded MCP rate window."""
+    public_retry = check_public_rate_limit(caller, window_seconds=_MCP_CALLER_WINDOW_SECONDS)
+    if public_retry is not None:
+        return public_retry
     return _mcp_runtime.check_caller_rate_limit(
         _caller_rate_windows,
         caller,
@@ -488,6 +453,8 @@ async def _execute_tool_sync_async(
     /,
     *args,
     tool_timeout: float | None = None,
+    destructive: bool = False,
+    required_scope: str | None = None,
     **kwargs,
 ) -> _ToolReturn | str:
     """Run a sync MCP tool under the shared async governance envelope."""
@@ -506,6 +473,8 @@ async def _execute_tool_sync_async(
         get_tool_semaphore_fn=_get_tool_semaphore,
         sanitize_error_fn=sanitize_error,
         logger=logger,
+        destructive=destructive,
+        required_scope=required_scope,
         **kwargs,
     )
 
@@ -527,13 +496,17 @@ _MAX_CACHED_TOOL_LOOPS = 8
 # Most agent-bom MCP tools are read-only scanners. Shield write tools are
 # explicitly annotated as mutating and fail closed unless an admin role,
 # shield:write scope, and audit reason are supplied.
-_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-_WRITE_ACTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+_WRITE_ACTION = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 # A tool that persists state as a side effect of a read-shaped call but is not
 # destructive and yields the same result on repeat (e.g. access_review, which
 # recomputes and upserts campaign status). It is a WRITE — never readOnlyHint —
 # but non-destructive and idempotent.
-_WRITE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+_WRITE_IDEMPOTENT = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+# Runtime capability inspection is protocol-read-only, but stdio discovery may
+# launch a configured process. Advertise the host-side execution truthfully so
+# MCP clients can require approval before the explicit opt-in is accepted.
+_RUNTIME_INTROSPECTION = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
 
 
 def _check_mcp_sdk() -> None:
@@ -552,29 +525,21 @@ async def _run_scan_pipeline(
     sbom_path: Optional[str] = None,
     package: Optional[str] = None,
     enrich: bool = False,
-    transitive: bool = False,
-    offline: bool = False,
-    ecosystem: Optional[str] = None,
-    no_discover: bool = False,
+    **options: Any,
 ):
-    """Run discovery -> extraction -> scanning and return (agents, blast_radii, warnings)."""
+    """Run discovery -> extraction -> scanning and return (agents, blast_radii, warnings).
+
+    ``options`` are the keyword-only pipeline flags of ``run_scan_pipeline``
+    (transitive, offline, ecosystem, no_discover, project_path).
+    """
     return await _mcp_scan.run_scan_pipeline(
-        safe_path=_safe_path,
-        config_path=config_path,
-        image=image,
-        sbom_path=sbom_path,
-        package=package,
-        enrich=enrich,
-        transitive=transitive,
-        offline=offline,
-        ecosystem=ecosystem,
-        no_discover=no_discover,
+        safe_path=_safe_path, config_path=config_path, image=image, sbom_path=sbom_path, package=package, enrich=enrich, **options
     )
 
 
 def _persisted_finding_evidence(*, tenant_id: str, cve_id: str, scan_id: str | None = None) -> dict[str, Any]:
     """Read the API's canonical persisted finding spine without an HTTP self-call."""
-    from agent_bom.api.routes.scan import persisted_finding_evidence
+    from agent_bom.api.scan_finding_read import persisted_finding_evidence
 
     return persisted_finding_evidence(tenant_id=tenant_id, cve_id=cve_id, scan_id=scan_id)
 
@@ -589,16 +554,26 @@ def create_mcp_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     bearer_token: str | None = None,
-    profile: str = "full",
+    profile: str = "scan",
+    oauth_enabled: bool = False,
+    public_readonly: bool | None = None,
 ):
-    """Create and configure the agent-bom MCP server with all tools.
+    """Create an MCP server exposing the selected bounded tool profile.
+
+    ``public_readonly`` (default: ``AGENT_BOM_MCP_PUBLIC_READONLY``) opens the
+    anonymous lookup tier described in ``mcp_tools.public_tier``.
 
     When the smithery SDK is installed, the server is automatically enhanced
     with session-config and CORS middleware for Smithery.ai hosted deployment.
     """
-    from agent_bom.logging_config import setup_logging
+    from agent_bom.logging_config import ensure_logging
+    from agent_bom.mcp_tools.profiles import configure_registration, get_profile
 
-    setup_logging(level="INFO")
+    if public_readonly is None:
+        public_readonly = public_readonly_enabled()
+    get_profile(profile)  # Reject unknown profiles before constructing the server.
+    demo_estate_default_persist(activate_demo_state_dir())  # Before any store opens: demo state dir + the demo job DB serve uses.
+    ensure_logging(level="INFO")
     _check_mcp_sdk()
 
     from agent_bom import __version__
@@ -608,6 +583,9 @@ def create_mcp_server(
         port=port,
         bearer_token=bearer_token,
         version=__version__,
+        profile=profile,
+        oauth_enabled=oauth_enabled,
+        public_readonly=public_readonly,
         token_verifier_factory=lambda token: _StaticBearerTokenVerifier(
             token,
             os.environ.get("AGENT_BOM_MCP_OPERATOR_TOKEN"),
@@ -616,687 +594,57 @@ def create_mcp_server(
         ),
     )
 
+    configure_registration(mcp, profile, read_only=oauth_enabled)
+
     # Import tool implementations
-    from agent_bom.mcp_server_specialized import register_specialized_ai_tools
-    from agent_bom.mcp_tools.analysis import blast_radius_impl
-    from agent_bom.mcp_tools.compliance import (
-        compliance_impl,
-        policy_check_impl,
-    )
-    from agent_bom.mcp_tools.graph import deploy_decision_impl, exposure_paths_impl
-    from agent_bom.mcp_tools.intel import (
-        intel_daily_brief_impl,
-        intel_lookup_impl,
-        intel_match_impl,
-        intel_sources_impl,
-        youcom_search_impl,
-    )
-    from agent_bom.mcp_tools.inventory import inventory_asset_impl, inventory_list_impl, inventory_summary_impl
-    from agent_bom.mcp_tools.registry import registry_lookup_impl
-    from agent_bom.mcp_tools.runtime import verify_impl
-    from agent_bom.mcp_tools.sbom import generate_sbom_impl, remediate_impl
-    from agent_bom.mcp_tools.scanning import check_impl, scan_impl
+    from agent_bom.mcp_tools.inventory import inventory_list_impl, inventory_summary_impl
 
     # ── Tool 1: scan ──────────────────────────────────────────────────
 
-    @mcp.tool(annotations=_READ_ONLY, title="Security Scan")
-    async def scan(
-        repo_url: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Public git repository URL to clone and scan, e.g. "
-                    "'https://github.com/org/repo'. Maps the repo's dependencies, project "
-                    "structure, secrets, IaC, and AI/MCP usage into an AI-BOM. Static and "
-                    "read-only: the repository is shallow-cloned into a temporary directory, "
-                    "scanned without ever executing its code, then deleted. The fastest way "
-                    "to point this tool at a target — no local checkout required."
-                )
-            ),
-        ] = None,
-        config_path: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Local directory to scan — a project root or an MCP client config "
-                    "directory. Auto-discovers installed MCP clients if omitted unless "
-                    "no_discover=true. "
-                    "Mutually exclusive with repo_url."
-                )
-            ),
-        ] = None,
-        no_discover: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Disable ambient host MCP-client discovery. Explicit repo/config, image, "
-                    "SBOM, and package targets are still scanned; use this for deterministic CI."
-                )
-            ),
-        ] = False,
-        image: Annotated[str | None, Field(description="Docker image to scan (e.g. 'nginx:1.25', 'ghcr.io/org/app:v1').")] = None,
-        sbom_path: Annotated[str | None, Field(description="Path to existing CycloneDX or SPDX JSON SBOM file to ingest.")] = None,
-        package: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Direct package or MCP launch command to scan, e.g. "
-                    "'npx @modelcontextprotocol/server-filesystem@2025.1.14' or '@modelcontextprotocol/server-filesystem'. "
-                    "A bare 'name@version' spec is assumed to be npm — pass ``ecosystem`` for anything else."
-                )
-            ),
-        ] = None,
-        ecosystem: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Ecosystem of ``package`` when the spec does not name a launcher: 'npm', "
-                    "'pypi', 'go', 'cargo', 'maven', 'nuget', 'rubygems', 'composer', 'swift', "
-                    "'pub', 'hex', 'conda', 'deb', 'apk', or 'rpm'. Omitted, the ecosystem is "
-                    "inferred from the spec (PEP 440 specifiers such as 'flask==0.12.2' are "
-                    "PyPI) and any assumption is reported in the result warnings."
-                )
-            ),
-        ] = None,
-        enrich: Annotated[bool, Field(description="Enable NVD CVSS, EPSS probability, and CISA KEV enrichment.")] = False,
-        offline: Annotated[
-            bool,
-            Field(description="Use the local vulnerability DB only and skip registry, OSV, GHSA, and NVIDIA network lookups."),
-        ] = True,
-        scorecard: Annotated[
-            bool, Field(description="Enrich packages with OpenSSF Scorecard scores (requires resolvable GitHub repos).")
-        ] = False,
-        transitive: Annotated[bool, Field(description="Resolve transitive dependencies for npx/uvx packages.")] = False,
-        verify_integrity: Annotated[
-            bool, Field(description="Verify package SHA-256/SRI hashes and SLSA provenance against registries.")
-        ] = False,
-        fail_severity: Annotated[
-            str | None, Field(description="Return failure status if vulns at this severity or higher: critical, high, medium, low.")
-        ] = None,
-        warn_severity: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Return warning status (gate_status=warn, exit 0) when vulns at this severity or higher exist. "
-                    "Use with fail_severity for two-tier CI gates, e.g. warn_severity='medium', fail_severity='critical'."
-                )
-            ),
-        ] = None,
-        auto_update_db: Annotated[
-            bool,
-            Field(description="Explicitly refresh the local vuln DB when older than the daily freshness target before scanning."),
-        ] = False,
-        db_sources: Annotated[
-            str | None,
-            Field(description="Comma-separated DB sources to sync before scanning (e.g. 'nvd,ghsa,osv,epss,kev')."),
-        ] = None,
-        output_format: Annotated[
-            str,
-            Field(description="Output format: 'json' (default), 'sarif', 'cyclonedx', 'spdx', 'junit', 'csv', or 'markdown'."),
-        ] = "json",
-        policy: Annotated[
-            dict | None,
-            Field(
-                description=(
-                    "Policy object to evaluate alongside scan results,"
-                    ' e.g. {"rules": [{"id": "no-critical", "severity_gte": "critical", "action": "fail"}]}.'
-                )
-            ),
-        ] = None,
-    ) -> str:
-        """Run a full AI supply chain security scan and return an AI-BOM.
-
-        Point it at a target with one of:
-          • repo_url     — a public git repo URL (cloned + scanned, no checkout)
-          • config_path  — a local project / MCP-config directory
-          • image        — a Docker image
-          • sbom_path    — an existing CycloneDX/SPDX SBOM
-          • package      — a single package or MCP launch command (pair it with
-                           ``ecosystem`` when the spec names no launcher)
-        With none of these, it auto-discovers local MCP clients (Claude Desktop,
-        Cursor, Windsurf, VS Code Copilot, OpenClaw, etc.).
-
-        It extracts package dependencies, queries OSV.dev for CVEs, assesses
-        config security (credential exposure, tool access), computes blast
-        radius, and returns structured results. Scanning is fully static and
-        read-only — repository and image contents are parsed, never executed.
-
-        Returns:
-            JSON with the complete AI-BOM report including agents, packages,
-            vulnerabilities, blast radius, and remediation guidance.
-        """
-        return await _execute_tool_async(
-            "scan",
-            scan_impl,
-            config_path=config_path,
-            no_discover=no_discover,
-            repo_url=repo_url,
-            image=image,
-            sbom_path=sbom_path,
-            package=package,
-            ecosystem=ecosystem,
-            enrich=enrich,
-            offline=offline,
-            scorecard=scorecard,
-            transitive=transitive,
-            verify_integrity=verify_integrity,
-            fail_severity=fail_severity,
-            warn_severity=warn_severity,
-            auto_update_db=auto_update_db,
-            db_sources=db_sources,
-            output_format=output_format,
-            policy=policy,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 2: check ────────────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Package CVE Check")
-    async def check(
-        package: Annotated[
-            str,
-            Field(
-                description=(
-                    "Package name with optional version, e.g. 'express@4.18.2',"
-                    " '@modelcontextprotocol/server-filesystem@2025.1.14', or 'requests' (resolves @latest)."
-                )
-            ),
-        ],
-        ecosystem: Annotated[
-            str,
-            Field(
-                description=(
-                    "Package ecosystem: 'npm', 'pypi', 'go', 'cargo', 'maven', 'nuget', "
-                    "'rubygems', 'composer', 'swift', 'pub', 'hex', 'conda', 'deb', 'apk', or 'rpm'."
-                )
-            ),
-        ] = "npm",
-        version: Annotated[
-            str | None,
-            Field(
-                description=(
-                    "Optional package version when omitted from ``package`` "
-                    "(e.g. package='flask', version='0.12.2'). Prefer embedding "
-                    "in ``package`` as 'flask@0.12.2' or 'flask==0.12.2' when possible."
-                ),
-            ),
-        ] = None,
-        offline: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Use only the local advisory database. An explicit version is required; "
-                    "registry resolution and publication checks are disabled."
-                )
-            ),
-        ] = False,
-    ) -> str:
-        """Check a specific package for known CVEs before installing.
-
-        Queries OSV.dev for vulnerabilities in the given package. Use this
-        before installing an MCP server or dependency to verify it is safe.
-
-        Args:
-            package: Package name with optional version, e.g. "express@4.18.2",
-                     "@modelcontextprotocol/server-filesystem@2025.1.14",
-                     or just "requests" (resolves @latest).
-            ecosystem: Package ecosystem — "npm", "pypi", "go", "cargo",
-                       "maven", "nuget", "rubygems", "composer", "swift",
-                       "pub", "hex", "conda", "deb", "apk", or "rpm".
-                       Defaults to "npm".
-
-        Returns:
-            JSON with package, version, ecosystem, vulnerability count,
-            and vulnerability details (id, severity, cvss, fix version, summary).
-        """
-        return await _execute_tool_async(
-            "check",
-            check_impl,
-            package=package,
-            ecosystem=ecosystem,
-            version=version,
-            offline=offline,
-            _validate_ecosystem=_validate_ecosystem,
-            _truncate_response=_truncate_response,
-        )
+    register_scanning_tools(
+        mcp,
+        read_only=_READ_ONLY,
+        max_response_chars=_MAX_RESPONSE_CHARS,
+        _execute_tool_async=_execute_tool_async,
+        _json_tool_result=_json_tool_result,
+        _mcp_request_ctx=_mcp_request_ctx,
+        # Late-bound so patching agent_bom.mcp_server._run_scan_pipeline reaches the registered tools.
+        _run_scan_pipeline=lambda *args, **kwargs: _run_scan_pipeline(*args, **kwargs),
+        _scan_result_owner=_scan_result_owner,
+        _truncate_response=_truncate_response,
+        _validate_ecosystem=_validate_ecosystem,
+    )
 
     # ── Tool 2b: threat intel lookup ──────────────────────────────────
 
-    @mcp.tool(annotations=_READ_ONLY, title="Threat Intel Advisory Lookup")
-    async def intel_lookup(
-        advisory_id: Annotated[str, Field(description="CVE, GHSA, or OSV advisory ID, e.g. CVE-2024-1234 or GHSA-abcd-1234-wxyz.")],
-    ) -> str:
-        """Look up one advisory from the local threat-intel database."""
+    register_intel_tools(mcp, read_only=_READ_ONLY, _execute_tool_async=_execute_tool_async, _truncate_response=_truncate_response)
 
-        return await _execute_tool_async(
-            "intel_lookup",
-            intel_lookup_impl,
-            advisory_id=advisory_id,
-            _truncate_response=_truncate_response,
-        )
+    register_blast_radius_tool(
+        mcp,
+        read_only=_READ_ONLY,
+        execute_tool_async=_execute_tool_async,
+        validate_cve_id=_validate_cve_id,
+        run_scan_pipeline=_run_scan_pipeline,
+        get_persisted_evidence=_persisted_finding_evidence,
+        truncate_response=_truncate_response,
+        result_owner=lambda: _scan_result_owner(_mcp_request_ctx.get),
+    )
 
-    @mcp.tool(annotations=_READ_ONLY, title="Threat Intel Package Match")
-    async def intel_match(
-        purl: Annotated[str | None, Field(description="Package URL, e.g. pkg:pypi/requests@2.31.0.")] = None,
-        ecosystem: Annotated[
-            str | None,
-            Field(description="Package ecosystem when purl is omitted, e.g. pypi, npm, go, maven, apk."),
-        ] = None,
-        name: Annotated[str | None, Field(description="Package name when purl is omitted.")] = None,
-        version: Annotated[str | None, Field(description="Package version when known.")] = None,
-        packages: Annotated[
-            list[dict] | None,
-            Field(description="Optional package list with purl or ecosystem/name/version objects for batch matching."),
-        ] = None,
-        limit: Annotated[int, Field(description="Maximum packages to match, 1-500.")] = 100,
-    ) -> str:
-        """Match package inventory coordinates to local threat-intel advisories."""
-
-        return await _execute_tool_async(
-            "intel_match",
-            intel_match_impl,
-            packages=packages,
-            purl=purl,
-            ecosystem=ecosystem,
-            name=name,
-            version=version,
-            limit=limit,
-            _truncate_response=_truncate_response,
-        )
-
-    @mcp.tool(annotations=_READ_ONLY, title="Threat Intel Source Catalog")
-    async def intel_sources() -> str:
-        """Return canonical threat-intel sources and local feed-run freshness."""
-
-        return await _execute_tool_async(
-            "intel_sources",
-            intel_sources_impl,
-            _truncate_response=_truncate_response,
-        )
-
-    @mcp.tool(annotations=_READ_ONLY, title="Threat Intel Daily Brief")
-    async def intel_daily_brief(
-        packages: Annotated[
-            list[dict] | None,
-            Field(description="Optional inventory packages with purl or ecosystem/name/version objects for local matching."),
-        ] = None,
-        telemetry_indicators: Annotated[
-            list[dict] | None,
-            Field(
-                description=(
-                    "Optional governed IoC observations with indicator, hit_count, source_url, license, fetched_at, and content_hash."
-                )
-            ),
-        ] = None,
-        campaign_activity: Annotated[
-            list[dict] | None,
-            Field(description="Optional governed campaign activity items with sectors/geos and provenance for tenant-profile matching."),
-        ] = None,
-        ransomware_claims: Annotated[
-            list[dict] | None,
-            Field(description="Optional governed ransomware claim items with sectors/geos and provenance for tenant-profile matching."),
-        ] = None,
-        tenant_profile: Annotated[
-            dict | None,
-            Field(description="Optional tenant profile with sectors and geos used to match campaign/ransomware inputs."),
-        ] = None,
-        epss_threshold: Annotated[float, Field(description="Minimum EPSS probability for inventory-prioritized CVEs, 0-1.")] = 0.7,
-        kev_window_hours: Annotated[int, Field(description="KEV date_added lookback window, 1-168 hours.")] = 24,
-        limit: Annotated[int, Field(description="Maximum packages/advisories to inspect, 1-500.")] = 100,
-    ) -> str:
-        """Return a local analyst threat brief from governed intel sources."""
-
-        return await _execute_tool_async(
-            "intel_daily_brief",
-            intel_daily_brief_impl,
-            packages=packages,
-            telemetry_indicators=telemetry_indicators,
-            campaign_activity=campaign_activity,
-            ransomware_claims=ransomware_claims,
-            tenant_profile=tenant_profile,
-            epss_threshold=epss_threshold,
-            kev_window_hours=kev_window_hours,
-            limit=limit,
-            _truncate_response=_truncate_response,
-        )
-
-    @mcp.tool(annotations=_READ_ONLY, title="Threat Intel You.com Search")
-    async def youcom_search(
-        query: Annotated[
-            str,
-            Field(
-                description=("Free-text query for You.com web/news search, e.g. 'CVE-2026-12345 exploit' or 'latest MCP security news'.")
-            ),
-        ],
-        count: Annotated[int, Field(description="Results per section, 1-100.")] = 10,
-        freshness: Annotated[
-            str | None,
-            Field(description="Optional freshness filter: day, week, month, year, or YYYY-MM-DDtoYYYY-MM-DD."),
-        ] = None,
-        country: Annotated[str | None, Field(description="Optional two-letter country code, e.g. US.")] = None,
-        language: Annotated[str | None, Field(description="Optional BCP 47 language code, e.g. en.")] = None,
-        safesearch: Annotated[str | None, Field(description="Optional safesearch level: off, moderate, strict.")] = None,
-        livecrawl: Annotated[str | None, Field(description="Optional livecrawl mode: web, news, or all.")] = None,
-        crawl_timeout: Annotated[int, Field(description="Optional livecrawl timeout in seconds, 1-60.")] = 10,
-    ) -> str:
-        """Search You.com for current web or news context."""
-
-        return await _execute_tool_async(
-            "youcom_search",
-            youcom_search_impl,
-            query=query,
-            count=count,
-            freshness=freshness,
-            country=country,
-            language=language,
-            safesearch=safesearch,
-            livecrawl=livecrawl,
-            crawl_timeout=crawl_timeout,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 3: blast_radius ──────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Blast Radius Analysis")
-    async def blast_radius(
-        cve_id: Annotated[str, Field(description="CVE identifier to look up, e.g. 'CVE-2024-1234' or 'GHSA-xxxx'.")],
-        tenant_id: Annotated[str, Field(description="Tenant scope for persisted findings. Defaults to 'default'.")] = "default",
-        scan_id: Annotated[str | None, Field(description="Optional persisted scan scope.")] = None,
-    ) -> str:
-        """Look up the blast radius of a specific CVE across your AI agent setup.
-
-        Reads the tenant's persisted control-plane finding evidence when it is
-        available. Standalone MCP mode falls back to a local MCP configuration
-        scan and labels that narrower source explicitly.
-
-        Args:
-            cve_id: The CVE identifier (e.g. "CVE-2024-1234" or "GHSA-xxxx").
-
-        Returns:
-            JSON with blast radius details including risk_score,
-            affected_servers, affected_agents, exposed_credentials, and
-            exposed_tools. Returns found=false if CVE not found.
-        """
-        return await _execute_tool_async(
-            "blast_radius",
-            blast_radius_impl,
-            cve_id=cve_id,
-            tenant_id=tenant_id,
-            scan_id=scan_id,
-            _validate_cve_id=_validate_cve_id,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _get_persisted_evidence=_persisted_finding_evidence,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 4: exposure_paths ───────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Exposure Paths")
-    async def exposure_paths(
-        tenant_id: Annotated[str, Field(description="Tenant ID for the graph snapshot. Defaults to 'default'.")] = "default",
-        scan_id: Annotated[str | None, Field(description="Optional graph scan ID. Omit to use the latest snapshot.")] = None,
-        limit: Annotated[int, Field(ge=1, le=100, description="Maximum number of ranked exposure paths to return.")] = 5,
-        min_risk: Annotated[float, Field(ge=0, le=100, description="Minimum path risk score to include.")] = 0.0,
-    ) -> str:
-        """Return ranked ExposurePath JSON for headless security agents.
-
-        This is the agent-native graph surface: Claude, Cursor, Codex,
-        Windsurf, Cortex, and other MCP clients can request the same
-        investigation objects used by the dashboard without scraping UI state.
-        """
-        return await _execute_tool_async(
-            "exposure_paths",
-            exposure_paths_impl,
-            tenant_id=tenant_id,
-            scan_id=scan_id,
-            limit=limit,
-            min_risk=min_risk,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 5: should_i_deploy ───────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Should I Deploy")
-    async def should_i_deploy(
-        candidate: Annotated[str, Field(description="Candidate package, resource, CVE, node ID, or deployment label to evaluate.")],
-        tenant_id: Annotated[str, Field(description="Tenant ID for the graph snapshot. Defaults to 'default'.")] = "default",
-        scan_id: Annotated[str | None, Field(description="Optional graph scan ID. Omit to use the latest snapshot.")] = None,
-        limit: Annotated[int, Field(ge=1, le=25, description="Maximum matched exposure paths to return.")] = 5,
-        warn_risk: Annotated[float, Field(ge=0, le=100, description="Risk score at or above which the decision becomes warn.")] = 40.0,
-        block_risk: Annotated[float, Field(ge=0, le=100, description="Risk score at or above which the decision becomes block.")] = 80.0,
-    ) -> str:
-        """Return an allow / warn / block deploy decision from graph exposure risk.
-
-        Resolves a deployment candidate against the latest security-graph
-        snapshot, ranks its reachable ExposurePaths by risk score, and maps the
-        top score to a gate decision using the warn/block thresholds.
-
-        Args:
-            candidate: Package, resource, CVE, graph node ID, or deployment
-                label to evaluate.
-            tenant_id: Tenant whose graph snapshot to read (default ``default``).
-            scan_id: Specific graph scan ID; omit to use the latest snapshot.
-            limit: Maximum matched exposure paths to return (1-25).
-            warn_risk: Risk score at or above which the decision becomes warn.
-            block_risk: Risk score at or above which the decision becomes block.
-
-        Returns:
-            JSON with the ``decision`` (allow/warn/block), the driving risk
-            score, and the ranked exposure paths behind it.
-
-        Call this as a pre-deployment gate to get a single machine-readable
-        verdict instead of interpreting raw findings.
-        """
-        return await _execute_tool_async(
-            "should_i_deploy",
-            deploy_decision_impl,
-            candidate=candidate,
-            tenant_id=tenant_id,
-            scan_id=scan_id,
-            limit=limit,
-            warn_risk=warn_risk,
-            block_risk=block_risk,
-            _truncate_response=_truncate_response,
-        )
+    # Tools 4-5 (exposure_paths, should_i_deploy) live in mcp_tools.graph_registration.
 
     # ── Tool 6: policy_check ──────────────────────────────────────────
 
-    @mcp.tool(annotations=_READ_ONLY, title="Policy Evaluation")
-    async def policy_check(
-        policy_json: Annotated[
-            str,
-            Field(
-                description=(
-                    "JSON string containing policy rules,"
-                    ' e.g. {"rules": [{"id": "no-critical", "severity_gte": "critical", "action": "fail"}]}.'
-                )
-            ),
-        ],
-    ) -> str:
-        """Evaluate a security policy against current scan results.
-
-        Runs a scan, then evaluates the provided policy rules against the
-        findings. Policies can gate on severity thresholds, CISA KEV status,
-        AI risk flags, credential exposure, and denied packages.
-
-        Args:
-            policy_json: JSON string containing policy rules. Example:
-                {"rules": [{"id": "no-critical", "severity_gte": "critical",
-                "action": "fail"}, {"id": "no-kev", "kev": true, "action": "fail"}]}
-
-        Returns:
-            JSON with passed (bool), violations list, failure_count, and
-            warning_count.
-        """
-        return await _execute_tool_async(
-            "policy_check",
-            policy_check_impl,
-            policy_json=policy_json,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 5: registry_lookup ───────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Registry Lookup")
-    async def registry_lookup(
-        server_name: Annotated[
-            str | None, Field(description="MCP server name to look up, e.g. 'filesystem', '@modelcontextprotocol/server-github'.")
-        ] = None,
-        package_name: Annotated[
-            str | None,
-            Field(
-                description="Package name to search for, e.g. 'mcp-server-sqlite'. At least one of server_name or package_name is required."
-            ),
-        ] = None,
-    ) -> str:
-        """Query the agent-bom MCP server threat intelligence registry.
-
-        Look up risk level, known tools, credential requirements, and
-        verification status for known MCP servers. The registry contains
-        109+ servers with security metadata.
-
-        Args:
-            server_name: MCP server name to look up (e.g. "filesystem",
-                         "@modelcontextprotocol/server-github").
-            package_name: Package name to search for (e.g. "mcp-server-sqlite").
-                          At least one of server_name or package_name is required.
-
-        Returns:
-            JSON with registry entry: risk_level, verified, tools,
-            credential_env_vars, risk_justification. Returns found=false
-            if not found.
-        """
-        return await _execute_tool_sync_async(
-            "registry_lookup",
-            registry_lookup_impl,
-            server_name=server_name,
-            package_name=package_name,
-            _get_registry_data=_get_registry_data,
-        )
-
-    # ── Tool 6: generate_sbom ─────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Generate SBOM")
-    async def generate_sbom(
-        format: Annotated[str, Field(description="SBOM format: 'cyclonedx' (CycloneDX 1.7) or 'spdx' (SPDX 3.0).")] = "cyclonedx",
-        config_path: Annotated[str | None, Field(description="Path to MCP client config directory. Auto-discovers all if omitted.")] = None,
-    ) -> str:
-        """Generate a Software Bill of Materials (SBOM) for your AI agent setup.
-
-        Discovers AI agents and MCP servers, extracts all package dependencies,
-        and generates a standards-compliant SBOM.
-
-        Args:
-            format: SBOM format — "cyclonedx" (CycloneDX 1.7) or "spdx" (SPDX 3.0).
-            config_path: Path to a specific MCP config directory.
-                         If not provided, auto-discovers all local agent configs.
-
-        Returns:
-            JSON string containing the SBOM in the requested format.
-        """
-        return await _execute_tool_async(
-            "generate_sbom",
-            generate_sbom_impl,
-            format=format,
-            config_path=config_path,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 7: compliance ───────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Compliance Posture")
-    async def compliance(
-        config_path: Annotated[str | None, Field(description="Path to MCP client config directory. Auto-discovers all if omitted.")] = None,
-        image: Annotated[str | None, Field(description="Docker image to scan, e.g. 'nginx:1.25'.")] = None,
-    ) -> str:
-        """Get OWASP LLM Top 10 / OWASP MCP Top 10 / MITRE ATLAS / NIST AI RMF compliance posture.
-
-        Scans local MCP configurations, maps findings to 47 security controls
-        across four AI security frameworks, and returns per-control
-        pass/warning/fail status with an overall compliance score.
-
-        Args:
-            config_path: Path to a specific MCP config directory.
-                         If not provided, auto-discovers all local agent configs.
-            image: Docker image reference to scan (e.g. "nginx:1.25").
-
-        Returns:
-            JSON with overall_score (0-100), overall_status (pass/warning/fail/no_data),
-            and per-control details for OWASP LLM Top 10 (10 controls),
-            OWASP MCP Top 10 (10 controls), MITRE ATLAS (13 techniques),
-            and NIST AI RMF (14 subcategories). Plus a nist_800_53_catalog line:
-            the vendor-asserted, catalog-backed NIST SP 800-53 Rev 5 score over
-            evaluated controls only (with ISO-27001-by-id attribution), scored
-            independently and NOT folded into overall_score.
-        """
-        return await _execute_tool_async(
-            "compliance",
-            compliance_impl,
-            config_path=config_path,
-            image=image,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 8: remediate ────────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Remediation Plan")
-    async def remediate(
-        config_path: Annotated[str | None, Field(description="Path to MCP client config directory. Auto-discovers all if omitted.")] = None,
-        image: Annotated[str | None, Field(description="Docker image to scan, e.g. 'nginx:1.25'.")] = None,
-    ) -> str:
-        """Generate a remediation plan for vulnerabilities in your AI agent setup.
-
-        Scans for vulnerabilities, then generates actionable fix commands for
-        each affected package (npm install, pip install), credential scope
-        reduction guidance, and reports on unfixable vulnerabilities.
-
-        Args:
-            config_path: Path to a specific MCP config directory.
-                         If not provided, auto-discovers all local agent configs.
-            image: Docker image reference to scan (e.g. "nginx:1.25").
-
-        Returns:
-            JSON with package_fixes (upgrade commands by ecosystem),
-            credential_fixes (scope reduction steps), and unfixable items.
-        """
-        return await _execute_tool_async(
-            "remediate",
-            remediate_impl,
-            config_path=config_path,
-            image=image,
-            _run_scan_pipeline=_run_scan_pipeline,
-            _truncate_response=_truncate_response,
-        )
-
-    # ── Tool 12: verify ─────────────────────────────────────────────
-
-    @mcp.tool(annotations=_READ_ONLY, title="Package Integrity Verify")
-    async def verify(
-        package: Annotated[str, Field(description="Package name with optional version, e.g. 'express@4.18.2' or 'requests==2.31.0'.")],
-        ecosystem: Annotated[str, Field(description="Package ecosystem: 'npm' or 'pypi'.")] = "npm",
-    ) -> str:
-        """Verify package integrity and SLSA provenance against registries.
-
-        Checks SHA-256/SRI hashes against npm/PyPI registries and looks up
-        SLSA build provenance attestations to confirm the package was built
-        from its claimed source repository.
-
-        Returns:
-            JSON with integrity verification (hash match, expected vs actual)
-            and provenance status (SLSA level, source repo, build trigger).
-        """
-        return await _execute_tool_async(
-            "verify",
-            verify_impl,
-            package=package,
-            ecosystem=ecosystem,
-            _validate_ecosystem=_validate_ecosystem,
-            _truncate_response=_truncate_response,
-        )
+    register_assessment_tools(
+        mcp,
+        read_only=_READ_ONLY,
+        _execute_tool_async=_execute_tool_async,
+        _execute_tool_sync_async=_execute_tool_sync_async,
+        _get_registry_data=_get_registry_data,
+        # Late-bound for the same reason as the scanning tools above.
+        _run_scan_pipeline=lambda *args, **kwargs: _run_scan_pipeline(*args, **kwargs),
+        _truncate_response=_truncate_response,
+        _validate_ecosystem=_validate_ecosystem,
+    )
 
     # ── Tools 13-15: unified asset inventory (agent-native) ─────────────
     # The same faceted inventory the dashboard renders, exposed to headless MCP
@@ -1306,11 +654,18 @@ def create_mcp_server(
     @mcp.tool(annotations=_READ_ONLY, title="Asset Inventory Summary")
     async def inventory_summary(
         tenant_id: Annotated[str, Field(description="Tenant scope for the snapshot. Defaults to 'default'.")] = "default",
-        scan_id: Annotated[str | None, Field(description="Optional graph scan ID. Omit to use the latest snapshot.")] = None,
+        scan_id: Annotated[str | None, Field(description="Optional historical scan ID. Omit for the current tenant estate.")] = None,
+        type: Annotated[str | None, Field(description="Comma-separated asset entity types; finding types are rejected.")] = None,
+        search: Annotated[str | None, Field(description="Free-text search over asset name / label / attributes.")] = None,
+        environment: Annotated[str | None, Field(description="Filter by environment facet.")] = None,
+        provider: Annotated[str | None, Field(description="Filter by provider facet.")] = None,
+        source: Annotated[str | None, Field(description="Filter by data-source / provenance facet.")] = None,
+        severity: Annotated[str | None, Field(description="Highest directly linked finding severity.")] = None,
+        min_severity: Annotated[str | None, Field(description="Minimum directly linked finding severity.")] = None,
     ) -> str:
         """Return unified asset-inventory counts by type and source group.
 
-        Counts every non-finding asset in the tenant's current graph snapshot —
+        Counts every non-finding asset in the tenant's current graph estate —
         AI (agents, MCP servers, models, tools, credentials), cloud (resources,
         data stores, accounts), Snowflake, and identity — bucketed by OCSF entity
         type and by operator-facing group (ai / cloud / identity / secrets /
@@ -1322,6 +677,13 @@ def create_mcp_server(
             inventory_summary_impl,
             tenant_id=tenant_id,
             scan_id=scan_id,
+            type=type,
+            search=search,
+            environment=environment,
+            provider=provider,
+            source=source,
+            severity=severity,
+            min_severity=min_severity,
             _truncate_response=_truncate_response,
         )
 
@@ -1340,7 +702,7 @@ def create_mcp_server(
         min_severity: Annotated[
             str | None, Field(description="Minimum severity floor for included assets: critical / high / medium / low.")
         ] = None,
-        scan_id: Annotated[str | None, Field(description="Optional graph scan ID. Omit to use the latest snapshot.")] = None,
+        scan_id: Annotated[str | None, Field(description="Optional historical scan ID. Omit for the current tenant estate.")] = None,
         cursor: Annotated[str | None, Field(description="Opaque keyset cursor from a previous page's pagination.next_cursor.")] = None,
         offset: Annotated[int, Field(ge=0, description="Pagination offset for non-cursor paging.")] = 0,
         limit: Annotated[int, Field(ge=1, le=200, description="Maximum asset rows to return (1-200).")] = 50,
@@ -1370,40 +732,30 @@ def create_mcp_server(
             _truncate_response=_truncate_response,
         )
 
-    @mcp.tool(annotations=_READ_ONLY, title="Asset Inventory Detail")
-    async def inventory_asset(
-        asset_id: Annotated[str, Field(description="Graph node ID of the asset to inspect, e.g. 'cloud_resource:ec2' or 'agent:a'.")],
-        tenant_id: Annotated[str, Field(description="Tenant scope for the snapshot. Defaults to 'default'.")] = "default",
-        scan_id: Annotated[str | None, Field(description="Optional graph scan ID. Omit to use the latest snapshot.")] = None,
-    ) -> str:
-        """Return one asset's attributes, relationships, and blast-radius impact.
-
-        Reuses the graph store's node context so an agent gets the same config,
-        inbound/outbound edges, neighbors, sources, and impact the dashboard
-        drawer renders. Returns a clean not-found error when the asset id is not
-        present in the tenant's snapshot.
-        """
-        return await _execute_tool_async(
-            "inventory_asset",
-            inventory_asset_impl,
-            asset_id=asset_id,
-            tenant_id=tenant_id,
-            scan_id=scan_id,
-            _truncate_response=_truncate_response,
-        )
+    register_inventory_asset_tool(mcp, read_only=_READ_ONLY, execute_tool_async=_execute_tool_async, truncate_response=_truncate_response)
+    register_graph_agent_tools(
+        mcp,
+        read_only=_READ_ONLY,
+        execute_tool_async=_execute_tool_async,
+        truncate_response=_truncate_response,
+        result_owner=lambda: _scan_result_owner(_mcp_request_ctx.get),
+    )
 
     _register_runtime_catalog_tools(
         mcp,
         read_only=_READ_ONLY,
+        runtime_introspection=_RUNTIME_INTROSPECTION,
         execute_tool_sync_async=_execute_tool_sync_async,
         safe_path=_safe_path,
         truncate_response=_truncate_response,
     )
 
-    from agent_bom.mcp_server_ticketing_tools import register_ticketing_tools
+    from agent_bom.mcp_tools.registration import register_connected_tools
 
-    register_ticketing_tools(
+    register_connected_tools(
         mcp,
+        safe_path=_safe_path,
+        read_only=_READ_ONLY,
         write_action=_WRITE_ACTION,
         execute_tool_async=_execute_tool_async,
         truncate_response=_truncate_response,
@@ -1432,21 +784,16 @@ def create_mcp_server(
         sanitize_error_fn=sanitize_error,
         logger=logger,
         tool_metrics_snapshot=_tool_metrics_snapshot,
-    )
-
-    register_specialized_ai_tools(
-        mcp,
-        read_only=_READ_ONLY,
-        write_action=_WRITE_ACTION,
-        execute_tool_async=_execute_tool_async,
-        safe_path=_safe_path,
-        truncate_response=_truncate_response,
+        profile=profile,
     )
 
     attach_metadata_routes(
         mcp,
-        auth_required=bool(bearer_token),
+        auth_required=credential_required(get_profile(profile).tools, bool(bearer_token), oauth_enabled, public_readonly),
         tool_metrics_snapshot=_tool_metrics_snapshot,
+        profile=profile,
+        oauth=oauth_enabled,
+        anonymous_tools=anonymous_tools_for(get_profile(profile).tools) if public_readonly else None,
     )
 
     # Strict-arg contract on every registered tool (#2197 audit P1).
@@ -1462,12 +809,10 @@ def create_mcp_server(
     # AGENT_BOM_ENABLE_EXTENSION_ENTRYPOINTS and AGENT_BOM_ACTIVATE_MCP_TOOL_PLUGINS.
     from agent_bom.plugin_activation import activate_mcp_tool_plugins
 
-    activated = activate_mcp_tool_plugins(mcp)
+    activated = activate_mcp_tool_plugins(mcp) if profile == "full" else []
     if activated:
         logger.info("Activated %d third-party MCP tool plugin(s): %s", len(activated), ", ".join(sorted(activated)))
         harden_tool_arguments(mcp)
-
-    _apply_mcp_tool_profile(mcp, profile)
 
     return mcp
 

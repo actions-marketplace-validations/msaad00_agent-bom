@@ -19,298 +19,91 @@ unauthenticated cloud scan and an under-privileged role is rejected with 403.
 
 Responses are additive: where the underlying scan carries a read-only discovery
 envelope (``permissions_used`` / discovery scope), it is surfaced under
-``audit_metadata`` so auditors can verify the read-only scope used.
-"""
+``audit_metadata`` so auditors can verify the read-only scope used."""
 
 from __future__ import annotations
 
-import logging
-import os
 import re
+from importlib import import_module
 from typing import Any, Literal, cast
-from urllib.parse import urlencode
 
 import anyio
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from agent_bom.api.models import RuntimeEvidenceIngestRequest, SideScanTriggerRequest
-from agent_bom.api.tenancy import require_request_tenant_id
-from agent_bom.backpressure import BackpressureRejectedError, adaptive_backpressure
-from agent_bom.cloud.ambient_credentials import (
-    PROFILE_REJECTED_NOTE,
-    ambient_cis_enabled,
-    configured_aws_profile,
-    disabled_payload,
+from agent_bom.api.cloud_inventory_read import _INVENTORY_PROVIDERS, _build_inventory_payload
+from agent_bom.api.cloud_response_helpers import _cloud_cis_timeout_seconds, _cloud_inventory_timeout_seconds, _logger, _tenant
+from agent_bom.api.cloud_scan_results import (
+    _run_cis_benchmark,
+    _run_provider_side_scan_sync,
+    _runtime_cohort_graph,
+    _runtime_cohort_response,
+    _side_scan_result_summary,
 )
-from agent_bom.cloud.runtime_workload_evidence import (
-    SourceAuthenticationError,
-    get_runtime_source_registry,
-    ingest_runtime_signals,
+from agent_bom.api.cloud_summary_read import _account_findings_href, _compliance_for_account, _split_account_ref
+from agent_bom.api.correlation_cohort_ingest import (
+    CorrelationCohortIngestError,
+    cohort_evidence_created_at,
+    commit_correlation_cohort_child,
+    prior_or_conflict,
+    validate_correlation_cohort_child,
 )
+from agent_bom.api.idempotency_store import (
+    IdempotencyConflictError,
+    IdempotencyReservationHeartbeat,
+    idempotency_owner_token,
+    idempotency_request_fingerprint,
+    idempotency_reservation_lease_seconds,
+)
+from agent_bom.api.models import RuntimeEvidenceIngestRequest, ScanJob, SideScanTriggerRequest
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models import runtime_estate_a as rt
+from agent_bom.api.stores import _get_graph_store, _get_idempotency_store, _get_store
+from agent_bom.backpressure import (
+    BackpressureRejectedError,
+    ProviderExecutionCapacityError,
+    ProviderExecutionTimeoutError,
+    adaptive_backpressure,
+    run_provider_call,
+)
+from agent_bom.cloud.ambient_credentials import PROFILE_REJECTED_NOTE, ambient_cis_enabled, configured_aws_profile, disabled_payload
+from agent_bom.cloud.runtime_workload_evidence import SourceAuthenticationError, get_runtime_source_registry, ingest_runtime_signals
 from agent_bom.cloud.runtime_workload_evidence_store import get_runtime_workload_evidence_store
-from agent_bom.config import CLOUD_CIS_TIMEOUT_SECONDS
 from agent_bom.rbac import require_authenticated_permission
+from agent_bom.redaction.log_values import sanitize_log_value
 from agent_bom.security import sanitize_log_label, sanitize_text
 
 router = APIRouter(tags=["cloud"])
-_logger = logging.getLogger(__name__)
 
-# Reuse the same RBAC gate the sibling scan/identity routes use. Cloud scanning is
-# a scan-class action, so it maps to the "scan" permission ({admin, analyst}).
+
 _SCAN_DEP = require_authenticated_permission("scan")
-# Spending the control plane's own ambient cloud identity is an operator action,
-# not a tenant one, so it does not share the analyst-level scan dependency.
+
+
 _CIS_DEP = require_authenticated_permission("cloud_ambient")
-# The per-account drill summary is a read-only aggregation over already-ingested
-# evidence — it never triggers a provider scan — so it maps to the "read" gate
-# (all authenticated roles), like /v1/overview.
+
+
 _READ_DEP = require_authenticated_permission("read")
 
-# Bound the per-account read so one account view can never walk an unbounded
-# number of rows on a huge tenant. Mirrors the intent of the findings-list
-# backpressure guard; a sargable account-scoped GROUP BY in the hub store is a
-# follow-up for million-row tenants (see PR notes).
+
 _ACCOUNT_SUMMARY_MAX_ROWS = 50_000
 
-# Asset-type buckets used to derive an honest identity/role count from the
-# account's finding assets (deeper IAM/grant enumeration is a follow-up).
+
 _IDENTITY_ASSET_TYPES = frozenset({"user", "service_account", "identity", "iam_user", "principal", "machine_identity", "nhi"})
+
+
 _ROLE_ASSET_TYPES = frozenset({"role", "iam_role", "cloud_role"})
 
-# Provider -> the result keys (new + legacy) that carry a stored CIS benchmark
-# side block. Matches the mapping the graph builder reads (#3946).
-_CIS_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("aws", ("cis_benchmark", "cis_benchmark_data")),
-    ("azure", ("azure_cis_benchmark", "azure_cis_benchmark_data")),
-    ("gcp", ("gcp_cis_benchmark", "gcp_cis_benchmark_data")),
-    ("snowflake", ("snowflake_cis_benchmark", "snowflake_cis_benchmark_data")),
-    # Databricks has no official CIS benchmark: prefer the canonical
-    # ``databricks_security`` key, then the deprecated CIS-named aliases.
-    ("databricks", ("databricks_security", "databricks_cis_benchmark", "databricks_cis_benchmark_data")),
-)
 
-_INVENTORY_PROVIDERS = ("aws", "azure", "gcp", "snowflake")
-_CIS_PROVIDERS = ("aws", "azure", "gcp", "snowflake")
+_CIS_PROVIDERS = ("aws", "azure", "gcp", "snowflake", "databricks")
+
+
 _REGION_RE = re.compile(r"[a-z]{2}(-gov)?-[a-z]+-\d{1,2}")
+
+
 _PROFILE_RE = re.compile(r"[a-zA-Z0-9._-]{1,100}")
-# Audit-field allowlists. IAM action identifiers (AWS ``svc:Action``, GCP
-# ``svc.resource.verb``, Azure ``Provider/type/op``), discovery scopes (account
-# IDs, regions, project IDs, ARNs), and the discovery-mode/redaction enums are
-# all structured tokens with no whitespace or punctuation that could carry a
-# stack trace or CRLF. Matching against these patterns is the sanitizer barrier
-# that keeps any exception-derived text in a provider payload out of the REST
-# response, independent of where the value originated.
-_PERMISSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/*-]{0,200}")
-_SCOPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/*-]{0,300}")
-_AUDIT_ENUM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}")
 
 
-def _clean_tokens(values: Any, pattern: re.Pattern[str], *, cap: int = 500) -> list[str]:
-    """Keep only well-formed, structured tokens — the sanitizer barrier.
-
-    Each value is coerced, stripped, and admitted only if it fully matches the
-    allowlist ``pattern``. Anything carrying whitespace, control characters, or
-    free-form prose (i.e. an exception/stack fragment) is dropped, so no
-    exception-derived text can reach the response even if it appears in a
-    provider payload field.
-    """
-    cleaned: list[str] = []
-    for value in values or []:
-        token = str(value).strip()
-        if token and pattern.fullmatch(token):
-            cleaned.append(token)
-        if len(cleaned) >= cap:
-            break
-    return cleaned
-
-
-def _cloud_cis_timeout_seconds() -> float:
-    return CLOUD_CIS_TIMEOUT_SECONDS
-
-
-def _tenant(request: Request) -> str:
-    return require_request_tenant_id(request)
-
-
-def _redact_summary(summary: dict[str, Any]) -> dict[str, Any]:
-    """Strip exception-derived free-form warnings from the external REST response.
-
-    Provider discovery warnings are built from caught exceptions
-    (``sanitize_discovery_warning(exc)``), so surfacing them verbatim over REST
-    risks exposing backend detail. Keep the ``warnings`` key (REST/MCP shape
-    parity) but replace its value with a count-derived, exception-free notice;
-    the full warnings remain available via the CLI/MCP surfaces and the server log.
-    """
-    safe = dict(summary)
-    count = len(safe.get("warnings") or [])
-    safe["warnings"] = [f"{count} provider discovery warning(s) — run via CLI/MCP or see server logs for detail."] if count else []
-    return safe
-
-
-def _audit_metadata(payloads: list[dict[str, Any]]) -> dict[str, Any]:
-    """Roll the per-provider read-only discovery envelopes into one audit block.
-
-    Surfaces ``permissions_used`` and the discovery scope so an auditor can verify
-    the read-only IAM footprint the scan actually used. Additive — the underlying
-    payloads are untouched.
-    """
-    permissions: list[str] = []
-    scopes: list[str] = []
-    redaction: list[str] = []
-    scan_modes: list[str] = []
-    for payload in payloads:
-        envelope = payload.get("discovery_envelope")
-        if not isinstance(envelope, dict):
-            continue
-        permissions.extend(_clean_tokens(envelope.get("permissions_used"), _PERMISSION_RE))
-        scopes.extend(_clean_tokens(envelope.get("discovery_scope"), _SCOPE_RE))
-        redaction.extend(_clean_tokens([envelope.get("redaction_status")], _AUDIT_ENUM_RE))
-        scan_modes.extend(_clean_tokens([envelope.get("scan_mode")], _AUDIT_ENUM_RE))
-    return {
-        "read_only": True,
-        "writes_performed": False,
-        "scan_modes": sorted(set(scan_modes)),
-        "permissions_used": sorted(set(permissions)),
-        "discovery_scope": sorted(set(scopes)),
-        "redaction_status": sorted(set(redaction)),
-        "note": (
-            "agent-bom cloud scanning is read-only and agentless. permissions_used lists the exact "
-            "read-only IAM actions exercised; no resource is mutated and no secret value is returned."
-        ),
-    }
-
-
-def _snowflake_inventory() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Project Snowflake estate discovery into the canonical inventory summary.
-
-    Snowflake discovery returns a list of AI resources (Cortex agents / search
-    services, native MCP servers, notebooks, Streamlit apps, Snowpark package
-    environments) rather than the infra buckets/instances/roles/users the other
-    providers enumerate. To keep one consistent schema across providers, the
-    discovered resources are projected onto the identical summary fields the
-    aws/azure/gcp path emits (``_summarize_inventory_payload``): their count is
-    surfaced as ``resource_count`` while the infra ``node_summary`` keys stay
-    zero (Snowflake exposes none of those node types) and ``identity_count`` is
-    zero (IAM/role enumeration is a separate governance discovery, not part of
-    the inventory sweep).
-
-    Graceful degradation mirrors the CIS branch: a disabled inventory gate, an
-    absent ``snowflake-connector-python``, or missing account credentials yields
-    a clear non-``ok`` status with zero resources — never a raise, never a 500.
-
-    Returns ``(summary, raw_payload)`` where ``raw_payload`` carries the
-    ``discovery_envelope`` the shared ``_audit_metadata`` roll-up consumes.
-    """
-    from agent_bom.cloud import CloudDiscoveryError, snowflake
-
-    node_summary = {"buckets": 0, "instances": 0, "security_groups": 0, "roles": 0, "users": 0}
-
-    def _summary(status: str, account: str | None, resource_count: int, warning_count: int) -> dict[str, Any]:
-        return {
-            "provider": "snowflake",
-            "status": status,
-            "account": account,
-            "region": "",
-            "resource_count": resource_count,
-            "identity_count": 0,
-            "node_summary": dict(node_summary),
-            "warnings": (
-                [f"{warning_count} provider discovery warning(s) — run via CLI/MCP or see server logs for detail."] if warning_count else []
-            ),
-        }
-
-    if not snowflake.inventory_enabled():
-        # Opt-in per provider; symmetric with the aws/azure/gcp disabled path.
-        return _summary("disabled", None, 0, 0), {"status": "disabled", "discovery_envelope": None}
-
-    try:
-        agents, sf_warnings = snowflake.discover()
-    except CloudDiscoveryError:
-        # Connector absent — degrade to a clear "not configured" summary (HTTP
-        # 200), never a 500. Log a canonical literal only (no user string / no
-        # exception text) to avoid log injection + detail exposure.
-        _logger.warning("Snowflake inventory unavailable for %s", "snowflake")
-        return _summary("no_credentials", None, 0, 0), {"status": "no_credentials", "discovery_envelope": None}
-
-    account = os.environ.get("SNOWFLAKE_ACCOUNT", "").strip() or None
-    if agents:
-        status = "ok"
-    elif not account:
-        status = "no_credentials"  # enabled but not configured (no account/creds)
-    elif sf_warnings:
-        status = "partial"  # configured, but discovery could not complete cleanly
-    else:
-        status = "ok"
-
-    # Every agent carries the same run-level discovery envelope; surface the
-    # first for the read-only audit roll-up (permissions_used / scope).
-    envelope = None
-    for agent in agents:
-        candidate = getattr(agent, "discovery_envelope", None)
-        if isinstance(candidate, dict):
-            envelope = candidate
-            break
-
-    summary = _summary(status, account, len(agents), len(sf_warnings))
-    raw_payload = {"status": status, "account_id": account, "discovery_envelope": envelope, "warnings": sf_warnings}
-    return summary, raw_payload
-
-
-def _build_inventory_payload(tenant_id: str, selected: list[str], scoped_region: str | None) -> dict[str, Any]:
-    """Synchronous estate inventory body — runs off the event loop in a worker thread.
-
-    Calls the same ``discover_inventory`` functions the CLI/MCP use and reduces
-    each provider payload to the identical non-secret count shape. Kept as a
-    module-level function (not a closure) so the offload seam is spy-able and the
-    payload construction is unit-testable.
-    """
-    from agent_bom.cloud import aws_inventory, azure_inventory, gcp_inventory
-    from agent_bom.mcp_tools.posture import _summarize_inventory_payload
-
-    raw_payloads: list[dict[str, Any]] = []
-    summaries: list[dict[str, Any]] = []
-    if "aws" in selected:
-        payload = aws_inventory.discover_inventory(region=scoped_region)
-        raw_payloads.append(payload)
-        summaries.append(_summarize_inventory_payload("aws", payload))
-    if "azure" in selected:
-        payload = azure_inventory.discover_inventory()
-        raw_payloads.append(payload)
-        summaries.append(_summarize_inventory_payload("azure", payload))
-    if "gcp" in selected:
-        payload = gcp_inventory.discover_inventory()
-        raw_payloads.append(payload)
-        summaries.append(_summarize_inventory_payload("gcp", payload))
-    if "snowflake" in selected:
-        # Snowflake discovery returns AI resources (Agents), not the infra
-        # payload the other providers emit, so it is projected onto the same
-        # canonical summary fields here rather than through
-        # _summarize_inventory_payload. Graceful when the gate/creds are absent.
-        sf_summary, sf_payload = _snowflake_inventory()
-        raw_payloads.append(sf_payload)
-        summaries.append(sf_summary)
-
-    any_enabled = any(s["status"] != "disabled" for s in summaries)
-    return {
-        "schema_version": "cloud.inventory.summary.v1",
-        "tenant_id": tenant_id,
-        "status": "ok" if any_enabled else "disabled",
-        "total_resources": sum(s["resource_count"] for s in summaries),
-        "total_identities": sum(s["identity_count"] for s in summaries),
-        "providers": [_redact_summary(s) for s in summaries],
-        "audit_metadata": _audit_metadata(raw_payloads),
-        "note": (
-            "Estate-wide inventory is opt-in per provider via AGENT_BOM_CLOUD_INVENTORY / "
-            "AGENT_BOM_AZURE_INVENTORY / AGENT_BOM_GCP_INVENTORY / AGENT_BOM_SNOWFLAKE_INVENTORY. "
-            "Reference-only counts; no resource secrets are returned. For Snowflake, resource_count "
-            "reflects discovered AI resources (Cortex agents, MCP servers, notebooks); the infra "
-            "node_summary keys stay zero."
-        ),
-    }
-
-
-@router.get("/cloud/{provider}/inventory")
+@router.get("/cloud/{provider}/inventory", **documented(rt.CloudInventorySummaryResponse))
 async def cloud_inventory(
     request: Request,
     provider: str,
@@ -348,7 +141,35 @@ async def cloud_inventory(
         # scan to a worker thread under backpressure so a live inventory can never
         # stall the event loop (a burst sheds with a 429 instead).
         async with adaptive_backpressure("cloud_inventory"):
-            return await anyio.to_thread.run_sync(_build_inventory_payload, tenant_id, selected, scoped_region)
+            try:
+                return await run_provider_call(
+                    _build_inventory_payload,
+                    tenant_id,
+                    selected,
+                    scoped_region,
+                    timeout_seconds=_cloud_inventory_timeout_seconds(),
+                )
+            except ProviderExecutionTimeoutError:
+                _logger.warning("Cloud inventory timed out for %s", sanitize_log_value(requested))
+                return {
+                    "error": "Provider inventory timed out before completing.",
+                    "provider": requested,
+                    "tenant_id": tenant_id,
+                    "status": "unavailable",
+                    "timed_out": True,
+                    "audit_metadata": {
+                        "read_only": True,
+                        "writes_performed": False,
+                        "provider": requested,
+                        "note": "No cloud resource was mutated; retry with a scoped provider connection.",
+                    },
+                }
+            except ProviderExecutionCapacityError as exc:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Cloud provider execution capacity is exhausted; retry later.",
+                    headers={"Retry-After": "1"},
+                ) from exc
     except BackpressureRejectedError as exc:
         raise HTTPException(
             status_code=429,
@@ -364,102 +185,18 @@ async def cloud_inventory(
         raise HTTPException(status_code=500, detail="Cloud inventory failed; see server logs.") from exc
 
 
-def _run_cis_benchmark(
-    tenant_id: str,
-    requested: str,
-    check_list: list[str] | None,
-    region_arg: str | None,
-    profile_arg: str | None,
-    subscription_id: str,
-    project_id: str,
-) -> dict[str, Any]:
-    """Synchronous CIS benchmark body — runs off the event loop in a worker thread.
-
-    Calls the same provider ``run_benchmark`` functions the CLI/MCP use and
-    returns the report's canonical ``to_dict()`` shape unchanged. A missing SDK /
-    credentials degrades to the HTTP-200 ``unavailable`` envelope exactly as
-    before. Kept module-level so the offload seam is spy-able and testable.
-    """
-    from agent_bom.cloud import CloudDiscoveryError
-
-    report: Any
-    try:
-        if requested == "aws":
-            if region_arg:
-                from agent_bom.cloud.aws_cis_benchmark import run_benchmark
-
-                report = run_benchmark(region=region_arg, profile=profile_arg, checks=check_list)
-            else:
-                from agent_bom.cloud.aws_cis_benchmark import run_benchmark_all_regions
-
-                report = run_benchmark_all_regions(region=region_arg, profile=profile_arg, checks=check_list)
-        elif requested == "azure":
-            from agent_bom.cloud.azure_cis_benchmark import run_benchmark as run_azure_cis
-
-            report = run_azure_cis(subscription_id=subscription_id.strip() or None, checks=check_list)
-        elif requested == "snowflake":
-            from agent_bom.cloud.snowflake_cis_benchmark import run_benchmark as run_snowflake_cis
-
-            # Snowflake has no region/profile/subscription/project scoping; its
-            # account/user/authenticator come from the standard read-only env
-            # credentials (SNOWFLAKE_ACCOUNT/USER + key-pair/SSO), mirroring how
-            # the CLI/MCP snowflake CIS path resolves them. When the connector or
-            # credentials are absent, run_benchmark raises CloudDiscoveryError and
-            # the handler below degrades to the same HTTP-200 "unavailable" shape
-            # as the other providers — never a 500.
-            report = run_snowflake_cis(checks=check_list)
-        else:  # gcp
-            from agent_bom.cloud.gcp_cis_benchmark import run_benchmark as run_gcp_cis
-
-            report = run_gcp_cis(project_id=project_id.strip() or None, checks=check_list)
-    except CloudDiscoveryError:
-        # Provider SDK absent / credentials unavailable degrades to a clear
-        # error envelope (HTTP 200) — exactly as the MCP cis_benchmark tool
-        # does — never a 500. Keeps REST / MCP shape parity for the no-SDK path.
-        # Log only a canonical allowlisted provider label — a literal chosen by
-        # comparison, never the user string or the exception (avoids log injection
-        # + exception-detail exposure; CR/LF strip alone isn't a recognized barrier).
-        if requested == "aws":
-            provider_label = "aws"
-        elif requested == "azure":
-            provider_label = "azure"
-        elif requested == "gcp":
-            provider_label = "gcp"
-        elif requested == "snowflake":
-            provider_label = "snowflake"
-        else:
-            provider_label = "unknown"
-        _logger.warning("Cloud CIS benchmark unavailable for %s", provider_label)
-        return {
-            "error": "Provider SDK or credentials unavailable for this benchmark.",
-            "provider": requested,
-            "tenant_id": tenant_id,
-            "status": "unavailable",
-        }
-
-    result: dict[str, Any] = report.to_dict()
-    result.setdefault("tenant_id", tenant_id)
-    result["audit_metadata"] = {
-        "read_only": True,
-        "writes_performed": False,
-        "provider": requested,
-        "note": "CIS benchmark is read-only; checks evaluate posture without mutating any resource.",
-    }
-    return result
-
-
-@router.get("/cloud/{provider}/cis-benchmark")
+@router.get("/cloud/{provider}/cis-benchmark", **documented(rt.CloudCisBenchmarkResponse))
 async def cloud_cis_benchmark(
     request: Request,
     provider: str,
-    checks: str = Query("", description="Optional comma-separated CIS check ids to scope the run."),
+    checks: str = Query("", description="Optional comma-separated benchmark check ids to scope the run."),
     region: str = Query("", description="Optional AWS region (e.g. us-east-1)."),
     profile: str = Query("", description="Optional AWS profile name."),
     subscription_id: str = Query("", description="Optional Azure subscription id."),
     project_id: str = Query("", description="Optional GCP project id."),
     _role: Any = _CIS_DEP,
 ) -> dict[str, Any]:
-    """Run the CIS Foundations benchmark for a cloud provider over REST.
+    """Run provider posture checks; Databricks uses vendor guidance, not CIS.
 
     Calls the same provider ``run_benchmark`` functions the CLI and MCP
     ``cis_benchmark`` tool use and returns the report's canonical ``to_dict()``
@@ -503,21 +240,19 @@ async def cloud_cis_benchmark(
         # request must not hold an API slot indefinitely.
         async with adaptive_backpressure("cloud_cis"):
             try:
-                with anyio.fail_after(_cloud_cis_timeout_seconds()):
-                    return await anyio.to_thread.run_sync(
-                        _run_cis_benchmark,
-                        tenant_id,
-                        requested,
-                        check_list,
-                        region_arg,
-                        profile_arg,
-                        subscription_id,
-                        project_id,
-                        abandon_on_cancel=True,
-                    )
-            except TimeoutError:
-                requested_for_log = re.sub(r"[\r\n]+", "", requested)
-                _logger.warning("Cloud CIS benchmark timed out for %s", requested_for_log)
+                return await run_provider_call(
+                    _run_cis_benchmark,
+                    tenant_id,
+                    requested,
+                    check_list,
+                    region_arg,
+                    profile_arg,
+                    subscription_id,
+                    project_id,
+                    timeout_seconds=_cloud_cis_timeout_seconds(),
+                )
+            except ProviderExecutionTimeoutError:
+                _logger.warning("Cloud CIS benchmark timed out for %s", sanitize_log_value(requested))
                 return {
                     "error": "Provider benchmark timed out before completing.",
                     "provider": requested,
@@ -531,6 +266,12 @@ async def cloud_cis_benchmark(
                         "note": "No cloud resource was mutated; retry with a scoped provider connection.",
                     },
                 }
+            except ProviderExecutionCapacityError as exc:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Cloud provider execution capacity is exhausted; retry later.",
+                    headers={"Retry-After": "1"},
+                ) from exc
     except BackpressureRejectedError as exc:
         raise HTTPException(
             status_code=429,
@@ -545,139 +286,6 @@ async def cloud_cis_benchmark(
         raise HTTPException(status_code=500, detail="Cloud CIS benchmark failed; see server logs.") from exc
 
 
-# ---------------------------------------------------------------------------
-# Per-account drill summary (issue #3931)
-#
-# "Show me this cloud account end-to-end" — a single read-only aggregation over
-# already-ingested findings + stored CIS benchmark blocks, scoped to one
-# provider+account. It composes the exact rollup + scope filters #3946 shipped
-# (never re-implements counting) and never triggers a live provider scan.
-# ---------------------------------------------------------------------------
-
-
-def _split_account_ref(raw: str | None) -> tuple[str, str, str]:
-    """Return ``(canonical_ref, provider, bare_account)`` for a path param.
-
-    Canonicalized (trimmed, provider lowercased) so ``AWS:1234`` and ``aws:1234``
-    collapse. A value with no ``<provider>:<account>`` shape yields an empty
-    provider/account so the endpoint returns an honest empty summary rather than
-    raising — the same never-raise contract the #3946 scope filters hold.
-    """
-    text = (raw or "").strip()
-    provider, sep, account = text.partition(":")
-    provider = provider.strip().lower()
-    account = account.strip()
-    if not sep or not provider or not account:
-        return "", "", ""
-    return f"{provider}:{account}", provider, account
-
-
-def _account_findings_href(account_ref: str, provider: str, *, domain: str | None = None) -> str:
-    """Build a /findings deep-link pre-filtered to this account (and domain)."""
-    params: dict[str, str] = {}
-    if provider:
-        params["provider"] = provider
-    if account_ref:
-        params["account"] = account_ref
-    if domain:
-        params["domain"] = domain
-    query = urlencode(params)
-    return f"/findings?{query}" if query else "/findings"
-
-
-def _cis_block_account_id(data: dict[str, Any]) -> str:
-    """Pull the account/subscription/project id out of a stored CIS block."""
-    for key in ("account_id", "subscription_id", "aws_account_id", "project_id"):
-        value = str(data.get(key) or "").strip()
-        if value:
-            return value
-    return ""
-
-
-def _cis_counts(data: dict[str, Any]) -> tuple[int, int]:
-    """Return ``(passed, failed)`` for a CIS block, computing from checks if absent."""
-    passed = data.get("passed")
-    failed = data.get("failed")
-    if isinstance(passed, int) and isinstance(failed, int):
-        return passed, failed
-    p = f = 0
-    for check in data.get("checks", []) or []:
-        if not isinstance(check, dict):
-            continue
-        status = str(check.get("status", "")).upper()
-        if status == "PASS":
-            p += 1
-        elif status == "FAIL":
-            f += 1
-    return p, f
-
-
-def _compliance_for_account(jobs_newest_first: list[Any], provider: str, wanted_ref: str) -> dict[str, Any]:
-    """Aggregate stored CIS pass-rate for the account (newest run per provider).
-
-    Only blocks whose normalized account matches ``wanted_ref`` are counted; a
-    block with no resolvable account id is admitted only when its provider equals
-    the requested account's provider (the view is provider-scoped anyway), so a
-    different account's run can never leak into this account's pass-rate. Honest
-    empty (``pass_rate: null``) when no benchmark run exists for the account.
-    """
-    from agent_bom.finding_scope import normalize_account_ref
-
-    benchmarks: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    total_passed = total_failed = 0
-
-    for job in jobs_newest_first:
-        result = cast(dict[str, Any], getattr(job, "result", None) or {})
-        for prov, keys in _CIS_SECTIONS:
-            if provider and prov != provider:
-                continue
-            data: dict[str, Any] | None = None
-            for key in keys:
-                candidate = result.get(key)
-                if isinstance(candidate, dict) and candidate:
-                    data = candidate
-                    break
-            if data is None:
-                continue
-            block_provider = str(data.get("provider") or data.get("cloud_provider") or prov).strip().lower() or prov
-            account_id = _cis_block_account_id(data)
-            block_ref = normalize_account_ref(block_provider, account_id) if account_id else ""
-            if block_ref:
-                if block_ref.lower() != wanted_ref:
-                    continue
-            elif not provider or block_provider != provider:
-                # No account id and no confident provider match — skip to stay honest.
-                continue
-            marker = f"{block_provider}:{block_ref or account_id or 'provider-scope'}"
-            if marker in seen:
-                continue  # newest run already recorded for this provider/account
-            seen.add(marker)
-            passed, failed = _cis_counts(data)
-            evaluated = passed + failed
-            total_passed += passed
-            total_failed += failed
-            benchmarks.append(
-                {
-                    "provider": block_provider,
-                    "benchmark": str(data.get("benchmark") or "CIS"),
-                    "passed": passed,
-                    "failed": failed,
-                    "evaluated": evaluated,
-                    "pass_rate": round(passed / evaluated * 100, 1) if evaluated else None,
-                }
-            )
-
-    evaluated = total_passed + total_failed
-    return {
-        "evaluated": evaluated,
-        "passed": total_passed,
-        "failed": total_failed,
-        "pass_rate": round(total_passed / evaluated * 100, 1) if evaluated else None,
-        "benchmarks": benchmarks,
-    }
-
-
 def _build_account_summary(tenant_id: str, raw_account_ref: str) -> dict[str, Any]:
     """Compose the per-account drill payload from stored evidence (sync body).
 
@@ -685,6 +293,7 @@ def _build_account_summary(tenant_id: str, raw_account_ref: str) -> dict[str, An
     buckets, the #3946 scope filters, and the shared scan-store helpers so no
     counting logic is re-implemented here.
     """
+    from agent_bom.api.finding_scope_filters import _canonical_scope_filters, _finding_identity, _row_matches_scope
     from agent_bom.api.routes.overview import (
         _ALL_SEVERITY_KEYS,
         _COVERAGE_DOMAINS,
@@ -693,13 +302,7 @@ def _build_account_summary(tenant_id: str, raw_account_ref: str) -> dict[str, An
         _empty_severity,
         _row_domain,
     )
-    from agent_bom.api.routes.scan import (
-        _bulk_ingested_findings_for_tenant,
-        _canonical_scope_filters,
-        _completed_jobs_for_tenant,
-        _finding_identity,
-        _row_matches_scope,
-    )
+    from agent_bom.api.scan_finding_read import _bulk_ingested_findings_for_tenant, _completed_jobs_for_tenant
 
     canonical_ref, provider, account = _split_account_ref(raw_account_ref)
 
@@ -821,7 +424,7 @@ def _build_account_summary(tenant_id: str, raw_account_ref: str) -> dict[str, An
     }
 
 
-@router.get("/cloud/accounts/{account_ref}/summary")
+@router.get("/cloud/accounts/{account_ref}/summary", **documented(rt.CloudAccountSummaryResponse))
 async def cloud_account_summary(
     request: Request,
     account_ref: str,
@@ -858,21 +461,12 @@ async def cloud_runtime_evidence_ingest(
     body: RuntimeEvidenceIngestRequest,
     _role: Any = _SCAN_DEP,
 ) -> dict[str, Any]:
-    """Ingest a batch of CWPP runtime/EDR workload signals (#4158 stage 3).
+    """Ingest source-scoped metadata using an existing API key or OIDC token.
 
-    The authenticated, tenant-scoped door for the runtime workload-evidence store.
-    Without this route the store had no caller in a deployed product and could
-    never be populated. Read-only posture: agent-bom never writes to a customer
-    target and persists allowlisted metadata only (raw content and known
-    credential-shaped values are dropped at construction). Each source is
-    pre-registered with a hashed shared secret (no per-action credentials);
-    ``provider``/``account`` bind to the
-    authenticated source, never the payload (confused-deputy guard).
-
-    Fail-closed: an unknown source id, a bad secret, or a source owned by a
-    different tenant all return the same generic ``401`` so a caller cannot
-    enumerate valid source ids or tenants. The ingest runs off the event loop in a
-    worker thread under backpressure so a batch can never stall ``/health``.
+    The verified credential must carry the exact runtime:ingest:<source_id>
+    scope and have a lifetime of at most one hour. Source tenant/provider/account
+    come from server registration. Credentials are never accepted in this body.
+    Unknown, expired, revoked, unscoped or cross-tenant authority fails closed.
     """
     tenant_id = _tenant(request)
 
@@ -882,23 +476,204 @@ async def cloud_runtime_evidence_ingest(
         # Tenant binding: the authenticated request tenant must own the source.
         # Fold "wrong tenant" into the same auth failure so a caller cannot probe
         # which source ids exist in another tenant.
-        if source is None or source.tenant_id != tenant_id:
+        requested_tenant = request.headers.get("X-Agent-Bom-Tenant-ID")
+        if source is None or source.tenant_id != tenant_id or (requested_tenant is not None and requested_tenant != tenant_id):
             raise SourceAuthenticationError("runtime evidence source authentication failed")
+        # A cohort receipt does not grant authority over its named source.
+        registry.authorize(body.source_id, principal)
+        if body.validate_only and (body.correlation_cohort_id or body.correlation_child_receipt):
+            raise CorrelationCohortIngestError("incomplete_receipt")
+        cohort_id = (body.correlation_cohort_id or "").strip()
+        cohort_receipt = body.correlation_child_receipt
+        if bool(cohort_id) != bool(cohort_receipt):
+            raise CorrelationCohortIngestError("incomplete_receipt")
+        if cohort_id and cohort_receipt is not None:
+            cohort_max_age_seconds = cohort_receipt.max_age_hours * 3600
+            context = validate_correlation_cohort_child(
+                tenant_id=tenant_id,
+                source_id=body.source_id,
+                correlation_cohort_id=cohort_id,
+                receipt=cohort_receipt,
+                allowed_source_kinds={"runtime.proxy", "runtime.gateway"},
+            )
+            request_hash = idempotency_request_fingerprint(
+                {
+                    "source_id": body.source_id,
+                    "signals": [signal.model_dump(mode="json", exclude_none=True) for signal in body.signals],
+                    "correlation_cohort_id": cohort_id,
+                    "correlation_child_receipt": cohort_receipt.model_dump(mode="json"),
+                }
+            )
+
+            def _reconcile_runtime_projection(completed_child: ScanJob | None = None) -> None:
+                try:
+                    projection = ingest_runtime_signals(
+                        registry=registry,
+                        source_id=body.source_id,
+                        principal=principal,
+                        raw_signals=[signal.model_dump(exclude_none=True) for signal in body.signals],
+                        now=completed_child.completed_at if completed_child is not None else None,
+                        max_age_seconds=cohort_max_age_seconds,
+                        store=get_runtime_workload_evidence_store(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - safe stable projection error below
+                    raise CorrelationCohortIngestError("runtime_projection_unavailable") from exc
+                if projection.rejected_incomplete:
+                    raise CorrelationCohortIngestError("invalid_runtime_evidence")
+
+            replay = prior_or_conflict(context.child, request_hash=request_hash)
+            if replay is not None:
+                # The graph/job commit is authoritative. Reconcile the derived
+                # runtime lookup projection on replay if the process died in
+                # the narrow post-commit window.
+                _reconcile_runtime_projection(replay)
+                return _runtime_cohort_response(replay)
+            owner_token = idempotency_owner_token()
+            lease_seconds = idempotency_reservation_lease_seconds()
+            try:
+                _receipt, claimed = _get_idempotency_store().claim(
+                    "/v1/cloud/runtime-evidence/ingest/cohort",
+                    tenant_id,
+                    body.source_id,
+                    context.child.job_id,
+                    {"job_id": context.child.job_id, "committed": False},
+                    request_hash=request_hash,
+                    reservation_lease_seconds=lease_seconds,
+                    owner_token=owner_token,
+                )
+            except IdempotencyConflictError as exc:
+                raise CorrelationCohortIngestError("duplicate_result") from exc
+            if not claimed:
+                current = _get_store().get(context.child.job_id, tenant_id=tenant_id)
+                replay = prior_or_conflict(current, request_hash=request_hash) if current is not None else None
+                if replay is not None:
+                    _reconcile_runtime_projection(replay)
+                    return _runtime_cohort_response(replay)
+                raise CorrelationCohortIngestError("child_commit_in_progress")
+
+            heartbeat = IdempotencyReservationHeartbeat(
+                _get_idempotency_store(),
+                "/v1/cloud/runtime-evidence/ingest/cohort",
+                tenant_id,
+                body.source_id,
+                context.child.job_id,
+                request_hash=request_hash,
+                owner_token=owner_token,
+                lease_seconds=lease_seconds,
+            )
+            heartbeat.__enter__()
+            heartbeat_stopped = False
+            try:
+                created_at = cohort_evidence_created_at(
+                    [signal.observed_at for signal in body.signals],
+                    max_age_hours=cohort_receipt.max_age_hours,
+                )
+                result = ingest_runtime_signals(
+                    registry=registry,
+                    source_id=body.source_id,
+                    principal=principal,
+                    raw_signals=[signal.model_dump(exclude_none=True) for signal in body.signals],
+                    max_age_seconds=cohort_max_age_seconds,
+                    store=None,
+                )
+                if not result.accepted or result.rejected_stale or result.rejected_incomplete:
+                    raise CorrelationCohortIngestError("invalid_runtime_evidence")
+                graph = _runtime_cohort_graph(
+                    scan_id=context.child.job_id,
+                    tenant_id=tenant_id,
+                    created_at=created_at,
+                    signals=result.accepted,
+                )
+                result_payload: dict[str, Any] = {
+                    "scan_id": context.child.job_id,
+                    "observed_at": created_at,
+                    "runtime_evidence_ingest": result.to_dict(),
+                }
+
+                def _persist_runtime_graph(_job: ScanJob, _result: dict[str, Any]) -> None:
+                    _get_graph_store().save_graph(graph)
+
+                heartbeat.ensure_owned()
+                heartbeat.__exit__()
+                heartbeat_stopped = True
+
+                def _commit_runtime_result() -> ScanJob:
+                    child, _parent = commit_correlation_cohort_child(
+                        context,
+                        result=result_payload,
+                        request_hash=request_hash,
+                        persist_graph=_persist_runtime_graph,
+                    )
+                    _reconcile_runtime_projection(child)
+                    return child
+
+                child = _get_idempotency_store().commit_claim(
+                    "/v1/cloud/runtime-evidence/ingest/cohort",
+                    tenant_id,
+                    body.source_id,
+                    context.child.job_id,
+                    lambda committed_child: {"job_id": committed_child.job_id, "committed": True},
+                    action=_commit_runtime_result,
+                    request_hash=request_hash,
+                    owner_token=owner_token,
+                )
+                return _runtime_cohort_response(child)
+            finally:
+                if not heartbeat_stopped:
+                    heartbeat.__exit__()
         result = ingest_runtime_signals(
             registry=registry,
             source_id=body.source_id,
-            secret=body.secret,
+            principal=principal,
             raw_signals=[s.model_dump(exclude_none=True) for s in body.signals],
-            store=get_runtime_workload_evidence_store(),
+            store=None if body.validate_only else get_runtime_workload_evidence_store(),
         )
         return result.to_dict()
 
     try:
+        from agent_bom.api.runtime_source_auth import runtime_source_principal
+
+        principal = await anyio.to_thread.run_sync(runtime_source_principal, request)
         async with adaptive_backpressure("runtime_evidence_ingest"):
-            return await anyio.to_thread.run_sync(_ingest)
+            response = await anyio.to_thread.run_sync(_ingest)
+        try:
+            from agent_bom.api.audit_log import log_action
+
+            await anyio.to_thread.run_sync(
+                lambda: log_action(
+                    "runtime_evidence.validate" if body.validate_only else "runtime_evidence.ingest",
+                    actor=principal.subject,
+                    tenant_id=tenant_id,
+                    resource=f"runtime-evidence/source/{body.source_id}",
+                    reason=body.reason,
+                    persisted=response.get("persisted"),
+                )
+            )
+            response["audit_status"] = "recorded"
+        except Exception:
+            _logger.warning("Runtime evidence audit event unavailable")
+            response["status"] = "partial"
+            response["audit_status"] = "unavailable"
+        return response
     except SourceAuthenticationError as exc:
-        # Generic 401 — never reveal whether the source id or the secret was wrong.
+        # Never reveal whether the source exists or which credential check failed.
         raise HTTPException(status_code=401, detail="Runtime evidence source authentication failed") from exc
+    except CorrelationCohortIngestError as exc:
+        if exc.code == "incomplete_receipt":
+            raise HTTPException(status_code=422, detail="Correlation cohort id and child receipt must be provided together") from exc
+        if exc.code == "durable_store_required":
+            detail = "Correlation cohort ingest requires durable stores"
+        elif exc.code == "stale_evidence":
+            detail = "Correlation cohort evidence is stale"
+        elif exc.code in {"observation_time_required", "invalid_observation_time", "invalid_runtime_evidence"}:
+            raise HTTPException(status_code=422, detail="Correlation cohort runtime evidence is incomplete") from exc
+        elif exc.code == "duplicate_result":
+            detail = "Correlation cohort child already has a different result"
+        elif exc.code == "runtime_projection_unavailable":
+            raise HTTPException(status_code=503, detail="Runtime evidence projection could not be committed") from exc
+        else:
+            detail = "Correlation cohort receipt is invalid"
+        raise HTTPException(status_code=409, detail=detail) from exc
     except BackpressureRejectedError as exc:
         raise HTTPException(
             status_code=429,
@@ -910,53 +685,6 @@ async def cloud_runtime_evidence_ingest(
     except Exception as exc:  # noqa: BLE001
         _logger.error("Runtime evidence ingest failed")
         raise HTTPException(status_code=500, detail="Runtime evidence ingest failed; see server logs.") from exc
-
-
-# ── CWPP side-scan execution (#4158 Wave 2) ─────────────────────────────────
-# Expose the shipped cross-cloud (Azure/GCP) ``run_provider_side_scan`` executor
-# over REST so it is no longer CLI-only. Trigger is admin-gated (it spends the
-# in-account collector's ambient cloud identity, like the CIS ambient path);
-# status reads map to the shared "read" gate. Every heavy provider/SDK call runs
-# off the event loop in a worker thread under backpressure. Results are read back
-# from the SAME selected durable lifecycle store the CLI and scheduler use, so a
-# scan triggered over REST is visible to every surface. AWS EBS keeps its own CLI
-# entrypoint (it does not persist to this lifecycle store).
-
-_SIDESCAN_PROVIDERS = ("azure", "gcp")
-
-
-def _run_provider_side_scan_sync(**kwargs: Any) -> list[Any]:
-    """Drive one Azure/GCP side-scan to completion on a fresh loop in a worker thread.
-
-    Kept module-level so the offload seam is spy-able/patch-able in tests and so
-    the coroutine never touches the request event loop. ``run_provider_side_scan``
-    itself guarantees teardown of every owned temporary resource on success and
-    failure.
-    """
-    import asyncio
-
-    from agent_bom.cloud.side_scan_targets import run_provider_side_scan
-
-    return asyncio.run(run_provider_side_scan(**kwargs))
-
-
-def _side_scan_result_summary(results: list[Any]) -> dict[str, Any]:
-    """Metadata-only run summary (never raw block data, file contents, or values)."""
-    if not results:
-        return {}
-    res = results[0]
-    return {
-        "target_id": getattr(res, "target_id", ""),
-        "snapshot_id": getattr(res, "snapshot_id", None),
-        "scan_disk_id": getattr(res, "scan_disk_id", None),
-        "package_count": len(getattr(res, "packages", []) or []),
-        "vulnerability_count": int(getattr(res, "vulnerability_count", 0) or 0),
-        "secret_count": len(getattr(res, "secrets", []) or []),
-        "config_finding_count": len(getattr(res, "config_findings", []) or []),
-        "ioc_finding_count": len(getattr(res, "ioc_findings", []) or []),
-        "cleaned_up": bool(getattr(res, "cleaned_up", False)),
-        "warnings": [str(w) for w in (getattr(res, "warnings", []) or [])],
-    }
 
 
 @router.post("/cloud/side-scan", tags=["cloud"])
@@ -980,51 +708,32 @@ async def cloud_side_scan_trigger(
     - provider extra / scoped lifecycle credentials unavailable → ``200``
       ``status=unavailable`` with the actionable, sanitized reason.
     - Azure requires ``collector_resource_group`` → ``400``.
-    Credentials are never accepted here; the executor resolves separately
-    scoped lifecycle credentials from the provider's default chain
-    (``credentialed_smoke=false``).
+    A tenant-owned connection and exact operator lifecycle grant are required
+    before execution; missing or mismatched authority returns 403. Bound
+    credentials have no ambient fallback (``credentialed_smoke=false``).
     """
+    from agent_bom.api.side_scan_authorization import prepare_side_scan_request
+    from agent_bom.api.side_scan_report import persist_side_scan_graph_async, side_scan_request_error
     from agent_bom.cloud.side_scan import SideScanConfigError, SideScanDisabledError
-    from agent_bom.cloud.side_scan_lifecycle import get_side_scan_state_store, new_side_scan_execution
+    from agent_bom.cloud.side_scan_lifecycle import SideScanStateConflictError, get_side_scan_state_store
 
     tenant_id = _tenant(request)
     provider = body.provider
-    if provider == "azure" and not str(body.collector_resource_group or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Azure Managed Disk side-scan requires 'collector_resource_group' for the in-account collector VM.",
-        )
+    if rejection := side_scan_request_error(body):
+        raise HTTPException(status_code=400, detail=rejection)
 
-    import uuid as _uuid
-
-    idempotency_key = (body.idempotency_key or _uuid.uuid4().hex).strip()
-    # Deterministic execution id so the record is readable by execution_id after
-    # the run, and so retries with the same idempotency key coalesce.
-    execution_id = new_side_scan_execution(
-        tenant_id=tenant_id,
-        provider=provider,
-        account_id=body.account_id.strip(),
-        target_id=body.target_id.strip(),
-        collector_id=body.collector_id.strip(),
-        idempotency_key=idempotency_key,
-    ).execution_id
-
-    run_kwargs = dict(
-        provider=provider,
-        target_id=body.target_id.strip(),
-        account_id=body.account_id.strip(),
-        location=body.location.strip(),
-        collector_id=body.collector_id.strip(),
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        collector_resource_group=body.collector_resource_group,
-        region=body.region,
-        scan_secrets_enabled=body.scan_secrets_enabled,
-    )
+    try:
+        execution_id, run_kwargs = prepare_side_scan_request(tenant_id, body)
+    except SideScanConfigError as exc:
+        raise HTTPException(status_code=403, detail="Side-scan connection or lifecycle scope is not authorized.") from exc
 
     try:
         async with adaptive_backpressure("cloud_side_scan"):
             results = await anyio.to_thread.run_sync(lambda: _run_provider_side_scan_sync(**run_kwargs))
+    except SideScanStateConflictError as exc:
+        raise HTTPException(
+            status_code=409, detail="Side-scan request conflicts with an existing execution; inspect its scope and state."
+        ) from exc
     except SideScanDisabledError as exc:
         # The specific cause is logged server-side; the external response stays
         # generic so no exception detail reaches the caller (CodeQL:
@@ -1046,9 +755,9 @@ async def cloud_side_scan_trigger(
         # exception detail is exposed to the caller.
         _logger.warning(
             "cloud_side_scan unavailable for %s tenant %s: %s",
-            sanitize_log_label(provider),
-            sanitize_log_label(tenant_id),
-            sanitize_text(sanitize_log_label(exc)),
+            sanitize_log_value(provider),
+            sanitize_log_value(tenant_id),
+            sanitize_text(sanitize_log_value(sanitize_log_label(exc))),
         )
         return {
             "status": "unavailable",
@@ -1066,10 +775,10 @@ async def cloud_side_scan_trigger(
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
-        # The executor still ran guaranteed teardown; do not leak internals.
+        # Failures may precede resource creation; do not infer cleanup success.
         _logger.error("Cloud side-scan execution failed")
         raise HTTPException(
-            status_code=500, detail="Cloud side-scan failed; see server logs. Temporary resource teardown still ran."
+            status_code=500, detail="Cloud side-scan failed; inspect execution history for scan and cleanup state."
         ) from exc
 
     store = get_side_scan_state_store()
@@ -1084,10 +793,11 @@ async def cloud_side_scan_trigger(
     if record is not None:
         payload["execution"] = record.to_dict()
         payload["evidence"] = record.to_evidence_dict()
+    payload["graph"] = await persist_side_scan_graph_async(tenant_id, execution_id, provider, results, payload["status"])
     return payload
 
 
-@router.get("/cloud/side-scan", tags=["cloud"])
+@router.get("/cloud/side-scan", **documented(rt.CloudSideScanListResponse), tags=["cloud"])
 async def cloud_side_scan_list(
     request: Request,
     limit: int = Query(50, ge=1, le=200, description="Max executions to return (newest first)."),
@@ -1107,10 +817,7 @@ async def cloud_side_scan_list(
     per-provider executor surface (``credentialed_smoke`` stays false until a live
     run is proven). Powers the CWPP side-scan UI.
     """
-    from agent_bom.cloud.side_scan_lifecycle import (
-        get_side_scan_state_store,
-        side_scan_provider_capabilities,
-    )
+    from agent_bom.cloud.side_scan_lifecycle import get_side_scan_state_store, side_scan_provider_capabilities
 
     tenant_id = _tenant(request)
 
@@ -1151,7 +858,7 @@ async def cloud_side_scan_list(
         ) from exc
 
 
-@router.get("/cloud/side-scan/{execution_id}", tags=["cloud"])
+@router.get("/cloud/side-scan/{execution_id}", **documented(rt.CloudSideScanStatusResponse), tags=["cloud"])
 async def cloud_side_scan_status(
     request: Request,
     execution_id: str,
@@ -1195,3 +902,27 @@ async def cloud_side_scan_status(
     if payload is None:
         raise HTTPException(status_code=404, detail="Side-scan execution not found.")
     return payload
+
+
+_EXPORTS = {
+    "_snowflake_inventory": "agent_bom.api.cloud_inventory_read",
+    "_CIS_SECTIONS": "agent_bom.api.cloud_summary_read",
+    "_cis_block_account_id": "agent_bom.api.cloud_summary_read",
+    "_cis_counts": "agent_bom.api.cloud_summary_read",
+    "_SIDESCAN_PROVIDERS": "agent_bom.api.cloud_scan_results",
+    "_PERMISSION_RE": "agent_bom.api.cloud_response_helpers",
+    "_SCOPE_RE": "agent_bom.api.cloud_response_helpers",
+    "_AUDIT_ENUM_RE": "agent_bom.api.cloud_response_helpers",
+    "_clean_tokens": "agent_bom.api.cloud_response_helpers",
+    "_redact_summary": "agent_bom.api.cloud_response_helpers",
+    "_audit_metadata": "agent_bom.api.cloud_response_helpers",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value

@@ -3,9 +3,18 @@ name: Dependency Review
 on:
   pull_request:
     branches: [main]
+  # A required context must report on merge-queue runs or every queued merge
+  # stalls. The review needs one PR's base/head snapshot, which a merge group
+  # does not have; each queued PR already passed it on its own run.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
+
+concurrency:
+  group: dependency-review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   dependency-review:
@@ -17,11 +26,19 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Pass merge group
+        if: github.event_name == 'merge_group'
+        run: echo "Each pull request in this merge group passed Dependency Review on its own run."
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'merge_group'
         with:
-          fetch-depth: 0
+          # The merge commit plus both parents is all the diff below needs; a
+          # full-history clone was most of this required check's wall time.
+          fetch-depth: 2
 
       - name: Detect dependency-workflow bootstrap PR
+        if: github.event_name != 'merge_group'
         id: bootstrap
         shell: bash
         run: |
@@ -46,27 +63,43 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
+          # The review diffs dependency snapshots between base and head. A PR
+          # that touches no manifest, lockfile, Dockerfile, chart or workflow
+          # (actions are dependencies too) cannot change that snapshot, so the
+          # required check reports success without waiting on the API.
+          if echo "$CHANGED" | grep -Eq '(^|/)(pyproject\.toml|uv\.lock|package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|constraints[^/]*\.txt|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|Gemfile(\.lock)?|composer\.(json|lock)|Chart\.yaml|Chart\.lock|Dockerfile[^/]*|action\.ya?ml|\.pre-commit-config\.yaml)$|^\.github/'; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=no dependency manifest, lockfile, Dockerfile, chart or workflow changed" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Skip dependency review for bootstrap workflow change
-        if: steps.bootstrap.outputs.skip == 'true'
-        run: echo "Skipping dependency review for dependency graph bootstrap workflow change."
+      - name: Skip dependency review
+        if: github.event_name != 'merge_group' && steps.bootstrap.outputs.skip == 'true'
+        env:
+          REASON: ${{ steps.bootstrap.outputs.reason }}
+        run: |
+          echo "Skipping dependency review: ${REASON:-dependency graph bootstrap workflow change}."
 
       - name: Review dependency changes
-        if: steps.bootstrap.outputs.skip != 'true'
+        if: github.event_name != 'merge_group' && steps.bootstrap.outputs.skip != 'true'
         uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
         with:
           fail-on-severity: high
           retry-on-snapshot-warnings: true
+          # regex includes code derived from CPython 2.6/3.1 and accurately
+          # declares Apache-2.0 AND CNRI-Python in its wheel metadata.
           allow-licenses: >-
             Apache-2.0, MIT, MIT-0, MIT-CMU, BSD-2-Clause, BSD-3-Clause,
             ISC, PSF-2.0, Python-2.0, Python-2.0.1, 0BSD, Unlicense,
             CC0-1.0, MPL-2.0, OFL-1.1, ZPL-2.1, HPND-Markus-Kuhn,
-            LGPL-3.0-only, Zlib
+            LGPL-3.0-only, Zlib, CNRI-Python
           # Packages whitelisted by PURL:
           # - jinja2/werkzeug/flask/requests: permissive licenses but GitHub can return null
           # - recharts: Apache-2.0 but npm metadata returns null
           # - victory-vendor: ISC+JSON+MIT (JSON not in allow list)
+          # - caniuse-lite: CC-BY-4.0 browser compatibility data used by UI
+          #   build tooling; keep this exception PURL-scoped.
           # - uv.lock transitive deps with LicenseRef-scancode-* identifiers
           #   (scancode can't map to standard SPDX; packages are permissive)
           # - mmh3: upstream PyPI metadata and the 5.2.1 sdist declare MIT.
@@ -81,6 +114,7 @@ jobs:
             pkg:pypi/requests,
             pkg:npm/recharts,
             pkg:npm/victory-vendor,
+            pkg:npm/caniuse-lite,
             pkg:pypi/aiohappyeyeballs,
             pkg:pypi/azure-core,
             pkg:pypi/azure-identity,

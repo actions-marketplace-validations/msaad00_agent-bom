@@ -1,60 +1,103 @@
 """Project discovered non-human identities (NHIs) into the unified graph.
 
-The ``agent_bom.identity`` connectors enumerate *existing* machine identities
-(IdP service accounts, API tokens) that agent-bom did not issue. This overlay
-emits each one as a ``managed_identity`` node — the same entity type used by the
-governance overlay for agent-bom-issued identities — so the
-effective-permissions engine and governance traversal treat discovered and
-issued identities uniformly:
+The ``agent_bom.identity`` connectors enumerate existing machine identities
+(IdP service accounts, API tokens) that agent-bom did not issue. Discovered
+NHIs retain their provider, scoped identity and scope metadata; verified Okta
+organization membership is projected as a relationship.
 
-    agent → managed_identity → tool → vulnerable package
-
-Discovered NHIs carry a ``discovered`` marker and the source provider so they
-are distinguishable from issued identities. Nodes are keyed on the provider +
-identity id; re-running discovery is idempotent. Matching to existing tool nodes
-is by label; an unmatched scope is still recorded on the node attributes so it
-stays visible without an edge.
+Scope strings alone do not identify a tool or prove a grant to it. This overlay
+therefore fails closed for tool-access relationships: it never derives a
+``scoped_to`` edge from a scope name, even if it matches a tool label or ID.
+Independent authorization overlays remain responsible for evidenced grants.
+Re-running discovery is idempotent within a snapshot; updated observations are
+projected into a new snapshot without rewriting historical evidence.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from agent_bom.canonical_ids import canonical_id
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, NodeStatus, RelationshipType
+from agent_bom.identity.okta_http import org_origin
 from agent_bom.identity.okta_nhi import DiscoveredNonHumanIdentity
+
+logger = logging.getLogger(__name__)
 
 _OVERLAY_SOURCE = "nhi-discovery"
 
 
-def _tool_label_index(graph: UnifiedGraph) -> dict[str, list[str]]:
-    index: dict[str, list[str]] = defaultdict(list)
-    for node in graph.nodes.values():
-        if node.entity_type == EntityType.TOOL:
-            index[node.label.strip().lower()].append(node.id)
-    return index
+def _correlation_attributes(identity: DiscoveredNonHumanIdentity, node_id: str) -> dict[str, str]:
+    """Publish a stable key only for a validated, already normalized Okta scope."""
+    if identity.provider != "okta" or not identity.source_scope:
+        return {}
+    try:
+        if org_origin(identity.source_scope) != identity.source_scope:
+            return {}
+    except ValueError:
+        return {}
+    # The node id includes provider + org and, for NHIs, kind + native id.
+    # Preserve the native id separately; display names never enter this key.
+    return {"canonical_id": node_id}
+
+
+def _org_membership(graph: UnifiedGraph, identity: DiscoveredNonHumanIdentity, nid: str) -> tuple[int, int]:
+    added_nodes = added_edges = 0
+    if identity.provider == "okta" and identity.source_scope:
+        account_id = "account:okta:" + canonical_id(identity.source_scope)
+        if account_id not in graph.nodes:
+            graph.add_node(
+                UnifiedNode(
+                    id=account_id,
+                    entity_type=EntityType.ACCOUNT,
+                    label=identity.source_scope,
+                    data_sources=[_OVERLAY_SOURCE],
+                    attributes={
+                        "provider": "okta",
+                        "org_url": identity.source_scope,
+                        **_correlation_attributes(identity, account_id),
+                    },
+                )
+            )
+            added_nodes += 1
+        graph.add_edge(
+            UnifiedEdge(
+                source=nid,
+                target=account_id,
+                relationship=RelationshipType.MEMBER_OF,
+                provenance={"source": _OVERLAY_SOURCE},
+                evidence={"kind": "provider_inventory", "provider": "okta", "basis": "org_api_collection"},
+            )
+        )
+        added_edges += 1
+    return added_nodes, added_edges
 
 
 def apply_nhi_overlay(
     graph: UnifiedGraph,
     identities: Iterable[DiscoveredNonHumanIdentity],
 ) -> dict[str, int]:
-    """Add discovered NHIs as ``managed_identity`` nodes (+ tool scope) in place.
+    """Add discovered NHIs as ``managed_identity`` nodes and organization membership in place.
 
     Returns a count of added nodes and edges. Idempotent: an identity whose node
     already exists is skipped. Never raises — a malformed identity is ignored.
     """
-    tools_by_label = _tool_label_index(graph)
     added_nodes = 0
     added_edges = 0
 
     for identity in identities:
         try:
-            nid = f"managed_identity:{identity.provider}:{identity.identity_id}"
+            scoped_id = (
+                canonical_id(identity.source_scope, identity.identity_type, identity.identity_id)
+                if identity.source_scope
+                else identity.identity_id
+            )
+            nid = f"managed_identity:{identity.provider}:{scoped_id}"
             if nid in graph.nodes:
                 continue
             graph.add_node(
@@ -71,6 +114,7 @@ def apply_nhi_overlay(
                         "discovered": True,
                         "provider": identity.provider,
                         "identity_id": identity.identity_id,
+                        "source_scope": identity.source_scope,
                         "identity_type": identity.identity_type,
                         "status": identity.status,
                         "owner": identity.owner,
@@ -78,28 +122,17 @@ def apply_nhi_overlay(
                         "last_used_at": identity.last_used_at,
                         "credential_expires_at": identity.credential_expires_at,
                         "scopes": list(identity.scopes),
+                        **_correlation_attributes(identity, nid),
                     },
                 )
             )
             added_nodes += 1
+            org_nodes, org_edges = _org_membership(graph, identity, nid)
+            added_nodes += org_nodes
+            added_edges += org_edges
 
-            for scope in identity.scopes:
-                scope_name = scope.strip().lower()
-                if not scope_name or scope_name == "*":
-                    continue
-                for tool_id in tools_by_label.get(scope_name, []):
-                    graph.add_edge(
-                        UnifiedEdge(
-                            source=nid,
-                            target=tool_id,
-                            relationship=RelationshipType.SCOPED_TO,
-                            weight=3.0,
-                            provenance={"source": _OVERLAY_SOURCE},
-                            evidence={"kind": "discovered_nhi_scope", "provider": identity.provider},
-                        )
-                    )
-                    added_edges += 1
-        except Exception:  # noqa: BLE001 — never raise into the builder
+        except Exception as exc:  # noqa: BLE001 — never raise into the builder
+            logger.warning("NHI overlay skipped one identity record (%s)", type(exc).__name__)
             continue
 
     return {"nodes_added": added_nodes, "edges_added": added_edges}
@@ -129,7 +162,8 @@ def serialize_discovery_result(result: Any) -> dict[str, Any]:
     status = getattr(result, "status", None)
     return {
         "status": getattr(status, "value", str(status) if status is not None else "ok"),
-        "provider": identities[0].provider if identities else None,
+        "provider": getattr(result, "provider", None) or (identities[0].provider if identities else None),
+        "coverage": list(getattr(result, "coverage", ())),
         "org_url": getattr(result, "org_url", None),
         "warnings": list(getattr(result, "warnings", ()) or ()),
         "identities": [identity.to_dict() for identity in identities],
@@ -149,13 +183,20 @@ def merge_discovery_results(results: Iterable[Any]) -> dict[str, Any]:
     any_ok = False
     for result in results:
         payload = serialize_discovery_result(result)
-        providers.append({"provider": payload.get("provider"), "status": payload.get("status"), "count": len(payload["identities"])})
+        providers.append(
+            {
+                "provider": payload.get("provider"),
+                "status": payload.get("status"),
+                "count": len(payload["identities"]),
+                "coverage": payload["coverage"],
+            }
+        )
         if getattr(result, "ok", False):
             any_ok = True
             identities.extend(payload["identities"])
         warnings.extend(payload.get("warnings", []))
     return {
-        "status": "ok" if any_ok else "empty",
+        "status": "partial" if any(p["status"] in {"partial", "error"} for p in providers) else "ok" if any_ok else "empty",
         "providers": providers,
         "warnings": warnings,
         "identities": identities,
@@ -193,6 +234,7 @@ def apply_nhi_overlay_from_report(graph: UnifiedGraph, report_json: Any) -> dict
         identities.append(
             DiscoveredNonHumanIdentity(
                 identity_id=identity_id,
+                source_scope=_opt_str(raw.get("source_scope")),
                 name=str(raw.get("name") or identity_id),
                 identity_type=str(raw.get("identity_type") or "service_account"),
                 provider=str(raw.get("provider") or "unknown"),

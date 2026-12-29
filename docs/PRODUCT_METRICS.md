@@ -4,22 +4,24 @@
 
 This appendix is the canonical home for volatile product counts.
 Keep counts out of public positioning copy and update this file from the repo instead of hand-editing numbers.
+The counts are regenerated at release time and describe the version below, not later commits on `main`.
 
-- Generated on: `2026-08-26`
-- Version: `0.102.0`
+- Generated on: `2026-12-13`
+- Version: `0.116.0`
 
 | Metric | Value | Source | Notes |
 | --- | ---: | --- | --- |
-| MCP tools | 84 | `src/agent_bom/mcp_server_metadata.py` | Counted from the advertised server-card tools. |
-| MCP resources | 6 | `src/agent_bom/mcp_server_metadata.py` | Counted from the advertised server-card resources. |
+| MCP default tools | 8 | `src/agent_bom/mcp_server_metadata.py` | Default scan profile. Full catalog remains an explicit compatibility option. |
+| MCP tools | 101 | `src/agent_bom/mcp_server_metadata.py` | Counted from the advertised server-card tools. |
+| MCP resources | 7 | `src/agent_bom/mcp_server_metadata.py` | Counted from the advertised server-card resources. |
 | MCP prompts | 8 | `src/agent_bom/mcp_server_metadata.py` | Counted from the advertised server-card workflow prompts. |
-| GitHub workflow files | 39 | `.github/workflows` | Counts .yml and .yaml workflow definitions. |
-| API route modules | 49 | `src/agent_bom/api/routes` | Counts Python files in the routes package, including __init__.py. |
-| UI app pages | 43 | `ui/app` | Counts page.tsx and page.jsx files recursively. |
-| Python modules | 874 | `src/agent_bom` | Counts all Python files recursively. |
+| GitHub workflow files | 46 | `.github/workflows` | Counts .yml and .yaml workflow definitions. |
+| API route modules | 106 | `src/agent_bom/api/routes` | Counts Python files in the routes package, including __init__.py. |
+| UI app pages | 49 | `ui/app` | Counts page.tsx and page.jsx files recursively. |
+| Python modules | 2481 | `src/agent_bom` | Counts all Python files recursively. |
 | Supported package ecosystems | 15 | `src/agent_bom/ecosystems.py` | Counted from SUPPORTED_PACKAGE_ECOSYSTEMS. |
 | Compliance surfaces | 16 | `src/agent_bom/compliance_coverage.py` | 15 tag-mapped frameworks plus the OWASP AISVS benchmark surface. |
-| Proxy inline detectors | 7 | `src/agent_bom/proxy.py` | Inline detector chain used by the MCP proxy path. |
+| Proxy inline detectors | 7 | `src/agent_bom/runtime/proxy_session.py` | Inline detector chain used by the MCP proxy path. |
 | Runtime protection engine detectors | 11 | `src/agent_bom/runtime/protection.py` | Broader protection engine used outside the lighter proxy-only path. |
 
 ## Runtime wording

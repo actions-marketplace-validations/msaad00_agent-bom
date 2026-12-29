@@ -12,7 +12,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-import agent_bom.proxy as proxy_mod
+from agent_bom import proxy as proxy_mod
 from agent_bom.api.policy_store import GatewayPolicy, GatewayRule
 from agent_bom.proxy import (
     AuditDeliveryController,
@@ -46,6 +46,7 @@ from agent_bom.proxy_audit import (
     drain_proxy_audit_dlq,
     write_audit_record,
 )
+from agent_bom.runtime import proxy_policy_cache, proxy_tracing
 
 
 def test_proxy_message_size_budget_is_two_mib_or_less():
@@ -425,7 +426,8 @@ def test_check_policy_blocks_arg_pattern():
     }
     allowed, reason = check_policy(policy, "read_file", {"path": "/etc/passwd"})
     assert allowed is False
-    assert "/etc/.*" in reason
+    assert reason == "Runtime policy argument pattern matched"
+    assert "/etc/.*" not in reason
 
 
 def test_check_policy_read_only_blocks_write_tool():
@@ -468,7 +470,7 @@ def test_control_plane_headers_propagate_w3c_trace_context(monkeypatch):
         headers["baggage"] = "tenant=acme"
         return headers
 
-    monkeypatch.setattr(proxy_mod, "inject_current_trace_headers", _fake_inject)
+    monkeypatch.setattr(proxy_tracing, "inject_current_trace_headers", _fake_inject)
     headers = _control_plane_headers("secret-token", "etag-1")
     assert headers["Authorization"] == "Bearer secret-token"
     assert headers["If-None-Match"] == "etag-1"
@@ -547,8 +549,15 @@ def test_stitch_jsonrpc_trace_meta_prefers_upstream_response_values():
 def test_gateway_policy_cache_path_defaults_to_user_cache_home(monkeypatch):
     fake_home = Path("/tmp/agent-bom-home")
     monkeypatch.delenv("AGENT_BOM_PROXY_POLICY_CACHE_PATH", raising=False)
+    monkeypatch.delenv("AGENT_BOM_STATE_DIR", raising=False)
     monkeypatch.setattr(proxy_mod.Path, "home", staticmethod(lambda: fake_home))
     assert _gateway_policy_cache_path() == fake_home / ".agent-bom" / "cache" / "gateway-policies.json"
+
+
+def test_gateway_policy_cache_path_follows_the_state_dir(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AGENT_BOM_PROXY_POLICY_CACHE_PATH", raising=False)
+    monkeypatch.setenv("AGENT_BOM_STATE_DIR", str(tmp_path))
+    assert _gateway_policy_cache_path() == tmp_path / "cache" / "gateway-policies.json"
 
 
 def test_gateway_policy_cache_path_honors_env_override(monkeypatch):
@@ -558,7 +567,7 @@ def test_gateway_policy_cache_path_honors_env_override(monkeypatch):
 
 def test_gateway_policy_cache_round_trip(tmp_path: Path, monkeypatch):
     cache_path = tmp_path / "gateway-policies.json"
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 1234.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 1234.0)
     policies = [
         GatewayPolicy(
             policy_id="p1",
@@ -578,13 +587,13 @@ def test_gateway_policy_cache_round_trip(tmp_path: Path, monkeypatch):
 
 def test_gateway_policy_cache_rejects_stale_entries(tmp_path: Path, monkeypatch):
     cache_path = tmp_path / "gateway-policies.json"
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 100.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 100.0)
     _persist_gateway_policies_cache(
         cache_path,
         [GatewayPolicy(policy_id="p1", name="stale", rules=[])],
         "etag-stale",
     )
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 1000.0)
     loaded_policies, loaded_etag = _load_cached_gateway_policies(cache_path, max_age_seconds=60)
     assert loaded_policies is None
     assert loaded_etag is None
@@ -609,7 +618,7 @@ def _ed25519_private_key_pem() -> str:
 
 def test_gateway_policy_cache_round_trip_requires_valid_signature_when_enabled(tmp_path: Path, monkeypatch):
     cache_path = tmp_path / "gateway-policies.json"
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 1234.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 1234.0)
     monkeypatch.setenv("AGENT_BOM_PROXY_POLICY_CACHE_ED25519_PRIVATE_KEY_PEM", _ed25519_private_key_pem())
     _reset_gateway_policy_cache_signer_for_tests()
 
@@ -647,7 +656,7 @@ def test_gateway_policy_cache_signing_key_resolves_from_file_first(tmp_path: Pat
 
 def test_gateway_policy_cache_rejects_signature_mismatch(tmp_path: Path, monkeypatch):
     cache_path = tmp_path / "gateway-policies.json"
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 1234.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 1234.0)
     monkeypatch.setenv("AGENT_BOM_PROXY_POLICY_CACHE_ED25519_PRIVATE_KEY_PEM", _ed25519_private_key_pem())
     _reset_gateway_policy_cache_signer_for_tests()
 
@@ -665,7 +674,7 @@ def test_gateway_policy_cache_rejects_signature_mismatch(tmp_path: Path, monkeyp
 
 def test_gateway_policy_cache_rejects_missing_signature_when_enabled(tmp_path: Path, monkeypatch):
     cache_path = tmp_path / "gateway-policies.json"
-    monkeypatch.setattr(proxy_mod.time, "time", lambda: 1234.0)
+    monkeypatch.setattr(proxy_policy_cache.time, "time", lambda: 1234.0)
     monkeypatch.setenv("AGENT_BOM_PROXY_POLICY_CACHE_ED25519_PRIVATE_KEY_PEM", _ed25519_private_key_pem())
     _reset_gateway_policy_cache_signer_for_tests()
 
@@ -1030,7 +1039,8 @@ def test_check_policy_allowlist_with_arg_pattern_defense_in_depth():
     # Tool is in allowlist BUT arg matches blocklist pattern
     allowed, reason = check_policy(policy, "read_file", {"path": "/etc/passwd"})
     assert allowed is False
-    assert "/etc/.*" in reason
+    assert reason == "Runtime policy argument pattern matched"
+    assert "/etc/.*" not in reason
 
 
 def test_check_policy_allowlist_warn_does_not_enforce():
@@ -1107,7 +1117,6 @@ def test_proxy_cli_no_cmd_no_url_raises_usage_error():
 
 def test_proxy_sse_server_uses_httpx(tmp_path):
     """_proxy_sse_server creates an httpx.AsyncClient to contact the remote server."""
-    import asyncio
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from agent_bom.proxy import _proxy_sse_server
@@ -1136,7 +1145,7 @@ def test_proxy_sse_server_uses_httpx(tmp_path):
     ):
         mock_loop.return_value.connect_read_pipe = AsyncMock()
 
-        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000"))
+        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000", compat_endpoints=True))
 
     # httpx.AsyncClient was instantiated (i.e., we used httpx for the connection)
     assert mock_client.__aenter__.called or True  # context manager was entered
@@ -1181,7 +1190,7 @@ def test_proxy_sse_policy_blocks_gated_resource_reads(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy_mod.sys, "stdout", stdout)
 
     with patch("httpx.AsyncClient", return_value=mock_client):
-        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000", policy_path=str(policy_path)))
+        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000", policy_path=str(policy_path), compat_endpoints=True))
 
     assert exit_code == 0
     assert mock_client.post.await_count == 1  # tools/list only; blocked before /message
@@ -1221,7 +1230,7 @@ def test_proxy_sse_block_undeclared_fails_closed_when_tools_list_is_empty(monkey
     monkeypatch.setattr(proxy_mod.sys, "stdout", stdout)
 
     with patch("httpx.AsyncClient", return_value=mock_client):
-        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000", block_undeclared=True))
+        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000", block_undeclared=True, compat_endpoints=True))
 
     assert exit_code == 0
     assert mock_client.post.await_count == 1
@@ -1266,7 +1275,7 @@ def test_proxy_sse_forwards_allowed_gated_messages_to_message_endpoint(monkeypat
     monkeypatch.setattr(proxy_mod.sys, "stdout", stdout)
 
     with patch("httpx.AsyncClient", return_value=mock_client):
-        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000/"))
+        exit_code = asyncio.run(_proxy_sse_server(url="http://localhost:3000/", compat_endpoints=True))
 
     assert exit_code == 0
     assert mock_client.post.await_args_list[1].args[0] == "http://localhost:3000/message"
@@ -1285,6 +1294,79 @@ def test_response_hmac_differs_from_payload_hash():
     """HMAC with a key is not the same as a plain SHA-256 hash."""
     msg = {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert compute_response_hmac(msg, "some-key") != compute_payload_hash(msg)
+
+
+@pytest.mark.asyncio
+async def test_proxy_restart_recovers_failed_audit_delivery_from_stable_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two real proxy lifecycles share the same durable delivery identity."""
+    from unittest.mock import AsyncMock
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("AGENT_BOM_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("AGENT_BOM_PROXY_POLICY_CACHE_PATH", str(tmp_path / "policy-cache.json"))
+    monkeypatch.delenv("AGENT_BOM_PROXY_AUDIT_SPILLOVER_PATH", raising=False)
+    monkeypatch.delenv("AGENT_BOM_PROXY_AUDIT_DLQ_PATH", raising=False)
+    monkeypatch.setattr(proxy_mod, "create_async_stdin_reader", AsyncMock(return_value=object()))
+    monkeypatch.setattr(proxy_mod, "read_async_stdin_line", AsyncMock(return_value=b""))
+    monkeypatch.setattr(proxy_mod, "_fetch_enabled_gateway_policies", AsyncMock(return_value=([], None)))
+
+    control_plane_url = "https://control.example.test"
+    paths = proxy_mod._proxy_audit_delivery_paths(
+        control_plane_url,
+        "default",
+        proxy_mod._generate_proxy_source_id(),
+    )
+    seeded = AuditSpilloverStore(
+        paths.spill_path,
+        paths.dlq_path,
+        max_spillover_bytes=8 * 1024 * 1024,
+    )
+    assert seeded.append_events([{"event_id": "restart-event", "decision": "deny"}]) == "spillover"
+
+    delivered: list[str] = []
+    attempts = 0
+
+    async def push_with_one_failure(
+        _base_url: str,
+        _token: str | None,
+        _source_id: str,
+        _session_id: str,
+        alerts: list[dict],
+        _summary: dict | None,
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            seeded.append_events([{"event_id": "during-failed-send", "decision": "deny"}])
+            raise RuntimeError("temporary 503")
+        if attempts == 2:
+            seeded.append_events([{"event_id": "during-successful-send", "decision": "deny"}])
+        delivered.extend(str(alert["event_id"]) for alert in alerts)
+
+    monkeypatch.setattr(proxy_mod, "_push_proxy_audit_batch", push_with_one_failure)
+    server_cmd = ["python3", "-c", "pass"]
+
+    assert await proxy_mod.run_proxy(server_cmd, control_plane_url=control_plane_url, metrics_port=0) == 0
+    after_failure = AuditSpilloverStore(
+        paths.spill_path,
+        paths.dlq_path,
+        max_spillover_bytes=8 * 1024 * 1024,
+    )
+    assert after_failure.read_spillover() == [
+        {"decision": "deny", "event_id": "restart-event"},
+        {"decision": "deny", "event_id": "during-failed-send"},
+    ]
+
+    assert await proxy_mod.run_proxy(server_cmd, control_plane_url=control_plane_url, metrics_port=0) == 0
+    assert delivered == ["restart-event", "during-failed-send"]
+    assert after_failure.read_spillover() == [{"decision": "deny", "event_id": "during-successful-send"}]
+
+    assert await proxy_mod.run_proxy(server_cmd, control_plane_url=control_plane_url, metrics_port=0) == 0
+    assert delivered == ["restart-event", "during-failed-send", "during-successful-send"]
+    assert after_failure.read_spillover() == []
 
 
 # ── ProxyMetrics relay_errors ───────────────────────────────────────────────

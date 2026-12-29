@@ -409,6 +409,7 @@ describe("URL state codec", () => {
     expect(params.get("layers")).toContain("dataStore");
 
     const decoded = decodeFiltersFromParams(params);
+    expect(decoded.layers).toEqual(filters.layers);
     expect(decoded.severity).toBe("high");
     expect(decoded.agentName).toBe("claude-desktop");
     expect(decoded.maxDepth).toBe(4);
@@ -431,4 +432,47 @@ describe("URL state codec", () => {
     expect(patch.maxDepth).toBe(4);
     expect(patch.pageSize).toBe(500);
   });
+});
+
+
+describe("IaC finding subtype in the loaded graph", () => {
+  it("retains recorded IaC context and excludes other findings and disconnected inventory", () => {
+    const graph = buildSyntheticGraph();
+    graph.nodes = [node("iac", EntityType.MISCONFIGURATION, "Privileged container", "high", { attributes: { finding_kind: "iac" } }),
+      node("other", EntityType.MISCONFIGURATION, "Unrelated config", "high"),
+      node("asset", EntityType.RESOURCE, "Container"), node("orphan", EntityType.RESOURCE, "Unlinked")];
+    graph.edges = [edge("iac", "asset", RelationshipType.AFFECTS), edge("other", "asset", RelationshipType.AFFECTS)];
+    const filters = { ...createExpandedGraphFilters(), findingKind: "iac" as const };
+    const result = applyFilters(graph, filters);
+    expect(result.nodes.map(n => n.id).sort()).toEqual(["asset", "iac"]);
+    expect(result.edges).toEqual([graph.edges[0]]);
+    expect(decodeFiltersFromParams(encodeFiltersToParams(filters)).findingKind).toBe("iac");
+    expect(decodeFiltersFromParams(new URLSearchParams("findingKind=unknown"))).not.toHaveProperty("findingKind");
+  });
+});
+
+it("does not bridge two assets via a missing intermediate node in a partial graph", () => {
+  const graph = buildSyntheticGraph();
+  graph.nodes = [node("agent", EntityType.AGENT, "A"), node("target", EntityType.PACKAGE, "Library")];
+  graph.edges = [edge("agent", "missing", RelationshipType.USES), edge("missing", "target", RelationshipType.DEPENDS_ON)];
+  const filters = {...createExpandedGraphFilters("A"), maxDepth: 2};
+  expect(applyFilters(graph, filters).nodes.map(n => n.id)).toEqual(["agent"]);
+  filters.layers.agent = false;
+  expect([...applyFilters(graph, filters).validValues.agents]).toEqual([]);
+});
+
+it("keeps the hop boundary and agent options for shared infrastructure", () => {
+  const graph = buildSyntheticGraph();
+  const agents = Array.from({length: 500}, (_, i) => node("a"+i, EntityType.AGENT, "Agent "+i));
+  graph.nodes = [...agents, node("shared", EntityType.SERVER, "Shared"), node("lib", EntityType.PACKAGE, "Package")];
+  graph.edges = [...agents.map(a => edge(a.id, "shared", RelationshipType.USES)), edge("shared", "lib", RelationshipType.DEPENDS_ON)];
+  const filters = {...createExpandedGraphFilters("Agent 0"), maxDepth: 1};
+  expect(applyFilters(graph, filters).nodes.map(n => n.id)).toEqual(["a0", "shared"]);
+  filters.layers.agent = false;
+  filters.layers.server = false;
+  expect(applyFilters(graph, filters).validValues.agents.size).toBe(0);
+  const expanded = applyFilters(graph, {...filters, maxDepth: 2});
+  expect(expanded.validValues.agents.size).toBe(500);
+  expect(expanded.nodes.map(n => n.id)).toEqual(["lib"]);
+  expect(expanded.edges).toEqual([]);
 });

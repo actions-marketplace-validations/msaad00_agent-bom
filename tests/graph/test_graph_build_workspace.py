@@ -20,6 +20,8 @@ The real-Postgres backend (incl. a cross-process writer race) is exercised in
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -36,6 +38,10 @@ from agent_bom.graph.build_workspace import (
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, NodeStatus
+
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
 
 
 @pytest.fixture(autouse=True)
@@ -109,6 +115,16 @@ def test_postgres_workspace_cleanup_stays_tenant_bound() -> None:
         ("workspace-1", "tenant-beta"),
     ]
     assert all("tenant_id = %s" in sql for sql, _params in conn.executed if sql.startswith("DELETE FROM graph_build_workspace_"))
+
+
+def test_sqlite_workspace_uses_ephemeral_write_pragmas() -> None:
+    """Private build staging must not inherit durable database fsync costs."""
+    backend = _SQLiteWorkspaceBackend()
+    try:
+        assert backend._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
+        assert backend._conn.execute("PRAGMA synchronous").fetchone()[0] == 0
+    finally:
+        backend.close()
 
 
 def _synthetic_graph(scan: str, n: int, tenant: str = "t1") -> UnifiedGraph:
@@ -191,7 +207,6 @@ def test_workspace_roundtrip_is_byte_identical_to_direct_stream(tmp_path: Path) 
 
 
 def test_workspace_roundtrip_byte_identical_on_real_builder_fixture(tmp_path: Path) -> None:
-    import json
 
     from agent_bom.graph.builder import build_unified_graph_from_report
 
@@ -233,8 +248,7 @@ def _materialize_peak(n: int) -> int:
 
 
 def _iter_peak(n: int, batch: int) -> int:
-    ws = GraphBuildWorkspace(_SQLiteWorkspaceBackend(), tenant_id="t1", batch_size=batch)
-    try:
+    with GraphBuildWorkspace(_SQLiteWorkspaceBackend(), tenant_id="t1", batch_size=batch) as ws:
         ws.add_nodes(_node_gen(n))  # spill to store; producer never retained
         tracemalloc.start()
         # Consume without retaining — the working set is one fetch batch of
@@ -246,15 +260,49 @@ def _iter_peak(n: int, batch: int) -> int:
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         return peak
+
+
+def _measure_workspace_peaks() -> tuple[int, int, int]:
+    # Only called in the child. Discard startup tracing (e.g. PYTHONTRACEMALLOC).
+    tracemalloc.stop()
+    batch = 100
+    return _iter_peak(1000, batch), _iter_peak(4000, batch), _materialize_peak(4000)
+
+
+def _workspace_peaks() -> tuple[int, int, int]:
+    # tracemalloc is process-wide. Keep pytest workers, plugins and their
+    # background allocations out of all three measurements.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; print(*runpy.run_path(sys.argv[1])['_measure_workspace_peaks']())",
+            str(Path(__file__).resolve()),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    small, large, full = map(int, result.stdout.split())
+    return small, large, full
+
+
+def test_workspace_probe_excludes_worker_allocations_and_preserves_tracing() -> None:
+    already_tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        unrelated = bytearray(8_000_000)
+        peaks = _workspace_peaks()
+        assert tracemalloc.is_tracing(), "Workspace probe stopped the worker's tracer"
+        assert all(0 < peak < len(unrelated) for peak in peaks), peaks
     finally:
-        ws.close()
+        if not already_tracing:
+            tracemalloc.stop()
 
 
 def test_workspace_working_set_is_bounded_by_batch_not_total() -> None:
-    batch = 100
-    iter_small = _iter_peak(1000, batch)
-    iter_large = _iter_peak(4000, batch)
-    full_large = _materialize_peak(4000)
+    iter_small, iter_large, full_large = _workspace_peaks()
 
     # Streaming from the workspace never materialises the full node set: its peak
     # is a small fraction of holding all N nodes in memory (what the builder does
@@ -345,13 +393,10 @@ def _assert_random_access_parity(backend, tenant: str, graph: UnifiedGraph) -> N
 def test_random_access_parity_on_synthetic_graph() -> None:
     graph = _synthetic_graph("s", 300, tenant="t1")
     backend = _SQLiteWorkspaceBackend()
-    ws = GraphBuildWorkspace(backend, tenant_id="t1", batch_size=64)
-    try:
+    with GraphBuildWorkspace(backend, tenant_id="t1", batch_size=64) as ws:
         ws.add_nodes(graph.nodes.values())
         ws.add_edges(graph.edges)
         _assert_random_access_parity(backend, ws.tenant_id, graph)
-    finally:
-        ws.close()
 
 
 def test_random_access_parity_on_real_builder_fixture() -> None:
@@ -362,13 +407,10 @@ def test_random_access_parity_on_real_builder_fixture() -> None:
     assert len(graph.nodes) > 0 and len(graph.edges) > 0
 
     backend = _SQLiteWorkspaceBackend()
-    ws = GraphBuildWorkspace(backend, tenant_id="t1", batch_size=8)
-    try:
+    with GraphBuildWorkspace(backend, tenant_id="t1", batch_size=8) as ws:
         ws.add_nodes(graph.nodes.values())
         ws.add_edges(graph.edges)
         _assert_random_access_parity(backend, ws.tenant_id, graph)
-    finally:
-        ws.close()
 
 
 def test_random_access_reads_are_tenant_scoped() -> None:
@@ -398,10 +440,29 @@ def test_random_access_reads_are_tenant_scoped() -> None:
 
 def test_open_workspace_defaults_to_sqlite_without_postgres_url(monkeypatch) -> None:
     monkeypatch.delenv("AGENT_BOM_POSTGRES_URL", raising=False)
-    ws = open_graph_build_workspace(tenant_id="t1")
-    try:
+    with open_graph_build_workspace(tenant_id="t1") as ws:
         assert isinstance(ws._backend, _SQLiteWorkspaceBackend)
         ws.add_nodes([UnifiedNode(id="x", entity_type=EntityType.AGENT, label="x")])
         assert ws.node_count() == 1
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        ("SELECT seq, node_id, payload FROM ws_nodes WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?", ("t", 0, 10)),
+        ("SELECT seq, payload FROM ws_edges WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?", ("t", 0, 10)),
+        (
+            "SELECT seq, node_id, payload FROM ws_nodes WHERE tenant_id = ? AND entity_type = ? AND seq > ? ORDER BY seq LIMIT ?",
+            ("t", "x", 0, 10),
+        ),
+        ("SELECT seq, payload FROM ws_edges WHERE tenant_id = ? AND source_id = ? AND seq > ? ORDER BY seq LIMIT ?", ("t", "x", 0, 10)),
+        ("SELECT seq, payload FROM ws_edges WHERE tenant_id = ? AND target_id = ? AND seq > ? ORDER BY seq LIMIT ?", ("t", "x", 0, 10)),
+    ],
+)
+def test_sqlite_keyset_pages_read_in_seq_order_without_sorting_the_tenant(sql: str, params: tuple[object, ...]) -> None:
+    backend = _SQLiteWorkspaceBackend()
+    try:
+        plan = " ".join(str(row[3]) for row in backend._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
     finally:
-        ws.close()
+        backend.close()
+    assert "TEMP B-TREE" not in plan, plan

@@ -59,13 +59,14 @@ def _connection_env() -> Iterator[None]:
 
 
 def _aws_record(*, inventory_scope: str = "account", auth_params: dict[str, Any] | None = None) -> CloudConnectionRecord:
+    record_id = str(uuid.uuid4())
     return CloudConnectionRecord(
-        id=str(uuid.uuid4()),
+        id=record_id,
         tenant_id="tenant-alpha",
         provider="aws",
         display_name="mgmt-readonly",
         role_ref="arn:aws:iam::111111111111:role/agent-bom-readonly",
-        external_id_encrypted=connection_crypto.encrypt_secret("ext-id-for-tests"),
+        external_id_encrypted=connection_crypto.encrypt_secret("ext-id-for-tests", tenant_id="tenant-alpha", record_id=record_id),
         regions=["us-east-1"],
         status=STATUS_ACTIVE,
         created_at="2026-07-24T00:00:00+00:00",
@@ -159,7 +160,7 @@ def test_aws_org_connection_scan_calls_discover_all_with_session(monkeypatch: py
     ]
     seen: dict[str, Any] = {}
 
-    monkeypatch.setattr(routes, "_persist_connection_report", lambda *a, **k: "scan-org-1")
+    monkeypatch.setattr("agent_bom.api.connection_scan_aws._persist_connection_report", lambda *a, **k: "scan-org-1")
     monkeypatch.setattr(
         "agent_bom.cloud.connection_broker.broker_session",
         lambda rec, **kw: brokered,
@@ -202,6 +203,7 @@ def test_aws_org_connection_scan_calls_discover_all_with_session(monkeypatch: py
     assert seen["kwargs"].get("force") is True
     assert seen["kwargs"].get("external_id") == "ext-id-for-tests"
     assert seen["kwargs"].get("role_name") == "agent-bom-readonly"
+    assert seen["kwargs"].get("region") == "us-east-1"
     assert result["scan_id"] == "scan-org-1"
     assert result["provider"] == "aws"
 
@@ -211,7 +213,7 @@ def test_aws_account_connection_scan_skips_org_fanout(monkeypatch: pytest.Monkey
     brokered = MagicMock(name="brokered-session")
     called_fanout = {"n": 0}
 
-    monkeypatch.setattr(routes, "_persist_connection_report", lambda *a, **k: "scan-acct-1")
+    monkeypatch.setattr("agent_bom.api.connection_scan_aws._persist_connection_report", lambda *a, **k: "scan-acct-1")
     monkeypatch.setattr(
         "agent_bom.cloud.connection_broker.broker_session",
         lambda rec, **kw: brokered,

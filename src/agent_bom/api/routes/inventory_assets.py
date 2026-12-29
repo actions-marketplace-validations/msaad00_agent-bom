@@ -34,15 +34,19 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from agent_bom.api import inventory_service
+from agent_bom.api.inventory_paging import build_pinned_asset_list
 from agent_bom.api.inventory_service import MAX_PAGE_LIMIT, InventoryError
 from agent_bom.api.neptune_graph import NeptuneGraphStoreUnsupportedOperationError
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models.governance_b import InventoryAssetDetailResponse, InventoryAssetsResponse, InventorySummaryResponse
+from agent_bom.api.routes.graph_routes._admission import EstateReadRoute
 from agent_bom.api.stores import _get_graph_store
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.backpressure import BackpressureRejectedError, adaptive_backpressure
 from agent_bom.security import sanitize_error
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(route_class=EstateReadRoute)
 
 
 async def _store_call(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -72,9 +76,16 @@ def _tenant(request: Request) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-@router.get("/inventory/summary", tags=["inventory"])
+@router.get("/inventory/summary", **documented(InventorySummaryResponse), tags=["inventory"])
 async def inventory_summary(
     request: Request,
+    type: Optional[str] = Query(None, description="Comma-separated asset entity types"),
+    search: Optional[str] = Query(None, description="Free-text search over asset name / label / attributes"),
+    environment: Optional[str] = Query(None, description="Filter by environment facet"),
+    provider: Optional[str] = Query(None, description="Filter by provider facet"),
+    source: Optional[str] = Query(None, description="Filter by data-source / provenance facet"),
+    severity: Optional[str] = Query(None, description="Highest directly linked finding severity"),
+    min_severity: Optional[str] = Query(None, description="Minimum directly linked finding severity"),
     scan_id: Optional[str] = Query(None, description="Scan snapshot ID; latest if omitted"),
 ) -> dict[str, Any]:
     """Asset counts for the tenant's current graph snapshot, by type and group.
@@ -89,9 +100,23 @@ async def inventory_summary(
             store=_get_graph_store(),
             tenant_id=tenant,
             scan_id=scan_id,
+            type=type,
+            search=search,
+            environment=environment,
+            provider=provider,
+            source=source,
+            severity=severity,
+            min_severity=min_severity,
             store_call=_store_call,
         )
     except InventoryError as exc:
+        # No snapshot yet (fresh install, pre-first-scan) and no snapshot pinned
+        # — return empty counts so dashboards and healthchecks see a stable 200.
+        # A caller that pinned an explicit scan_id still gets a 404: confirming
+        # an empty success for a snapshot that does not exist would report a
+        # requested scope as clean rather than as unavailable.
+        if exc.status_code == 404 and scan_id is None:
+            return inventory_service.empty_summary(tenant_id=tenant)
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
@@ -100,7 +125,7 @@ async def inventory_summary(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-@router.get("/inventory/assets", tags=["inventory"])
+@router.get("/inventory/assets", **documented(InventoryAssetsResponse), tags=["inventory"])
 async def list_inventory_assets(
     request: Request,
     type: Optional[str] = Query(None, description="Comma-separated asset entity types (e.g. agent,cloud_resource)"),
@@ -111,19 +136,23 @@ async def list_inventory_assets(
     severity: Optional[str] = Query(None, description="Filter by highest directly linked finding severity"),
     min_severity: Optional[str] = Query(None, description="Minimum severity floor (critical/high/medium/low)"),
     scan_id: Optional[str] = Query(None, description="Scan snapshot ID; latest if omitted"),
-    cursor: Optional[str] = Query(None, description="Opaque keyset cursor from a previous page's next_cursor"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset cursor; carries the snapshot generation"),
     offset: int = Query(0, ge=0, description="Pagination offset (non-cursor paging only)"),
     limit: int = Query(50, ge=1, le=MAX_PAGE_LIMIT, description="Max rows to return"),
+    snapshot_generation: Optional[str] = Query(None, max_length=128, description="Optional with cursor; mismatch is 409"),
 ) -> dict[str, Any]:
     """Paginated, filterable asset rows across every source in the unified graph.
 
     Every filter and the exact whole-query total is evaluated natively by the
     graph store. Facet buckets are self-excluding and computed across the whole
-    filtered snapshot, never only the displayed page.
+    filtered snapshot, never only the displayed page. A supplied
+    ``snapshot_generation`` that is no longer the snapshot's is a 409, and so
+    is a ``next_cursor`` continued after the snapshot it was issued for was
+    replaced; the cursor carries its generation, so the parameter is optional.
     """
     tenant = _tenant(request)
     try:
-        return await inventory_service.build_asset_list(
+        return await build_pinned_asset_list(
             store=_get_graph_store(),
             tenant_id=tenant,
             type=type,
@@ -135,6 +164,7 @@ async def list_inventory_assets(
             min_severity=min_severity,
             scan_id=scan_id,
             cursor=cursor,
+            snapshot_generation=snapshot_generation,
             offset=offset,
             limit=limit,
             store_call=_store_call,
@@ -148,16 +178,19 @@ async def list_inventory_assets(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-@router.get("/inventory/assets/{asset_id}", tags=["inventory"])
+@router.get("/inventory/assets/{asset_id:path}", **documented(InventoryAssetDetailResponse), tags=["inventory"])
 async def get_inventory_asset(
     request: Request,
     asset_id: str,
     scan_id: Optional[str] = Query(None, description="Scan snapshot ID; latest if omitted"),
+    limit: int = Query(24, ge=1, le=100, description="Maximum recorded relationships per page"),
+    cursor: str | None = Query(None, max_length=8192),
+    snapshot_generation: str | None = Query(None, pattern=r"^[0-9a-f]{32}$"),
 ) -> dict[str, Any]:
-    """One asset's full attributes plus its relationships (neighbors / edges).
+    """Asset attributes and one bounded page of recorded relationships.
 
-    Reuses the graph store's ``node_context`` so the UI drawer can render config,
-    relationships, and blast-radius impact, and link out to findings.
+    Reuse the returned scan ID and generation for subsequent pages. Impact is
+    not evaluated by this endpoint; completeness applies only to this page.
     """
     tenant = _tenant(request)
     try:
@@ -166,6 +199,9 @@ async def get_inventory_asset(
             tenant_id=tenant,
             asset_id=asset_id,
             scan_id=scan_id,
+            limit=limit,
+            cursor=cursor,
+            snapshot_generation=snapshot_generation,
             store_call=_store_call,
         )
     except InventoryError as exc:

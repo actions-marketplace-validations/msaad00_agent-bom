@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime
 from functools import partial
 from typing import Any, Literal, cast
@@ -15,12 +16,18 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent_bom.api.audit_log import log_action
-from agent_bom.api.campaign_store import MembershipEvidence, get_campaign_store
+from agent_bom.api.campaign_pagination import campaign_list_response
+from agent_bom.api.campaign_reconciliation import _assert_source_fresh, _campaigns, _reconcile_campaigns, verification_membership
+from agent_bom.api.campaign_store import get_campaign_store
+from agent_bom.api.finding_read_context import finding_read_snapshot
 from agent_bom.api.idempotency_store import IdempotencyConflictError, idempotency_request_fingerprint
-from agent_bom.api.risk_campaigns import derive_campaigns
+from agent_bom.api.risk_campaigns import CAMPAIGN_FINDING_LIMIT, derive_campaigns
+from agent_bom.api.storage.campaign_revisions import CampaignEvidenceChangedError
 from agent_bom.api.stores import _get_idempotency_store
 from agent_bom.api.tenancy import require_request_tenant_id
+from agent_bom.db.adoption_events import record_adoption_event_best_effort
 from agent_bom.rbac import require_authenticated_permission
+from agent_bom.ticketing.connection_store import get_ticketing_store
 from agent_bom.ticketing.service import TicketingError, create_ticket_for_finding, sync_ticket_status
 
 router = APIRouter(tags=["campaigns"])
@@ -90,6 +97,7 @@ class CampaignResponse(BaseModel):
     tenant_id: str
     title: str
     finding_ids: list[str]
+    finding_ids_truncated: bool = False
     finding_count: int
     severity: str
     priority_score: float
@@ -116,6 +124,10 @@ class CampaignListResponse(BaseModel):
     tenant_id: str
     campaigns: list[CampaignResponse]
     count: int
+    total_campaigns: int
+    limit: int
+    has_more: bool
+    next_cursor: str | None
     finding_window_days: int
     finding_limit: int
     truncated: bool
@@ -279,23 +291,105 @@ def _actor(request: Request) -> str:
     return getattr(request.state, "api_key_name", "") or getattr(request.state, "auth_method", "") or "system"
 
 
-def _load_findings(request: Request) -> dict[str, Any]:
-    from agent_bom.api.routes.scan import _list_findings_impl
+def _campaign_source_revision(request: Request) -> tuple[str, int]:
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+    from agent_bom.api.scan_finding_read import _completed_jobs_for_tenant
+    from agent_bom.api.stores import _get_store
 
-    payload = _list_findings_impl(
-        request,
-        q=None,
-        severity=None,
-        scan_id=None,
-        sort="effective_reach",
-        limit=1000,
-        offset=0,
-        cursor=None,
-        approximate_total=False,
-        window_days=90,
-    )
-    payload["findings"] = [row for row in payload.get("findings") or [] if isinstance(row, dict)]
-    return payload
+    tenant_id = _tenant(request)
+    store = _get_store()
+    revision = getattr(store, "overview_evidence_revision", None)
+    if callable(revision):
+        jobs_revision = str(revision(tenant_id))
+    else:
+        # Compatibility stores have no durable counter. Include complete result
+        # contents so same-count replacements cannot pass as an unchanged source.
+        digest = hashlib.sha256()
+        for job in sorted(_completed_jobs_for_tenant(tenant_id), key=lambda item: item.job_id):
+            digest.update(job.model_dump_json().encode())
+        jobs_revision = digest.hexdigest()
+    return jobs_revision, get_compliance_hub_store().overview_evidence_revision(tenant_id)
+
+
+@finding_read_snapshot
+def _load_findings(request: Request, *, deadline_seconds: float = 10.0) -> dict[str, Any]:
+    """Walk one read context's cursor; never treat a bounded, unstable or fenced-out walk as complete."""
+    from agent_bom.api.finding_page_read import _list_findings_impl
+
+    source_revision = _campaign_source_revision(request)
+    evidence_revision = get_campaign_store().evidence_state.revision(_tenant(request))
+    rows: list[dict[str, Any]] = []
+    identities: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    source: dict[str, Any] = {}
+    deadline = time.monotonic() + deadline_seconds
+    for _ in range(50):
+        page = _list_findings_impl(
+            request,
+            q=None,
+            severity=None,
+            scan_id=None,
+            sort="effective_reach",
+            limit=min(1000, CAMPAIGN_FINDING_LIMIT - len(rows)),
+            offset=0,
+            cursor=cursor,
+            approximate_total=False,
+            window_days=90,
+        )
+        if not source:
+            source = dict(page)
+        page_rows = page.get("findings") or []
+        invalid = not isinstance(page_rows, list)
+        for row in page_rows if isinstance(page_rows, list) else []:
+            identity = _canonical_finding_id(row) if isinstance(row, dict) else ""
+            if not identity or identity in identities:
+                invalid = True
+                continue
+            identities.add(identity)
+            rows.append(row)
+        total = source.get("total")
+        next_cursor = str(page.get("next_cursor") or "")
+        # Resumed merged pages skip the recount; the first page's exact total binds the walk.
+        recounted = cursor is None or page.get("total") is not None
+        unstable = (
+            invalid or source.get("total_approximate") or (recounted and (page.get("total_approximate") or page.get("total") != total))
+        )
+        complete = (
+            not unstable
+            and not page.get("has_more")
+            and not next_cursor
+            and isinstance(total, int)
+            and not isinstance(total, bool)
+            and total == len(rows)
+        )
+        if (
+            complete
+            and _campaign_source_revision(request) == source_revision
+            and get_campaign_store().evidence_state.revision(_tenant(request)) == evidence_revision
+        ):
+            return {
+                **source,
+                "findings": rows,
+                "has_more": False,
+                "next_cursor": "",
+                "total_approximate": False,
+                "_source_revision": source_revision,
+                "_evidence_revision": evidence_revision,
+            }
+        if (
+            unstable
+            or complete
+            or not next_cursor
+            or next_cursor in seen_cursors
+            or len(rows) >= CAMPAIGN_FINDING_LIMIT
+            or time.monotonic() >= deadline
+        ):
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    # Never retire membership or verify remediation from an incomplete collection.
+    return {**source, "findings": rows, "has_more": True, "next_cursor": ""}
 
 
 def _source_payload(value: Any) -> dict[str, Any]:
@@ -313,64 +407,8 @@ def _source_incomplete(source: dict[str, Any]) -> bool:
 
 
 def _canonical_finding_id(row: dict[str, Any]) -> str:
-    return str(row.get("id") or row.get("canonical_id") or row.get("finding_id") or row.get("vulnerability_id") or "").strip()
-
-
-def _campaigns(request: Request, source: dict[str, Any]) -> list[dict[str, Any]]:
-    tenant_id = _tenant(request)
-    findings = source["findings"]
-    incomplete = _source_incomplete(source)
-    initial = derive_campaigns(findings, tenant_id=tenant_id, workflow_by_id={}, window_days=90, finding_limit=1000, truncated=incomplete)
-    memberships: dict[str, MembershipEvidence] = {
-        str(item["id"]): (
-            str(item["membership_fingerprint"]),
-            tuple(sorted(str(value) for value in item["finding_ids"])),
-            str(item["title"])[:300],
-        )
-        for item in initial
-    }
-    before = {row.campaign_id: row for row in get_campaign_store().list(tenant_id)}
-    if incomplete:
-        workflows = {
-            campaign_id: row
-            for campaign_id, row in before.items()
-            if row.active and row.membership_fingerprint == (memberships.get(campaign_id) or (None, ()))[0]
-        }
-        campaigns = derive_campaigns(
-            findings,
-            tenant_id=tenant_id,
-            workflow_by_id=workflows,
-            window_days=90,
-            finding_limit=1000,
-            truncated=True,
-        )
-        for campaign in campaigns:
-            campaign["membership_complete"] = False
-            campaign["membership_provisional"] = True
-        return campaigns
-    reconciled = get_campaign_store().reconcile_memberships(tenant_id, memberships, complete=True)
-    for row in reconciled:
-        old = before.get(row.campaign_id)
-        if old is None:
-            _audit("risk_campaign.membership_observed", request, row.campaign_id, generation=row.generation)
-        elif row.generation != old.generation:
-            _audit("risk_campaign.membership_reset", request, row.campaign_id, generation=row.generation)
-    for campaign_id, old in before.items():
-        if old.active and campaign_id not in memberships:
-            _audit("risk_campaign.membership_retired", request, campaign_id, generation=old.generation)
-    workflows = {row.campaign_id: row for row in reconciled}
-    campaigns = derive_campaigns(
-        findings,
-        tenant_id=tenant_id,
-        workflow_by_id=workflows,
-        window_days=90,
-        finding_limit=1000,
-        truncated=False,
-    )
-    for campaign in campaigns:
-        campaign["membership_complete"] = True
-        campaign["membership_provisional"] = False
-    return campaigns
+    identity = str(row.get("canonical_id") or row.get("finding_id") or row.get("id") or "").strip()
+    return "" if identity == str(row.get("vulnerability_id") or "").strip() else identity
 
 
 def _item_fingerprint(items: list[str]) -> str:
@@ -461,6 +499,24 @@ def _audit_for_actor(action: str, *, tenant_id: str, actor: str, campaign_id: st
         _logger.warning("risk campaign audit append failed")
 
 
+def _verification_unavailable(*, tenant_id: str, actor: str, campaign_id: str, retry_state: str, reason: str) -> None:
+    """Fail closed without changing workflow state when absence cannot prove a fix."""
+
+    record_adoption_event_best_effort("verification_completed", channel="control_plane", outcome="unavailable_evidence")
+    _audit_for_actor(
+        "risk_campaign.verify_unavailable",
+        tenant_id=tenant_id,
+        actor=actor,
+        campaign_id=campaign_id,
+        outcome="unavailable_evidence",
+        retry_state=retry_state,
+    )
+    raise HTTPException(
+        status_code=409,
+        detail={"outcome": "unavailable_evidence", "retry_state": retry_state, "reason": reason, "message": reason},
+    )
+
+
 def verify_campaign_workflow(
     *,
     tenant_id: str,
@@ -474,28 +530,42 @@ def verify_campaign_workflow(
     if len(idempotency_key) > 200:
         raise HTTPException(status_code=422, detail="Idempotency-Key must be 200 characters or fewer.")
     if _source_incomplete(source):
-        from agent_bom.db.adoption_events import record_adoption_event_best_effort
-
-        record_adoption_event_best_effort(
-            "verification_completed",
-            channel="control_plane",
-            outcome="unavailable_evidence",
-        )
-        _audit_for_actor(
-            "risk_campaign.verify_unavailable",
+        _verification_unavailable(
             tenant_id=tenant_id,
             actor=actor,
             campaign_id=campaign_id,
-            outcome="unavailable_evidence",
             retry_state="awaiting_complete_snapshot",
+            reason="Campaign verification requires a complete findings snapshot.",
         )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "outcome": "unavailable_evidence",
-                "retry_state": "awaiting_complete_snapshot",
-                "reason": "Campaign verification requires a complete findings snapshot.",
-            },
+
+    request = Request({"type": "http"})
+    request.state.tenant_id = tenant_id
+    request.state.api_key_name = actor
+    _assert_source_fresh(request, source)
+    store = get_campaign_store()
+    stored = verification_membership(request, campaign_id, source)
+    original_ids = set(stored.member_ids)
+    current_campaigns = derive_campaigns(
+        source["findings"],
+        tenant_id=tenant_id,
+        workflow_by_id={},
+        window_days=90,
+        finding_limit=CAMPAIGN_FINDING_LIMIT,
+        truncated=False,
+    )
+    current = next((item for item in current_campaigns if item["id"] == campaign_id), None)
+    # Unreconfirmed original/replacement observations cannot verify remediation.
+    relevant_ids = original_ids | (set(current["finding_ids"]) if current else set())
+    if any(row.get("observation_status") == "unreconfirmed" and _canonical_finding_id(row) in relevant_ids for row in source["findings"]):
+        _verification_unavailable(
+            tenant_id=tenant_id,
+            actor=actor,
+            campaign_id=campaign_id,
+            retry_state="awaiting_fresh_scope_evidence",
+            reason=(
+                "Original or replacement findings remain unreconfirmed after an incomplete collection. "
+                "Rescan the same scope before verification."
+            ),
         )
 
     endpoint = f"/v1/campaigns/{campaign_id}/verify"
@@ -508,24 +578,37 @@ def verify_campaign_workflow(
             idempotency_key,
             request_hash=request_hash,
         )
-        if cached is not None:
+        # Replay only still-affected outcomes. Cached "verified_fixed" results
+        # never bypass a fresh evidence check; absence alone cannot prove a fix.
+        if cached is not None and cached.get("outcome") == "still_affected":
             return cast("dict[str, Any]", cached)
 
-    store = get_campaign_store()
-    stored = store.get(tenant_id, campaign_id)
-    if stored is None or not stored.member_ids:
-        raise HTTPException(status_code=404, detail="Campaign membership evidence was not found for this tenant.")
-    current_campaigns = derive_campaigns(
-        source["findings"],
-        tenant_id=tenant_id,
-        workflow_by_id={},
-        window_days=90,
-        finding_limit=1000,
-        truncated=False,
-    )
-    current = next((item for item in current_campaigns if item["id"] == campaign_id), None)
-    remaining = tuple(sorted(str(value) for value in current["finding_ids"])) if current else ()
-    verified = store.verify(tenant_id, campaign_id, expected_version=version, remaining_ids=remaining)
+    # Metadata regrouping is not remediation: retain original occurrence IDs.
+    current_ids = {_canonical_finding_id(row) for row in source["findings"]}
+    remaining_ids = set(stored.member_ids).intersection(current_ids)
+    if current:
+        remaining_ids.update(str(value) for value in current["finding_ids"])
+    remaining = tuple(sorted(remaining_ids))
+    if not remaining:
+        _verification_unavailable(
+            tenant_id=tenant_id,
+            actor=actor,
+            campaign_id=campaign_id,
+            retry_state="awaiting_fresh_scope_evidence",
+            reason=(
+                "No matching findings remain in the current window, but fresh collection evidence "
+                "for the original target scope is unavailable. Access revocation and alternate "
+                "graph paths have not been verified. Complete a same-scope rescan and inspect "
+                "remaining paths. Workflow state is unchanged."
+            ),
+        )
+    _assert_source_fresh(request, source)
+    try:
+        verified = store.verify(
+            tenant_id, campaign_id, expected_version=version, remaining_ids=remaining, evidence_revision=source.get("_evidence_revision")
+        )
+    except CampaignEvidenceChangedError as exc:
+        raise HTTPException(status_code=409, detail="Campaign evidence changed; refresh and retry.") from exc
     if verified is None:
         raise HTTPException(status_code=409, detail="Campaign changed; refresh and retry with the current version.")
 
@@ -544,7 +627,7 @@ def verify_campaign_workflow(
         "evidence_scope": {
             "source": "canonical_findings_spine",
             "finding_window_days": 90,
-            "finding_limit": 1000,
+            "finding_limit": CAMPAIGN_FINDING_LIMIT,
             "membership_complete": True,
         },
         "version": verified.version,
@@ -560,7 +643,6 @@ def verify_campaign_workflow(
         retry_state=retry_state,
         remaining_count=len(remaining),
     )
-    from agent_bom.db.adoption_events import record_adoption_event_best_effort
 
     record_adoption_event_best_effort("verification_completed", channel="control_plane", outcome=outcome)
     if idempotency_key:
@@ -584,14 +666,20 @@ def update_campaign_workflow(
 ) -> dict[str, Any]:
     """Update owner, SLA, or state through one REST/MCP workflow service."""
     tenant_id = _tenant(request)
-    campaign = _find_campaign(_campaigns(request, source), campaign_id)
+    campaign = _find_campaign(_reconcile_campaigns(request, source), campaign_id)
     _require_complete_membership(campaign)
     fields = body.model_dump(exclude_unset=True, exclude={"version"})
     if not fields:
         raise HTTPException(status_code=422, detail="At least one campaign workflow field is required.")
     if "owner" in fields:
         fields["owner"] = body.owner.strip() if body.owner else None
-    workflow = get_campaign_store().patch(tenant_id, campaign_id, expected_version=body.version, fields=fields)
+    _assert_source_fresh(request, source)
+    try:
+        workflow = get_campaign_store().patch(
+            tenant_id, campaign_id, expected_version=body.version, fields=fields, evidence_revision=source.get("_evidence_revision")
+        )
+    except CampaignEvidenceChangedError as exc:
+        raise HTTPException(status_code=409, detail="Campaign evidence changed; refresh and retry.") from exc
     if workflow is None:
         raise HTTPException(status_code=409, detail="Campaign changed; refresh and retry with the current version.")
     campaign.update(workflow.to_dict())
@@ -600,24 +688,25 @@ def update_campaign_workflow(
 
 
 @router.get("/campaigns", response_model=CampaignListResponse)
-async def list_campaigns(request: Request, _role: Any = _READ) -> dict[str, Any]:
-    tenant_id = _tenant(request)
+async def list_campaigns(
+    request: Request,
+    limit: int = Query(25, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=512),
+    finding_id: str | None = Query(None, min_length=1, max_length=512),
+    _role: Any = _READ,
+) -> dict[str, Any]:
     source = _source_payload(await anyio.to_thread.run_sync(_load_findings, request))
-    campaigns = _campaigns(request, source)
-    total = source.get("total")
-    truncated = _source_incomplete(source)
-    return {
-        "schema_version": "risk-campaigns.v1",
-        "tenant_id": tenant_id,
-        "campaigns": campaigns,
-        "count": len(campaigns),
-        "finding_window_days": 90,
-        "finding_limit": 1000,
-        "truncated": truncated,
-        "total_findings": total,
-        "total_approximate": bool(source.get("total_approximate")),
-        "membership_complete": not truncated,
-    }
+    campaigns = await anyio.to_thread.run_sync(_campaigns, request, source)
+    return campaign_list_response(
+        _tenant(request),
+        campaigns,
+        source,
+        limit=limit,
+        cursor=cursor,
+        finding_id=finding_id,
+        finding_limit=CAMPAIGN_FINDING_LIMIT,
+        membership_complete=not _source_incomplete(source),
+    )
 
 
 @router.get("/campaigns/verification-queue", response_model=CampaignVerificationQueueResponse)
@@ -697,7 +786,7 @@ async def create_campaign_tickets(
     source = _source_payload(await anyio.to_thread.run_sync(_load_findings, request))
     decoded_cursor = _decode_cursor(body.cursor)
     findings = source["findings"]
-    campaign = _find_campaign(_campaigns(request, source), campaign_id)
+    campaign = _find_campaign(_reconcile_campaigns(request, source), campaign_id)
     _require_complete_membership(campaign)
     rows: dict[str, dict[str, Any]] = {}
     for row in findings:
@@ -720,6 +809,7 @@ async def create_campaign_tickets(
     offset = _offset(decoded_cursor, cursor_context, len(all_ids))
     selected = all_ids[offset : offset + body.limit]
     for finding_id in selected:
+        _assert_source_fresh(request, source)
         try:
             tickets.append(
                 await create_ticket_for_finding(
@@ -770,12 +860,11 @@ async def sync_campaign_tickets(
     limit: int = Query(25, ge=1, le=25),
     _role: Any = _WRITE,
 ) -> dict[str, Any]:
-    from agent_bom.ticketing.connection_store import get_ticketing_store
 
     tenant_id = _tenant(request)
     source = _source_payload(await anyio.to_thread.run_sync(_load_findings, request))
     decoded_cursor = _decode_cursor(cursor)
-    campaign = _find_campaign(_campaigns(request, source), campaign_id)
+    campaign = _find_campaign(_reconcile_campaigns(request, source), campaign_id)
     _require_complete_membership(campaign)
     finding_ids = set(campaign["finding_ids"])
     links = await anyio.to_thread.run_sync(
@@ -797,6 +886,7 @@ async def sync_campaign_tickets(
     synced: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for link in selected:
+        _assert_source_fresh(request, source)
         try:
             synced.append(await sync_ticket_status(tenant_id=tenant_id, ticket_id=link.id, actor=_actor(request)))
         except TicketingError as exc:

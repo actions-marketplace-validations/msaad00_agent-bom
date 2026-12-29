@@ -1,0 +1,1885 @@
+{
+  "mcp_risk": {
+    "server:filesystem": {
+      "capability_risk": {
+        "basis": "mcp_capability_portfolio_risk",
+        "capabilities": {
+          "execute": 1
+        },
+        "justification": "Server has EXECUTE capabilities across 1 tool(s). Dangerous combinations detected: Can execute arbitrary code/commands. 1 credential(s) exposed (cred:aws). High-risk floor: command execution capability combined with exposed credentials. EXECUTE tools: execute_command.",
+        "level": "high",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 7.0
+      }
+    },
+    "server:github": {
+      "capability_risk": {
+        "basis": "mcp_capability_portfolio_risk",
+        "capabilities": {
+          "network": 1,
+          "write": 1
+        },
+        "justification": "Server has NETWORK, WRITE capabilities across 1 tool(s). 1 credential(s) exposed (cred:github).",
+        "level": "low",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 2.11
+      }
+    },
+    "server:slack": {
+      "capability_risk": {
+        "basis": "mcp_capability_portfolio_risk",
+        "capabilities": {
+          "write": 1
+        },
+        "justification": "Server has WRITE capabilities across 1 tool(s). 1 credential(s) exposed (cred:incident-webhook).",
+        "level": "low",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 1.52
+      }
+    },
+    "server:snowflake": {
+      "capability_risk": {
+        "basis": "mcp_capability_portfolio_risk",
+        "capabilities": {
+          "execute": 1
+        },
+        "justification": "Server has EXECUTE capabilities across 1 tool(s). Dangerous combinations detected: Can execute arbitrary code/commands. 1 credential(s) exposed (cred:snowflake). High-risk floor: command execution capability combined with exposed credentials. EXECUTE tools: run_sql.",
+        "level": "high",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 7.0
+      }
+    },
+    "tool:exec": {
+      "capability_risk": {
+        "basis": "mcp_capability_risk_declared",
+        "capabilities": [
+          "execute"
+        ],
+        "justification": "Declared capabilities: EXECUTE.",
+        "level": "medium",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 5.0
+      }
+    },
+    "tool:post": {
+      "capability_risk": {
+        "basis": "mcp_capability_risk_inferred_from_descriptor",
+        "capabilities": [
+          "write"
+        ],
+        "justification": "Inferred capabilities: WRITE.",
+        "level": "low",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 3.0
+      }
+    },
+    "tool:query": {
+      "capability_risk": {
+        "basis": "mcp_capability_risk_inferred_from_descriptor",
+        "capabilities": [
+          "execute"
+        ],
+        "justification": "Inferred capabilities: EXECUTE.",
+        "level": "medium",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 5.0
+      }
+    },
+    "tool:repo-write": {
+      "capability_risk": {
+        "basis": "mcp_capability_risk_inferred_from_descriptor",
+        "capabilities": [
+          "network",
+          "write"
+        ],
+        "justification": "Inferred capabilities: NETWORK, WRITE.",
+        "level": "medium",
+        "scope": "loaded_mcp_capabilities_and_credential_references",
+        "score": 5.0
+      }
+    }
+  },
+  "node_aggregates": {
+    "agent:developer-copilot": {
+      "aggregate": {
+        "by_type": {
+          "credential": 2,
+          "package": 1,
+          "server": 2,
+          "tool": 2,
+          "vulnerability": 1
+        },
+        "descendant_count": 8,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 1,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "orchestration"
+    },
+    "agent:finance-rag": {
+      "aggregate": {
+        "by_type": {
+          "credential": 2,
+          "package": 2,
+          "server": 2,
+          "tool": 2,
+          "vulnerability": 1
+        },
+        "descendant_count": 9,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 1,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "orchestration"
+    },
+    "agent:sre-runbook": {
+      "aggregate": {
+        "by_type": {
+          "credential": 2,
+          "package": 1,
+          "server": 2,
+          "tool": 2,
+          "vulnerability": 1
+        },
+        "descendant_count": 8,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 1,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "orchestration"
+    },
+    "cluster:eks-ai": {
+      "aggregate": {
+        "by_type": {
+          "container": 2,
+          "package": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 4,
+        "exposed_count": 1,
+        "finding_occurrence_count": 1,
+        "internet_exposed": true,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "infra"
+    },
+    "container:agent-gateway": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "infra"
+    },
+    "container:copilot-portal": {
+      "aggregate": {
+        "by_type": {
+          "package": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 2,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "infra"
+    },
+    "cred:aws": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "cred:github": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "cred:incident-webhook": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "cred:snowflake": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "cve:next": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "finding"
+    },
+    "cve:protobuf": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 1,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "finding"
+    },
+    "cve:urllib3": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 1,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "finding"
+    },
+    "dataset:finance-docs": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "asset"
+    },
+    "env:prod-ai": {
+      "aggregate": {
+        "by_type": {
+          "cluster": 1,
+          "container": 2,
+          "package": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 5,
+        "exposed_count": 1,
+        "finding_occurrence_count": 1,
+        "internet_exposed": true,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "scope"
+    },
+    "model:gpt-prod": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "asset"
+    },
+    "pkg:langchain": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "package"
+    },
+    "pkg:next": {
+      "aggregate": {
+        "by_type": {
+          "vulnerability": 1
+        },
+        "descendant_count": 1,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "package"
+    },
+    "pkg:protobuf": {
+      "aggregate": {
+        "by_type": {
+          "vulnerability": 1
+        },
+        "descendant_count": 1,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 1,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "high",
+        "worst_severity_rank": 4
+      },
+      "semantic_layer": "package"
+    },
+    "pkg:urllib3": {
+      "aggregate": {
+        "by_type": {
+          "vulnerability": 1
+        },
+        "descendant_count": 1,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 1,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "medium",
+        "worst_severity_rank": 3
+      },
+      "semantic_layer": "package"
+    },
+    "policy:gateway-default-deny": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "provider:aws-prod": {
+      "aggregate": {
+        "by_type": {
+          "cluster": 1,
+          "container": 2,
+          "data_store": 1,
+          "environment": 1,
+          "package": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 7,
+        "exposed_count": 1,
+        "finding_occurrence_count": 1,
+        "internet_exposed": true,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 1,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "scope"
+    },
+    "role:prod-admin": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "sa:jit-review": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "identity"
+    },
+    "server:filesystem": {
+      "aggregate": {
+        "by_type": {
+          "credential": 1,
+          "package": 1,
+          "tool": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 4,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 1,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "mcp_server"
+    },
+    "server:github": {
+      "aggregate": {
+        "by_type": {
+          "credential": 1,
+          "tool": 1
+        },
+        "descendant_count": 2,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "mcp_server"
+    },
+    "server:slack": {
+      "aggregate": {
+        "by_type": {
+          "credential": 1,
+          "tool": 1
+        },
+        "descendant_count": 2,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "high",
+        "worst_severity_rank": 4
+      },
+      "semantic_layer": "mcp_server"
+    },
+    "server:snowflake": {
+      "aggregate": {
+        "by_type": {
+          "credential": 1,
+          "package": 2,
+          "tool": 1,
+          "vulnerability": 1
+        },
+        "descendant_count": 5,
+        "exposed_count": 0,
+        "finding_occurrence_count": 1,
+        "internet_exposed": false,
+        "issue_count": 1,
+        "severity_counts": {
+          "critical": 0,
+          "high": 1,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "critical",
+        "worst_severity_rank": 5
+      },
+      "semantic_layer": "mcp_server"
+    },
+    "store:ai-training": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "asset"
+    },
+    "tool:exec": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "tool"
+    },
+    "tool:post": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "tool"
+    },
+    "tool:query": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "tool"
+    },
+    "tool:repo-write": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "tool"
+    },
+    "user:contractor": {
+      "aggregate": {
+        "by_type": {},
+        "descendant_count": 0,
+        "exposed_count": 0,
+        "finding_occurrence_count": 0,
+        "internet_exposed": false,
+        "issue_count": 0,
+        "severity_counts": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0
+        },
+        "toxic_combo": false,
+        "toxic_count": 0,
+        "worst_severity": "none",
+        "worst_severity_rank": 0
+      },
+      "semantic_layer": "user"
+    }
+  },
+  "rollup": {
+    "aggregate_count_metadata": {
+      "additive": false,
+      "basis": "returned_entry_descendants",
+      "definition": "Filtered descendants of returned entries, excluding each entry itself; not an estate total.",
+      "descendant_memberships": 32,
+      "distinct_descendants": 24,
+      "distinct_finding_occurrences": 3,
+      "extra_memberships": 8,
+      "finding_occurrence_memberships": 4,
+      "occurrences_additive": false,
+      "reason": "",
+      "severity_basis": "issue_groups",
+      "severity_definition": "Distinct open finding issues among the scope's descendants: VEX-suppressed findings and rated non-finding nodes are excluded, and occurrences of one advisory on one package count once.",
+      "shared_descendants": 8,
+      "source_truncated": false
+    },
+    "completeness": {
+      "complete": true,
+      "returned": 10,
+      "sampled": false,
+      "status": "complete",
+      "total": 10,
+      "truncated": false
+    },
+    "created_at": "2026-06-03T20:30:00Z",
+    "edge_count_metadata": {
+      "connections_definition": "Each entry's connections count other returned entries it is linked to, before the row cap.",
+      "definition": "Aggregated non-containment container-to-container relationship rows in the roll-up source graph.",
+      "reason": "",
+      "returned": 10,
+      "source_total": 10,
+      "source_truncated": false,
+      "truncated": false
+    },
+    "edges": [
+      {
+        "count": 2,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "can_access": 1,
+          "hosted_on": 1
+        },
+        "relationships": [
+          "can_access",
+          "hosted_on"
+        ],
+        "source": "agent:developer-copilot",
+        "target": "provider:aws-prod"
+      },
+      {
+        "count": 2,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "accessed": 1,
+          "can_access": 1
+        },
+        "relationships": [
+          "accessed",
+          "can_access"
+        ],
+        "source": "agent:finance-rag",
+        "target": "dataset:finance-docs"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "bidirectional"
+        ],
+        "relationship_counts": {
+          "shares_server": 1
+        },
+        "relationships": [
+          "shares_server"
+        ],
+        "source": "agent:developer-copilot",
+        "target": "agent:sre-runbook"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "uses": 1
+        },
+        "relationships": [
+          "uses"
+        ],
+        "source": "agent:finance-rag",
+        "target": "model:gpt-prod"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "bidirectional"
+        ],
+        "relationship_counts": {
+          "shares_cred": 1
+        },
+        "relationships": [
+          "shares_cred"
+        ],
+        "source": "agent:sre-runbook",
+        "target": "agent:finance-rag"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "manages": 1
+        },
+        "relationships": [
+          "manages"
+        ],
+        "source": "policy:gateway-default-deny",
+        "target": "agent:developer-copilot"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "manages": 1
+        },
+        "relationships": [
+          "manages"
+        ],
+        "source": "provider:aws-prod",
+        "target": "policy:gateway-default-deny"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "can_access": 1
+        },
+        "relationships": [
+          "can_access"
+        ],
+        "source": "role:prod-admin",
+        "target": "agent:developer-copilot"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "assumes": 1
+        },
+        "relationships": [
+          "assumes"
+        ],
+        "source": "sa:jit-review",
+        "target": "role:prod-admin"
+      },
+      {
+        "count": 1,
+        "directions": [
+          "directed"
+        ],
+        "relationship_counts": {
+          "acted_as": 1
+        },
+        "relationships": [
+          "acted_as"
+        ],
+        "source": "user:contractor",
+        "target": "sa:jit-review"
+      }
+    ],
+    "filters": {
+      "exposed_only": false,
+      "min_severity": "",
+      "toxic_only": false
+    },
+    "mode": "rollup",
+    "orphan_summary": {
+      "by_type": {
+        "dataset": 1,
+        "model": 1,
+        "policy": 1,
+        "role": 1,
+        "service_account": 1,
+        "user": 1
+      },
+      "exposed_count": 0,
+      "internet_exposed": false,
+      "issue_count": 0,
+      "sample": [],
+      "severity_counts": {
+        "critical": 0,
+        "high": 0,
+        "info": 0,
+        "low": 0,
+        "medium": 0,
+        "none": 0
+      },
+      "shown": 6,
+      "total": 6,
+      "toxic_combo": false,
+      "toxic_count": 0,
+      "truncated": 0,
+      "worst_severity": "critical",
+      "worst_severity_rank": 5
+    },
+    "pagination": {
+      "has_more": false,
+      "limit": null,
+      "next_offset": null,
+      "offset": 0,
+      "returned": 10,
+      "total": 10
+    },
+    "scan_id": "scan-proof-ai-platform",
+    "summary": {
+      "container_count": 4,
+      "finding_occurrence_count": 3,
+      "issue_count": 3,
+      "issue_severity_counts": {
+        "critical": 1,
+        "high": 1,
+        "info": 0,
+        "low": 0,
+        "medium": 1,
+        "none": 0
+      },
+      "orphan_count": 6,
+      "orphan_shown_count": 6,
+      "orphan_truncated_count": 0,
+      "returned_top_level_count": 10,
+      "severity_basis": "issue_groups",
+      "top_level_count": 10,
+      "total_edges": 38,
+      "total_nodes": 34,
+      "total_nodes_source": 34
+    },
+    "tenant_id": "default",
+    "top_level": [
+      {
+        "aggregate": {
+          "by_type": {
+            "credential": 2,
+            "package": 2,
+            "server": 2,
+            "tool": 2,
+            "vulnerability": 1
+          },
+          "descendant_count": 9,
+          "exposed_count": 0,
+          "finding_occurrence_count": 1,
+          "internet_exposed": false,
+          "issue_count": 1,
+          "severity_counts": {
+            "critical": 0,
+            "high": 1,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "critical",
+          "worst_severity_rank": 5
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 3,
+          "relationship_count": 4
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 2,
+        "entity_type": "agent",
+        "has_children": true,
+        "id": "agent:finance-rag",
+        "is_container": true,
+        "label": "Finance RAG Agent",
+        "semantic_layer": "orchestration",
+        "severity": "high"
+      },
+      {
+        "aggregate": {
+          "by_type": {
+            "credential": 2,
+            "package": 1,
+            "server": 2,
+            "tool": 2,
+            "vulnerability": 1
+          },
+          "descendant_count": 8,
+          "exposed_count": 0,
+          "finding_occurrence_count": 1,
+          "internet_exposed": false,
+          "issue_count": 1,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 1,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "critical",
+          "worst_severity_rank": 5
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 4,
+          "relationship_count": 5
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 2,
+        "entity_type": "agent",
+        "has_children": true,
+        "id": "agent:developer-copilot",
+        "is_container": true,
+        "label": "Developer Copilot",
+        "semantic_layer": "orchestration",
+        "severity": "critical"
+      },
+      {
+        "aggregate": {
+          "by_type": {
+            "credential": 2,
+            "package": 1,
+            "server": 2,
+            "tool": 2,
+            "vulnerability": 1
+          },
+          "descendant_count": 8,
+          "exposed_count": 0,
+          "finding_occurrence_count": 1,
+          "internet_exposed": false,
+          "issue_count": 1,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 1,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "critical",
+          "worst_severity_rank": 5
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 2,
+          "relationship_count": 2
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 2,
+        "entity_type": "agent",
+        "has_children": true,
+        "id": "agent:sre-runbook",
+        "is_container": true,
+        "label": "SRE Runbook Agent",
+        "semantic_layer": "orchestration",
+        "severity": "high"
+      },
+      {
+        "aggregate": {
+          "by_type": {
+            "cluster": 1,
+            "container": 2,
+            "data_store": 1,
+            "environment": 1,
+            "package": 1,
+            "vulnerability": 1
+          },
+          "descendant_count": 7,
+          "exposed_count": 1,
+          "finding_occurrence_count": 1,
+          "internet_exposed": true,
+          "issue_count": 1,
+          "severity_counts": {
+            "critical": 1,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "critical",
+          "worst_severity_rank": 5
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 2,
+          "relationship_count": 3
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 2,
+        "entity_type": "provider",
+        "has_children": true,
+        "id": "provider:aws-prod",
+        "is_container": true,
+        "label": "AWS prod account",
+        "semantic_layer": "scope",
+        "severity": "medium"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 2,
+          "relationship_count": 2
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 0,
+        "entity_type": "role",
+        "has_children": false,
+        "id": "role:prod-admin",
+        "is_container": false,
+        "label": "prod-ai-admin",
+        "semantic_layer": "identity",
+        "severity": "critical"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 1,
+          "relationship_count": 2
+        },
+        "context": {},
+        "direct_child_count": 0,
+        "entity_type": "dataset",
+        "has_children": false,
+        "id": "dataset:finance-docs",
+        "is_container": false,
+        "label": "finance-board-rag-index",
+        "semantic_layer": "asset",
+        "severity": "high"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 2,
+          "relationship_count": 2
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 0,
+        "entity_type": "service_account",
+        "has_children": false,
+        "id": "sa:jit-review",
+        "is_container": false,
+        "label": "jit-prod-reviewer",
+        "semantic_layer": "identity",
+        "severity": "high"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 1,
+          "relationship_count": 1
+        },
+        "context": {
+          "environment": "prod"
+        },
+        "direct_child_count": 0,
+        "entity_type": "user",
+        "has_children": false,
+        "id": "user:contractor",
+        "is_container": false,
+        "label": "contractor-reviewer",
+        "semantic_layer": "user",
+        "severity": "high"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 1,
+          "relationship_count": 1
+        },
+        "context": {},
+        "direct_child_count": 0,
+        "entity_type": "model",
+        "has_children": false,
+        "id": "model:gpt-prod",
+        "is_container": false,
+        "label": "prod-reasoning-model",
+        "semantic_layer": "asset",
+        "severity": "medium"
+      },
+      {
+        "aggregate": {
+          "by_type": {},
+          "descendant_count": 0,
+          "exposed_count": 0,
+          "finding_occurrence_count": 0,
+          "internet_exposed": false,
+          "issue_count": 0,
+          "severity_counts": {
+            "critical": 0,
+            "high": 0,
+            "info": 0,
+            "low": 0,
+            "medium": 0,
+            "none": 0
+          },
+          "toxic_combo": false,
+          "toxic_count": 0,
+          "worst_severity": "none",
+          "worst_severity_rank": 0
+        },
+        "cloud_provider": "",
+        "cloud_provider_basis": "",
+        "connections": {
+          "connected_entry_count": 2,
+          "relationship_count": 2
+        },
+        "context": {},
+        "direct_child_count": 0,
+        "entity_type": "policy",
+        "has_children": false,
+        "id": "policy:gateway-default-deny",
+        "is_container": false,
+        "label": "default-deny gateway policy",
+        "semantic_layer": "identity",
+        "severity": "medium"
+      }
+    ]
+  },
+  "scope_descendants": {
+    "agent:developer-copilot": [
+      "cred:aws",
+      "cred:github",
+      "cve:urllib3",
+      "pkg:urllib3",
+      "server:filesystem",
+      "server:github",
+      "tool:exec",
+      "tool:repo-write"
+    ],
+    "agent:finance-rag": [
+      "cred:incident-webhook",
+      "cred:snowflake",
+      "cve:protobuf",
+      "pkg:langchain",
+      "pkg:protobuf",
+      "server:slack",
+      "server:snowflake",
+      "tool:post",
+      "tool:query"
+    ],
+    "agent:sre-runbook": [
+      "cred:aws",
+      "cred:incident-webhook",
+      "cve:urllib3",
+      "pkg:urllib3",
+      "server:filesystem",
+      "server:slack",
+      "tool:exec",
+      "tool:post"
+    ],
+    "cluster:eks-ai": [
+      "container:agent-gateway",
+      "container:copilot-portal",
+      "cve:next",
+      "pkg:next"
+    ],
+    "container:agent-gateway": [],
+    "container:copilot-portal": [
+      "cve:next",
+      "pkg:next"
+    ],
+    "cred:aws": [],
+    "cred:github": [],
+    "cred:incident-webhook": [],
+    "cred:snowflake": [],
+    "cve:next": [],
+    "cve:protobuf": [],
+    "cve:urllib3": [],
+    "dataset:finance-docs": [],
+    "env:prod-ai": [
+      "cluster:eks-ai",
+      "container:agent-gateway",
+      "container:copilot-portal",
+      "cve:next",
+      "pkg:next"
+    ],
+    "model:gpt-prod": [],
+    "pkg:langchain": [],
+    "pkg:next": [
+      "cve:next"
+    ],
+    "pkg:protobuf": [
+      "cve:protobuf"
+    ],
+    "pkg:urllib3": [
+      "cve:urllib3"
+    ],
+    "policy:gateway-default-deny": [],
+    "provider:aws-prod": [
+      "cluster:eks-ai",
+      "container:agent-gateway",
+      "container:copilot-portal",
+      "cve:next",
+      "env:prod-ai",
+      "pkg:next",
+      "store:ai-training"
+    ],
+    "role:prod-admin": [],
+    "sa:jit-review": [],
+    "server:filesystem": [
+      "cred:aws",
+      "cve:urllib3",
+      "pkg:urllib3",
+      "tool:exec"
+    ],
+    "server:github": [
+      "cred:github",
+      "tool:repo-write"
+    ],
+    "server:slack": [
+      "cred:incident-webhook",
+      "tool:post"
+    ],
+    "server:snowflake": [
+      "cred:snowflake",
+      "cve:protobuf",
+      "pkg:langchain",
+      "pkg:protobuf",
+      "tool:query"
+    ],
+    "store:ai-training": [],
+    "tool:exec": [],
+    "tool:post": [],
+    "tool:query": [],
+    "tool:repo-write": [],
+    "user:contractor": []
+  },
+  "scope_findings": {
+    "agent:developer-copilot": [
+      {
+        "issue_key": "occurrence:cve:urllib3",
+        "label": "CVE-2024-37891",
+        "node_ids": [
+          "cve:urllib3"
+        ],
+        "severity": "medium"
+      }
+    ],
+    "agent:finance-rag": [
+      {
+        "issue_key": "occurrence:cve:protobuf",
+        "label": "CVE-2025-4565",
+        "node_ids": [
+          "cve:protobuf"
+        ],
+        "severity": "high"
+      }
+    ],
+    "agent:sre-runbook": [
+      {
+        "issue_key": "occurrence:cve:urllib3",
+        "label": "CVE-2024-37891",
+        "node_ids": [
+          "cve:urllib3"
+        ],
+        "severity": "medium"
+      }
+    ],
+    "cluster:eks-ai": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "container:agent-gateway": [],
+    "container:copilot-portal": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "cred:aws": [],
+    "cred:github": [],
+    "cred:incident-webhook": [],
+    "cred:snowflake": [],
+    "cve:next": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "cve:protobuf": [
+      {
+        "issue_key": "occurrence:cve:protobuf",
+        "label": "CVE-2025-4565",
+        "node_ids": [
+          "cve:protobuf"
+        ],
+        "severity": "high"
+      }
+    ],
+    "cve:urllib3": [
+      {
+        "issue_key": "occurrence:cve:urllib3",
+        "label": "CVE-2024-37891",
+        "node_ids": [
+          "cve:urllib3"
+        ],
+        "severity": "medium"
+      }
+    ],
+    "dataset:finance-docs": [],
+    "env:prod-ai": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "model:gpt-prod": [],
+    "pkg:langchain": [],
+    "pkg:next": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "pkg:protobuf": [
+      {
+        "issue_key": "occurrence:cve:protobuf",
+        "label": "CVE-2025-4565",
+        "node_ids": [
+          "cve:protobuf"
+        ],
+        "severity": "high"
+      }
+    ],
+    "pkg:urllib3": [
+      {
+        "issue_key": "occurrence:cve:urllib3",
+        "label": "CVE-2024-37891",
+        "node_ids": [
+          "cve:urllib3"
+        ],
+        "severity": "medium"
+      }
+    ],
+    "policy:gateway-default-deny": [],
+    "provider:aws-prod": [
+      {
+        "issue_key": "occurrence:cve:next",
+        "label": "CVE-2025-29927",
+        "node_ids": [
+          "cve:next"
+        ],
+        "severity": "critical"
+      }
+    ],
+    "role:prod-admin": [],
+    "sa:jit-review": [],
+    "server:filesystem": [
+      {
+        "issue_key": "occurrence:cve:urllib3",
+        "label": "CVE-2024-37891",
+        "node_ids": [
+          "cve:urllib3"
+        ],
+        "severity": "medium"
+      }
+    ],
+    "server:github": [],
+    "server:slack": [],
+    "server:snowflake": [
+      {
+        "issue_key": "occurrence:cve:protobuf",
+        "label": "CVE-2025-4565",
+        "node_ids": [
+          "cve:protobuf"
+        ],
+        "severity": "high"
+      }
+    ],
+    "store:ai-training": [],
+    "tool:exec": [],
+    "tool:post": [],
+    "tool:query": [],
+    "tool:repo-write": [],
+    "user:contractor": []
+  }
+}

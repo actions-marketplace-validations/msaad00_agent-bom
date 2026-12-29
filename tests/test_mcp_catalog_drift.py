@@ -34,7 +34,7 @@ def test_live_mcp_server_lists_same_tool_names_as_server_card() -> None:
     pytest.importorskip("mcp", reason="mcp SDK not installed")
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     live_names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert live_names == server_card_tool_names()
 
@@ -51,7 +51,7 @@ def test_live_mcp_server_lists_same_resource_uris_as_server_card() -> None:
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.mcp_server_metadata import _SERVER_CARD_RESOURCES
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     live = {str(resource.uri) for resource in asyncio.run(server.list_resources())}
     assert live == {str(resource["uri"]) for resource in _SERVER_CARD_RESOURCES}
 
@@ -62,14 +62,14 @@ def test_live_mcp_server_lists_same_prompt_names_as_server_card() -> None:
     from agent_bom.mcp_server import create_mcp_server
     from agent_bom.mcp_server_metadata import _SERVER_CARD_PROMPTS
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     live = {prompt.name for prompt in asyncio.run(server.list_prompts())}
     assert live == {str(prompt["name"]) for prompt in _SERVER_CARD_PROMPTS}
 
 
 def test_no_write_tool_is_labeled_read_only() -> None:
     """A tool whose capability class set includes WRITE must never advertise
-    readOnlyHint=True — that mislabel tells a client the call is side-effect free
+    read_only_hint=True — that mislabel tells a client the call is side-effect free
     when it actually mutates state (see access_review / diff)."""
     offenders = []
     for tool in build_server_card()["tools"]:
@@ -77,7 +77,7 @@ def test_no_write_tool_is_labeled_read_only() -> None:
         annotations = tool.get("annotations", {}) or {}
         if "WRITE" in classes and annotations.get("readOnlyHint") is True:
             offenders.append(tool["name"])
-    assert not offenders, f"WRITE tools mislabeled readOnlyHint=True: {offenders}"
+    assert not offenders, f"WRITE tools mislabeled read_only_hint=True: {offenders}"
 
 
 def test_access_review_and_diff_are_labeled_write() -> None:
@@ -87,7 +87,7 @@ def test_access_review_and_diff_are_labeled_write() -> None:
         classes = set(tools[name].get("capability_classes", []))
         annotations = tools[name].get("annotations", {}) or {}
         assert "WRITE" in classes, f"{name} should be classified WRITE"
-        assert annotations.get("readOnlyHint") is not True, f"{name} must not be readOnlyHint=True"
+        assert annotations.get("readOnlyHint") is not True, f"{name} must not be read_only_hint=True"
     # diff prunes/deletes older reports → destructive.
     assert tools["diff"]["annotations"].get("destructiveHint") is True
 
@@ -107,10 +107,49 @@ def test_live_access_review_and_diff_annotations_are_not_read_only() -> None:
     pytest.importorskip("mcp", reason="mcp SDK not installed")
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
     for name in ("access_review", "diff"):
         annotations = getattr(tools[name], "annotations", None)
         assert annotations is not None, f"{name} should carry annotations"
-        assert annotations.readOnlyHint is not True, f"{name} live annotation must not be readOnlyHint=True"
-    assert tools["diff"].annotations.destructiveHint is True
+        assert annotations.read_only_hint is not True, f"{name} live annotation must not be read_only_hint=True"
+    assert tools["diff"].annotations.destructive_hint is True
+
+
+def test_tool_risk_assessment_is_labeled_as_process_execution() -> None:
+    """Runtime stdio discovery can launch a configured process and needs approval."""
+    tool = {item["name"]: item for item in build_server_card()["tools"]}["tool_risk_assessment"]
+    classes = set(tool.get("capability_classes", []))
+    annotations = tool.get("annotations", {}) or {}
+
+    assert "PROCESS_EXECUTION" in classes
+    assert annotations.get("readOnlyHint") is False
+    assert annotations.get("destructiveHint") is True
+
+
+def test_live_tool_risk_assessment_requires_opt_in_and_operator_approval() -> None:
+    pytest.importorskip("mcp", reason="mcp SDK not installed")
+    from agent_bom.mcp_server import create_mcp_server
+
+    server = create_mcp_server(profile="full")
+    tool = {item.name: item for item in asyncio.run(server.list_tools())}["tool_risk_assessment"]
+    properties = tool.input_schema["properties"]
+
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.destructive_hint is True
+    assert properties["allow_command_execution"]["default"] is False
+
+
+@pytest.mark.parametrize("name", ["runtime_evidence_ingest", "ingest_external_scan"])
+def test_ingestion_card_annotations_match_live_write_contract(name: str) -> None:
+    """Registry cards must not soften the live ingestion write annotations."""
+
+    from agent_bom.mcp_server import create_mcp_server
+
+    tools = {tool.name: tool for tool in asyncio.run(create_mcp_server(profile="full").list_tools())}
+    card_tools = {tool["name"]: tool for tool in build_server_card(profile="full")["tools"]}
+    live = tools[name].annotations
+    assert live is not None
+    assert live.read_only_hint is False
+    for field in ("readOnlyHint", "destructiveHint", "idempotentHint"):
+        assert card_tools[name]["annotations"][field] == live.model_dump(by_alias=True)[field]

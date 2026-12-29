@@ -38,7 +38,6 @@ from dataclasses import dataclass
 
 from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
 from agent_bom.graph.attack_path_fusion import (
-    _TRAVERSABLE_RELS,
     _edge_boost,
     _is_crown_jewel,
     _is_entry,
@@ -46,6 +45,7 @@ from agent_bom.graph.attack_path_fusion import (
     _node_boost,
     _rel,
     _summary,
+    traversal_steps,
 )
 from agent_bom.graph.container import AttackPath, Campaign, UnifiedGraph
 from agent_bom.graph.node import UnifiedNode
@@ -133,12 +133,23 @@ def _campaign_id(graph: UnifiedGraph, jewel: UnifiedNode | None, jewel_id: str) 
     return "campaign-" + hashlib.sha256(seed).hexdigest()[:16]
 
 
+def _partitions_and_entries(graph: UnifiedGraph) -> tuple[dict[str, str], list[UnifiedNode]]:
+    """One read-only pass: a store-backed scan costs a parse per node."""
+    partition_of: dict[str, str] = {}
+    entries: list[UnifiedNode] = []
+    for node in graph.iter_nodes():
+        partition_of[node.id] = _partition_key(node)
+        if _is_entry(node):
+            entries.append(node)
+    return partition_of, entries
+
+
 def compute_partitioned_campaigns(graph: UnifiedGraph) -> PartitionedCampaignResult:
     """Bounded, partitioned campaign computation. Never raises; never over-claims."""
     node_count = len(graph.nodes)
     reason_codes: set[str] = {"partitioned"}
 
-    partition_of: dict[str, str] = {nid: _partition_key(n) for nid, n in graph.nodes.items()}
+    partition_of, entry_candidates = _partitions_and_entries(graph)
     partitions = sorted(set(partition_of.values()))
     if len(partitions) > _MAX_PARTITIONS:
         reason_codes.add("partition_cap_reached")
@@ -146,7 +157,7 @@ def compute_partitioned_campaigns(graph: UnifiedGraph) -> PartitionedCampaignRes
     else:
         kept = set(partitions)
 
-    entries = [n for n in graph.nodes.values() if _is_entry(n) and partition_of[n.id] in kept]
+    entries = [n for n in entry_candidates if partition_of[n.id] in kept]
     entry_count = len(entries)
     entries.sort(key=lambda n: (-n.risk_score, n.id))
     if entry_count > _MAX_ENTRIES:
@@ -283,10 +294,7 @@ def _explore_partition(
             reason_codes.add("depth_cap_reached")
             return
 
-        for edge in graph.adjacency.get(node_id, []):
-            if _rel(edge) not in _TRAVERSABLE_RELS:
-                continue
-            nxt = edge.target
+        for edge, nxt in traversal_steps(graph, node_id):
             if nxt in prefix_set or nxt in hops:
                 continue
             target = graph.nodes.get(nxt)
@@ -347,7 +355,7 @@ def _cluster_campaigns(
         members.sort(key=lambda p: (p.composite_risk, len(p.hops)), reverse=True)
         jewel = graph.nodes.get(jewel_id)
         top = members[0]
-        exploitability = round(max(p.composite_risk for p in members), 2)
+        priority_score = round(max(p.composite_risk for p in members), 2)
         _reward, prize = _jewel_reward(jewel) if jewel is not None else (0.0, "sensitive data")
         owner = ""
         if jewel is not None:
@@ -362,8 +370,10 @@ def _cluster_campaigns(
                 partition=partition_of.get(jewel_id, ""),
                 owner=owner or "unknown",
                 business_impact=prize,
-                exploitability=exploitability,
-                expected_risk_reduction=exploitability,
+                exploitability=None,
+                expected_risk_reduction=None,
+                priority_score=priority_score,
+                priority_method="structural_path_rank.v1",
                 path_count=len(members),
                 top_path_summary=top.summary,
                 cross_partition=cross_partition,
@@ -371,5 +381,5 @@ def _cluster_campaigns(
                 member_paths=[f"{p.source}->{p.target}" for p in members],
             )
         )
-    campaigns.sort(key=lambda c: (c.exploitability, c.path_count, c.campaign_id), reverse=True)
+    campaigns.sort(key=lambda c: (c.priority_score if c.priority_score is not None else -1, c.path_count, c.campaign_id), reverse=True)
     return campaigns

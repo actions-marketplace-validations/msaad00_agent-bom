@@ -4,95 +4,15 @@ from __future__ import annotations
 
 from enum import Enum
 
+from agent_bom.core.entity_types import EntityType as EntityType
 
-class EntityType(str, Enum):
-    """Node entity types, mapped to OCSF classes."""
-
-    # Inventory entities (OCSF Category 5)
-    AGENT = "agent"
-    SERVER = "server"
-    PACKAGE = "package"
-    TOOL = "tool"
-    TOOL_CALL = "tool_call"
-    MODEL = "model"
-    DATASET = "dataset"
-    # AI orchestration / observability stack (LangChain, LangGraph, Langfuse, …)
-    # First-class BOM entity — not only metadata on agents/packages.
-    FRAMEWORK = "framework"
-    CONTAINER = "container"
-    CLOUD_RESOURCE = "cloud_resource"
-    RESOURCE = "resource"
-    SOURCE_FILE = "source_file"
-    CODE_MODULE = "code_module"
-    CONFIG_FILE = "config_file"
-    EXTERNAL_IMPORT = "external_import"
-    CI_JOB = "ci_job"
-    # Repository folder/file structure — a directory node forms the CODE-layer
-    # containment backbone (repo root → sub-directory → file) so a code/project
-    # scan renders folder structure the way the cloud graph renders the
-    # org → account → resource hierarchy. Materialised by the repo-structure
-    # overlay from the project inventory; CONTAINS edges build the tree and the
-    # estate roll-up collapses deep trees the same way it collapses the cloud
-    # CONTAINS hierarchy.
-    DIRECTORY = "directory"
-
-    # Finding entities (OCSF Category 2)
-    VULNERABILITY = "vulnerability"
-    MISCONFIGURATION = "misconfiguration"
-
-    # Inventory but security-relevant (OCSF Category 5, NOT findings)
-    CREDENTIAL = "credential"
-    CREDENTIAL_REF = "credential_ref"
-
-    # Identity & governance (OCSF Category 5)
-    ORG = "org"
-    ACCOUNT = "account"
-    USER = "user"
-    GROUP = "group"
-    ROLE = "role"
-    POLICY = "policy"
-    SERVICE_ACCOUNT = "service_account"
-    SERVICE_PRINCIPAL = "service_principal"
-    FEDERATED_IDENTITY = "federated_identity"
-
-    # Agent-identity governance control plane (OCSF Category 3) — these make the
-    # cost/identity/drift side stores traversable as first-class graph nodes so
-    # attack paths can run agent → identity → grant → tool → vulnerable-package.
-    MANAGED_IDENTITY = "managed_identity"  # an agent-bom-issued agent identity
-    ACCESS_GRANT = "access_grant"  # a time-bound JIT access grant
-    ACCESS_POLICY = "access_policy"  # a conditional/context-aware access policy
-    BLUEPRINT = "blueprint"  # a persisted, approved AI-system blueprint (versioned)
-
-    # Behavioral drift (OCSF Category 2 — detection finding)
-    DRIFT_INCIDENT = "drift_incident"
-
-    # Cloud-CNAPP primitives (network exposure + data) — make internet exposure
-    # and path-to-sensitive-data first-class for attack-path traversal.
-    DATA_STORE = "data_store"  # database / bucket / data lake holding data at rest
-
-    # Network-edge primitive — an API gateway / managed front-door that fronts an
-    # exposed resource. Populated from live cloud inventory (AWS API Gateway, GCP
-    # API Gateway/Apigee, Azure API Management) so the API_GATEWAY semantic layer
-    # carries real nodes and a WAF/gateway in front of a resource refines its
-    # exposure verdict via the PROTECTS edge.
-    API_GATEWAY = "api_gateway"
-
-    # Application Security Posture Management (ASPM) — an application is the
-    # correlation root that AppSec findings (SCA / secrets / IaC / container /
-    # CI-CD / AI-BOM) are grouped and rolled up around. Derived per
-    # service/repo/manifest-root by the ASPM overlay (OCSF Category 5 inventory).
-    APPLICATION = "application"
-
-    # Organizational hierarchy
-    PROVIDER = "provider"
-    ENVIRONMENT = "environment"
-    FLEET = "fleet"
-    CLUSTER = "cluster"
+__all__ = ["EntityType", "GraphLayout", "GraphSemanticLayer", "NodeStatus", "RelationshipType", "entity_type_value"]
 
 
 class GraphSemanticLayer(str, Enum):
     """Operator-facing AI system layers used to group graph entities."""
 
+    SCOPE = "scope"
     USER = "user"
     IDENTITY = "identity"
     APP = "app"
@@ -109,11 +29,18 @@ class GraphSemanticLayer(str, Enum):
     CI = "ci"
 
 
+def entity_type_value(entity_type: object) -> str:
+    """The stored string for a node type, whether it is an enum member or already text."""
+    return entity_type.value if isinstance(entity_type, EntityType) else str(entity_type)
+
+
 class RelationshipType(str, Enum):
     """Edge relationship types across all graph surfaces."""
 
     # ── Static inventory ──
-    HOSTS = "hosts"  # provider → agent
+    PLATFORM_FOR = "platform_for"  # provider → agent platform association, not execution hosting
+    HOSTS = "hosts"  # infrastructure → hosted inventory
+    HOSTED_ON = "hosted_on"  # workload (agent/server/container) → host it runs on
     USES = "uses"  # agent → server
     USES_FRAMEWORK = "uses_framework"  # agent → framework (LangChain/LangGraph/…)
     DEPENDS_ON = "depends_on"  # server → package; framework → package
@@ -124,13 +51,13 @@ class RelationshipType(str, Enum):
     CONTAINS = "contains"  # container → package
     IMPORTS = "imports"  # source file/module → external import/module
     DEFINES = "defines"  # source file → module/component/tool
-    RUNS = "runs"  # CI job → scanner/workflow/tool
+    RUNS = "runs"  # CI job → scanner/workflow/tool; workload container → image it pins by digest
     CONFIGURES = "configures"  # config file → agent/server/CI job
     OBSERVES = "observes"  # observability framework → agent/server (Langfuse-class)
 
     # ── Vulnerability ──
     AFFECTS = "affects"  # vulnerability → package (reverse)
-    VULNERABLE_TO = "vulnerable_to"  # package/server → vulnerability
+    VULNERABLE_TO = "vulnerable_to"  # asset → vulnerability/configuration finding
     EXPLOITABLE_VIA = "exploitable_via"  # vulnerability → tool/credential
     REMEDIATES = "remediates"  # package/fixed package → vulnerability
     TRIGGERS = "triggers"  # vulnerability → misconfiguration/risk condition
@@ -154,15 +81,17 @@ class RelationshipType(str, Enum):
 
     # ── Agent-identity governance (control plane → graph) ──
     AUTHENTICATES_AS = "authenticates_as"  # agent → managed_identity
+    ROLE_BINDING = "role_binding"  # recorded cloud role at a scope, never an access path
     SCOPED_TO = "scoped_to"  # managed_identity/access_grant/drift_incident → tool
     GOVERNS = "governs"  # access_policy → agent/managed_identity/tool
     EXHIBITS_DRIFT = "exhibits_drift"  # agent ↔ drift_incident (bidirectional)
+    EVALUATES = "evaluates"  # eval_suite → agent/model it targets (declared in the eval's files)
 
     # ── Cloud-CNAPP: network exposure, data reachability, effective permissions ──
     EXPOSED_TO = "exposed_to"  # resource/server/agent → network/resource (public/internet reach)
     STORES = "stores"  # cloud_resource/data_store/server → dataset/data_store (data at rest)
     HAS_PERMISSION = "has_permission"  # principal/managed_identity → resource/data_store/tool (effective)
-    PROTECTS = "protects"  # waf/api_gateway → resource it fronts (mitigates internet exposure)
+    PROTECTS = "protects"  # security control → associated resource (effectiveness requires evidence)
 
     # ── Runtime events (dynamic) ──
     ACTED_AS = "acted_as"  # user/service principal → agent (runtime identity)
@@ -171,6 +100,8 @@ class RelationshipType(str, Enum):
     USED_CREDENTIAL = "used_credential"  # tool call → credential reference (runtime)
     ACCESSED = "accessed"  # tool/tool call → resource (runtime)
     DELEGATED_TO = "delegated_to"  # agent → agent (runtime)
+    TRACE_STEP = "trace_step"  # asset → next asset one correlated multi-source trace touched (recorded)
+    RECORDED_ACTIVITY = "recorded_activity"  # reported actor → target; recorded association, never execution or authority
 
     # ── Cross-environment correlation (#1892) ──
     # CORRELATES_WITH is reserved for HIGH-confidence local↔cloud agent

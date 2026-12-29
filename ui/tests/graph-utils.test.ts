@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { GraphDiffResponse } from "@/lib/api-types";
 
 import { GraphNodeKind, GRAPH_NODE_KIND_META } from "@/lib/graph-schema";
 import {
+  diffChangeCounts,
   countVisiblePathHops,
   legendItemForNodeType,
   legendItemsForVisibleNodes,
@@ -24,6 +26,15 @@ it("keeps relationship labels screen-readable across zoom levels", () => {
   const distant = relationshipEdgeLabelPresentation({ zoom: 0.4 });
   const close = relationshipEdgeLabelPresentation({ zoom: 1.6 });
   expect(Number(distant.labelStyle?.fontSize)).toBeGreaterThan(Number(close.labelStyle?.fontSize));
+  expect(Number(distant.labelStyle?.fontSize) * 0.4).toBeGreaterThanOrEqual(12);
+});
+
+it("uses opaque theme-aware relationship labels in the app and captures", () => {
+  for (const captureMode of [false, true]) {
+    const presentation = relationshipEdgeLabelPresentation({ captureMode });
+    expect(presentation.labelBgStyle).toMatchObject({ fill: "var(--surface-metric)", fillOpacity: 1 });
+    expect(presentation.labelStyle?.fill).toBe("var(--foreground)");
+  }
 });
 
 describe("graph utility metadata", () => {
@@ -118,7 +129,7 @@ describe("graph utility metadata", () => {
     expect(focused[0]!.style?.opacity).toBeLessThan(0.1);
     expect(focused[1]!.style?.opacity).toBeGreaterThan(0.9);
     expect(focused[1]!.style?.strokeWidth).toBeGreaterThanOrEqual(2.6);
-    expect(focused[1]!.label).toBe("Has CVE");
+    expect(focused[1]!.label).toBe("Has finding");
     expect(focused[1]!.labelStyle).toMatchObject({ fontSize: 12 });
     expect(focused[1]!.ariaLabel).toMatch(/relationship from Package to CVE-2026-0001/i);
     expect(focused[1]!.ariaLabel).not.toMatch(/\bb\b|\bc\b/);
@@ -228,4 +239,96 @@ describe("readableGraphEdges label density", () => {
     expect(accessible.every((edge) => edge.label === undefined)).toBe(true);
     expect(accessible.every((edge) => Boolean(edge.ariaLabel))).toBe(true);
   });
+
+  it("preserves caller-owned label presentation during the accessibility pass", () => {
+    const [accessible] = readableGraphEdges([{
+      id: "a-b",
+      source: "a",
+      target: "b",
+      label: "Uses",
+      labelShowBg: true,
+      labelBgPadding: [9, 5],
+      labelBgBorderRadius: 8,
+      labelBgStyle: { fill: "#111827" },
+      labelStyle: { fill: "#f9fafb", fontSize: 22, fontWeight: 700 },
+      data: { relationship: "uses" },
+    }], undefined, {
+      captureMode: true,
+      preserveVisualStyle: true,
+      preserveLabelState: true,
+    });
+
+    expect(accessible?.labelStyle).toEqual({ fill: "#f9fafb", fontSize: 22, fontWeight: 700 });
+    expect(accessible?.labelBgPadding).toEqual([9, 5]);
+    expect(accessible?.labelBgBorderRadius).toBe(8);
+    expect(accessible?.labelBgStyle).toEqual({ fill: "#111827" });
+  });
+});
+
+it("names every relationship in a small neighborhood without hover", () => {
+  const relationships = ["can_access", "uses", "depends_on", "vulnerable_to", "shares_server"];
+  const edges = readableGraphEdges(relationships.map((relationship, i) => ({
+    id: `e${i}`, source: `n${i}`, target: `n${i + 1}`, data: { relationship },
+  })), null, { maxLabeledEdges: 24 });
+  expect(edges.every(edge => typeof edge.label === "string" && edge.label.length > 0)).toBe(true);
+  expect(edges[4]?.label).not.toMatch(/delegat|invok|execut/i);
+});
+
+it("qualifies configured and unverified delegation in visible and accessible labels", () => {
+  for (const [evidenceMode, expected] of [["static", "Configured delegation"], ["unknown", "Delegation (unverified)"], ["runtime", "Delegated To · observed"]]) {
+    const [edge] = readableGraphEdges([{
+      id: "delegation", source: "planner", target: "worker",
+      data: {relationship: "delegated_to", evidenceMode},
+    }]);
+    expect(edge?.label).toBe(expected);
+    expect(edge?.ariaLabel).toContain(expected);
+  }
+});
+
+describe("diffChangeCounts", () => {
+  const capped: GraphDiffResponse = {
+    nodes_added: [{ id: "vuln:a", entity_type: "vulnerability", label: "a", status: "", severity: "", severity_id: 0, risk_score: 0 }],
+    nodes_removed: [],
+    nodes_changed: [],
+    edges_added: [],
+    edges_removed: [],
+    truncated: true,
+    summary: {
+      totals: {
+        nodes: { added: 2683, removed: 3, changed: 2 },
+        edges: { added: 15066, removed: 4, changed: 10 },
+      },
+    },
+  };
+
+  it("reports the server's exact totals when the lists are capped", () => {
+    expect(diffChangeCounts(capped)).toEqual({
+      nodesAdded: 2683,
+      nodesRemoved: 3,
+      nodesChanged: 2,
+      edgesAdded: 15066,
+      edgesRemoved: 4,
+      truncated: true,
+    });
+  });
+
+  it("falls back to list lengths for responses without a summary", () => {
+    const legacy: GraphDiffResponse = { ...capped, summary: undefined, truncated: undefined };
+    expect(diffChangeCounts(legacy)).toMatchObject({ nodesAdded: 1, edgesAdded: 0, truncated: false });
+    expect(diffChangeCounts(null).nodesAdded).toBe(0);
+  });
+});
+
+
+it("retains canonical legend types and layers across a shared renderer", () => {
+  const entries = legendItemsForVisibleNodes([
+    { data: { nodeType: "container", entityType: "application" } },
+    { data: { nodeType: "container", entityType: "container" } },
+    { data: { nodeType: "package", entityType: "external_import" } },
+  ]);
+  expect(entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: "Application", layer: "app" }),
+    expect.objectContaining({ label: "Container", layer: "infra" }),
+    expect.objectContaining({ label: "External Import", layer: "code" }),
+  ]));
 });

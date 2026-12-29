@@ -1,30 +1,17 @@
 "use client";
 
+import { pathHasFinding, pathRiskBasisLabel } from "@/lib/path-risk-basis";
+import { countLabel } from "@/lib/count-label";
 import Link from "next/link";
-import { useState } from "react";
-import type { LucideIcon } from "lucide-react";
-import {
-  Bot,
-  Bug,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Database,
-  GitBranch,
-  KeyRound,
-  List,
-  Network,
-  Package,
-  Server,
-  ShieldAlert,
-  Wrench,
-} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CheckCircle2, ChevronDown, ChevronRight } from "lucide-react";
+import { ASSET_KINDS } from "@/lib/asset-icon-registry";
+import { exposureHopAssetKind } from "@/lib/exposure-hop-kind";
 import {
   exposurePathKey,
   pathDisplayTitle,
   pathFixLabel,
   pathSpanLabel,
-  type ExposureEntityRef,
   type ExposureEntityRole,
   type ExposurePath,
 } from "@/lib/exposure-path";
@@ -33,11 +20,21 @@ import { formatExposureEntityTitle } from "@/lib/entity-display";
 import {
   COLLAPSED_HOPS_NODE_ID,
   buildPathGraphLayout,
+  humanizeRelationship,
   shouldCollapsePath,
   wrapGraphText,
   truncateGraphText,
 } from "@/lib/exposure-path-graph-layout";
 import { ExposurePathNeighborExplorer } from "@/components/exposure-path-neighbor-explorer";
+import { PathInvestigationTabs } from "@/components/path-investigation-tabs";
+import { ExposurePathRelationships } from "@/components/exposure-path-relationships";
+import { AdvisoryIdText } from "@/components/graph-segmented-label";
+import {
+  PathToolbarLeadProvider,
+  PathViewToggle,
+  usePathToolbarLead,
+  type ExposurePathView,
+} from "@/components/path-view-toolbar";
 
 export interface ExposurePathCommandAction {
   title: string;
@@ -45,77 +42,33 @@ export interface ExposurePathCommandAction {
   href: string;
 }
 
-/**
- * Which single representation of the selected path is shown. The command center
- * used to stack the path DAG, the neighbor list, and a full interactive graph
- * all at once; the toggle collapses that to one view at a time.
- */
-export type ExposurePathView = "path" | "graph" | "list";
+export type { ExposurePathView } from "@/components/path-view-toolbar";
 
-const PATH_VIEW_ITEMS: { key: ExposurePathView; label: string; icon: LucideIcon }[] = [
-  { key: "path", label: "Path", icon: GitBranch },
-  { key: "graph", label: "Graph", icon: Network },
-  { key: "list", label: "List", icon: List },
-];
-
-function PathViewToggle({
-  view,
-  onChange,
-}: {
-  view: ExposurePathView;
-  onChange: (next: ExposurePathView) => void;
-}) {
-  return (
-    <div
-      role="group"
-      aria-label="Exposure path view"
-      className="inline-flex items-center overflow-hidden rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)]"
-    >
-      {PATH_VIEW_ITEMS.map(({ key, label, icon: Icon }) => {
-        const active = view === key;
-        return (
-          <button
-            key={key}
-            type="button"
-            onClick={() => onChange(key)}
-            aria-pressed={active}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium transition ${
-              active
-                ? "bg-emerald-600 text-white"
-                : "text-[color:var(--text-secondary)] hover:text-[color:var(--foreground)]"
-            }`}
-          >
-            <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-const ROLE_META: Record<ExposureEntityRole, { label: string; icon: LucideIcon; tint: string }> = {
-  agent: { label: "Agent", icon: Bot, tint: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200" },
-  server: { label: "Server", icon: Server, tint: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-200" },
-  package: { label: "Package", icon: Package, tint: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-200" },
-  finding: { label: "Finding", icon: Bug, tint: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-200" },
-  credential: { label: "Credential", icon: KeyRound, tint: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-200" },
-  tool: { label: "Tool", icon: Wrench, tint: "border-purple-500/30 bg-purple-500/10 text-purple-700 dark:text-purple-200" },
-  environment: { label: "Environment", icon: Database, tint: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-200" },
-  cluster: { label: "Cluster", icon: Database, tint: "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-200" },
-  unknown: { label: "Entity", icon: ShieldAlert, tint: "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-200" },
+const ROLE_META: Record<ExposureEntityRole, { label: string; tint: string }> = {
+  agent: { label: "Agent", tint: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200" },
+  server: { label: "Server", tint: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-200" },
+  package: { label: "Package", tint: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-200" },
+  finding: { label: "Finding", tint: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-200" },
+  credential: { label: "Credential", tint: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-200" },
+  tool: { label: "Tool", tint: "border-purple-500/30 bg-purple-500/10 text-purple-700 dark:text-purple-200" },
+  environment: { label: "Environment", tint: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-200" },
+  cluster: { label: "Cluster", tint: "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-200" },
+  unknown: { label: "Entity", tint: "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-200" },
 };
 
 export function ExposurePathCommandCenter({
   path,
+  title,
   actions = [],
   scanId,
   view: controlledView,
   onViewChange,
   graphSlot,
   techniquesSlot,
+  detailsSlot,
 }: {
   path: ExposurePath;
+  title?: string | undefined;
   actions?: ExposurePathCommandAction[] | undefined;
   scanId?: string | undefined;
   /** Controlled active view. When omitted the component owns the state. */
@@ -134,24 +87,41 @@ export function ExposurePathCommandCenter({
    */
   graphSlot?: React.ReactNode | undefined;
   /**
-   * Mapped ATT&CK/ATLAS kill-chain for the selected path, rendered under the
-   * path view. Fed from the raw AttackPath (the transformed ExposurePath does
-   * not carry technique mappings); renders nothing when the path has none.
+   * Compact, decision-relevant proof rendered directly under the path.
    */
   techniquesSlot?: React.ReactNode | undefined;
+  /** Technical analysis retained behind the Evidence & relationships disclosure. */
+  detailsSlot?: React.ReactNode | undefined;
 }) {
-  const [internalView, setInternalView] = useState<ExposurePathView>("path");
+  const [internalView, setInternalView] = useState<ExposurePathView>("graph");
   const view = controlledView ?? internalView;
+  const graphViewRef = useRef<HTMLElement>(null);
   const setView = (next: ExposurePathView) => {
     if (!controlledView) setInternalView(next);
     onViewChange?.(next);
+    if (next === "graph" && view === "graph") {
+      graphViewRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+    }
   };
+  const committedView = useRef(view);
+  useLayoutEffect(() => {
+    // Controlled view updates can commit after an event's animation frame.
+    // Scroll only once the graph section is mounted, before painting it, and
+    // only for a switch: the initial view must leave the page title in place.
+    if (committedView.current === view) return;
+    committedView.current = view;
+    if (view === "graph") graphViewRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+  }, [view]);
   const fixLabel = pathFixLabel(path);
   const evidence = path.evidence;
-  const pathSummary =
-    path.summary ||
-    "A reachable package or service on this path inherits downstream credential and tool exposure from the agent runtime.";
   const primaryAction = actions[0];
+  const findingLabel = path.findings[0] && !/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i.test(path.findings[0]) ? path.findings[0] : undefined;
+  // Source prose can claim reachability or impact that the receipts do not assess.
+  const headline = `${formatExposureEntityTitle(path.source.label, path.source.role)} → ${formatExposureEntityTitle(path.target.label, path.target.role)}`;
+  const packageHop = path.hops.find((hop) => hop.role === "package");
+  const contextLabel = [findingLabel, packageHop?.label]
+    .filter((label): label is string => typeof label === "string" && !headline.includes(label))
+    .join(" · ");
   const severityTone =
     path.severity === "critical"
       ? "from-red-500/80 via-red-500/20 to-transparent"
@@ -159,52 +129,71 @@ export function ExposurePathCommandCenter({
         ? "from-orange-500/70 via-orange-500/15 to-transparent"
         : "from-sky-500/50 via-sky-500/10 to-transparent";
 
+  const toggle = <PathViewToggle view={view === "path" ? "graph" : view} onChange={setView} />;
+  const toolbarLead = usePathToolbarLead(toggle);
+  const graphHostsToggle = toolbarLead.claimed && view !== "list";
+
   return (
-    <div className="relative overflow-hidden rounded-2xl border border-[color:var(--border-subtle)] bg-[linear-gradient(160deg,var(--surface),var(--surface-elevated))] shadow-xl shadow-black/20">
-      <div className={`absolute inset-y-0 left-0 w-1 bg-gradient-to-b ${severityTone}`} aria-hidden="true" />
-      <div className="space-y-5 p-4 pl-5 sm:p-5 sm:pl-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="w-full min-w-0 space-y-2 sm:flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-full border border-red-500/35 bg-red-500/12 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-red-700 dark:text-red-200">
-                {String(path.severity)} risk
-              </span>
-              {evidence?.isKev ? (
-                <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-amber-700 dark:text-amber-200">
-                  CISA KEV
+    <PathToolbarLeadProvider value={toolbarLead.value}>
+    <div data-testid="selected-exposure-path" className="ep-root">
+      <div className={`ep-severity-rail ${severityTone}`} aria-hidden="true" />
+      <div className="ep-body">
+        <div className="ep-header">
+          <details className="ep-header-details">
+            <summary className="ep-header-summary">
+              <span className="ep-header-copy">
+                <span className="ep-badges">
+                  <h2 className="ep-outcome-title"><AdvisoryIdText text={headline} /></h2>
+                  {pathHasFinding(path) ? <span className="ep-severity" data-severity={String(path.severity).toLowerCase()}>
+                    {String(path.severity)} severity
+                  </span> : <span className="ep-basis" data-testid="path-risk-basis" title="No finding is on this path; its rank rests on this recorded basis.">
+                    Risk basis · {pathRiskBasisLabel(path.reachabilityBasis)}
+                  </span>}
+                  {evidence?.isKev ? <span className="ep-kev">CISA KEV</span> : null}
                 </span>
-              ) : null}
+                <span className="ep-header-context">Path context &amp; evidence · {pathSpanLabel(path.hops.length)}{path.affectedAgents.length > 0 && <> · {countLabel(path.affectedAgents.length, "agent")} on this path</>}</span>
+              </span>
+              <ChevronDown className="ep-chevron" aria-hidden="true" />
+            </summary>
+            <div className="ep-header-details-body">
+              <div className="ep-metrics">
+                {contextLabel && <span className="py-1 font-medium" data-testid="path-finding-context">{contextLabel}</span>}
+                <MetricPill label="Path priority" value={path.riskScore.toFixed(1)} tone="red" />
+                <MetricPill label="Path span" value={pathSpanLabel(path.hops.length)} />
+                <MetricPill label="Agents" value={String(path.affectedAgents.length)} />
+                {fixLabel ? <MetricPill label="Fix" value={fixLabel} tone="green" /> : null}
+              </div>
+              <section aria-label="Path evidence assessment" className="space-y-1 border-t border-[color:var(--border-subtle)] pt-3">
+                <dl className="ep-assessment-grid">
+                  <div className="flex flex-wrap items-baseline gap-x-2"><dt className="text-sm text-[color:var(--text-secondary)]">Reachability</dt><dd className="text-sm font-medium capitalize">{path.evidenceDimensions?.reachability.verdict ?? "Unknown"}</dd></div>
+                  <div className="flex flex-wrap items-baseline gap-x-2"><dt className="text-sm text-[color:var(--text-secondary)]">Exploitability</dt><dd className="text-sm font-medium capitalize">{path.evidenceDimensions?.exploitability.verdict?.replaceAll("_", " ") ?? "Not assessed"}</dd></div>
+                  <div className="flex flex-wrap items-baseline gap-x-2"><dt className="text-sm text-[color:var(--text-secondary)]">Assessment completeness</dt><dd className="text-sm font-medium capitalize">{path.evidenceDimensions?.completeness.status ?? "Unavailable"}</dd></div>
+                </dl>
+              </section>
             </div>
-            <h2 className="sr-only">{pathDisplayTitle(path)}</h2>
-            <ExposurePathHopTitle hops={path.hops.length > 0 ? path.hops : [path.source, path.target]} />
-            <p
-              title={pathSummary}
-              className="line-clamp-3 max-w-3xl text-sm leading-6 text-[color:var(--text-secondary)] sm:line-clamp-2"
-            >
-              {pathSummary}
-            </p>
-          </div>
-          <div className="grid w-full grid-cols-3 gap-2 text-xs sm:w-auto sm:grid-cols-4">
-            <MetricPill label="Path risk" value={path.riskScore.toFixed(1)} tone="red" />
-            <MetricPill label="Path span" value={pathSpanLabel(path.hops.length)} />
-            <MetricPill label="Agents" value={String(path.affectedAgents.length)} />
-            {fixLabel ? <MetricPill label="Fix" value={fixLabel} tone="green" /> : null}
-          </div>
+          </details>
+          {primaryAction && (
+            <div className="ep-header-action">
+              <Link
+                prefetch={false}
+                href={primaryAction.href}
+                data-testid="exposure-path-primary-action"
+                className="ep-primary-action"
+                title={primaryAction.detail}
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{primaryAction.title}</span>
+              </Link>
+            </div>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[10px] uppercase tracking-[0.18em] text-[color:var(--text-tertiary)]">
-            {view === "path"
-              ? "Attack path"
-              : view === "graph"
-                ? "Interactive graph"
-                : "Path neighbors"}
-          </div>
-          <PathViewToggle view={view} onChange={setView} />
-        </div>
+        <div className="grid min-w-0 gap-3">
+        <div className="min-w-0 space-y-2">
+        {!graphHostsToggle && <div className="flex items-center">{toggle}</div>}
 
-        {view === "path" ? (
-          <section aria-label="Selected exposure path graph" className="rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-panel)] p-1">
+        {(view === "path" || view === "graph") && !graphSlot ? (
+          <section aria-label="Selected exposure path graph" className="ep-path-frame">
             {/* Keyed by path so selecting a new path re-enters the fit-first
                 frame instead of inheriting the previous path's expanded board. */}
             <ExposurePathGraph key={exposurePathKey(path)} path={path} />
@@ -212,79 +201,25 @@ export function ExposurePathCommandCenter({
         ) : view === "list" ? (
           <ExposurePathNeighborExplorer path={path} scanId={scanId} />
         ) : graphSlot ? (
-          <section aria-label="Interactive graph">{graphSlot}</section>
+          <section ref={graphViewRef} className="scroll-mt-20" aria-label="Interactive graph">{graphSlot}</section>
         ) : (
           <section
             aria-label="Interactive graph hint"
-            className="rounded-2xl border border-dashed border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)]/60 px-4 py-6 text-center text-xs text-[color:var(--text-secondary)]"
+            className="ep-graph-hint"
           >
             Interactive graph loads here once graph evidence is available for this snapshot.
           </section>
         )}
 
-        {techniquesSlot}
-
-        <details className="group rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)]/70">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-[color:var(--foreground)] [&::-webkit-details-marker]:hidden">
-            <span>Evidence & relationships</span>
-            <ChevronDown className="h-4 w-4 shrink-0 text-[color:var(--text-tertiary)] transition-transform group-open:rotate-180" />
-          </summary>
-        <div className="space-y-4 border-t border-[color:var(--border-subtle)] px-4 py-4">
-          <section aria-label="Relationship proof">
-            <div className="mb-2 text-[10px] uppercase tracking-[0.18em] text-[color:var(--text-tertiary)]">
-              Relationship proof
-            </div>
-            <div className="max-h-48 divide-y divide-[color:var(--border-subtle)] overflow-y-auto rounded-xl border border-[color:var(--border-subtle)]">
-              {path.relationships.slice(0, 8).map((relationship) => (
-                <div key={relationship.id} className="grid gap-2 px-3 py-2 text-xs md:grid-cols-[1fr_auto]">
-                  <div className="min-w-0">
-                    <span className="font-mono text-[color:var(--foreground)] [overflow-wrap:anywhere]">{relationship.relationship}</span>
-                    <span className="ml-2 break-all text-[color:var(--text-tertiary)] [overflow-wrap:anywhere]">
-                      {relationship.source} → {relationship.target}
-                    </span>
-                  </div>
-                </div>
-              ))}
-              {path.relationships.length === 0 && (
-                <div className="px-3 py-3 text-xs text-[color:var(--text-secondary)]">No relationship evidence attached.</div>
-              )}
-            </div>
-          </section>
-
-          <aside aria-label="Evidence drawer" className="grid gap-2 sm:grid-cols-2">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-[color:var(--text-tertiary)] sm:col-span-2">
-              Evidence drawer
-            </div>
-            <EvidenceRow label="Findings" values={path.findings} />
-            <EvidenceRow label="Agents" values={path.affectedAgents} />
-            <EvidenceRow label="Servers" values={path.affectedServers} />
-            <EvidenceRow label="Tools" values={path.reachableTools} emptyLabel="none" />
-            <EvidenceRow label="Credentials" values={path.exposedCredentials} emptyLabel="none" />
-            <div className="rounded-xl border border-[color:var(--border-subtle)] px-3 py-2 text-xs sm:col-span-2">
-              <div className="flex flex-wrap items-center gap-2 text-[color:var(--text-secondary)]">
-                <ShieldAlert className="h-3.5 w-3.5 text-red-300" />
-                <span>CVSS {evidence?.cvssScore ?? "n/a"}</span>
-                <span>EPSS {typeof evidence?.epssScore === "number" ? evidence.epssScore.toFixed(3) : "n/a"}</span>
-                {evidence?.isKev && <span className="font-semibold text-red-300">KEV</span>}
-              </div>
-            </div>
-          </aside>
         </div>
-      </details>
-
-      {primaryAction && (
-        <div className="flex flex-wrap gap-2">
-          <Link
-            href={primaryAction.href}
-            className="inline-flex items-center gap-2 rounded-xl border border-emerald-700/50 bg-emerald-500/10 px-4 py-2 text-sm font-medium text-emerald-700 dark:text-emerald-200 transition hover:border-emerald-500 hover:bg-emerald-500/15"
-          >
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>{primaryAction.title}</span>
-          </Link>
+        <aside aria-label="Selected path evidence" className="min-w-0">
+          <PathInvestigationTabs path={path} scanId={scanId} onConnections={() => setView("list")} receipts={techniquesSlot}
+            relationships={<ExposurePathRelationships path={path} title={title} primaryActionDetail={primaryAction?.detail} detailsSlot={detailsSlot} />} />
+        </aside>
         </div>
-      )}
       </div>
     </div>
+    </PathToolbarLeadProvider>
   );
 }
 
@@ -299,14 +234,14 @@ function MetricPill({
 }) {
   const toneClass =
     tone === "red"
-      ? "border-red-500/30 bg-red-500/10 text-[color:var(--foreground)]"
+      ? "border-red-500/30 bg-red-500/10 text-foreground"
       : tone === "green"
-        ? "border-emerald-500/30 bg-emerald-500/10 text-[color:var(--foreground)]"
-        : "border-[color:var(--border-subtle)] bg-[color:var(--surface)] text-[color:var(--foreground)]";
+        ? "border-emerald-500/30 bg-emerald-500/10 text-foreground"
+        : "border-outline bg-surface text-foreground";
 
   return (
-    <div className={`rounded-lg border px-2.5 py-1.5 ${toneClass}`}>
-      <span className="text-[10px] uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">{label}</span>{" "}
+    <div className={`ep-metric ${toneClass}`}>
+      <span className="ep-metric-label">{label}</span>{" "}
       <span className="font-mono font-semibold">{value}</span>
     </div>
   );
@@ -314,15 +249,37 @@ function MetricPill({
 
 function ExposurePathGraph({ path }: { path: ExposurePath }) {
   const [expanded, setExpanded] = useState(false);
-  const collapsible = shouldCollapsePath(path.hops.length);
-  const layout = buildPathGraphLayout(path, { expanded });
+  const boardRef = useRef<HTMLDivElement>(null);
+  const [availableWidth, setAvailableWidth] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    const board = boardRef.current;
+    if (!board) return;
+    const updateWidth = (width: number) => {
+      if (width > 0) setAvailableWidth(Math.floor(width));
+    };
+    updateWidth(board.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => updateWidth(entries[0]?.contentRect.width ?? 0));
+    observer.observe(board);
+    return () => observer.disconnect();
+  }, []);
+
+  const collapsible = shouldCollapsePath(path.hops.length, availableWidth);
+  const layout = buildPathGraphLayout(path, { expanded, availableWidth });
   // Only the fully expanded board is wider than its container, so scrolling is
   // opt-in: the collapsed board shrinks to fit and never clips a hop.
   const scrollable = collapsible && expanded;
 
   return (
     <div className="space-y-2">
-      <div className={scrollable ? "overflow-x-auto p-2" : "p-2"} data-testid="exposure-path-graph-scroll">
+      <p className="text-[15px] text-[color:var(--text-secondary)]">Solid lines: traversable. Dashed: traversal unproven. Arrows show direction, not exploitation.</p>
+      <ExposurePathSequence path={path} showDesktop={collapsible && !expanded} />
+      <div ref={boardRef} className="hidden sm:block">
+        {collapsible && !expanded ? (
+          null
+        ) : (
+        <div className={`${scrollable ? "overflow-x-auto p-2" : "p-2"}`} data-testid="exposure-path-graph-scroll">
         <svg
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           {...(scrollable
@@ -337,7 +294,7 @@ function ExposurePathGraph({ path }: { path: ExposurePath }) {
           className={`mx-auto block ${scrollable ? "shrink-0" : ""}`}
         >
           <defs>
-            <marker id="exposure-arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+            <marker id="exposure-arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto-start-reverse" markerUnits="strokeWidth">
               <path d="M0,0 L0,6 L9,3 z" style={{ fill: "var(--text-tertiary)" }} />
             </marker>
           </defs>
@@ -352,9 +309,11 @@ function ExposurePathGraph({ path }: { path: ExposurePath }) {
               style={{ stroke: edge.stroke }}
               strokeWidth="2.5"
               strokeLinecap="round"
-              markerEnd="url(#exposure-arrow)"
+              strokeDasharray={edge.traversable === true ? undefined : "5 5"}
+              markerEnd={edge.direction === "directed" || edge.direction === "bidirectional" ? "url(#exposure-arrow)" : undefined}
+              markerStart={edge.direction === "bidirectional" ? "url(#exposure-arrow)" : undefined}
               opacity="0.88"
-            />
+            ><title>{edge.label} · {edge.traversable === true ? "Traversal permitted" : "Traversal not established"}</title></path>
           ))}
 
           {layout.relationshipLabels.map((label) => (
@@ -383,7 +342,9 @@ function ExposurePathGraph({ path }: { path: ExposurePath }) {
           {layout.nodes.map((node, index) => {
             const style = GRAPH_ROLE_STYLE[node.role] ?? GRAPH_ROLE_STYLE.unknown;
             const summaryNode = node.id === COLLAPSED_HOPS_NODE_ID;
-            const roleLabel = summaryNode ? "Hidden hops" : (ROLE_META[node.role] ?? ROLE_META.unknown).label;
+            const roleLabel = summaryNode
+              ? "Hidden hops"
+              : node.kindLabel ?? (ROLE_META[node.role] ?? ROLE_META.unknown).label;
             const titleLines = wrapGraphText(node.label, layout.labelChars, 2);
             return (
               <g key={`${node.id}-${index}`} transform={`translate(${node.x} ${node.y})`}>
@@ -443,22 +404,24 @@ function ExposurePathGraph({ path }: { path: ExposurePath }) {
             );
           })}
         </svg>
+        </div>
+        )}
       </div>
 
-      {collapsible ? (
-        <div className="flex items-center justify-center gap-2 pb-1 text-[11px]">
+      {collapsible && path.hops.length <= 100 ? (
+        <div className="ep-board-controls">
           <button
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((current) => !current)}
-            className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)] px-2.5 py-1 font-medium text-[color:var(--text-secondary)] transition hover:border-[color:var(--border-strong)] hover:text-[color:var(--foreground)]"
+            className="ep-board-toggle"
           >
-            {expanded ? "Collapse to fit" : `Show all ${layout.totalHopCount} hops`}
+            {expanded ? "Return to ordered path" : "Expand graph workspace"}
           </button>
-          <span className="text-[color:var(--text-tertiary)]">
+          <span className="text-ink-tertiary">
             {expanded
-              ? "Full chain at full size — scroll horizontally."
-              : `${layout.hiddenHopSummary} summarised to keep the chain on screen.`}
+              ? "Full-width diagram — scroll horizontally."
+              : `All ${layout.totalHopCount} steps available in order.`}
           </span>
         </div>
       ) : null}
@@ -466,61 +429,116 @@ function ExposurePathGraph({ path }: { path: ExposurePath }) {
   );
 }
 
-function ExposurePathHopTitle({ hops }: { hops: ExposureEntityRef[] }) {
-  /** Single-row scrollable hop chips — never wrap mid-chain. */
-  return (
-    <div
-      className="flex flex-nowrap items-center gap-x-1.5 overflow-x-auto pb-1"
-      aria-hidden="true"
-      data-testid="exposure-path-hop-title"
-    >
-      {hops.map((hop, index) => {
-        const meta = ROLE_META[hop.role] ?? ROLE_META.unknown;
-        return (
-          <div key={`${hop.id}-${index}`} className="flex shrink-0 items-center gap-1.5">
-            {index > 0 ? (
-              <ChevronRight className="h-4 w-4 shrink-0 text-[color:var(--text-tertiary)]" aria-hidden="true" />
-            ) : null}
-            <span
-              title={hop.label}
-              className={`max-w-[14rem] truncate rounded-lg border px-2.5 py-1 text-sm font-semibold text-[color:var(--foreground)] ${meta.tint}`}
-            >
-              {formatExposureEntityTitle(hop.label, hop.role)}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
+function pathRelationship(path: ExposurePath, index: number): string | undefined {
+  if (index === 0) return undefined;
+  const previous = path.hops[index - 1];
+  const current = path.hops[index];
+  if (!previous || !current) return undefined;
+  return path.relationships.find(
+    (candidate) => (candidate.source === previous.id && candidate.target === current.id)
+      || (candidate.direction === "bidirectional" && candidate.target === previous.id && candidate.source === current.id),
+  )?.relationship;
 }
 
-function EvidenceRow({
-  label,
-  values,
-  emptyLabel = "none",
+function ExposurePathSequence({
+  path,
+  showDesktop,
 }: {
-  label: string;
-  values: string[];
-  emptyLabel?: string;
+  path: ExposurePath;
+  showDesktop: boolean;
 }) {
+  const sequenceRef = useRef<HTMLOListElement>(null);
+  const [stepPage, setStepPage] = useState(0);
+  const stepOffset = stepPage * 100;
+  const visibleSteps = path.hops.slice(stepOffset, stepOffset + 100);
+  const [scrollState, setScrollState] = useState({ previous: false, next: false });
+  const updateScrollState = () => {
+    const list = sequenceRef.current;
+    if (!list || list.clientWidth === 0) return;
+    const next = { previous: list.scrollLeft > 1, next: list.scrollLeft + list.clientWidth < list.scrollWidth - 1 };
+    setScrollState(current => current.previous === next.previous && current.next === next.next ? current : next);
+  };
+  useEffect(() => {
+    updateScrollState();
+    const list = sequenceRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateScrollState);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
+  const moveSteps = (direction: number) => {
+    const list = sequenceRef.current;
+    list?.scrollBy({ left: direction * Math.max(200, list.clientWidth * 0.85), behavior: "smooth" });
+  };
   return (
-    <div className="min-w-0 rounded-xl border border-[color:var(--border-subtle)] px-3 py-2 text-xs">
-      <div className="mb-1 text-[10px] uppercase tracking-[0.16em] text-[color:var(--text-tertiary)]">{label}</div>
-      <div className="flex flex-wrap gap-1.5">
-        {(values.length > 0 ? values : [emptyLabel]).slice(0, 3).map((value) => (
-          <span
-            key={`${label}-${value}`}
-            className="max-w-full rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)] px-2 py-0.5 text-[color:var(--text-secondary)] [overflow-wrap:anywhere]"
-          >
-            {value}
-          </span>
-        ))}
-        {values.length > 3 && (
-          <span className="rounded border border-[color:var(--border-subtle)] px-2 py-0.5 text-[color:var(--text-tertiary)]">
-            +{values.length - 3}
-          </span>
-        )}
+    <div className={showDesktop ? "ep-sequence-lane" : "ep-sequence-lane sm:hidden"}>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[15px] text-ink-secondary">
+        <span>{path.hops.length} ordered steps{path.hops.length > 100 ? ` · showing ${stepOffset + 1}–${stepOffset + visibleSteps.length}` : ""}</span>
+        <div className="flex gap-1">
+          <button type="button" disabled={!scrollState.previous} onClick={() => moveSteps(-1)} className="ep-step-control" aria-label="Previous path steps">← Previous</button>
+          <button type="button" disabled={!scrollState.next} onClick={() => moveSteps(1)} className="ep-step-control" aria-label="Next path steps">Next →</button>
+        </div>
       </div>
+    <ol
+      aria-label={`Selected exposure path ordered steps for ${pathDisplayTitle(path)}`}
+      ref={sequenceRef}
+      tabIndex={0}
+      onScroll={updateScrollState}
+      className="ep-sequence"
+      data-testid="exposure-path-sequence"
+    >
+      {visibleSteps.map((hop, pageIndex) => {
+        const index = stepOffset + pageIndex;
+        const meta = ROLE_META[hop.role] ?? ROLE_META.unknown;
+        const Icon = ASSET_KINDS[exposureHopAssetKind(hop)].icon;
+        const roleLabel = hop.kindLabel ?? meta.label;
+        const relationship = pathRelationship(path, index);
+        return (
+          <li
+            key={`${hop.id}-${index}`}
+            className="relative min-w-0"
+          >
+            {index > 0 ? (
+              <div className="ep-sequence-relationship">
+                <ChevronRight className="hidden h-3.5 w-3.5 shrink-0 sm:block" aria-hidden="true" />
+                <span className="ep-sequence-relationship-label" title={relationship ? humanizeRelationship(relationship) : "Relationship not recorded"}>
+                  {relationship ? humanizeRelationship(relationship) : "Relationship not recorded"}
+                </span>
+              </div>
+            ) : (
+              <div className="ep-sequence-entry">
+                Entry point
+              </div>
+            )}
+            <div className={`ep-sequence-card ${hop.role === "finding" ? "ep-sequence-finding" : ""}`}>
+              <span className={`ep-sequence-icon ${meta.tint}`}>
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <p className="ep-sequence-role">
+                  {index + 1}. {roleLabel}
+                </p>
+                <p className="ep-sequence-title" title={hop.label}>
+                  {hop.label}
+                </p>
+                {hop.subtitle ? (
+                  /(?:sha256:[a-f0-9]{32,}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i.test(hop.subtitle) ? (
+                    <details className="ep-identifier">
+                      <summary aria-label={`Show full identifier for ${hop.label}`}>{/sha256:/i.test(hop.subtitle) ? hop.subtitle.replace(/(sha256:[a-f0-9]{12})[a-f0-9]+/i, "$1…") : "Identifier"}</summary>
+                      <code>{hop.subtitle}</code>
+                    </details>
+                  ) : <p className="ep-sequence-subtitle">{hop.subtitle}</p>
+                ) : null}
+              </div>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+    {path.hops.length > 100 ? <nav aria-label="Ordered path pages" className="flex items-center gap-3 py-2">
+      <button type="button" className="ep-step-control" disabled={stepPage === 0} onClick={() => setStepPage(value => value - 1)}>Previous 100 steps</button>
+      <button type="button" className="ep-step-control" disabled={stepOffset + 100 >= path.hops.length} onClick={() => setStepPage(value => value + 1)}>Next 100 steps</button>
+    </nav> : null}
     </div>
   );
 }

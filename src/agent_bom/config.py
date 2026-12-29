@@ -12,64 +12,44 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
+from typing import TypeVar
+
+from agent_bom.core.settings import SettingError, env_bool, env_float, env_int
+
+_T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
-_TRUTHY_BOOLS = frozenset({"1", "true", "yes", "on"})
-_FALSY_BOOLS = frozenset({"0", "false", "no", "off"})
 
-
-def _float(env_key: str, default: float) -> float:
-    """Read a float from *env_key*, falling back to *default*."""
-    raw = os.environ.get(env_key)
-    if raw is None:
-        return default
+def _lenient(parse: Callable[[], _T], kind: str, env_key: str, default: _T) -> _T:
+    """Module-level knobs keep their historical rule: warn and use the default."""
     try:
-        return float(raw)
-    except ValueError:
+        return parse()
+    except SettingError:
         logger.warning(
-            "Ignoring unparseable float env %s=%r; using default %s",
+            "Ignoring unparseable %s env %s=%r; using default %s",
+            kind,
             env_key,
-            raw,
+            os.environ.get(env_key),
             default,
         )
         return default
+
+
+def _float(env_key: str, default: float) -> float:
+    """Read a finite float from *env_key*, falling back to *default*."""
+    return _lenient(lambda: env_float(env_key, default), "float", env_key, default)
 
 
 def _int(env_key: str, default: int) -> int:
     """Read an int from *env_key*, falling back to *default*."""
-    raw = os.environ.get(env_key)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning(
-            "Ignoring unparseable int env %s=%r; using default %s",
-            env_key,
-            raw,
-            default,
-        )
-        return default
+    return _lenient(lambda: env_int(env_key, default), "int", env_key, default)
 
 
 def _bool(env_key: str, default: bool) -> bool:
-    """Read a boolean from *env_key*, falling back to *default*."""
-    raw = os.environ.get(env_key)
-    if raw is None:
-        return default
-    normalized = raw.strip().lower()
-    if normalized in _TRUTHY_BOOLS:
-        return True
-    if normalized in _FALSY_BOOLS:
-        return False
-    logger.warning(
-        "Ignoring unparseable boolean env %s=%r; using default %s",
-        env_key,
-        raw,
-        default,
-    )
-    return default
+    """Read a boolean (1/true/yes/on, 0/false/no/off) from *env_key*, falling back to *default*."""
+    return _lenient(lambda: env_bool(env_key, default), "boolean", env_key, default)
 
 
 def _str(env_key: str, default: str) -> str:
@@ -91,24 +71,21 @@ ACTIVATE_MCP_TOOL_PLUGINS = _bool("AGENT_BOM_ACTIVATE_MCP_TOOL_PLUGINS", False)
 ACTIVATE_ADVISORY_SOURCE_PLUGINS = _bool("AGENT_BOM_ACTIVATE_ADVISORY_SOURCE_PLUGINS", False)
 ACTIVATE_RUNTIME_EMITTER_PLUGINS = _bool("AGENT_BOM_ACTIVATE_RUNTIME_EMITTER_PLUGINS", False)
 
-
 # ── OS-package reporting ──────────────────────────────────────────────────────
-# When False (default), OS/distro advisories with no fix for the scanned release
-# (no-dsa / won't-fix / end-of-life open) are suppressed so container reporting
-# matches mainstream scanner conventions. Set AGENT_BOM_INCLUDE_UNFIXED=1 to
-# surface them. The scanner re-reads this env var at scan time so it can be
-# toggled per-invocation; see agent_bom.scanners.set_include_unfixed.
-
+# Debian/Alpine advisories with no fix for the scanned release are suppressed unless AGENT_BOM_INCLUDE_UNFIXED=1 (RPM unresolved fixes
+# stay visible). Re-read at scan time; see agent_bom.scanners.set_include_unfixed.
 INCLUDE_UNFIXED_OS_ADVISORIES = _bool("AGENT_BOM_INCLUDE_UNFIXED", False)
-
+# Advisories on a registry-selected version (unlocked range) are possibly-affected
+# review items, not gate triggers, unless AGENT_BOM_INCLUDE_RANGE_RESOLVED=1.
+INCLUDE_RANGE_RESOLVED_FINDINGS = _bool("AGENT_BOM_INCLUDE_RANGE_RESOLVED", False)
+# Skip test-fixture/template manifests inside a locked project (see agent_bom.parsers.fixture_manifests) unless set to 1.
+SCAN_FIXTURE_MANIFESTS = _bool("AGENT_BOM_SCAN_FIXTURE_MANIFESTS", False)
 
 # ── Image Scanning ────────────────────────────────────────────────────────────
-# Optional Grype fallback for ``agent-bom image --tar`` when native OCI/archive
-# extraction yields no packages. Off by default — enable only when bridging
-# legacy tarballs that Grype handles better than the native parser.
+# Optional Grype fallback for ``agent-bom image --tar`` when native OCI/archive extraction yields no packages. Off by default — enable
+# only when bridging legacy tarballs that Grype handles better than the native parser.
 
 IMAGE_GRYPE_FALLBACK = _bool("AGENT_BOM_IMAGE_GRYPE_FALLBACK", False)
-
 
 # ── EPSS Thresholds ─────────────────────────────────────────────────────────
 # EPSS (Exploit Prediction Scoring System) probability thresholds.
@@ -119,18 +96,9 @@ IMAGE_GRYPE_FALLBACK = _bool("AGENT_BOM_IMAGE_GRYPE_FALLBACK", False)
 # 0.7  — top ~2 %; very high likelihood of exploitation within 30 days.
 # 0.3  — top ~10 %; elevated risk when combined with HIGH severity.
 
-EPSS_ACTIVE_EXPLOITATION_THRESHOLD = _float(
-    "AGENT_BOM_EPSS_ACTIVE_THRESHOLD",
-    0.5,
-)
-EPSS_CRITICAL_THRESHOLD = _float(
-    "AGENT_BOM_EPSS_CRITICAL_THRESHOLD",
-    0.7,
-)
-EPSS_HIGH_LIKELY_THRESHOLD = _float(
-    "AGENT_BOM_EPSS_HIGH_THRESHOLD",
-    0.3,
-)
+EPSS_ACTIVE_EXPLOITATION_THRESHOLD = _float("AGENT_BOM_EPSS_ACTIVE_THRESHOLD", 0.5)
+EPSS_CRITICAL_THRESHOLD = _float("AGENT_BOM_EPSS_CRITICAL_THRESHOLD", 0.7)
+EPSS_HIGH_LIKELY_THRESHOLD = _float("AGENT_BOM_EPSS_HIGH_THRESHOLD", 0.3)
 
 
 # ── Blast Radius Risk Scoring ───────────────────────────────────────────────
@@ -188,7 +156,6 @@ RISK_SCORECARD_TIER3_BOOST = _float("AGENT_BOM_RISK_SCORECARD_B3", 0.25)
 RISK_REACHABLE_BOOST = _float("AGENT_BOM_RISK_REACHABLE_BOOST", 0.5)
 RISK_UNREACHABLE_PENALTY = _float("AGENT_BOM_RISK_UNREACHABLE_PENALTY", 0.5)
 
-
 # ── Server Risk Scoring ─────────────────────────────────────────────────────
 # Used by risk_analyzer.score_server_risk().
 #
@@ -214,7 +181,6 @@ SERVER_RISK_CRITICAL_THRESHOLD = _float("AGENT_BOM_SERVER_CRITICAL", 9.0)
 SERVER_RISK_HIGH_THRESHOLD = _float("AGENT_BOM_SERVER_HIGH", 7.0)
 SERVER_RISK_MEDIUM_THRESHOLD = _float("AGENT_BOM_SERVER_MEDIUM", 4.0)
 
-
 # ── HTTP Client ───────────────────────────────────────────────────────────
 # Used by http_client.create_client() and request_with_retry().
 #
@@ -234,7 +200,6 @@ HTTP_DEFAULT_TIMEOUT = _float("AGENT_BOM_HTTP_DEFAULT_TIMEOUT", 30.0)
 HTTP_RATE_LIMIT_BREAKER_THRESHOLD = _int("AGENT_BOM_HTTP_RATE_LIMIT_BREAKER_THRESHOLD", 3)
 CLOUD_DISCOVERY_TIMEOUT = _float("AGENT_BOM_CLOUD_DISCOVERY_TIMEOUT", 45.0)
 
-
 # ── Scanner Batching ──────────────────────────────────────────────────────
 # Used by scanners/__init__.py for OSV batch API concurrency.
 #
@@ -253,7 +218,6 @@ SCANNER_BATCH_SIZE = _int("AGENT_BOM_SCANNER_BATCH_SIZE", 1000)  # OSV API max i
 # with partial coverage instead of spending minutes on GitHub rate limits.
 GHSA_UNAUTH_PACKAGE_BUDGET = _int("AGENT_BOM_GHSA_UNAUTH_PACKAGE_BUDGET", 25)
 
-
 # ── Scan Cache ────────────────────────────────────────────────────────────────
 # SQLite-backed OSV result cache (~/.agent-bom/scan_cache.db).
 #
@@ -263,22 +227,33 @@ GHSA_UNAUTH_PACKAGE_BUDGET = _int("AGENT_BOM_GHSA_UNAUTH_PACKAGE_BUDGET", 25)
 
 SCAN_CACHE_MAX_ENTRIES = _int("AGENT_BOM_SCAN_CACHE_MAX_ENTRIES", 100_000)
 
-
 # ── DSPM content sampling ────────────────────────────────────────────────────
+# Object/row counts were widened (2026-09-22) for deeper classification coverage
+# once an operator has already opted in — each is a single bounded API call
+# (S3/GCS list, or an azure-storage-blob SDK page) plus one GET/download or a
+# single LIMIT-pushed SQL SELECT per item, so raising the count scales request
+# volume linearly, not combinatorially. Byte-per-object and cell-char caps were
+# left at their prior values: 64 KiB already covers a representative sample of
+# typical structured/text objects for PII regex matching, and enlarging them
+# mostly adds transfer bytes without materially improving detection depth.
+# AZURE_BLOB_MAX_CONTAINERS was left unchanged because Azure account scans
+# multiply containers x objects-per-container (unlike the per-bucket S3/GCS
+# caps), so widening both dimensions at once would blow up download volume for
+# large storage accounts.
+
 # Content reads are opt-in at the caller/module level. These caps bound the
 # amount of object-store data read when an operator enables object-store sampling.
 
-DSPM_S3_MAX_OBJECTS_PER_BUCKET = _int("AGENT_BOM_DSPM_S3_MAX_OBJECTS_PER_BUCKET", 10)
+DSPM_S3_MAX_OBJECTS_PER_BUCKET = _int("AGENT_BOM_DSPM_S3_MAX_OBJECTS_PER_BUCKET", 50)
 DSPM_S3_MAX_BYTES_PER_OBJECT = _int("AGENT_BOM_DSPM_S3_MAX_BYTES_PER_OBJECT", 64 * 1024)
-DSPM_GCS_MAX_OBJECTS_PER_BUCKET = _int("AGENT_BOM_DSPM_GCS_MAX_OBJECTS_PER_BUCKET", 10)
+DSPM_GCS_MAX_OBJECTS_PER_BUCKET = _int("AGENT_BOM_DSPM_GCS_MAX_OBJECTS_PER_BUCKET", 50)
 DSPM_GCS_MAX_BYTES_PER_OBJECT = _int("AGENT_BOM_DSPM_GCS_MAX_BYTES_PER_OBJECT", 64 * 1024)
 DSPM_AZURE_BLOB_MAX_CONTAINERS = _int("AGENT_BOM_DSPM_AZURE_BLOB_MAX_CONTAINERS", 25)
-DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER = _int("AGENT_BOM_DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER", 10)
+DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER = _int("AGENT_BOM_DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER", 50)
 DSPM_AZURE_BLOB_MAX_BYTES_PER_OBJECT = _int("AGENT_BOM_DSPM_AZURE_BLOB_MAX_BYTES_PER_OBJECT", 64 * 1024)
-DSPM_DB_MAX_ROWS_PER_TABLE = _int("AGENT_BOM_DSPM_DB_MAX_ROWS_PER_TABLE", 100)
+DSPM_DB_MAX_ROWS_PER_TABLE = _int("AGENT_BOM_DSPM_DB_MAX_ROWS_PER_TABLE", 500)
 DSPM_DB_MAX_CELL_CHARS = _int("AGENT_BOM_DSPM_DB_MAX_CELL_CHARS", 4096)
 DSPM_DB_MAX_TABLES = _int("AGENT_BOM_DSPM_DB_MAX_TABLES", 200)
-
 
 # ── Local Analytics ─────────────────────────────────────────────────────────
 # Optional path override for the local scan analytics SQL mirror. Empty string
@@ -291,7 +266,6 @@ LOCAL_ANALYTICS_DB = _str("AGENT_BOM_LOCAL_ANALYTICS_DB", "")
 ADOPTION_EVENTS_ENABLED = _bool("AGENT_BOM_ADOPTION_EVENTS_ENABLED", False)
 ADOPTION_EVENTS_DB = _str("AGENT_BOM_ADOPTION_EVENTS_DB", "")
 
-
 # ── ClickHouse findings-ingest (opt-in analytics mirror) ─────────────────────
 # When a ClickHouse HTTP URL is configured, the scan-completion history hook
 # (agent_bom.history.save_report) best-effort mirrors the scan's findings and
@@ -303,7 +277,6 @@ ADOPTION_EVENTS_DB = _str("AGENT_BOM_ADOPTION_EVENTS_DB", "")
 # honored); this constant documents the knob and its default.
 CLICKHOUSE_URL = _str("AGENT_BOM_CLICKHOUSE_URL", "")
 
-
 # ── Iceberg Catalog Export ───────────────────────────────────────────────────
 # Optional findings-lake side-write. Disabled unless a REST catalog URL is set.
 # Credentials are deliberately not mirrored here; they stay env/KMS-only and are
@@ -313,7 +286,16 @@ ICEBERG_CATALOG_URL = _str("AGENT_BOM_ICEBERG_CATALOG_URL", "")
 ICEBERG_NAMESPACE = _str("AGENT_BOM_ICEBERG_NAMESPACE", "agent_bom")
 ICEBERG_TABLE = _str("AGENT_BOM_ICEBERG_TABLE", "findings")
 ICEBERG_WAREHOUSE = _str("AGENT_BOM_ICEBERG_WAREHOUSE", "")
+ICEBERG_SCOPE = _str("AGENT_BOM_ICEBERG_SCOPE", "")
+ICEBERG_OAUTH2_SERVER_URI = _str("AGENT_BOM_ICEBERG_OAUTH2_SERVER_URI", "")
 
+# ── Secret Scanner: Live AWS Credential Validation (opt-in) ─────────────────
+# When enabled, a discovered AWS access key (paired with a discovered AWS
+# secret key in the same file) is checked with a single read-only
+# sts:GetCallerIdentity call to tell a live credential from a dead/rotated
+# one. Off by default: the scanner never makes an outbound call unless an
+# operator explicitly opts in. See agent_bom.scanners.aws_secret_validation.
+SECRET_LIVE_VALIDATION_ENABLED = _bool("AGENT_BOM_SECRET_LIVE_VALIDATION_ENABLED", False)
 
 # ── Default Read Window ───────────────────────────────────────────────────
 # Default time-window (days) applied to list / graph / snapshot read surfaces.
@@ -323,7 +305,7 @@ ICEBERG_WAREHOUSE = _str("AGENT_BOM_ICEBERG_WAREHOUSE", "")
 # it never deletes data. Hard deletion is governed by the retention knobs below.
 
 RETENTION_DAYS = _int("AGENT_BOM_RETENTION_DAYS", 90)
-
+FINDING_STALE_DAYS = _int("AGENT_BOM_FINDING_STALE_DAYS", 30)  # open findings unobserved this long read as stale
 
 # ── Detective-control Evidence Freshness ──────────────────────────────────
 # How old the newest completed scan may be before DETECTIVE compliance controls
@@ -335,14 +317,21 @@ RETENTION_DAYS = _int("AGENT_BOM_RETENTION_DAYS", 90)
 
 COMPLIANCE_DETECTIVE_EVIDENCE_MAX_AGE_DAYS = _int("AGENT_BOM_COMPLIANCE_DETECTIVE_EVIDENCE_MAX_AGE_DAYS", 90)
 
-
 # ── Graph Retention ───────────────────────────────────────────────────────
-# Age-based graph snapshot retention for self-hosted graph stores. Per-tenant
-# overrides resolve from ``AGENT_BOM_GRAPH_RETENTION_OVERRIDES`` (JSON map) and
-# the control-plane tenant retention store before this global default.
+# Age-based graph snapshot retention (not the rebuildable current-estate view,
+# which keeps its evidence time). Per-tenant overrides resolve from
+# ``AGENT_BOM_GRAPH_RETENTION_OVERRIDES`` (JSON map) and the tenant store first.
 
 GRAPH_RETENTION_DAYS = _int("AGENT_BOM_GRAPH_RETENTION_DAYS", 180)
 
+# Supported durable control-plane stores automatically correlate completed multi-target scan batches with strict
+# freshness. The scheduler uses exact batch membership only; recurring source ids and tenant-latest snapshots never
+# form an automatic cohort. Operators can disable this bounded background work.
+GRAPH_AUTO_CORRELATE = _bool("AGENT_BOM_GRAPH_AUTO_CORRELATE", True)
+# Reject older inputs; automatic runs never allow stale evidence.
+GRAPH_AUTO_CORRELATE_MAX_AGE_HOURS = _int("AGENT_BOM_GRAPH_AUTO_CORRELATE_MAX_AGE_HOURS", 168)
+# Edge freshness window: a relationship observed within this many hours of its snapshot is stamped fresh, older is stale.
+GRAPH_EDGE_FRESHNESS_HOURS = _int("AGENT_BOM_GRAPH_EDGE_FRESHNESS_HOURS", 168)
 
 # ── Hub Observations Retention ────────────────────────────────────────────
 # Age-based retention for the Postgres occurrence log
@@ -352,20 +341,31 @@ GRAPH_RETENTION_DAYS = _int("AGENT_BOM_GRAPH_RETENTION_DAYS", 180)
 
 HUB_OBSERVATIONS_RETENTION_DAYS = _int("AGENT_BOM_HUB_OBSERVATIONS_RETENTION_DAYS", 365)
 
-
 # ── Analytics Retention ───────────────────────────────────────────────────
 # Caps local analytics mirrors and runtime observation tables on write. ClickHouse
 # analytics tables carry their own TTL clauses; this knob bounds SQLite/Postgres
 # growth. ``<= 0`` disables pruning.
 
 ANALYTICS_MAX_EVENTS = _int("AGENT_BOM_ANALYTICS_MAX_EVENTS", 50_000)
-# Caps finding rows in the local scan mirror. Old scan runs are removed atomically;
-# the newest run is always retained. ``<= 0`` disables this cap.
+# Caps finding rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always kept. ``<= 0`` disables it.
 ANALYTICS_MAX_FINDINGS = _int("AGENT_BOM_ANALYTICS_MAX_FINDINGS", 250_000)
-# Caps package rows in the local scan mirror. Old scan runs are removed atomically;
-# the newest run is always retained. ``<= 0`` disables this cap.
+# Caps package rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always kept. ``<= 0`` disables it.
 ANALYTICS_MAX_PACKAGES = _int("AGENT_BOM_ANALYTICS_MAX_PACKAGES", 500_000)
+# Caps imported-trace revision rows per tenant: pruned spans go oldest first, then superseded revisions. ``<= 0`` disables it.
+ANALYTICS_MAX_TRACE_REVISIONS = _int("AGENT_BOM_ANALYTICS_MAX_TRACE_REVISIONS", 250_000)
+# Drops whole scan runs generated more than this many days ago from the local scan mirror;
+# the newest run is always kept. ``<= 0`` disables it.
+ANALYTICS_MAX_RUN_AGE_DAYS = _int("AGENT_BOM_ANALYTICS_MAX_RUN_AGE_DAYS", 90)
+# Caps the local scan mirror's live bytes (pages in use, not freelist): oldest whole runs
+# go first until under the cap. ``<= 0`` disables it.
+ANALYTICS_MAX_BYTES = _int("AGENT_BOM_ANALYTICS_MAX_BYTES", 2 * 1024**3)
 
+# ── Current-estate projection cache ──────────────────────────────────────
+# Rebuildable per-backing-store projections under ``<state dir>/current-estate-cache``: the newest
+# 8 always stay (the lru_cache(maxsize=8) of live stores per process); older ones go once unused
+# this many days. ``<= 0`` disables the age cap.
+CURRENT_ESTATE_CACHE_MAX_AGE_DAYS = _int("AGENT_BOM_CURRENT_ESTATE_CACHE_MAX_AGE_DAYS", 14)
+CURRENT_ESTATE_CACHE_KEEP_LATEST = 8
 
 # ── Graph Backend Selection ───────────────────────────────────────────────
 # SQLite is the local default. Postgres remains selected by AGENT_BOM_POSTGRES_URL.
@@ -406,7 +406,6 @@ GRAPH_ROLLUP_DRILLDOWN_SUBTREE_BUDGET = _int("AGENT_BOM_GRAPH_ROLLUP_DRILLDOWN_S
 EXPERIMENTAL_NEPTUNE_GRAPH = _bool("AGENT_BOM_EXPERIMENTAL_NEPTUNE_GRAPH", False)
 NEPTUNE_ENDPOINT = _str("AGENT_BOM_NEPTUNE_ENDPOINT", "")
 NEPTUNE_TRAVERSAL_SOURCE = _str("AGENT_BOM_NEPTUNE_TRAVERSAL_SOURCE", "g")
-
 
 # ── AI Enrichment ─────────────────────────────────────────────────────────
 # Used by ai_enrich.py for LLM-powered risk narratives.
@@ -450,11 +449,10 @@ AI_RETRY_MAX_DELAY = _float("AGENT_BOM_AI_RETRY_MAX_DELAY", 8.0)
 AI_REQUEST_TIMEOUT = _float("AGENT_BOM_AI_REQUEST_TIMEOUT", 120.0)
 
 # Cap actual provider requests, including retries. 0 is unlimited; negative is invalid.
-AI_MAX_CALLS_PER_RUN = _int("AGENT_BOM_AI_MAX_CALLS", 50)
+AI_MAX_CALLS_PER_RUN = _int("AGENT_BOM_AI_MAX_CALLS", 150)
 # Bound the amount of finding material sent for advisory triage in one run.
 AI_MAX_FINDINGS_PER_RUN = _int("AGENT_BOM_AI_MAX_FINDINGS", 100)
-AI_FINDING_BATCH_SIZE = _int("AGENT_BOM_AI_FINDING_BATCH_SIZE", 20)  # findings per triage request; runtime cap 50
-
+AI_FINDING_BATCH_SIZE = _int("AGENT_BOM_AI_FINDING_BATCH_SIZE", 1)  # findings per request; small models skip entries in larger batches
 
 # ── OIDC discovery shim ──────────────────────────────────────────────────
 # Optional static OIDC discovery metadata JSON served by the gateway for
@@ -462,30 +460,44 @@ AI_FINDING_BATCH_SIZE = _int("AGENT_BOM_AI_FINDING_BATCH_SIZE", 20)  # findings 
 # them at the normal issuer location. Empty string disables the shim.
 OIDC_DISCOVERY_SHIM_JSON = _str("AGENT_BOM_OIDC_DISCOVERY_SHIM_JSON", "")
 
-
 # ── Demo Estate ──────────────────────────────────────────────────────────
 # Enables curated demo-estate bootstrap on loopback / hosted proof paths. Off
-# by default so production deployments never seed synthetic estate data unless
-# an operator explicitly opts in.
+# by default; production deployments seed synthetic data only with explicit opt-in.
 DEMO_ESTATE = _bool("AGENT_BOM_DEMO_ESTATE", False)
 
 
-# ── Enrichment Cache ──────────────────────────────────────────────────────
-# Used by enrichment.py for persistent NVD + EPSS disk cache.
-#
-# 7-day TTL balances freshness vs. API rate limits.  10,000 entries covers
-# most enterprise scans without unbounded disk/memory growth.
+def demo_story_prewarm_enabled() -> bool:
+    """Build the demo story in the background at API startup (read at call time)."""
+    return _bool("AGENT_BOM_DEMO_STORY_PREWARM", True)
 
+
+# ── Scan finding snapshots (opt-in, ADR-015) ──────────────────────────────
+SCAN_SNAPSHOTS_ENABLED = _bool("AGENT_BOM_SCAN_SNAPSHOTS", False)
+SCAN_SNAPSHOT_READS_ENABLED = _bool("AGENT_BOM_SCAN_SNAPSHOT_READS", False)
+SCAN_SNAPSHOT_FAST_READS_ENABLED = _bool("AGENT_BOM_SCAN_SNAPSHOT_FAST_READS", False)
+
+
+def scan_snapshots_enabled() -> bool:
+    """Whether completed scan jobs are materialized into snapshots (read at call time)."""
+    return _bool("AGENT_BOM_SCAN_SNAPSHOTS", False)
+
+
+# ── Enrichment Cache ──────────────────────────────────────────────────────
+# NVD + EPSS disk cache: 7-day TTL vs. API rate limits; 10,000 entries bounds growth.
 ENRICHMENT_TTL_SECONDS = _int("AGENT_BOM_ENRICHMENT_TTL", 604_800)
 ENRICHMENT_MAX_CACHE_ENTRIES = _int("AGENT_BOM_ENRICHMENT_MAX_CACHE", 10_000)
 
 
+KEV_DEFAULT_JOIN_MODE = _str("AGENT_BOM_KEV_DEFAULT_JOIN", "")  # Plain-scan KEV join: "" cache then network, "cache" local, "off" disabled.
+EPSS_DEFAULT_JOIN_MODE = _str("AGENT_BOM_EPSS_DEFAULT_JOIN", "")  # Plain-scan EPSS join for unscored CVEs; same values as KEV.
+
+
+def default_join_mode(env_key: str) -> str:
+    return _str(env_key, "").strip().lower()
+
+
 # ── API Server Limits ─────────────────────────────────────────────────────
-# Used by api/server.py for the REST API job queue.
-#
-# 10 concurrent scan jobs prevents resource exhaustion on shared hosts.
-# 1-hour TTL auto-cleans completed jobs.  200 in-memory ceiling triggers
-# LRU eviction for long-running API instances.
+# REST job queue: 10 concurrent scans bound shared hosts; the 200-job in-memory LRU ceiling and a separate evidence TTL bound memory.
 
 API_MAX_CONCURRENT_JOBS = _int("AGENT_BOM_API_MAX_JOBS", 10)
 API_SCAN_WORKERS = _int("AGENT_BOM_API_SCAN_WORKERS", min(4, (os.cpu_count() or 2)))
@@ -497,16 +509,16 @@ CLOUD_CIS_TIMEOUT_SECONDS = min(max(_float("AGENT_BOM_CLOUD_CIS_TIMEOUT_SECONDS"
 # jobs are enqueued to a shared Postgres dispatch queue and any control-plane
 # replica claims them via FOR UPDATE SKIP LOCKED, so scan throughput scales with
 # replicas instead of pinning each job to the node that received the request.
-# Lease seconds bound how long a claimed job may run before another node may
-# reclaim it (the owning node renews the lease each poll while the job runs).
-API_SCAN_LEASE_SECONDS = _int("AGENT_BOM_API_SCAN_LEASE_SECONDS", 600)
+# Lease seconds bound how long a job claimed by a replica that died waits before
+# another replica reclaims it (live owners renew every poll on their own thread).
+API_SCAN_LEASE_SECONDS = _int("AGENT_BOM_API_SCAN_LEASE_SECONDS", 120)
 API_SCAN_CLAIM_POLL_SECONDS = _int("AGENT_BOM_API_SCAN_CLAIM_POLL_SECONDS", 3)
-# Cloud-connection scan scheduler (Phase B.2). The background loop re-scans
-# cloud connections that carry an interval, so "connect once, keeps evaluating"
-# is automatic. Disabled by default (AGENT_BOM_CONNECTIONS_SCHEDULER, read live)
-# so it never runs in CLI/dev. The minimum per-connection interval guards
-# against hammering a customer account; concurrency bounds how many brokered
-# scans run at once; poll seconds is how often the loop re-checks for due work.
+API_SCAN_MAX_ATTEMPTS = _int("AGENT_BOM_API_SCAN_MAX_ATTEMPTS", 5)  # Claims before a job that keeps losing workers fails; below 1 means 1
+# Cloud-connection scan scheduler: re-scans connections that carry an interval.
+# Disabled by default (AGENT_BOM_CONNECTIONS_SCHEDULER, read live) so it never
+# runs in CLI/dev. The minimum per-connection interval guards against hammering
+# a customer account; concurrency bounds how many brokered scans run at once;
+# poll seconds is how often the loop re-checks for due work.
 CONNECTIONS_SCHEDULER_POLL_SECONDS = _int("AGENT_BOM_CONNECTIONS_SCHEDULER_POLL_SECONDS", 60)
 CONNECTIONS_SCHEDULER_MIN_INTERVAL_MINUTES = _int("AGENT_BOM_CONNECTIONS_SCHEDULER_MIN_INTERVAL_MINUTES", 15)
 CONNECTIONS_SCHEDULER_MAX_CONCURRENCY = _int("AGENT_BOM_CONNECTIONS_SCHEDULER_MAX_CONCURRENCY", 4)
@@ -549,7 +561,11 @@ AZURE_EVENT_VISIBILITY_TIMEOUT = _int("AGENT_BOM_AZURE_EVENT_VISIBILITY_TIMEOUT"
 # CIS rules. These knobs bound a single pull pass so it always terminates.
 GCP_EVENT_MAX_MESSAGES = _int("AGENT_BOM_GCP_EVENT_MAX_MESSAGES", 10)
 GCP_EVENT_MAX_BATCHES = _int("AGENT_BOM_GCP_EVENT_MAX_BATCHES", 10)
-API_JOB_TTL_SECONDS = _int("AGENT_BOM_API_JOB_TTL", 3_600)
+# Retain completed scan results for 90 days by default, matching the default
+# findings read window. These jobs hold the evidence used by findings/posture,
+# not just disposable queue metadata. Explicit TTL overrides remain seconds;
+# shorter values delete that evidence sooner. Graph retention is independent.
+API_JOB_TTL_SECONDS = _int("AGENT_BOM_API_JOB_TTL", 90 * 24 * 60 * 60)
 API_MAX_IN_MEMORY_JOBS = _int("AGENT_BOM_API_MAX_MEMORY_JOBS", 200)
 API_MAX_JOB_PROGRESS_EVENTS = _int("AGENT_BOM_API_MAX_JOB_PROGRESS_EVENTS", 500)
 API_MAX_ACTIVE_SCAN_JOBS_PER_TENANT = _int("AGENT_BOM_API_MAX_ACTIVE_SCAN_JOBS_PER_TENANT", API_MAX_CONCURRENT_JOBS)
@@ -588,32 +604,31 @@ FINDINGS_APPROXIMATE_TOTAL_THRESHOLD = _int("AGENT_BOM_FINDINGS_APPROXIMATE_TOTA
 # MaxBodySizeMiddleware. 0 disables the floor entirely (escape hatch
 # for legitimate slow clients in restricted networks).
 API_BODY_MIN_BPS = _int("AGENT_BOM_BODY_MIN_BPS", 256)
-
+# Decoded POST /v1/results/push budget (10k-package estate: 154 MB raw, 8.7 MB gzip); the API clamps it to 240 MiB (jsonb limit).
+API_RESULT_PUSH_MAX_BYTES = _int("AGENT_BOM_API_RESULT_PUSH_MAX_BYTES", 192 * 1024 * 1024)
+# Pushes are gzip-compressed by default; 0 only for a receiver older than #5193 (2026-09-10).
+PUSH_GZIP = _bool("AGENT_BOM_PUSH_GZIP", True)
 
 # ── PostgreSQL Control Plane Tuning ──────────────────────────────────────
 # Operator hint only; never changes the PostgreSQL contract or implies certification.
 POSTGRES_PROVIDER = _str("AGENT_BOM_POSTGRES_PROVIDER", "auto")
-# Used by api/postgres_store.py and shared Postgres-backed control-plane
-# services such as the distributed rate limiter. Defaults target multi-replica
-# self-hosted control planes rather than a single local developer process.
+# Shared Postgres pool sizing; defaults target multi-replica control planes, not one dev process.
 POSTGRES_POOL_MIN_SIZE = _int("AGENT_BOM_POSTGRES_POOL_MIN_SIZE", 5)
 POSTGRES_POOL_MAX_SIZE = _int("AGENT_BOM_POSTGRES_POOL_MAX_SIZE", 20)
-# Route handlers offload synchronous store reads to worker threads. AnyIO's
-# own default allows 40 concurrent threads, so leaving it alone lets offloaded
-# reads outnumber connections two to one and queue inside the pool until they
-# time out. Derived from the pool ceiling so the two cannot drift; raise it
-# explicitly only when offloaded work is not database-bound.
+# Bound offloaded reads by the pool size to avoid checkout timeouts.
+# Raise only for worker threads that are not database-bound.
 WORKER_THREAD_LIMIT = _int("AGENT_BOM_WORKER_THREAD_LIMIT", POSTGRES_POOL_MAX_SIZE)
 POSTGRES_CONNECT_TIMEOUT_SECONDS = _int("AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS", 5)
+# Seconds a request waits for a pooled connection before a 503 (psycopg_pool's default is 30).
+POSTGRES_POOL_TIMEOUT_SECONDS = _float("AGENT_BOM_POSTGRES_POOL_TIMEOUT_SECONDS", 10.0)
+# Operators can extend recovery for addressed graph reads and keyed gateway receipts.
+_FAILOVER_GRACE_SECONDS = _int("AGENT_BOM_FAILOVER_GRACE_SECONDS", 20)
+FAILOVER_GRACE_SECONDS = min(90, max(20, _FAILOVER_GRACE_SECONDS))
 POSTGRES_STATEMENT_TIMEOUT_MS = _int("AGENT_BOM_POSTGRES_STATEMENT_TIMEOUT_MS", 15_000)
 POSTGRES_GRAPH_SEARCH_TIMEOUT_MS = _int("AGENT_BOM_POSTGRES_GRAPH_SEARCH_TIMEOUT_MS", 3_000)
 
-# Tenant isolation on Postgres relies on Row-Level Security. Postgres superusers
-# and roles with BYPASSRLS ignore ``FORCE ROW LEVEL SECURITY``, which silently
-# voids every tenant policy. By default the store refuses to start when the
-# connected role can bypass RLS. Set this to ``1`` only for single-tenant or
-# local dev deployments, where it downgrades the hard error to a one-time
-# warning. See ``agent_bom.api.postgres_common`` (#3665).
+# Superusers and BYPASSRLS roles bypass FORCE RLS. Allow only for local or
+# single-tenant development; see api.postgres_common.
 ALLOW_SUPERUSER_DB = _bool("AGENT_BOM_ALLOW_SUPERUSER_DB", False)
 
 # Compliance hub reference-table normalization (#3513). When enabled, repeated
@@ -630,6 +645,9 @@ DELTA_STREAM_AUTH_SCHEME = _str("AGENT_BOM_DELTA_STREAM_AUTH_SCHEME", "")
 DELTA_STREAM_AUTH_TOKEN = _str("AGENT_BOM_DELTA_STREAM_AUTH_TOKEN", "")
 DELTA_STREAM_SIGNING_SECRET = _str("AGENT_BOM_DELTA_STREAM_SIGNING_SECRET", "")
 
+AUTH_FAILURE_LIMIT = _int("AGENT_BOM_AUTH_FAILURE_LIMIT", 10)
+AUTH_BACKOFF_SECONDS = _int("AGENT_BOM_AUTH_BACKOFF_SECONDS", 30)
+AUTH_MAX_BACKOFF_SECONDS = _int("AGENT_BOM_AUTH_MAX_BACKOFF_SECONDS", 900)
 
 # ── Rate-limit fingerprint key rotation policy ──────────────────────────
 # Operators rotate AGENT_BOM_RATE_LIMIT_KEY periodically and record the
@@ -642,19 +660,25 @@ RATE_LIMIT_KEY_ROTATION_DAYS = _int("AGENT_BOM_RATE_LIMIT_KEY_ROTATION_DAYS", 30
 RATE_LIMIT_KEY_MAX_AGE_DAYS = _int("AGENT_BOM_RATE_LIMIT_KEY_MAX_AGE_DAYS", 90)
 RATE_LIMIT_KEY_LAST_ROTATED = _str("AGENT_BOM_RATE_LIMIT_KEY_LAST_ROTATED", "")
 
+# ── API-key verification cache ──────────────────────────────────────────
+# Remembers successful API-key verifications so scrypt runs once per key per
+# window. The key record is still re-read and re-checked every request, so it
+# adds no revocation delay. TTL clamps to 0-60 s (0 disables) and never passes
+# the key's expires_at. Entries hold HMACs only. See RUNTIME_FAIL_MODES.md.
+
+API_KEY_VERIFY_CACHE_TTL_SECONDS = _float("AGENT_BOM_API_KEY_VERIFY_CACHE_TTL_SECONDS", 60.0)
+API_KEY_VERIFY_CACHE_MAX_ENTRIES = _int("AGENT_BOM_API_KEY_VERIFY_CACHE_MAX_ENTRIES", 1024)
 
 # ── Deployment / integration env aliases ───────────────────────────────────
-# Canonical AGENT_BOM_* keys below. Legacy unprefixed or alternate names are
-# still honored via the resolved_* helpers for back-compat:
-#   AGENT_BOM_ENV / ENVIRONMENT → DEPLOYMENT_ENV
-#   CORS_ORIGINS → CORS_ORIGINS (prefixed)
-#   SERVICENOW_INSTANCE → SERVICENOW_INSTANCE (prefixed)
-#   VAULT_ADDR → VAULT_ADDR (prefixed)
+# Canonical AGENT_BOM_* keys below. Legacy names stay honored via resolved_*
+# helpers: AGENT_BOM_ENV / ENVIRONMENT → DEPLOYMENT_ENV; unprefixed CORS_ORIGINS,
+# SERVICENOW_INSTANCE and VAULT_ADDR → their AGENT_BOM_* forms.
 
 DEPLOYMENT_ENV = _str("AGENT_BOM_DEPLOYMENT_ENV", "")
 CORS_ORIGINS = _str("AGENT_BOM_CORS_ORIGINS", "")
 SERVICENOW_INSTANCE = _str("AGENT_BOM_SERVICENOW_INSTANCE", "")
 VAULT_ADDR = _str("AGENT_BOM_VAULT_ADDR", "")
+API_ALLOWED_HOSTS = _str("AGENT_BOM_API_ALLOWED_HOSTS", "")  # REST API Host allowlist, comma-separated; *.domain = subdomains, * = any
 
 
 def _env_first_non_empty(*keys: str) -> str:
@@ -692,6 +716,13 @@ def resolved_vault_addr() -> str:
 # value is re-read dynamically by agent_bom.runtime.incident_feedback so it can
 # be set per-process; this declaration is the canonical default.
 RUNTIME_FEEDBACK_PATH = _str("AGENT_BOM_RUNTIME_FEEDBACK_PATH", "")
+# Signed graph-correlation facts consumed by the opt-in runtime gateway. The
+# file mount is preferred for production secrets; the inline value exists for
+# local/self-hosted parity. Empty defaults keep runtime graph enforcement off.
+RUNTIME_FACTS_HMAC_KEY = _str("AGENT_BOM_RUNTIME_FACTS_HMAC_KEY", "")
+RUNTIME_FACTS_HMAC_KEY_FILE = _str("AGENT_BOM_RUNTIME_FACTS_HMAC_KEY_FILE", "")
+RUNTIME_FACTS_KEY_ID = _str("AGENT_BOM_RUNTIME_FACTS_KEY_ID", "")
+RUNTIME_FACTS_TTL_SECONDS = _int("AGENT_BOM_RUNTIME_FACTS_TTL_SECONDS", 300)
 
 
 # ── Collector push mTLS ─────────────────────────────────────────────────
@@ -716,6 +747,12 @@ REPORT_S3_BUCKET = _str("AGENT_BOM_REPORT_S3_BUCKET", "")
 REPORT_S3_PREFIX = _str("AGENT_BOM_REPORT_S3_PREFIX", "report-artifacts")
 REPORT_S3_REGION = _str("AGENT_BOM_REPORT_S3_REGION", "")
 REPORT_S3_PRESIGN_SECONDS = _int("AGENT_BOM_REPORT_S3_PRESIGN_SECONDS", 3_600)
+# A separate bounded pool polls durable report claims on each API replica.
+API_REPORT_WORKERS = _int("AGENT_BOM_API_REPORT_WORKERS", 2)  # Zero creates an API-only report queue producer.
+API_REPORT_LEASE_SECONDS = _int("AGENT_BOM_API_REPORT_LEASE_SECONDS", 60)
+API_REPORT_MAX_ATTEMPTS = _int("AGENT_BOM_API_REPORT_MAX_ATTEMPTS", 3)
+# Explicit acknowledgement of a shared mounted artifact directory.
+REPORT_ARTIFACT_SHARED = _bool("AGENT_BOM_REPORT_ARTIFACT_SHARED", False)
 API_MAX_ACTIVE_REPORT_JOBS_PER_TENANT = _int("AGENT_BOM_API_MAX_ACTIVE_REPORT_JOBS_PER_TENANT", 5)
 
 
@@ -750,6 +787,11 @@ A2A_AUTH_REQUIRE_SIGNED_TOKENS = _bool("AGENT_BOM_A2A_AUTH_REQUIRE_SIGNED_TOKENS
 # Blank falls back to the bind address, which is correct for local runs where
 # the two are the same thing.
 MCP_PUBLIC_URL = _str("AGENT_BOM_MCP_PUBLIC_URL", "")
+# Opt-in external issuer for the remote MCP resource server. Read at startup.
+MCP_OAUTH_ISSUER = _str("AGENT_BOM_MCP_OAUTH_ISSUER", "")
+MCP_OAUTH_AUDIENCE = _str("AGENT_BOM_MCP_OAUTH_AUDIENCE", "")
+MCP_OAUTH_JWKS_URI = _str("AGENT_BOM_MCP_OAUTH_JWKS_URI", "")
+MCP_OAUTH_SUBJECTS = _str("AGENT_BOM_MCP_OAUTH_SUBJECTS", "")
 
 # ── MCP / agent→MCP auth posture ──────────────────────────────────────────
 # Governance thresholds for the MCP server auth posture evaluator
@@ -794,6 +836,14 @@ MCP_MAX_RESPONSE_CHARS = _int("AGENT_BOM_MCP_MAX_RESPONSE", 500_000)
 MCP_MAX_CONCURRENT_TOOLS = _int("AGENT_BOM_MCP_MAX_CONCURRENT_TOOLS", 8)
 MCP_TOOL_TIMEOUT_SECONDS = _float("AGENT_BOM_MCP_TOOL_TIMEOUT_SECONDS", 30.0)
 MCP_MAX_TOOL_METRICS = _int("AGENT_BOM_MCP_MAX_TOOL_METRICS", 128)
+# Full scan results kept per tenant in shared SQLite/Postgres storage so
+# `scan(result_id=..., section=...)` survives worker changes. Bounded by count and age.
+MCP_SCAN_RESULT_CACHE_SIZE = _int("AGENT_BOM_MCP_SCAN_RESULT_CACHE_SIZE", 4)
+MCP_SCAN_RESULT_TTL_SECONDS = _float("AGENT_BOM_MCP_SCAN_RESULT_TTL_SECONDS", 1800.0)
+# Extra directories (os.pathsep-separated absolute paths) that MCP path
+# arguments may resolve into, in addition to HOME — e.g. /workspaces in a
+# devcontainer. Filesystem roots are ignored; read at call time.
+MCP_WORKSPACE_ROOTS = _str("AGENT_BOM_MCP_WORKSPACE_ROOTS", "")
 MCP_CALLER_RATE_LIMIT = _int("AGENT_BOM_MCP_CALLER_RATE_LIMIT", 120)
 MCP_CALLER_WINDOW_SECONDS = _float("AGENT_BOM_MCP_CALLER_WINDOW_SECONDS", 60.0)
 MCP_MAX_CALLER_STATES = _int("AGENT_BOM_MCP_MAX_CALLER_STATES", 256)
@@ -892,3 +942,8 @@ AUDIT_TRAIL_MAX_EVENTS = _int("AGENT_BOM_AUDIT_TRAIL_MAX_EVENTS", 2000)
 AUDIT_LOG_RETENTION_DAYS = _int("AGENT_BOM_AUDIT_LOG_RETENTION_DAYS", 0)
 LLM_COSTS_RETENTION_DAYS = _int("AGENT_BOM_LLM_COSTS_RETENTION_DAYS", 0)
 RUNTIME_OBSERVATIONS_RETENTION_DAYS = _int("AGENT_BOM_RUNTIME_OBSERVATIONS_RETENTION_DAYS", 0)
+
+
+# ── Gateway transport credentials ────────────────────────────────────────
+# Required absolute timezone-aware expiry within one hour when a static bearer is configured.
+GATEWAY_BEARER_TOKEN_EXPIRES_AT = _str("AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT", "")

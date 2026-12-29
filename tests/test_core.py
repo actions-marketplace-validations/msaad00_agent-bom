@@ -9,7 +9,7 @@ from typing import get_type_hints
 import pytest
 from click.testing import CliRunner
 
-import agent_bom.parsers as parsers
+from agent_bom import parsers as parsers
 from agent_bom.cli import main
 from agent_bom.discovery import parse_mcp_config
 from agent_bom.models import (
@@ -268,6 +268,32 @@ def test_npx_package_detection():
     assert len(packages) == 1
     assert packages[0].name == "@modelcontextprotocol/server-filesystem"
     assert packages[0].ecosystem == "npm"
+
+
+@pytest.mark.parametrize(
+    ("arg", "version", "declared", "purl"),
+    [
+        ("server-x@1.2.3", "1.2.3", "1.2.3", "pkg:npm/server-x@1.2.3"),
+        ("@scope/server-x@=1.2.3", "1.2.3", "=1.2.3", "pkg:npm/%40scope/server-x@1.2.3"),
+        ("server-x@^1.2.0", "unknown", "^1.2.0", None),
+        ("server-x@1.x || 2", "unknown", "1.x || 2", None),
+        ("server-x@next", "unknown", "next", None),
+        ("server-x@*", "unknown", "*", None),
+    ],
+)
+def test_npx_range_argument_is_never_a_version(monkeypatch, arg, version, declared, purl):
+    from agent_bom.parsers import detect_npx_package, node_parsers
+
+    monkeypatch.setattr(node_parsers, "_resolve_npx_cached_version", lambda name: None)
+    (pkg,) = detect_npx_package(MCPServer(name="x", command="npx", args=["-y", arg]))
+    assert pkg.version == version
+    assert pkg.declared_version == declared
+    assert pkg.purl == purl
+    if version == "unknown":
+        assert pkg.floating_reference is True
+        assert pkg.version_confidence != "exact"
+    else:
+        assert pkg.version_confidence == "exact"
 
 
 def test_npx_package_detection_uses_local_npx_cache(monkeypatch, tmp_path):
@@ -555,6 +581,15 @@ def test_sarif_export_file(sample_report, tmp_path):
     assert len(data["runs"][0]["results"]) == 1
 
 
+def test_sarif_export_uses_compact_json(sample_report, tmp_path):
+    """Machine-consumed SARIF should not pay the size cost of pretty printing."""
+    out = tmp_path / "test.sarif"
+    export_sarif(sample_report, str(out))
+
+    exported = out.read_text(encoding="utf-8")
+    assert exported == json.dumps(json.loads(exported), separators=(",", ":"))
+
+
 def test_sarif_exclude_unfixable():
     """exclude_unfixable=True drops findings without a fixed_version."""
     unfixable_vuln = Vulnerability(
@@ -613,7 +648,7 @@ def test_json_output_structure(sample_report):
     assert data["scan_run"]["scan_id"] == sample_report.scan_id
     assert "agents" in data
     assert "blast_radius" in data
-    assert data["blast_radius"][0]["schema_version"] == "1"
+    assert data["blast_radius"][0]["schema_version"] == "2"
     assert data["findings"][0]["schema_version"] == "1"
     assert data["inventory_snapshot"]["schema_version"] == "1"
     assert data["summary"]["total_vulnerabilities"] == 1
@@ -683,10 +718,14 @@ def test_cli_scan_empty_dir_exits_0():
 
 def test_cli_help_shows_exit_codes():
     runner = CliRunner()
-    result = runner.invoke(main, ["agents", "--help"])
+    result = runner.invoke(main, ["scan", "--help"])
     assert "Exit codes" in result.output
-    assert "0" in result.output
-    assert "1" in result.output
+    assert "0  Clean" in result.output
+    assert "1  Fail" in result.output
+    assert "2  Usage error" in result.output
+    assert "3  Stale vulnerability database" in result.output
+    normalized = " ".join(result.output.lower().split())
+    assert "complete demo report intentionally exits 1" in normalized
 
 
 # ─── History / Diff Tests ─────────────────────────────────────────────────────
@@ -744,13 +783,15 @@ def test_diff_resolved_finding():
     from agent_bom.history import diff_reports
 
     baseline = {
-        "generated_at": "2025-01-01T00:00:00",
+        "generated_at": "2025-01-01T00:00:00Z",
+        "scan_run": {"outcome": "complete"},
+        "project_inventory": {"repository_context": {"scope_id": "test-project"}},
         "agents": [],
         "blast_radius": [
             {"vulnerability_id": "CVE-2023-10", "package": "axios@1.6.0", "ecosystem": "npm", "severity": "HIGH"},
         ],
     }
-    current = {"generated_at": "2025-01-02T00:00:00", "agents": [], "blast_radius": []}
+    current = {**baseline, "generated_at": "2025-01-02T00:00:00Z", "agents": [], "blast_radius": []}
     diff = diff_reports(baseline, current)
     assert diff["summary"]["resolved_findings"] == 1
     assert len(diff["resolved"]) == 1
@@ -1095,7 +1136,7 @@ def test_spdx_output_structure(sample_report):
     assert data["@context"] == "https://spdx.org/rdf/3.0.1/spdx-context.jsonld"
     graph = data["@graph"]
     doc = next(n for n in graph if n["type"] == "SpdxDocument")
-    assert doc["dataLicense"] == "CC0-1.0"
+    assert doc["dataLicense"] == "https://spdx.org/licenses/CC0-1.0"
     ci = next(n for n in graph if n["type"] == "CreationInfo")
     assert ci["specVersion"] == "3.0.1"
     assert len(graph) > 0
@@ -1239,6 +1280,68 @@ def test_mcp_registry_lookup_does_not_reverse_substring_match(monkeypatch):
     server = MCPServer(name="fs", command="node", args=["fs"], env={})
 
     assert lookup_mcp_registry(server) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "command", "args"),
+    [
+        ("mcp-server", "python3", ["mcp-server/src/server.py"]),
+        ("slack-bot", "python", ["bot.py"]),
+        ("postgres", "node", ["./dist/index.js"]),
+        ("code-search", "node", ["/opt/tools/code/search/server.js"]),
+        ("plugin", "uv", ["run", "--directory", "/home/dev/plugin", "server.py"]),
+        ("slack", "npx", ["-y", "tsx", "src/slack.ts"]),
+    ],
+)
+def test_mcp_registry_lookup_never_matches_generic_tokens_or_local_scripts(name, command, args):
+    from agent_bom.models import MCPServer
+    from agent_bom.parsers import get_registry_entry, lookup_mcp_registry
+
+    server = MCPServer(name=name, command=command, args=args, env={})
+    assert lookup_mcp_registry(server) == []
+    assert get_registry_entry(server) is None
+
+
+_FS_SERVER = "@modelcontextprotocol/server-filesystem"
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "expected", "version"),
+    [
+        ("npx", ["-y", _FS_SERVER, "/Users/dev/projects"], _FS_SERVER, None),
+        ("npx", ["-y", f"{_FS_SERVER}@2025.1.14", "/tmp"], _FS_SERVER, "2025.1.14"),
+        ("uvx", ["mcp-server-fetch==2025.4.7"], "mcp-server-fetch", "2025.4.7"),
+        ("uvx", ["MCP_Server_Fetch"], "mcp-server-fetch", None),
+    ],
+)
+def test_mcp_registry_lookup_matches_exact_package_identifiers(command, args, expected, version):
+    from agent_bom.models import MCPServer
+    from agent_bom.parsers import get_registry_entry, lookup_mcp_registry
+
+    server = MCPServer(name="anything", command=command, args=args, env={})
+    packages = lookup_mcp_registry(server)
+    assert [p.name for p in packages] == [expected]
+    if version:
+        assert packages[0].version == version
+        assert packages[0].version_source == "detected"
+    assert get_registry_entry(server)["package"] == expected
+
+
+def test_mcp_registry_lookup_ambiguous_identifiers_return_no_match(monkeypatch):
+    from agent_bom.models import MCPServer
+    from agent_bom.parsers import get_registry_entry, lookup_mcp_registry
+
+    monkeypatch.setattr(
+        parsers,
+        "_registry_cache",
+        {
+            "pkg-a": {"package": "pkg-a", "ecosystem": "npm", "latest_version": "1.0.0", "command_patterns": ["pkg-a"]},
+            "pkg-b": {"package": "pkg-b", "ecosystem": "npm", "latest_version": "1.0.0", "command_patterns": ["pkg-b"]},
+        },
+    )
+    server = MCPServer(name="both", command="npx", args=["-y", "pkg-a", "pkg-b"], env={})
+    assert lookup_mcp_registry(server) == []
+    assert get_registry_entry(server) is None
 
 
 def test_mcp_registry_lookup_unknown_server():
@@ -1486,7 +1589,7 @@ def test_cli_image_output_json_extension_writes_report(monkeypatch, tmp_path):
 
     monkeypatch.setattr(
         "agent_bom.image.scan_image",
-        lambda image_ref, registry_user=None, registry_pass=None, platform=None: (
+        lambda image_ref, registry_user=None, registry_pass=None, platform=None, pull_mode=None: (
             [Package(name="openssl", version="3.0.16", ecosystem="deb")],
             "native",
         ),
@@ -1665,6 +1768,7 @@ def _make_report_with_vuln() -> tuple:
         exposed_credentials=["API_KEY"],
         exposed_tools=[],
     )
+    br.calculate_risk_score()  # a scan scores every blast radius before output
     return report, [br]
 
 
@@ -1960,9 +2064,45 @@ terraform {
 """)
     providers = _extract_providers([(tf, tf.read_text())])
     assert "hashicorp/aws" in providers
-    assert providers["hashicorp/aws"] == "5.30"
+    # The raw constraint is kept; flooring "~> 5.30" to 5.30 matched CVEs
+    # against a version the constraint may never install.
+    assert providers["hashicorp/aws"] == "~> 5.30"
     assert "hashicorp/google" in providers
     assert providers["hashicorp/google"] == "6.0.0"
+
+
+def test_terraform_provider_constraint_is_unresolved_not_floored(tmp_path):
+    from agent_bom.terraform import scan_terraform_dir
+
+    (tmp_path / "main.tf").write_text("""
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.30"
+    }
+    google = {
+      source  = "hashicorp/google"
+      version = "= 6.0.0"
+    }
+  }
+}
+
+resource "aws_bedrockagent_agent" "analyst" {
+  agent_name       = "analyst"
+  foundation_model = "anthropic.claude-v2"
+}
+""")
+    agents, _warnings = scan_terraform_dir(str(tmp_path))
+    pkgs = {p.name: p for a in agents for s in a.mcp_servers for p in s.packages if p.ecosystem == "go"}
+    aws = next(p for name, p in pkgs.items() if "terraform-provider-aws" in name)
+    assert aws.version == "unknown"
+    assert aws.declared_version == "~> 5.30"
+    assert aws.floating_reference is True
+    assert aws.purl is None
+    google = next(p for name, p in pkgs.items() if "terraform-provider-google" in name)
+    assert google.version == "6.0.0"
+    assert google.purl == "pkg:golang/github.com/hashicorp/terraform-provider-google@6.0.0"
 
 
 def test_terraform_ai_resource_detection(tmp_path):
@@ -2439,6 +2579,28 @@ def test_python_agents_detects_langgraph_positional_tools_arg(tmp_path):
     assert tool.discovery_confidence == "high"
 
 
+@pytest.mark.parametrize("tools_expression", ["[search, lookup]", "toolset"])
+def test_python_agents_detects_langchain_initialize_positional_tools(tmp_path, tools_expression):
+    (tmp_path / "requirements.txt").write_text("langchain==0.2.0\n")
+    (tmp_path / "agent.py").write_text(
+        "from langchain.agents import initialize_agent\n"
+        "from langchain_core.tools import tool\n"
+        "@tool\ndef search(query: str): return query\n"
+        "@tool\ndef lookup(query: str): return query\n"
+        "@tool\ndef unused(query: str): return query\n"
+        "toolset = [search, lookup]\n"
+        f"agent = initialize_agent({tools_expression}, llm)\n"
+    )
+    from agent_bom.python_agents import scan_python_agents
+
+    agents, _ = scan_python_agents(str(tmp_path))
+    assert len(agents) == 1
+    tools = agents[0].mcp_servers[0].tools
+    assert {tool.name for tool in tools} == {"search", "lookup"}
+    assert all(tool.discovery_source == "decorator+positional-tools-arg" for tool in tools)
+    assert all(tool.discovery_confidence == "high" for tool in tools)
+
+
 def test_cli_scan_has_agent_project_flag():
     """CLI scan command exposes --agent-project flag."""
     runner = CliRunner()
@@ -2602,7 +2764,6 @@ def test_cli_main_help_hides_api_but_keeps_it_reachable():
 
 def test_grype_scan_mock(monkeypatch, tmp_path):
     """Grype scanner parses JSON output into Package objects with pre-populated vulns."""
-    import json
     import shutil
     import subprocess
 
@@ -2646,39 +2807,39 @@ def test_grype_scan_mock(monkeypatch, tmp_path):
     assert vuln.fixed_version == "2.31.0"
 
 
-def test_owasp_lm05_every_vulnerable_package(sample_report):
-    """LLM05 ("Supply Chain Vulnerabilities") applies to every vulnerable package.
+def test_owasp_llm03_every_vulnerable_package(sample_report):
+    """LLM03 ("Supply Chain", 2025) applies to every vulnerable package.
 
     The earlier narrow allow-list missed generic transport / HTTP / template
     packages (starlette, requests, jinja2, form-data, etc.) that are reachable
     from an agent via an MCP server and therefore ARE supply-chain risk by
-    OWASP's own definition. Every BlastRadius now carries LLM05.
+    OWASP's own definition. Every BlastRadius now carries LLM03.
     """
     from agent_bom.owasp import tag_blast_radius
 
     br = sample_report.blast_radii[0]
     # sample_report uses "test-pkg" (generic) — still a supply-chain finding
     br.owasp_tags = tag_blast_radius(br)
-    assert "LLM05" in br.owasp_tags
+    assert "LLM03" in br.owasp_tags
 
-    # AI framework package — also LLM05 (supply chain) plus AI-specific tags
+    # AI framework package — also LLM03 (supply chain)
     br.package = Package(name="langchain", version="0.1.0", ecosystem="pypi")
     br.owasp_tags = tag_blast_radius(br)
-    assert "LLM05" in br.owasp_tags
+    assert "LLM03" in br.owasp_tags
 
 
-def test_owasp_lm06_credential_exposure(sample_report):
-    """Credential exposure triggers LLM06 tagging."""
+def test_owasp_llm02_credential_exposure(sample_report):
+    """Credential exposure triggers LLM02 (Sensitive Information Disclosure)."""
     from agent_bom.owasp import tag_blast_radius
 
     br = sample_report.blast_radii[0]
     br.exposed_credentials = ["OPENAI_API_KEY"]
     br.owasp_tags = tag_blast_radius(br)
-    assert "LLM06" in br.owasp_tags
+    assert "LLM02" in br.owasp_tags
 
 
-def test_owasp_lm08_excessive_agency(sample_report):
-    """More than 5 exposed tools + HIGH/CRITICAL severity triggers LLM08."""
+def test_owasp_llm06_excessive_agency(sample_report):
+    """More than 5 exposed tools + HIGH/CRITICAL severity triggers LLM06 (Excessive Agency)."""
     from agent_bom.models import MCPTool, Severity
     from agent_bom.owasp import tag_blast_radius
 
@@ -2686,7 +2847,7 @@ def test_owasp_lm08_excessive_agency(sample_report):
     br.vulnerability.severity = Severity.CRITICAL
     br.exposed_tools = [MCPTool(name=f"tool_{i}", description="") for i in range(6)]
     br.owasp_tags = tag_blast_radius(br)
-    assert "LLM08" in br.owasp_tags
+    assert "LLM06" in br.owasp_tags
 
 
 def test_owasp_tags_in_json_output(sample_report):
@@ -2761,7 +2922,7 @@ def test_api_scan_completes_successfully():
     import time
 
     time.sleep(1)
-    poll = client.get(f"/v1/scan/{job_id}")
+    poll = client.get(f"/v1/scan/{job_id}?view=full")
     assert poll.status_code == 200
     data = poll.json()
     # Job should complete (done) or fail gracefully (no crash)
@@ -2982,7 +3143,7 @@ def test_atlas_supply_chain_requires_ai_context():
 
 
 def test_atlas_unsecured_credentials():
-    """AML.T0055 (Unsecured Credentials) is tagged when credentials are exposed."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
 
     br = BlastRadius(
@@ -2994,11 +3155,11 @@ def test_atlas_unsecured_credentials():
         exposed_tools=[],
     )
     tags = tag_atlas(br)
-    assert "AML.T0055" in tags
+    assert tags == []
 
 
 def test_atlas_agent_tool_invocation():
-    """AML.T0053 (AI Agent Tool Invocation) is tagged when tools are reachable."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
     from agent_bom.models import MCPTool
 
@@ -3012,11 +3173,11 @@ def test_atlas_agent_tool_invocation():
         exposed_tools=tools,
     )
     tags = tag_atlas(br)
-    assert "AML.T0053" in tags
+    assert tags == []
 
 
 def test_atlas_prompt_injection_surface():
-    """AML.T0051 is tagged when tools can access prompts/context."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
     from agent_bom.models import MCPTool
 
@@ -3029,11 +3190,11 @@ def test_atlas_prompt_injection_surface():
         exposed_tools=[MCPTool(name="get_system_prompt", description="Read system prompt")],
     )
     tags = tag_atlas(br)
-    assert "AML.T0051" in tags
+    assert tags == []
 
 
 def test_atlas_craft_adversarial_data():
-    """AML.T0043 is tagged when shell/exec tools are reachable."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
     from agent_bom.models import MCPTool
 
@@ -3046,11 +3207,11 @@ def test_atlas_craft_adversarial_data():
         exposed_tools=[MCPTool(name="run_shell", description="Execute shell commands")],
     )
     tags = tag_atlas(br)
-    assert "AML.T0043" in tags
+    assert tags == []
 
 
 def test_atlas_meta_prompt_extraction():
-    """AML.T0056 is tagged when file/data read tools are reachable."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
     from agent_bom.models import MCPTool
 
@@ -3063,11 +3224,11 @@ def test_atlas_meta_prompt_extraction():
         exposed_tools=[MCPTool(name="read_file", description="Read file contents")],
     )
     tags = tag_atlas(br)
-    assert "AML.T0056" in tags
+    assert tags == []
 
 
 def test_atlas_poison_training_data():
-    """AML.T0020 is tagged when AI framework has HIGH+ CVE."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
 
     br = BlastRadius(
@@ -3079,11 +3240,11 @@ def test_atlas_poison_training_data():
         exposed_tools=[],
     )
     tags = tag_atlas(br)
-    assert "AML.T0020" in tags
+    assert tags == []
 
 
 def test_atlas_exfil_via_inference_api():
-    """AML.T0024 + AML.T0055 are tagged when AI framework + creds are present."""
+    """Inventory context alone does not establish an adversary technique."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
 
     br = BlastRadius(
@@ -3095,8 +3256,7 @@ def test_atlas_exfil_via_inference_api():
         exposed_tools=[],
     )
     tags = tag_atlas(br)
-    assert "AML.T0055" in tags  # unsecured credentials
-    assert "AML.T0024" in tags  # exfil via AI inference API (AI pkg + creds)
+    assert tags == []
 
 
 def test_atlas_label_formatting():
@@ -3210,14 +3370,13 @@ def test_scenario_enterprise_multi_agent():
     assert br2.risk_score > br1.risk_score  # CRITICAL > HIGH
 
     # OWASP: supply-chain + credential + file-tool signals all fire
-    assert "LLM05" in br1.owasp_tags  # every vulnerable package is supply-chain
-    assert "LLM06" in br1.owasp_tags  # credentials exposed
-    assert "LLM07" in br1.owasp_tags  # read_file tool
+    assert "LLM03" in br1.owasp_tags  # every vulnerable package is supply-chain
+    assert "LLM02" in br1.owasp_tags  # credentials exposed / read_file tool
+    assert "LLM07" not in br1.owasp_tags  # read tools are not system prompt leakage
 
-    # ATLAS: supply chain + credentials + prompt extraction
-    assert "AML.T0010" in br1.atlas_tags
-    assert "AML.T0055" in br1.atlas_tags  # cred exposure → unsecured credentials
-    assert "AML.T0056" in br1.atlas_tags  # read_file = extract system prompt
+    # Inventory and tool capabilities do not establish attacker behavior.
+    assert br1.atlas_tags == []
+    assert br2.atlas_tags == []
 
     # Agent 2 has no CVEs, no blast radius
     assert len(srv3.packages[0].vulnerabilities) == 0
@@ -3362,22 +3521,14 @@ def test_scenario_high_privilege_mcp_server():
     assert br.risk_score >= 9.0
 
     # OWASP: every relevant tag should fire
-    assert "LLM05" in br.owasp_tags  # supply chain
-    assert "LLM06" in br.owasp_tags  # credential exposure
-    assert "LLM02" in br.owasp_tags  # shell exec
-    assert "LLM07" in br.owasp_tags  # file/prompt read
-    assert "LLM08" in br.owasp_tags  # excessive agency (>5 tools + CRITICAL)
-    assert "LLM04" in br.owasp_tags  # AI framework + CRITICAL
+    assert "LLM03" in br.owasp_tags  # supply chain
+    assert "LLM02" in br.owasp_tags  # credential exposure / file read
+    assert "LLM05" in br.owasp_tags  # shell exec (improper output handling)
+    assert "LLM06" in br.owasp_tags  # excessive agency (>5 tools + CRITICAL)
+    assert "LLM04" not in br.owasp_tags  # langchain is not a training-data package
 
-    # ATLAS: maximum threat surface
-    assert "AML.T0010" in br.atlas_tags  # supply chain (always)
-    assert "AML.T0055" in br.atlas_tags  # unsecured credentials
-    assert "AML.T0053" in br.atlas_tags  # AI agent tool invocation (tools present)
-    assert "AML.T0043" in br.atlas_tags  # shell = craft adversarial data
-    assert "AML.T0051" in br.atlas_tags  # prompt access
-    assert "AML.T0056" in br.atlas_tags  # file read = extract system prompt
-    assert "AML.T0020" in br.atlas_tags  # AI + CRITICAL = poisoning
-    assert "AML.T0024" in br.atlas_tags  # AI + creds = exfil via inference
+    # No advisory CWE/catalog bridge: attacker techniques remain unqualified.
+    assert br.atlas_tags == []
 
 
 def test_scenario_clean_scan():
@@ -3404,11 +3555,13 @@ def test_scenario_clean_scan():
     assert len(data["blast_radius"]) == 0
 
 
-def test_scenario_json_output_has_atlas_tags():
+def test_scenario_json_output_has_atlas_tags(monkeypatch):
     """JSON output includes atlas_tags field in blast_radius entries."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
 
-    vuln = Vulnerability(id="CVE-2024-0001", summary="test", severity=Severity.HIGH)
+    monkeypatch.setenv("AGENT_BOM_MITRE_CATALOG_MODE", "bundled")
+    monkeypatch.setenv("AGENT_BOM_ATLAS_CATALOG_MODE", "bundled")
+    vuln = Vulnerability(cwe_ids=["CWE-285"], id="CVE-2024-0001", summary="test", severity=Severity.HIGH)
     pkg = Package(name="lodash", version="4.17.0", ecosystem="npm", vulnerabilities=[vuln])
     srv = MCPServer(name="test", command="npx", packages=[pkg])
     agent = Agent(name="TestAgent", agent_type=AgentType.CUSTOM, config_path="/tmp/test.json", mcp_servers=[srv])
@@ -3428,15 +3581,17 @@ def test_scenario_json_output_has_atlas_tags():
     data = to_json(report)
 
     assert "atlas_tags" in data["blast_radius"][0]
-    assert "AML.T0010" in data["blast_radius"][0]["atlas_tags"]
+    assert "AML.T0037" in data["blast_radius"][0]["atlas_tags"]
 
 
-def test_scenario_sarif_output_has_atlas_tags():
+def test_scenario_sarif_output_has_atlas_tags(monkeypatch):
     """SARIF output includes atlas_tags in result properties."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
-    vuln = Vulnerability(id="CVE-2024-0002", summary="test", severity=Severity.CRITICAL)
+    monkeypatch.setenv("AGENT_BOM_MITRE_CATALOG_MODE", "bundled")
+    monkeypatch.setenv("AGENT_BOM_ATLAS_CATALOG_MODE", "bundled")
+    vuln = Vulnerability(cwe_ids=["CWE-285"], id="CVE-2024-0002", summary="test", severity=Severity.CRITICAL)
     pkg = Package(name="express", version="4.17.0", ecosystem="npm", vulnerabilities=[vuln])
     srv = MCPServer(name="test", command="npx", packages=[pkg], config_path="/tmp/test.json")
     agent = Agent(name="TestAgent", agent_type=AgentType.CUSTOM, config_path="/tmp/test.json", mcp_servers=[srv])
@@ -3459,7 +3614,7 @@ def test_scenario_sarif_output_has_atlas_tags():
     result = data["runs"][0]["results"][0]
     assert "properties" in result
     assert "atlas_tags" in result["properties"]
-    assert "AML.T0010" in result["properties"]["atlas_tags"]
+    assert "AML.T0037" in result["properties"]["atlas_tags"]
 
 
 # ─── Threat Framework Summary Tests ─────────────────────────────────────────
@@ -3495,7 +3650,7 @@ def test_json_threat_framework_summary(sample_report):
     assert "mitre_atlas" in summary
     assert len(summary["mitre_atlas"]) >= 50  # Full catalog (expanded)
     assert "total_atlas_triggered" in summary
-    assert summary["total_atlas_triggered"] > 0
+    assert summary["total_atlas_triggered"] == 0
 
 
 def test_json_framework_summary_structure(sample_report):
@@ -3527,12 +3682,12 @@ def test_json_framework_summary_structure(sample_report):
         assert "triggered" in entry
 
 
-def test_json_framework_lm05_triggers_for_every_vulnerable_package(sample_report):
-    """LLM05 ("Supply Chain Vulnerabilities") triggers for every vulnerable package.
+def test_json_framework_llm03_triggers_for_every_vulnerable_package(sample_report):
+    """LLM03 ("Supply Chain", 2025) triggers for every vulnerable package.
 
     Generic transport / HTTP / template packages that an agent depends on are
     supply-chain risk by OWASP's own definition, so their blast-radius rows
-    trigger LLM05 in the JSON threat-framework summary.
+    trigger LLM03 in the JSON threat-framework summary.
     """
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
@@ -3543,10 +3698,9 @@ def test_json_framework_lm05_triggers_for_every_vulnerable_package(sample_report
 
     data = to_json(sample_report)
     owasp_entries = {e["code"]: e for e in data["threat_framework_summary"]["owasp_llm_top10"]}
-    assert owasp_entries["LLM05"]["triggered"] is True
+    assert owasp_entries["LLM03"]["triggered"] is True
 
-    # AI package also triggers LLM05 (supply chain) — and will also fire
-    # AI-specific signals like LLM03 / LLM04 in richer scenarios
+    # AI package also triggers LLM03 (supply chain)
     ai_br = BlastRadius(
         vulnerability=Vulnerability(id="CVE-2024-AI", summary="AI vuln", severity=Severity.HIGH),
         package=Package(name="langchain", version="0.1.0", ecosystem="pypi"),
@@ -3557,11 +3711,11 @@ def test_json_framework_lm05_triggers_for_every_vulnerable_package(sample_report
     )
     ai_br.calculate_risk_score()
     ai_br.owasp_tags = tag_owasp(ai_br)
-    assert "LLM05" in ai_br.owasp_tags
+    assert "LLM03" in ai_br.owasp_tags
 
 
-def test_json_framework_lm06_with_credentials(sample_report):
-    """LLM06 (Sensitive Information Disclosure) triggers when credentials are exposed."""
+def test_json_framework_llm02_with_credentials(sample_report):
+    """LLM02 (Sensitive Information Disclosure) triggers when credentials are exposed."""
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
     # sample_report has exposed_credentials=["API_KEY"]
@@ -3571,11 +3725,11 @@ def test_json_framework_lm06_with_credentials(sample_report):
 
     data = to_json(sample_report)
     owasp_entries = {e["code"]: e for e in data["threat_framework_summary"]["owasp_llm_top10"]}
-    assert owasp_entries["LLM06"]["triggered"] is True
+    assert owasp_entries["LLM02"]["triggered"] is True
 
 
-def test_json_framework_atlas_t0010_for_confirmed_agent_path(sample_report):
-    """AML.T0010 is triggered for findings on the sample report's agent path."""
+def test_json_framework_atlas_t0010_not_inferred_from_agent_inventory(sample_report):
+    """A configured agent path does not establish AI supply-chain compromise."""
     from agent_bom.atlas import tag_blast_radius as tag_atlas
 
     for br in sample_report.blast_radii:
@@ -3584,8 +3738,8 @@ def test_json_framework_atlas_t0010_for_confirmed_agent_path(sample_report):
 
     data = to_json(sample_report)
     atlas_entries = {e["technique_id"]: e for e in data["threat_framework_summary"]["mitre_atlas"]}
-    assert atlas_entries["AML.T0010"]["triggered"] is True
-    assert atlas_entries["AML.T0010"]["findings"] > 0
+    assert atlas_entries["AML.T0010"]["triggered"] is False
+    assert atlas_entries["AML.T0010"]["findings"] == 0
 
 
 def test_json_framework_empty_when_no_findings():
@@ -3813,7 +3967,7 @@ def test_remediation_narrative_omits_reach_clause_when_no_credentials():
     and reads as noise — suppress it (P2 honesty)."""
     from rich.console import Console
 
-    import agent_bom.output as output_mod
+    from agent_bom import output as output_mod
     from agent_bom.models import (
         Agent,
         AgentType,
@@ -3887,7 +4041,7 @@ def test_mcp_registry_server_json_valid():
 
     p = Path(__file__).parent.parent / "integrations" / "mcp-registry" / "server.json"
     data = _json.loads(p.read_text())
-    assert data["name"] == "io.github.msaad00/agent-bom"
+    assert data["name"] == "io.github.koda-ai-studio/agent-bom"
     assert any(pkg["registryType"] == "pypi" for pkg in data["packages"])
 
 
@@ -3984,7 +4138,7 @@ def test_openclaw_skills_have_source_links():
 
     p = Path(__file__).parent.parent / "integrations" / "openclaw" / "SKILL.md"
     content = p.read_text()
-    assert "github.com/msaad00/agent-bom" in content, "Missing source link"
+    assert "github.com/koda-ai-studio/agent-bom" in content, "Missing source link"
     assert "Apache-2.0" in content, "Missing license"
 
 
@@ -4103,7 +4257,8 @@ def test_graph_html_export():
     report = AIBOMReport()
     with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
         export_graph_html(report, [], f.name)
-        content = open(f.name).read()
+        with open(f.name) as stream:
+            content = stream.read()
     assert "<!DOCTYPE html>" in content
     assert "cytoscape" in content
     assert "agent-bom Supply Chain Graph" in content
@@ -4321,8 +4476,8 @@ def test_make_console_default_has_color():
     assert con.no_color is False
 
 
-def test_owasp_llm03_training_data_poisoning():
-    """LLM03 is tagged when a training-data package has any CVE."""
+def test_owasp_llm04_data_and_model_poisoning():
+    """LLM04 (Data and Model Poisoning) is tagged when a training-data package has any CVE."""
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
     br = BlastRadius(
@@ -4334,12 +4489,12 @@ def test_owasp_llm03_training_data_poisoning():
         exposed_tools=[],
     )
     tags = tag_owasp(br)
-    assert "LLM03" in tags
-    assert "LLM05" in tags  # always present
+    assert "LLM04" in tags
+    assert "LLM03" in tags  # supply chain, always present
 
 
-def test_owasp_llm03_for_transformers():
-    """LLM03 is tagged for transformers (training framework)."""
+def test_owasp_llm04_for_transformers():
+    """LLM04 is tagged for transformers (training framework)."""
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
     br = BlastRadius(
@@ -4351,13 +4506,13 @@ def test_owasp_llm03_for_transformers():
         exposed_tools=[],
     )
     tags = tag_owasp(br)
+    assert "LLM04" in tags
     assert "LLM03" in tags
-    assert "LLM04" in tags  # also HIGH+ AI framework
-    assert "LLM05" in tags
+    assert tags.count("LLM04") == 1
 
 
-def test_owasp_llm03_not_for_non_training_package():
-    """LLM03 is NOT tagged for non-training packages like openai client."""
+def test_owasp_llm04_not_for_non_training_package():
+    """LLM04 is NOT tagged for non-training packages like the openai client."""
     from agent_bom.owasp import tag_blast_radius as tag_owasp
 
     br = BlastRadius(
@@ -4369,8 +4524,8 @@ def test_owasp_llm03_not_for_non_training_package():
         exposed_tools=[],
     )
     tags = tag_owasp(br)
-    assert "LLM03" not in tags
-    assert "LLM04" in tags  # still gets LLM04 (AI framework + HIGH)
+    assert "LLM04" not in tags  # a CVE in an AI client is not poisoning
+    assert "LLM03" in tags
 
 
 def test_rag_vector_stores_in_ai_packages():
@@ -4456,15 +4611,19 @@ def test_cyclonedx_omits_license_when_none():
 
 
 def test_spdx_includes_declared_license():
-    """SPDX output includes declaredLicense when package has one."""
+    """SPDX 3 output links a package to its declared license via a
+    hasDeclaredLicense relationship to a LicenseExpression element."""
     pkg = Package(name="flask", version="3.0.0", ecosystem="pypi", license="BSD-3-Clause")
     server = MCPServer(name="s", command="python", args=["-m", "flask"], packages=[pkg])
     agent = Agent(name="a", agent_type=AgentType.CLAUDE_DESKTOP, config_path="/tmp/c.json", mcp_servers=[server])
     report = AIBOMReport(agents=[agent], blast_radii=[])
     spdx = to_spdx(report)
-    pkg_elements = [e for e in spdx["@graph"] if e.get("declaredLicense")]
-    assert len(pkg_elements) >= 1
-    assert pkg_elements[0]["declaredLicense"] == "BSD-3-Clause"
+    graph = spdx["@graph"]
+    by_id = {e["spdxId"]: e for e in graph if "spdxId" in e}
+    flask = next(e for e in graph if e.get("type") == "software_Package" and e.get("name") == "flask")
+    rels = [e for e in graph if e.get("relationshipType") == "hasDeclaredLicense" and e["from"] == flask["spdxId"]]
+    assert len(rels) == 1
+    assert by_id[rels[0]["to"][0]]["simplelicensing_licenseExpression"] == "BSD-3-Clause"
 
 
 def test_json_output_includes_license():
@@ -4524,7 +4683,7 @@ def test_api_posture_counts_empty():
     assert "kev" in body
     assert "compound_issues" in body
     assert isinstance(body["total"], int)
-    assert body["deployment_mode"] == "local"
+    assert body["deployment_mode"] == "unknown"
     assert body["has_local_scan"] is False
     assert body["has_fleet_ingest"] is False
     assert body["has_cluster_scan"] is False
@@ -4589,7 +4748,7 @@ def test_api_posture_counts_with_data():
     assert body["kev"] >= 1
     assert body["compound_issues"] >= 1  # KEV + reachable_tools
     assert body["total"] >= 2
-    assert body["deployment_mode"] == "local"
+    assert body["deployment_mode"] == "hybrid"
     assert body["has_local_scan"] is True
     assert body["has_ci_cd_scan"] is True
     assert body["has_registry"] is True
@@ -4625,7 +4784,7 @@ def test_api_posture_counts_ci_cd_only_is_not_treated_as_local_runtime():
         disable_trusted_proxy_env()
     assert resp.status_code == 200
     body = resp.json()
-    assert body["deployment_mode"] == "local"
+    assert body["deployment_mode"] == "ci"
     assert body["has_ci_cd_scan"] is True
     assert body["has_local_scan"] is False
     assert body["has_fleet_ingest"] is False

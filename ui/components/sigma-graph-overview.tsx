@@ -1,11 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { countLabel } from "@/lib/count-label";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { useWheelZoomGate, WheelZoomHint } from "@/hooks/use-wheel-zoom-gate";
 import type Sigma from "sigma";
 import type { Edge, Node } from "@xyflow/react";
-import { Activity, GitBranch, Layers3, Network, ShieldAlert, Sparkles } from "lucide-react";
+import { Sparkles } from "lucide-react";
 
 import { GraphLegend } from "@/components/graph-chrome";
+import { GraphTopRisks } from "@/components/graph-top-risks";
 import { GraphTextAlternative } from "@/components/graph-text-alternative";
 import type { LineageNodeData } from "@/components/lineage-nodes";
 import { useGraphCanvasPalette } from "@/lib/graph-canvas-theme";
@@ -22,25 +26,29 @@ import {
   writeSigmaCameraPresentation,
   type SigmaCameraState,
 } from "@/lib/sigma-camera-presentation";
+import { placeOverlay, type OverlayBox } from "@/lib/sigma-overlay-layout";
 import type { UnifiedGraphFlowFilters } from "@/lib/unified-graph-flow";
 import { useCaptureMode } from "@/lib/use-capture-mode";
 import {
-  LARGE_GRAPH_OVERVIEW_EDGE_THRESHOLD,
   LARGE_GRAPH_OVERVIEW_MAX_RENDERED_EDGES,
   LARGE_GRAPH_OVERVIEW_MAX_RENDERED_NODES,
-  LARGE_GRAPH_OVERVIEW_NODE_THRESHOLD,
 } from "@/lib/large-graph-overview";
 import {
   buildSigmaGraphOverviewModel,
   buildSigmaGraphOverviewModelFromUnifiedGraph,
+  type SigmaGraphOverviewModel,
   type SigmaEdgeAttributes,
   type SigmaNodeAttributes,
 } from "@/lib/sigma-graph-overview";
+import { readableNodeId } from "@/lib/node-id-tail";
+
 
 type SigmaGraphOverviewProps = {
   legendItems: LegendItem[];
   embedded?: boolean;
   onNodeSelect?: (nodeId: string) => void;
+  selectedId?: string | null;
+  onClearSelection?: () => void;
   presentationScope?: GraphPresentationScope;
   presentationEnabled?: boolean;
 } & (
@@ -58,50 +66,20 @@ type SigmaGraphOverviewProps = {
     }
 );
 
-function StatPill({
-  icon: Icon,
-  label,
-  value,
-  tone = "zinc",
-}: {
-  icon: typeof Network;
-  label: string;
-  value: string;
-  tone?: "zinc" | "red" | "amber" | "emerald";
-}) {
-  const toneClass = {
-    zinc: "border-[var(--border-subtle)] bg-[var(--background)]/70 text-[var(--text-secondary)]",
-    red: "border-red-500/30 bg-red-500/10 dark:bg-red-950/25 text-red-800 dark:text-red-100",
-    amber: "border-amber-500/30 bg-amber-500/10 dark:bg-amber-950/25 text-amber-800 dark:text-amber-100",
-    emerald: "border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-950/25 text-emerald-800 dark:text-emerald-100",
-  }[tone];
+const FOCUS_SETTLE_MS = 900;
+const POPOVER = "absolute left-0 top-full z-30 mt-1 w-72 max-w-[calc(100vw-4rem)] rounded-lg border border-outline bg-surface p-3 text-xs text-ink-secondary shadow-lg";
 
-  return (
-    <div className={`flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 ${toneClass}`}>
-      <Icon className="h-4 w-4 shrink-0" />
-      <span className="min-w-0 truncate text-[11px] uppercase tracking-[0.14em] text-[var(--text-tertiary)]">{label}</span>
-      <span className="ml-auto shrink-0 font-mono text-sm font-semibold">{value}</span>
-    </div>
-  );
-}
-
-function RelationshipRail({ items }: { items: Array<{ relationship: string; count: number }> }) {
-  if (items.length === 0) return null;
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      {items.map((item) => (
-        <span
-          key={item.relationship}
-          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--background)]/75 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
-        >
-          <span className="max-w-36 truncate" title={item.relationship}>
-            {item.relationship.replace(/_/g, " ")}
-          </span>
-          <span className="font-mono text-[var(--text-tertiary)]">{item.count}</span>
-        </span>
-      ))}
-    </div>
-  );
+/** Frames an asset with what it connects to. Instant, so it respects reduced motion and leaves later panning alone. */
+function fitConnections(renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>, graph: SigmaGraphOverviewModel["graph"], id: string) {
+  if (!graph.hasNode(id)) return;
+  const points = [id, ...graph.neighbors(id)].map(item => renderer.getNodeDisplayData(item)).filter((point): point is NonNullable<typeof point> => Boolean(point));
+  if (!points.length) return;
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  const left = Math.min(...xs), right = Math.max(...xs), bottom = Math.min(...ys), top = Math.max(...ys);
+  const { width, height } = renderer.getDimensions();
+  const shortest = Math.min(width, height);
+  const ratio = Math.max((right - left) * shortest / width, (top - bottom) * shortest / height, 0.2) * 1.4;
+  renderer.getCamera().setState({ x: (left + right) / 2, y: (bottom + top) / 2, angle: 0, ratio });
 }
 
 function browserStorage(): Storage | null {
@@ -120,21 +98,39 @@ export function SigmaGraphOverview({
   legendItems,
   embedded = false,
   onNodeSelect,
+  selectedId,
+  onClearSelection,
   presentationScope,
   presentationEnabled = true,
 }: SigmaGraphOverviewProps) {
   const captureMode = useCaptureMode();
+  const [groupQuery, setGroupQuery] = useState("");
+  const [assetQuery, setAssetQuery] = useState("");
+  const [grouping, setGrouping] = useState<"type" | "environment">("type");
+  const [scopeSelection, setScopeSelection] = useState<{ snapshot: string; key: string } | null>(null);
+  const scopeControlsRef = useRef<HTMLDetailsElement | null>(null);
+  const controlsRef = useRef<HTMLDetailsElement | null>(null);
+  const groupEdgesRef = useRef<SVGSVGElement | null>(null);
+  const groupLabelsRef = useRef<HTMLDivElement | null>(null);
+  const riskPinsRef = useRef<HTMLDivElement | null>(null);
   const palette = useGraphCanvasPalette();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null);
   const selectedNodeIdRef = useRef<string | null>(null);
+  const requestedFocusRef = useRef<{ id: string; until: number; withConnections: boolean } | null>(null);
   const onNodeSelectRef = useRef<SigmaGraphOverviewProps["onNodeSelect"]>(onNodeSelect);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [localSelectedId, setSelectedNodeId] = useState<string | null>(null);
+  const selectedNodeId = selectedId === undefined ? localSelectedId : selectedId;
+  const onClearRef = useRef(onClearSelection);
+  const neighborsRef = useRef(new Set<string>());
   const [renderError, setRenderError] = useState<string | null>(null);
+  const wheelGate = useWheelZoomGate();
+  useEffect(() => { rendererRef.current?.setSetting("enableCameraZooming", wheelGate.armed); }, [wheelGate.armed]);
   const hasPresentationScope = presentationScope !== undefined;
   const presentationTenantId = presentationScope?.tenantId ?? "";
   const presentationSubject = presentationScope?.subject ?? "";
   const presentationSnapshotId = presentationScope?.snapshotId ?? "";
+  const scopeKey = scopeSelection?.snapshot === presentationSnapshotId ? scopeSelection.key : null;
   const presentationLens = presentationScope?.lens ?? "";
   const presentationFilterScope = presentationScope?.scope ?? "";
   const cameraStorageKey = useMemo(
@@ -144,7 +140,7 @@ export function SigmaGraphOverview({
           subject: presentationSubject,
           snapshotId: presentationSnapshotId,
           lens: presentationLens,
-          scope: presentationFilterScope,
+          scope: `${grouping === "type" ? presentationFilterScope : `${presentationFilterScope}:grouping=environment`}${scopeKey ? `:cluster=${scopeKey}` : ""}`,
         })
       : null,
     [
@@ -154,6 +150,8 @@ export function SigmaGraphOverview({
       presentationSnapshotId,
       presentationSubject,
       presentationTenantId,
+      grouping,
+      scopeKey,
     ],
   );
   const cameraOwner = useMemo(
@@ -168,34 +166,86 @@ export function SigmaGraphOverview({
   const model = useMemo(
     () =>
       graph
-        ? buildSigmaGraphOverviewModelFromUnifiedGraph(graph, filters)
-        : buildSigmaGraphOverviewModel(nodes, edges),
-    [edges, filters, graph, nodes],
+        ? buildSigmaGraphOverviewModelFromUnifiedGraph(graph, filters, grouping, scopeKey)
+        : buildSigmaGraphOverviewModel(nodes, edges, grouping, scopeKey),
+    [edges, filters, graph, nodes, grouping, scopeKey],
   );
+  const enterScope = (key: string | null) => {
+    if (scopeControlsRef.current) scopeControlsRef.current.open = false;
+    const camera = rendererRef.current?.getCamera().getState();
+    if (camera && cameraPersistenceEnabled && cameraStorageKey && cameraOwner) {
+      registerGraphPresentationKey(browserStorage(), cameraOwner, cameraStorageKey);
+      writeSigmaCameraPresentation(browserStorage(), cameraStorageKey, camera);
+    }
+    setScopeSelection(key ? { snapshot: presentationSnapshotId, key } : null);
+    setSelectedNodeId(null);
+    onClearSelection?.();
+  };
+  const currentModel = useRef(model);
+  const currentCameraKey = useRef(cameraStorageKey);
+  useEffect(() => {
+    currentModel.current = model;
+    const scopeChanged = currentCameraKey.current !== cameraStorageKey;
+    currentCameraKey.current = cameraStorageKey;
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setGraph(model.graph);
+    if (!scopeChanged) return;
+    const saved = cameraPersistenceEnabled && cameraStorageKey
+      ? readSigmaCameraPresentation(browserStorage(), cameraStorageKey) : null;
+    renderer.getCamera().setState(saved ?? { x: 0.5, y: 0.5, angle: 0, ratio: 1.05 });
+  }, [model, cameraStorageKey, cameraPersistenceEnabled]);
+  const groupByKey = new Map(model.groups.map(group => [group.key, group]));
+  const overviewConnections = model.connections.filter(edge => groupByKey.has(edge.source) && groupByKey.has(edge.target)).slice(0, 12);
   const isBudgeted = model.overview.omittedNodeCount > 0 || model.overview.omittedEdgeCount > 0;
+  const frameRequestedNode = useCallback(() => {
+    const requested = requestedFocusRef.current;
+    const renderer = rendererRef.current;
+    if (!requested || !renderer) return;
+    // The inspector opening resizes the stage after selection, so keep a request alive through that resize.
+    if (performance.now() > requested.until) { requestedFocusRef.current = null; return; }
+    const position = renderer.getNodeDisplayData(requested.id);
+    if (!position) { requestedFocusRef.current = null; return; }
+    if (requested.withConnections) { fitConnections(renderer, currentModel.current.graph, requested.id); return; }
+    // Instant framing respects reduced motion and leaves subsequent manual pan alone.
+    renderer.getCamera().setState({ x: position.x, y: position.y, ratio: Math.min(renderer.getCamera().getState().ratio, 0.3) });
+  }, []);
+  const selectDisplayedNode = (id: string, withConnections = false) => {
+    requestedFocusRef.current = { id, until: performance.now() + FOCUS_SETTLE_MS, withConnections };
+    setSelectedNodeId(id);
+    if (controlsRef.current) controlsRef.current.open = false;
+    onNodeSelectRef.current?.(id);
+    // Selection can resize the canvas or replace its renderer; use the current one.
+    window.requestAnimationFrame(frameRequestedNode);
+  };
+
 
   useEffect(() => {
-    selectedNodeIdRef.current = selectedNodeId;
+    const valid = selectedNodeId !== null && model.graph.hasNode(selectedNodeId);
+    selectedNodeIdRef.current = valid ? selectedNodeId : null;
+    neighborsRef.current = new Set(valid ? model.graph.neighbors(selectedNodeId) : []);
     rendererRef.current?.refresh();
-  }, [selectedNodeId]);
+  }, [selectedNodeId, model]);
 
   useEffect(() => {
     onNodeSelectRef.current = onNodeSelect;
-  }, [onNodeSelect]);
+    onClearRef.current = onClearSelection;
+  }, [onNodeSelect, onClearSelection]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     let renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null = null;
     let alive = true;
-    let pendingCamera: SigmaCameraState | null = null;
+    let pendingCamera: { key: string; camera: SigmaCameraState } | null = null;
     let persistTimer: number | null = null;
+    let resizeObserver: ResizeObserver | null = null;
 
     const storage = cameraPersistenceEnabled ? browserStorage() : null;
     const flushCamera = () => {
-      if (!cameraStorageKey || !cameraOwner || !pendingCamera) return;
-      registerGraphPresentationKey(storage, cameraOwner, cameraStorageKey);
-      writeSigmaCameraPresentation(storage, cameraStorageKey, pendingCamera);
+      if (!cameraOwner || !pendingCamera) return;
+      registerGraphPresentationKey(storage, cameraOwner, pendingCamera.key);
+      writeSigmaCameraPresentation(storage, pendingCamera.key, pendingCamera.camera);
       pendingCamera = null;
       persistTimer = null;
     };
@@ -204,16 +254,19 @@ export function SigmaGraphOverview({
       try {
         const { default: SigmaRenderer } = await import("sigma");
         if (!alive || !containerRef.current) return;
-        renderer = new SigmaRenderer(model.graph, container, {
+        renderer = new SigmaRenderer(currentModel.current.graph, container, {
           allowInvalidContainer: true,
           autoCenter: true,
+          // Map convention: a plain wheel scrolls the page; Ctrl/⌘ + wheel or a
+          // pinch zooms (see useWheelZoomGate). A click never captures the wheel.
+          enableCameraZooming: false,
           autoRescale: true,
           defaultEdgeColor: palette.defaultEdge,
           defaultNodeColor: palette.defaultNode,
           enableEdgeEvents: false,
           hideEdgesOnMove: true,
           hideLabelsOnMove: true,
-          itemSizesReference: "positions",
+          itemSizesReference: "screen",
           labelColor: { color: palette.label },
           // Label level-of-detail. The grid keeps at most a handful of labels
           // per cell so they never overlap into a smear; the size threshold
@@ -222,7 +275,7 @@ export function SigmaGraphOverview({
           labelDensity: 0.08,
           labelFont: "Inter, ui-sans-serif, system-ui, sans-serif",
           labelGridCellSize: 170,
-          labelRenderedSizeThreshold: 6,
+          labelRenderedSizeThreshold: 4.5,
           labelSize: 11,
           minCameraRatio: 0.04,
           maxCameraRatio: 4,
@@ -233,43 +286,114 @@ export function SigmaGraphOverview({
           zIndex: true,
           nodeReducer: (node, data) => {
             const selected = selectedNodeIdRef.current === node;
-            const dimmedBySelection = selectedNodeIdRef.current !== null && !selected;
+            const neighbor = neighborsRef.current.has(node);
+            const dimmedBySelection = selectedNodeIdRef.current !== null && !selected && !neighbor;
             return {
               ...data,
               color: selected ? palette.selected : data.color,
-              forceLabel: selected || data.forceLabel,
-              hidden: data.hidden,
-              highlighted: selected || data.highlighted,
-              size: selected ? data.size * 1.65 : data.size,
+              forceLabel: selected,
+              // A top risk carries its name on a pin; a canvas label would print it twice.
+              label: dimmedBySelection || (data.topRisk && !selected) ? "" : data.label,
+              // Parent focus marks unrelated nodes hidden; retain them as faded context here.
+              hidden: selectedNodeIdRef.current ? false : data.hidden,
+              highlighted: selected,
+              size: selected ? 7 : data.topRisk || neighbor ? 5.5 : 3.2,
               zIndex: selected ? 4 : data.zIndex,
-              ...(dimmedBySelection ? { color: palette.dimmed } : {}),
+              ...(dimmedBySelection ? { color: palette.stage, size: 0.5 } : {}),
             };
           },
           edgeReducer: (_edge, data) => {
             const selected = selectedNodeIdRef.current;
             const selectedEdge = selected
-              ? model.graph.source(_edge) === selected || model.graph.target(_edge) === selected
+              ? currentModel.current.graph.source(_edge) === selected || currentModel.current.graph.target(_edge) === selected
               : false;
             return {
               ...data,
-              color: selectedEdge ? data.color : selected ? palette.dimmed : data.color,
-              hidden: data.hidden,
-              size: selectedEdge ? data.size * 2.3 : data.size,
+              color: palette.defaultEdge,
+              hidden: !selectedEdge,
+              size: 1.4,
               zIndex: selectedEdge ? 3 : data.zIndex,
             };
           },
         });
+        // Sigma's hover bubble is white in both themes; use dark text inside it.
+        const drawHover = renderer.getSetting("defaultDrawNodeHover");
+        renderer.setSetting("defaultDrawNodeHover", (context, data, settings) =>
+          drawHover(context, data, { ...settings, labelColor: { color: palette.hoverLabel } }),
+        );
         rendererRef.current = renderer;
+        const positionGroupLabels = () => {
+          if (!renderer || !groupLabelsRef.current) return;
+          const activeRenderer = renderer;
+          const dimensions = activeRenderer.getDimensions();
+          const model = currentModel.current;
+          const drawnGroups = new Map(model.groups.map(group => [group.key, group]));
+          model.connections.filter(edge => drawnGroups.has(edge.source) && drawnGroups.has(edge.target)).slice(0, 12).forEach((edge, index) => {
+            const line = groupEdgesRef.current?.children[index] as SVGLineElement | undefined;
+            if (!line) return;
+            const source = drawnGroups.get(edge.source)!, target = drawnGroups.get(edge.target)!;
+            const from = activeRenderer.graphToViewport({ x: source.x, y: source.centerY });
+            const to = activeRenderer.graphToViewport({ x: target.x, y: target.centerY });
+            line.setAttribute("x1", String(from.x)); line.setAttribute("y1", String(from.y));
+            line.setAttribute("x2", String(to.x)); line.setAttribute("y2", String(to.y));
+          });
+          const placed: OverlayBox[] = [];
+          // The legend and asset-type controls sit in the top band of the stage.
+          const stage = { width: dimensions.width, height: dimensions.height, top: 52 };
+          const toBox = (x: number, y: number, width: number, height: number): OverlayBox => ({ left: x, top: y, right: x + width, bottom: y + height });
+          // Named risks claim their space first; a group count can move or wait for zoom, these are the first reading.
+          model.overview.topRisks.forEach((risk, index) => {
+            const pin = riskPinsRef.current?.children[index] as HTMLElement | undefined;
+            if (!pin) return;
+            const point = model.graph.hasNode(risk.id) ? activeRenderer.graphToViewport({ x: model.graph.getNodeAttribute(risk.id, "x"), y: model.graph.getNodeAttribute(risk.id, "y") }) : null;
+            const width = pin.offsetWidth || 170, height = pin.offsetHeight || 26;
+            const box = point && placeOverlay([
+              toBox(point.x - width / 2, point.y - height - 10, width, height), toBox(point.x - width / 2, point.y + 10, width, height),
+              toBox(point.x + 10, point.y - height / 2, width, height), toBox(point.x - width - 10, point.y - height / 2, width, height),
+            ], placed, stage);
+            pin.style.visibility = box ? "visible" : "hidden";
+            if (box) pin.style.transform = `translate(${box.left}px, ${box.top}px)`;
+          });
+          model.groups.forEach((group, index) => {
+            const label = groupLabelsRef.current?.children[index] as HTMLElement | undefined;
+            if (!label) return;
+            const position = activeRenderer.graphToViewport({ x: group.x, y: group.centerY });
+            const beside = activeRenderer.graphToViewport({ x: group.x + 120, y: group.y });
+            // Sit the label above its cloud; centred on it, the label hid the assets it counts.
+            const radius = group.y - 36 - group.centerY;
+            const edges = [group.centerY - radius, group.centerY + radius].map(y => activeRenderer.graphToViewport({ x: group.x, y }).y);
+            const x = Math.max(80, Math.min(dimensions.width - 80, position.x));
+            // Above the cloud first, then below it when another label already sits there.
+            const roomy = model.groups.length <= 8 || Math.abs(beside.x - position.x) >= 65;
+            const onStage = position.x >= 0 && position.y >= 0 && position.x <= dimensions.width && position.y <= dimensions.height;
+            const box = roomy && onStage ? placeOverlay([toBox(x - 70, Math.min(...edges) - 40, 140, 44), toBox(x - 70, Math.max(...edges) + 6, 140, 44)], placed, stage) : null;
+            label.style.display = box ? "block" : "none";
+            if (box) label.style.transform = `translate(${x}px, ${box.top}px) translateX(-50%)`;
+          });
+        };
+        // Sigma only tracks window resizes; the inspector and rail change this stage on their own.
+        if (typeof ResizeObserver === "function") {
+          resizeObserver = new ResizeObserver(() => {
+            renderer?.resize();
+            renderer?.refresh();
+            frameRequestedNode();
+          });
+          resizeObserver.observe(container);
+        }
+        renderer.on("afterRender", positionGroupLabels);
         renderer.on("clickNode", ({ node }) => {
+          requestedFocusRef.current = null;
           setSelectedNodeId(node);
           onNodeSelectRef.current?.(node);
         });
         renderer.on("clickStage", () => {
+          requestedFocusRef.current = null;
           setSelectedNodeId(null);
+          onClearRef.current?.();
         });
         const camera = renderer.getCamera();
-        const savedCamera = cameraPersistenceEnabled && cameraStorageKey
-          ? readSigmaCameraPresentation(storage, cameraStorageKey)
+        const savedCamera = cameraPersistenceEnabled && currentCameraKey.current
+          ? readSigmaCameraPresentation(storage, currentCameraKey.current)
           : null;
         // Sigma's constructor performs its normal fit/centering. A valid saved
         // camera takes precedence over that one-shot default; absent or invalid
@@ -279,7 +403,11 @@ export function SigmaGraphOverview({
           camera.on("updated", (state) => {
             const sanitized = sanitizeSigmaCameraState(state);
             if (!sanitized) return;
-            pendingCamera = sanitized;
+            const key = currentCameraKey.current;
+            if (!key) return;
+            if (pendingCamera && pendingCamera.key !== key) flushCamera();
+            pendingCamera = { key, camera: sanitized };
+
             if (persistTimer === null) {
               // Camera updates fire continuously while panning. Throttle the
               // synchronous localStorage write while retaining the latest frame.
@@ -288,6 +416,7 @@ export function SigmaGraphOverview({
           });
         }
         renderer.refresh();
+        frameRequestedNode();
         setRenderError(null);
       } catch (error) {
         if (!alive) return;
@@ -301,70 +430,120 @@ export function SigmaGraphOverview({
       alive = false;
       if (persistTimer !== null) window.clearTimeout(persistTimer);
       flushCamera();
+      resizeObserver?.disconnect();
       renderer?.kill();
       rendererRef.current = null;
       container.replaceChildren();
     };
-  }, [cameraOwner, cameraPersistenceEnabled, cameraStorageKey, model, palette]);
+  }, [cameraOwner, cameraPersistenceEnabled, palette, frameRequestedNode]);
+
+  const focused = selectedNodeId && model.graph.hasNode(selectedNodeId) ? selectedNodeId : null;
+  const neighbors = focused ? model.graph.neighbors(focused).filter((id) => id !== focused) : [];
 
   return (
     <div
-      className={`flex h-full flex-col overflow-hidden bg-[var(--background)] ${
+      className={`flex h-full flex-col overflow-hidden bg-background ${
         embedded
           ? "min-h-0"
-          : "min-h-[72vh] rounded-xl border border-[var(--border-subtle)] shadow-2xl shadow-black/30"
+          : "min-h-[72vh] rounded-xl border border-outline shadow-2xl shadow-black/30"
       }`}
       data-testid="sigma-graph-overview"
     >
-      <div className="border-b border-[var(--border-subtle)] bg-[var(--background)]/95 p-3">
-        <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
-          <span className="inline-flex w-fit shrink-0 items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-950/25 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-emerald-700 dark:text-emerald-200">
-            <Sparkles className="h-3.5 w-3.5" />
-            WebGL graph overview
-          </span>
-          <span className="min-w-0 text-xs leading-snug text-[var(--text-tertiary)] sm:min-w-[12rem] sm:flex-1">
-            Sigma.js renderer for broad estate scans; focused investigations still use React Flow.
-          </span>
-        </div>
-        <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-[var(--text-tertiary)]">
-          <span>
-            Renders broad estates at {LARGE_GRAPH_OVERVIEW_NODE_THRESHOLD.toLocaleString()} nodes or{" "}
-            {LARGE_GRAPH_OVERVIEW_EDGE_THRESHOLD.toLocaleString()} edges; labels resolve on zoom and hover.
-          </span>
-          <span>
-            Draw budget: {model.overview.nodes.length.toLocaleString()}/{model.overview.sourceNodeCount.toLocaleString()} nodes,{" "}
-            {model.overview.edges.length.toLocaleString()}/{model.overview.sourceEdgeCount.toLocaleString()} edges.
-          </span>
-          {isBudgeted && (
-            <span className="text-amber-700 dark:text-amber-300">
-              Lower-signal items are omitted from this overview; use search, filters, or drill-in for exact detail.
-            </span>
-          )}
-        </div>
-        <div className="mt-2">
-          <RelationshipRail items={model.summary.topRelationships} />
-        </div>
-        <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-5">
-          <StatPill icon={Layers3} label="Nodes" value={model.summary.nodes.toLocaleString()} tone="emerald" />
-          <StatPill icon={GitBranch} label="Edges" value={model.summary.edges.toLocaleString()} />
-          <StatPill icon={ShieldAlert} label="Findings" value={model.summary.findings.toLocaleString()} tone="amber" />
-          <StatPill icon={ShieldAlert} label="Critical" value={model.summary.criticalFindings.toLocaleString()} tone="red" />
-          <StatPill icon={Activity} label="Creds/tools" value={`${model.summary.credentials}/${model.summary.tools}`} />
-        </div>
+      <div className="relative z-20 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-outline bg-background/95 px-3 py-1.5 text-xs text-ink-secondary">
+        <span className="inline-flex w-fit shrink-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+          <Sparkles className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
+          Estate map
+        </span>
+        <span>
+          Displayed: {model.overview.nodes.length.toLocaleString()}/{model.overview.sourceNodeCount.toLocaleString()} nodes · {" "}
+          {model.overview.edges.length.toLocaleString()}/{model.overview.sourceEdgeCount.toLocaleString()} available connections.
+        </span>
+        {isBudgeted && <details className="relative">
+          <summary className="cursor-pointer">Partial overview</summary>
+          <p className={POPOVER}>Lower-signal items are omitted from this overview; use search, filters, or drill-in for exact detail. Connections appear when an asset is selected.</p>
+        </details>}
+        <details className="relative">
+          <summary className="cursor-pointer">Graph summary</summary>
+          <div className={POPOVER}>
+            <p>{model.summary.topRelationships.map(item => `${item.relationship.replace(/_/g, " ")}: ${item.count}`).join(" · ")}</p>
+            <p className="mt-2">{model.summary.findings.toLocaleString()} findings · {model.summary.criticalFindings.toLocaleString()} critical · {model.summary.credentials.toLocaleString()} credentials · {model.summary.tools.toLocaleString()} tools</p>
+          </div>
+        </details>
+        <details ref={controlsRef} className="relative">
+          <summary className="cursor-pointer">Map controls</summary>
+          <div className={POPOVER}>
+            <label className="flex flex-col gap-1">Find a displayed asset
+              <input value={assetQuery} onChange={(event) => setAssetQuery(event.target.value)} className="rounded border border-outline bg-background px-2 py-1 text-foreground" placeholder="Name or exact ID" />
+            </label>
+            {assetQuery.trim() && <ul className="mt-2 max-h-36 overflow-y-auto">
+              {model.overview.nodes.filter((node) => `${node.id} ${node.label}`.toLowerCase().includes(assetQuery.trim().toLowerCase())).slice(0, 10).map((node) => <li key={node.id}><button type="button" className="break-all py-1 text-left text-sky-700 dark:text-sky-300" onClick={() => selectDisplayedNode(node.id)}>{node.label} · {node.id}</button></li>)}
+              <li className="mt-1 text-ink-tertiary">Up to 10 matches from displayed assets. Use graph search for broader coverage.</li>
+            </ul>}
+            <label className="mt-2 flex items-center gap-2">Group displayed assets by
+              <select aria-label="Map grouping" value={grouping} onChange={(event) => { enterScope(null); setGrouping(event.target.value as "type" | "environment"); }} className="rounded border border-outline bg-background px-2 py-1 text-foreground">
+                <option value="type">Asset type</option><option value="environment">Environment</option>
+              </select>
+            </label>
+          </div>
+        </details>
+        {scopeKey && <button type="button" className="graph-chip-neutral" onClick={() => enterScope(null)}>Back to all groups</button>}
+        <button type="button" className="ml-auto shrink-0 rounded-full border border-outline px-3 py-1 text-xs text-ink-secondary" onClick={() => rendererRef.current?.getCamera().setState({ x: 0.5, y: 0.5, angle: 0, ratio: 1.05 })}>Fit map</button>
       </div>
 
-      <div className="relative min-h-0 flex-1 bg-[var(--background)]">
+      {focused && <div className="border-b border-outline bg-surface px-3 py-2 text-xs" aria-label="Focused graph asset">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="min-w-0 break-words"><strong>{model.graph.getNodeAttribute(focused, "label")}</strong> · {neighbors.length} connected assets in this displayed graph</p>
+          <button type="button" className="graph-chip-neutral" onClick={() => {
+            if (rendererRef.current) fitConnections(rendererRef.current, model.graph, focused);
+          }}>Fit connections</button>
+          <button type="button" className="graph-chip-neutral" onClick={() => { requestedFocusRef.current = null; setSelectedNodeId(null); onClearSelection?.(); }}>Clear focus</button>
+        </div>
+        <details className="mt-2">
+          <summary className="cursor-pointer">Explore connected assets</summary>
+          <p className="my-2 text-ink-secondary">Recorded connections, not proof of authorized access or execution. Open an asset’s details to inspect evidence or expand beyond this view.</p>
+          <ul className="max-h-40 space-y-1 overflow-y-auto">
+            {neighbors.slice(0, 12).map((id) => <li key={id}><button type="button" className="text-sky-700 underline dark:text-sky-300" title={readableNodeId(id)} onClick={() => selectDisplayedNode(id)}>{model.graph.getNodeAttribute(id, "label")} <span className="text-ink-secondary">({model.graph.getNodeAttribute(id, "nodeType")})</span></button></li>)}
+          </ul>
+          {neighbors.length > 12 && <p>Showing 12 of {neighbors.length} connected assets. Use the details panel to investigate further.</p>}
+          {neighbors.length === 0 && <p>No connected assets are present in this displayed scope.</p>}
+        </details>
+      </div>}
+      <div className="flex min-h-0 flex-1 max-sm:flex-col">
+      {!focused && <GraphTopRisks risks={model.overview.topRisks} loaded={model.overview.sourceNodeCount} onSelect={id => selectDisplayedNode(id, true)} />}
+      <div className="relative min-h-[20rem] min-w-0 flex-1 bg-background" {...wheelGate.handlers}>
+        <WheelZoomHint visible={wheelGate.hintVisible} />
         <div
           ref={containerRef}
-          className={`h-full w-full ${embedded ? "min-h-[28rem]" : "min-h-[58vh]"}`}
+          className="h-full min-h-[20rem] w-full"
           role="img"
           aria-label="WebGL security graph overview"
           aria-describedby="sigma-graph-overview-text"
           data-testid="sigma-graph-overview-canvas"
         />
+        {!focused && <svg ref={groupEdgesRef} className="pointer-events-none absolute inset-0 h-full w-full text-ink-tertiary" aria-hidden="true">
+          {overviewConnections.map(edge => <line key={`${edge.source}:${edge.target}`} stroke="currentColor" strokeOpacity="0.25" strokeWidth="1" strokeDasharray="3 5"><title>{countLabel(edge.count, "recorded relationship")} between groups</title></line>)}
+        </svg>}
+        <div ref={riskPinsRef} hidden={Boolean(focused)} className="pointer-events-none absolute inset-0 z-[1] overflow-hidden">
+          {model.overview.topRisks.map(risk => <button type="button" key={risk.id} data-testid="graph-risk-pin" title={risk.label} onClick={() => selectDisplayedNode(risk.id)}
+            style={{ visibility: "hidden" }} className="pointer-events-auto absolute left-0 top-0 flex max-w-44 items-center gap-1.5 rounded border border-outline bg-surface px-1.5 py-0.5 text-left text-xs font-medium text-foreground shadow-sm">
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: `var(--severity-ring-${risk.severity ?? "none"}, var(--severity-none))` }} />
+            <span className="truncate">{risk.label}</span>
+          </button>)}
+        </div>
+        <div ref={groupLabelsRef} hidden={Boolean(focused)} className="pointer-events-none absolute inset-0 overflow-hidden">
+          {model.groups.map((group) => <button type="button" key={group.key} onClick={() => enterScope(group.key)} className="pointer-events-auto absolute left-0 top-0 hidden max-w-36 rounded border border-outline bg-surface/95 px-2 py-1 text-center text-xs text-foreground first-letter:uppercase">{group.label}<span className="block text-ink-secondary">{group.count === group.loadedCount ? group.count.toLocaleString() : `${group.count.toLocaleString()} of ${group.loadedCount.toLocaleString()} shown`}</span></button>)}
+        </div>
+        {model.scopes.length > 0 && <details ref={scopeControlsRef} className="absolute left-3 top-3 z-10 max-w-64 rounded border border-outline bg-surface/95 p-2 text-xs">
+          <summary className="cursor-pointer">{grouping === "environment" ? "Environment groups" : "Asset types"} ({model.scopes.length})</summary>
+          <p className="my-2 text-ink-secondary">{grouping === "environment" ? "Grouped by recorded provider, account and environment. Unknown fields stay unknown." : "Grouped by asset type. Proximity is a layout choice, not an access relationship."}</p>
+          <input aria-label="Find a group" className="mb-2 w-full rounded border border-outline bg-background p-1" value={groupQuery} onChange={event => setGroupQuery(event.target.value)} placeholder="Filter groups" />
+          <ul className="max-h-40 overflow-y-auto">{model.scopes.filter(group => group.label.toLowerCase().includes(groupQuery.toLowerCase())).slice(0, 20).map((group) => <li key={group.key}><button type="button" className="min-h-9 break-words py-1 text-left underline" onClick={() => enterScope(group.key)}>{group.label} · {group.count} loaded</button></li>)}</ul>
+          <p className="mt-1 text-ink-secondary">Up to 20 matching groups from loaded evidence.</p>
+          {!scopeKey && <details className="mt-2"><summary>Between groups ({model.connections.length})</summary><p>Dashed lines summarize recorded relationships, not proven access. {overviewConnections.length} group pairs shown.</p><ul className="max-h-32 overflow-y-auto">{overviewConnections.map(edge => <li key={`${edge.source}:${edge.target}`} className="mt-2">{groupByKey.get(edge.source)!.label} → {groupByKey.get(edge.target)!.label}: {edge.count}</li>)}</ul></details>}
+        </details>}
         <GraphTextAlternative
           id="sigma-graph-overview-text"
-          renderer="WebGL graph overview"
+          renderer="Estate map"
           model={model.overview}
           summary={model.summary}
         />
@@ -374,27 +553,25 @@ export function SigmaGraphOverview({
           </div>
         )}
         <div className="pointer-events-auto absolute right-3 top-3 max-w-[min(30rem,calc(100vw-2rem))]">
-          <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--background)]/85 p-2 backdrop-blur">
-            <summary className="cursor-pointer list-none text-[10px] uppercase tracking-[0.18em] text-[var(--text-secondary)] [&::-webkit-details-marker]:hidden">
+          <details className="rounded-xl border border-outline bg-background/85 p-2 backdrop-blur">
+            <summary className="cursor-pointer list-none text-[10px] uppercase tracking-[0.18em] text-ink-secondary [&::-webkit-details-marker]:hidden">
               Legend
             </summary>
             <div className="mt-2">
-              <GraphLegend items={legendItems} embedded />
+              <GraphLegend items={legendItems.filter((item) => item.kind !== "badge")} embedded />
             </div>
           </details>
         </div>
-        {!captureMode && (
-        <div className="pointer-events-none absolute bottom-3 left-3 max-w-[min(34rem,calc(100vw-2rem))] rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)]/90 px-3 py-2 text-xs text-[color:var(--text-secondary)] backdrop-blur">
-          WebGL mode supports pan, zoom, node selection, server-side search, filters, and selected-node detail.
-          React Flow-only affordances return after narrowing the graph below{" "}
-          {LARGE_GRAPH_OVERVIEW_NODE_THRESHOLD.toLocaleString()} nodes / {LARGE_GRAPH_OVERVIEW_EDGE_THRESHOLD.toLocaleString()} edges
-          or entering a bounded drill-in.
+        {!captureMode && !focused && (
+        <div className="pointer-events-none absolute bottom-3 left-3 text-[10px] text-ink-tertiary">
+          Select an asset to reveal its connections. Scroll to zoom · drag to pan
           <span className="sr-only">
             Maximum overview draw budget is {LARGE_GRAPH_OVERVIEW_MAX_RENDERED_NODES.toLocaleString()} nodes and{" "}
             {LARGE_GRAPH_OVERVIEW_MAX_RENDERED_EDGES.toLocaleString()} edges.
           </span>
         </div>
         )}
+      </div>
       </div>
     </div>
   );

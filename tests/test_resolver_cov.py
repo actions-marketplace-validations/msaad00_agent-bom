@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import agent_bom.resolver as resolver
+from agent_bom import resolver as resolver
 from agent_bom.models import Package
 from agent_bom.resolver import (
     _NPM_LATEST_CACHE,
@@ -153,6 +153,40 @@ class TestResolveNpmMetadata:
         assert first == {"version": "1.2.3", "license": "MIT"}
         assert second == first
         assert mock_request.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("lookup", "package_name"),
+        [
+            (_get_npm_latest_doc, "unavailable-npm-package"),
+            (_get_pypi_info_doc, "unavailable-pypi-package"),
+        ],
+    )
+    async def test_registry_failure_does_not_leave_an_unhandled_inflight_future(self, lookup, package_name):
+        loop = asyncio.get_running_loop()
+        created: list[asyncio.Future] = []
+
+        class LoopProxy:
+            def create_future(self):
+                future = loop.create_future()
+                created.append(future)
+                return future
+
+        exception_was_retrieved = False
+        try:
+            with (
+                patch("agent_bom.resolver.asyncio.get_running_loop", return_value=LoopProxy()),
+                patch("agent_bom.resolver.request_with_retry", side_effect=RuntimeError("registry unavailable")),
+            ):
+                with pytest.raises(RuntimeError, match="registry unavailable"):
+                    await lookup(package_name, AsyncMock())
+            exception_was_retrieved = not created[0]._log_traceback
+        finally:
+            if created and created[0].done():
+                created[0].exception()
+
+        assert len(created) == 1
+        assert exception_was_retrieved
 
     @pytest.mark.asyncio
     async def test_concurrent_pypi_info_requests_share_inflight_lookup(self):
@@ -313,7 +347,10 @@ class TestResolvePackageVersion:
     @pytest.mark.asyncio
     async def test_maven_resolution(self):
         pkg = Package(name="org.apache:commons-lang3", version="unknown", ecosystem="maven")
-        with patch("agent_bom.version_utils.resolve_maven_metadata", return_value=("3.14.0", "Apache-2.0")):
+        with (
+            patch("agent_bom.version_utils.resolve_maven_versions", AsyncMock(return_value=[])),
+            patch("agent_bom.version_utils.resolve_maven_metadata", return_value=("3.14.0", "Apache-2.0")),
+        ):
             client = AsyncMock()
             result = await resolve_package_version(pkg, client)
             assert result is True
@@ -341,6 +378,120 @@ class TestResolvePackageVersion:
             assert pkg.version == "1.2.3"
             assert pkg.version_source == "registry_fallback"
             assert pkg.purl == "pkg:npm/example-mcp@1.2.3"
+
+
+def _range_pkg(name: str, declared: str, ecosystem: str = "npm", **kwargs) -> Package:
+    return Package(
+        name=name,
+        version="unknown",
+        ecosystem=ecosystem,
+        declared_version=declared,
+        floating_reference=True,
+        version_confidence="low",
+        **kwargs,
+    )
+
+
+_LATEST_MUST_NOT_BE_USED = AssertionError("a declared range must never resolve via the /latest endpoint")
+
+
+class TestResolveDeclaredRanges:
+    @pytest.mark.asyncio
+    async def test_npm_range_resolves_to_max_satisfying_not_latest(self):
+        pkg = _range_pkg("form-data", "^4.0.0")
+        packument = {"dist-tags": {"latest": "5.0.0"}, "versions": {"4.0.0": {}, "4.0.6": {}, "5.0.0": {}}}
+        with (
+            patch("agent_bom.resolver.resolve_npm_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_npm_packument", AsyncMock(return_value=packument)),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is True
+        assert pkg.version == "4.0.6"
+        assert pkg.resolved_version == "4.0.6"
+        assert pkg.declared_version == "^4.0.0"
+        assert pkg.purl == "pkg:npm/form-data@4.0.6"
+        assert pkg.resolved_from_registry is True
+        assert pkg.version_resolved_at
+
+    @pytest.mark.asyncio
+    async def test_scoped_npm_range_purl_is_encoded(self):
+        pkg = _range_pkg("@types/node", "*")
+        packument = {"dist-tags": {"latest": "22.1.0"}, "versions": {"20.0.0": {}, "22.1.0": {}}}
+        with patch("agent_bom.transitive.fetch_npm_packument", AsyncMock(return_value=packument)):
+            assert await resolve_package_version(pkg, AsyncMock()) is True
+        assert pkg.version == "22.1.0"
+        assert pkg.purl == "pkg:npm/%40types/node@22.1.0"
+
+    @pytest.mark.asyncio
+    async def test_unsatisfiable_npm_range_stays_unresolved(self):
+        pkg = _range_pkg("gone", "^9.0.0", registry_version="1.0.0")
+        packument = {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}}}
+        with (
+            patch("agent_bom.resolver.resolve_npm_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_npm_packument", AsyncMock(return_value=packument)),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is False
+        assert pkg.version == "unknown"
+        assert pkg.purl is None
+
+    @pytest.mark.asyncio
+    async def test_registry_unreachable_leaves_range_unresolved(self):
+        pkg = _range_pkg("form-data", "^4.0.0")
+        with (
+            patch("agent_bom.resolver.resolve_npm_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_npm_packument", AsyncMock(return_value=None)),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is False
+        assert pkg.version == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_non_registry_spec_is_never_resolved(self):
+        pkg = _range_pkg("forked", "github:org/forked")
+        packument_fetch = AsyncMock(return_value=None)
+        with (
+            patch("agent_bom.resolver.resolve_npm_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_npm_packument", packument_fetch),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is False
+        packument_fetch.assert_not_called()
+        assert pkg.version == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_pypi_constraint_resolves_inside_the_bound(self):
+        pkg = _range_pkg("jinja2", "<3.1.0", ecosystem="pypi")
+        releases = {"3.0.2": [{}], "3.0.3": [{}], "3.1.4": [{}]}
+        with (
+            patch("agent_bom.resolver.resolve_pypi_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_pypi_releases", AsyncMock(return_value=releases)),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is True
+        assert pkg.version == "3.0.3"
+        assert pkg.purl == "pkg:pypi/jinja2@3.0.3"
+
+    @pytest.mark.asyncio
+    async def test_pypi_unsatisfiable_constraint_stays_unresolved(self):
+        pkg = _range_pkg("jinja2", ">=9.0", ecosystem="pypi")
+        with (
+            patch("agent_bom.resolver.resolve_pypi_metadata", side_effect=_LATEST_MUST_NOT_BE_USED),
+            patch("agent_bom.transitive.fetch_pypi_releases", AsyncMock(return_value={"3.1.4": [{}]})),
+        ):
+            assert await resolve_package_version(pkg, AsyncMock()) is False
+        assert pkg.version == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_other_ecosystem_constraint_is_not_resolved_to_latest(self):
+        pkg = _range_pkg("github.com/hashicorp/terraform-provider-aws", "~> 5.0", ecosystem="go")
+        with patch("agent_bom.version_utils.resolve_go_metadata", side_effect=_LATEST_MUST_NOT_BE_USED):
+            assert await resolve_package_version(pkg, AsyncMock()) is False
+        assert pkg.version == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_same_name_different_ranges_resolve_independently(self):
+        a = _range_pkg("minipass", "^5.0.0")
+        b = _range_pkg("minipass", "^7.0.0")
+        packument = {"dist-tags": {"latest": "7.1.2"}, "versions": {"5.0.0": {}, "7.1.2": {}}}
+        with patch("agent_bom.transitive.fetch_npm_packument", AsyncMock(return_value=packument)):
+            await resolve_all_versions([a, b], quiet=True, enrich_license_metadata=False)
+        assert (a.version, b.version) == ("5.0.0", "7.1.2")
 
 
 class TestResolveAllVersions:
@@ -371,6 +522,37 @@ class TestResolveAllVersions:
         assert packages[0].version == "9.9.9"
         assert packages[1].version == "9.9.9"
         assert mock_resolve.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_mixed_outcomes_only_count_and_propagate_successes(self):
+        packages = [
+            Package(name="ok", version="unknown", ecosystem="npm"),
+            Package(name="ok", version="unknown", ecosystem="npm"),
+            Package(name="missing", version="unknown", ecosystem="npm"),
+            Package(name="broken", version="unknown", ecosystem="npm"),
+        ]
+
+        async def fake_resolve(pkg, client):
+            if pkg.name == "ok":
+                pkg.version = "1.2.3"
+                pkg.purl = "pkg:npm/ok@1.2.3"
+                return True
+            if pkg.name == "broken":
+                raise RuntimeError("registry unavailable")
+            return False
+
+        client_cm = AsyncMock()
+        client_cm.__aenter__.return_value = AsyncMock()
+        client_cm.__aexit__.return_value = None
+
+        with (
+            patch("agent_bom.resolver.create_client", return_value=client_cm),
+            patch("agent_bom.resolver.resolve_package_version", side_effect=fake_resolve),
+        ):
+            resolved = await resolve_all_versions(packages, quiet=True, global_timeout=0.5, enrich_license_metadata=False)
+
+        assert resolved == 2
+        assert [pkg.version for pkg in packages] == ["1.2.3", "1.2.3", "unknown", "unknown"]
 
     @pytest.mark.asyncio
     async def test_timeout_preserves_completed_and_fallback_versions(self):

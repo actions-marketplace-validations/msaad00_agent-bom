@@ -1,6 +1,8 @@
 # Security Metadata Registry
 
-A curated registry of 1112 MCP server security metadata entries.
+A curated registry of 1597 MCP server security metadata entries.
+
+Browse the reviewed entries, with why each has its risk level, in the [MCP server risk catalog](../mcp-servers/index.md).
 
 ## What's in each entry
 
@@ -21,7 +23,7 @@ A curated registry of 1112 MCP server security metadata entries.
 ```bash
 # CLI
 agent-bom registry search brave-search
-agent-bom registry list --risk high
+agent-bom registry list --risk-level high
 
 # MCP tool
 registry_lookup(server_name="brave-search")

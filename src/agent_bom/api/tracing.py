@@ -6,9 +6,12 @@ import logging
 import os
 import re
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, TypedDict
 
 from agent_bom import __version__
+from agent_bom.security import sanitize_error
 
 _logger = logging.getLogger(__name__)
 
@@ -16,6 +19,36 @@ _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
 _otel_tracing_state = "unconfigured"
 _MAX_TRACESTATE_BYTES = 512
 _MAX_BAGGAGE_BYTES = 512
+
+
+def record_request_exception(span: Any, exc: Exception) -> None:
+    """Retain the failure signal without exporting messages or tracebacks."""
+    from opentelemetry.trace import Status, StatusCode
+
+    message = sanitize_error(exc, generic=True)
+    span.add_event(
+        "exception",
+        {"exception.type": type(exc).__name__, "exception.message": message, "exception.escaped": True},
+    )
+    span.set_status(Status(StatusCode.ERROR, message))
+
+
+@contextmanager
+def sanitized_span(tracer: Any, name: str) -> Iterator[Any]:
+    """Keep child-span failure signals without SDK exception/traceback export.
+
+    Exceptions retain their original identity and propagate to the caller's
+    existing fail-closed policy. No tracing SDK is required when disabled.
+    """
+    if tracer is None:
+        yield None
+        return
+    with tracer.start_as_current_span(name, record_exception=False, set_status_on_exception=False) as span:
+        try:
+            yield span
+        except Exception as exc:  # broad-except: redact any upstream failure before re-raising the original exception.
+            record_request_exception(span, exc)
+            raise
 
 
 class TracingHealthSnapshot(TypedDict):

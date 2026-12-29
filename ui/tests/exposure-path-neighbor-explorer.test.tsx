@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ExposurePathNeighborExplorer } from "@/components/exposure-path-neighbor-explorer";
 import type { GraphNodeNeighborsResponse } from "@/lib/api";
 import type { ExposurePath } from "@/lib/exposure-path";
+import { ASSET_KINDS, type AssetKind } from "@/lib/asset-icon-registry";
 import type { UnifiedEdge, UnifiedNode } from "@/lib/graph-schema";
 
 const { apiMock } = vi.hoisted(() => ({
@@ -17,7 +18,7 @@ vi.mock("@/lib/api", () => ({
 }));
 
 afterEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
 });
 
 function node(id: string, entityType: string, label: string): UnifiedNode {
@@ -80,13 +81,13 @@ describe("ExposurePathNeighborExplorer", () => {
     const expandButton = screen.getByRole("button", { name: /Expand neighbors of database/i });
     fireEvent.click(expandButton);
 
-    await waitFor(() => expect(screen.getByText("Dependencies")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Outgoing relationships")).toBeInTheDocument());
     expect(apiMock.getGraphNodeNeighbors).toHaveBeenCalledWith("server:database", {
       scanId: "scan-1",
       limit: 12,
       direction: "both",
     });
-    expect(screen.getByText("Dependents")).toBeInTheDocument();
+    expect(screen.getByText("Incoming relationships")).toBeInTheDocument();
     expect(screen.getByText("werkzeug")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Collapse neighbors of database/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Traverse from database/i })).toHaveAttribute(
@@ -96,11 +97,11 @@ describe("ExposurePathNeighborExplorer", () => {
 
     // Collapsing hides the revealed neighbors without refetching.
     fireEvent.click(screen.getByRole("button", { name: /Collapse neighbors of database/i }));
-    await waitFor(() => expect(screen.queryByText("Dependencies")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText("Outgoing relationships")).not.toBeInTheDocument());
 
     // Re-expanding is served from cache (no second network call).
     fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/i }));
-    await waitFor(() => expect(screen.getByText("Dependencies")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Outgoing relationships")).toBeInTheDocument());
     expect(apiMock.getGraphNodeNeighbors).toHaveBeenCalledTimes(1);
   });
 
@@ -123,8 +124,133 @@ describe("ExposurePathNeighborExplorer", () => {
     await waitFor(() => expect(screen.getByText(/\+39 more neighbors not shown/i)).toBeInTheDocument());
   });
 
-  it("does not offer an expand control for leaf finding hops", () => {
+  it("offers neighbor inspection for finding hops without assuming they are leaves", () => {
     render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
-    expect(screen.queryByRole("button", { name: /Expand neighbors of CVE/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Expand neighbors of CVE/i })).toBeInTheDocument();
   });
+});
+
+it("expands typed nonstandard hops and retries a failed lookup", async () => {
+  const hop = { id: "repo:billing", label: "Billing repository", role: "unknown" as const, kindLabel: "Repository" };
+  apiMock.getGraphNodeNeighbors.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce({
+    node_id: hop.id, scan_id: "scan-1", found: true, direction: "both", limit: 12,
+    total_neighbors: 0, truncated: false, neighbors: [], edges: [],
+  });
+  render(<ExposurePathNeighborExplorer path={{ ...path, hops: [hop] }} scanId="scan-1" />);
+  expect(screen.getByText("Repository")).toBeInTheDocument();
+  expect(screen.queryByText("leaf")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of Billing repository/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry neighbor lookup" }));
+  expect(await screen.findByText("No direct graph neighbors recorded for this node.")).toBeInTheDocument();
+  expect(apiMock.getGraphNodeNeighbors).toHaveBeenCalledTimes(2);
+});
+
+it("does not describe a truncated empty response as an isolated node", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "pkg:werkzeug", scan_id: "scan-1", found: true,
+    total_neighbors: 4, truncated: true, neighbors: [], edges: [] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of werkzeug/ }));
+  expect(await screen.findByText(/No neighbors returned in this partial context/)).toBeInTheDocument();
+  expect(screen.queryByText("No direct graph neighbors recorded for this node.")).not.toBeInTheDocument();
+});
+
+it("retains both directions and multiple relationship types for the same neighbor", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "pkg:werkzeug", scan_id: "scan-1", found: true,
+    total_neighbors: 1, truncated: false, neighbors: [node("cve:one", "vulnerability", "CVE-2023-25577")],
+    edges: [edge("pkg:werkzeug", "cve:one", "vulnerable_to"), edge("cve:one", "pkg:werkzeug", "affects")] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of werkzeug/ }));
+  expect(await screen.findByText("Vulnerable To")).toBeInTheDocument();
+  expect(screen.getByText("Affects")).toBeInTheDocument();
+  expect(screen.getByText("Incoming relationships")).toBeInTheDocument();
+});
+
+
+it("requests selected direction with the exact node and snapshot and reports evidence basis", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "server:database", scan_id: "scan-1", found: true,
+    total_neighbors: 1, truncated: false, neighbors: [node("tool:one", "tool", "query")],
+    edges: [{ ...edge("server:database", "tool:one", "provides"), evidence: { evidence_tier: "static_scan" } }] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/ }));
+  expect(await screen.findByText("Configured / static evidence")).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox", { name: "Relationship direction for database" }), { target: { value: "in" } });
+  await waitFor(() => expect(apiMock.getGraphNodeNeighbors).toHaveBeenLastCalledWith("server:database", { scanId: "scan-1", limit: 12, direction: "in" }));
+});
+
+it("rejects a response from another snapshot instead of showing unrelated evidence", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "server:database", scan_id: "other-scan", found: true,
+    total_neighbors: 1, truncated: false, neighbors: [node("tool:wrong", "tool", "wrong-scope-tool")], edges: [] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/ }));
+  expect(await screen.findByRole("button", { name: "Retry neighbor lookup" })).toBeVisible();
+  expect(screen.queryByText("wrong-scope-tool")).not.toBeInTheDocument();
+});
+
+it("keeps blocked attempts distinct from observed execution", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "server:database", scan_id: "scan-1", found: true,
+    total_neighbors: 1, truncated: false, neighbors: [node("tool:one", "tool", "query")],
+    edges: [{ ...edge("tool:one", "server:database", "calls"), evidence: { runtime_observed_state: "blocked", evidence_tier: "runtime_observed" } }] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/ }));
+  expect(await screen.findByText("Blocked attempt")).toBeVisible();
+  expect(screen.getByText("Incoming relationships")).toBeVisible();
+  expect(screen.queryByText("Runtime observed")).not.toBeInTheDocument();
+});
+
+
+it("ignores a slower response for the previous relationship direction", async () => {
+  let resolveOld!: (response: GraphNodeNeighborsResponse) => void;
+  const base: GraphNodeNeighborsResponse = { node_id: "server:database", scan_id: "scan-1", direction: "both", limit: 12, found: true, total_neighbors: 1, truncated: false, neighbors: [], edges: [] };
+  apiMock.getGraphNodeNeighbors.mockReturnValueOnce(new Promise<GraphNodeNeighborsResponse>((resolve) => { resolveOld = resolve; }))
+    .mockResolvedValueOnce({ ...base, direction: "in", neighbors: [node("tool:new", "tool", "current-direction")] });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/ }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Relationship direction for database" }), { target: { value: "in" } });
+  await act(async () => {});
+  expect(screen.getByText("Current Direction")).toBeVisible();
+  await act(async () => { resolveOld({ ...base, neighbors: [node("tool:old", "tool", "stale-direction")] }); });
+  expect(screen.getByText("Current Direction")).toBeVisible();
+  expect(screen.queryByText("Stale Direction")).not.toBeInTheDocument();
+});
+
+it("reports unknown totals without inventing an omitted-neighbor count", async () => {
+  apiMock.getGraphNodeNeighbors.mockResolvedValue({ node_id: "server:database", scan_id: "scan-1", found: true,
+    total_neighbors: null, truncated: true, neighbors: [node("tool:one", "tool", "query")],
+    edges: [edge("server:database", "tool:one", "provides_tool")],
+    completeness: { complete: false, truncated: true, status: "truncated", reason: "edge_budget" } });
+  render(<ExposurePathNeighborExplorer path={path} scanId="scan-1" />);
+  fireEvent.click(screen.getByRole("button", { name: /Expand neighbors of database/ }));
+  expect(await screen.findByText("Neighbor coverage is incomplete; total unknown.")).toBeVisible();
+  expect(screen.queryByText(/more neighbors? not shown/)).not.toBeInTheDocument();
+});
+
+
+it("bounds loaded hop rows and pages remaining evidence without prefetching", () => {
+  const hops = Array.from({length: 1000}, (_, i) => ({id: `hop:${i}`, label: `Hop ${i}`, role: "agent" as const}));
+  render(<ExposurePathNeighborExplorer path={{...path, hops}} scanId="scan-1" />);
+  expect(screen.getAllByRole("button", {name: /Expand neighbors of/})).toHaveLength(100);
+  fireEvent.click(screen.getByRole("button", {name: "Next hop page"}));
+  expect(screen.getByRole("button", {name: "Expand neighbors of Hop 100"})).toBeInTheDocument();
+  expect(screen.queryByRole("button", {name: "Expand neighbors of Hop 0"})).not.toBeInTheDocument();
+  expect(apiMock.getGraphNodeNeighbors).not.toHaveBeenCalled();
+});
+
+it("draws each hop row with its entity's registry glyph, so a workload or image never reads as a server", () => {
+  const glyph = (element: Element | null) => [...(element?.querySelector("svg")?.classList ?? [])].filter((name) => name.startsWith("lucide-")).sort().join(" ");
+  const registryGlyph = (kind: AssetKind) => {
+    const Icon = ASSET_KINDS[kind].icon;
+    const { container, unmount } = render(<Icon />);
+    const value = glyph(container);
+    unmount();
+    return value;
+  };
+  const hops: ExposurePath["hops"] = [
+    { id: "server:provider", label: "Provider Directory MCP", role: "server", entityType: "server" },
+    { id: "container:gw", label: "pharmacy-gateway", role: "server", entityType: "container", assetKind: "workload", kindLabel: "Workload" },
+    { id: "container:gw-img", label: "pharmacy-gateway:2026", role: "server", entityType: "container", assetKind: "image", kindLabel: "Image" },
+    { id: "pkg:pillow", label: "pillow", role: "package", entityType: "package" },
+  ];
+  render(<ExposurePathNeighborExplorer path={{ ...path, hops }} />);
+  const drawn = hops.map((hop) => glyph(screen.getByText(hop.label, { selector: "span" }).parentElement?.parentElement ?? null));
+  expect(drawn).toEqual((["mcp_server", "workload", "image", "package"] as AssetKind[]).map(registryGlyph));
 });

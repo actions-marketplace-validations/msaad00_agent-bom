@@ -1,66 +1,56 @@
 "use client";
+import { ConnectedAccountPanel,ContainerTargetPanel,ListInput,RelatedLink,RepoSurfaceCatalog,ScanAccessNotice,ScanWorkspacePanel,ScheduledSourcePanel,type FormMode } from "@/components/scan/scan-form-panels";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+ArrowRight,
+Bot,
+CalendarClock,
+ChevronDown,
+Cloud,
+Container,
+Link2,
+Loader2,
+Server,
+Sparkles
+} from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  ArrowRight,
-  Bot,
-  CalendarClock,
-  ChevronDown,
-  Cloud,
-  Container,
-  Link2,
-  Loader2,
-  Plus,
-  Server,
-  ShieldCheck,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { useEffect,useMemo,useRef,useState } from "react";
 
 import { AiScanPanel } from "@/components/ai-scan-panel";
 import { useAuthState } from "@/components/auth-provider";
 
 import { useDeploymentContext } from "@/hooks/use-deployment-context";
 import {
-  api,
-  type CloudConnectionRecord,
-  type ScanRequest,
-  type SourceRecord,
+api,
+type CloudConnectionRecord,
+type ScanRequest,
+type SourceRecord,
 } from "@/lib/api";
+import { sourceSupportsDirectRun } from "@/lib/connections-sources";
 import { deploymentModeLabel } from "@/lib/deployment-context";
 import {
-  adhocScopeChips,
-  cloudConnectionScopeChips,
-  isScannableConnection,
-  providerDisplayName,
-  scheduledSourceScopeChips,
-  type AdhocScanTarget,
-  type ScanMode,
-  type ScanScopeChip,
+adhocScopeChips,
+cloudConnectionScopeChips,
+isScannableConnection,
+scheduledSourceScopeChips,
+type AdhocScanTarget,
+type ScanScopeChip
 } from "@/lib/scan-scope";
-import { REPO_SCAN_SURFACES, repoScanLanguageSummary } from "@/lib/repo-scan-surfaces";
-
-/** Scan sources shown in the top tablist. Extends the job-queue ``ScanMode``
- * with the synchronous AI/ML supply-chain surface, which renders its results
- * inline rather than routing to a job. */
-type FormMode = ScanMode | "aiml";
 
 type ScanFormProps = {
   initialConnectionId?: string | undefined;
   /**
    * Optional preset carried in the URL (``/scan?preset=enterprise``) by the
    * in-product "Run introspection scan" actions. It pre-fills the form to the
-   * equivalent of the ``agent-bom scan --introspect --preset enterprise`` CLI:
-   * an ad-hoc workstation introspection scan with enrichment on. Absent or
-   * unknown values leave the normal defaults untouched.
+   * enrichment portion of ``agent-bom scan --introspect --preset enterprise``.
+   * The operator still selects an explicit mounted-project path inside the configured
+   * API scan root; the browser never implies ambient server-host discovery.
    */
   initialPreset?: string | undefined;
 };
 
-/** ``enterprise`` mirrors ``--introspect --preset enterprise``: an ad-hoc
- * workstation introspection scan with CVSS/EPSS/KEV enrichment enabled. */
+/** ``enterprise`` pre-fills CVSS/EPSS/KEV enrichment. */
 function isEnterprisePreset(preset: string | undefined): boolean {
   return preset === "enterprise";
 }
@@ -267,6 +257,22 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
         setLoading(false);
         return;
       }
+      if (
+        target !== "repository" &&
+        !(request.agent_projects ?? []).length &&
+        !(request.images ?? []).length &&
+        !request.k8s &&
+        !(request.tf_dirs ?? []).length &&
+        !request.gha_path?.trim() &&
+        !request.inventory?.trim() &&
+        !request.sbom?.trim()
+      ) {
+        setError(
+          "Choose a scan target: add a project path or image, enable Kubernetes, or add an advanced path.",
+        );
+        setLoading(false);
+        return;
+      }
       const job = await api.startScan(request);
       router.push(`/scan?id=${job.job_id}`);
     } catch (err) {
@@ -289,7 +295,13 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
   }
 
   async function handleSourceRun() {
-    if (!roleCanRunScans || managedTrialSession || !selectedSource) return;
+    if (
+      !roleCanRunScans ||
+      managedTrialSession ||
+      !selectedSource?.enabled ||
+      !sourceSupportsDirectRun(selectedSource.kind) ||
+      selectedSource.credential_mode === "reference"
+    ) return;
     setLoading(true);
     setError("");
     try {
@@ -308,7 +320,26 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
       selectedConnection.status === "active" &&
       isScannableConnection(selectedConnection),
   );
-  const sourceRunReady = Boolean(roleCanRunScans && !managedTrialSession && selectedSource?.enabled);
+  const sourceDirectRunSupported = Boolean(selectedSource && sourceSupportsDirectRun(selectedSource.kind));
+  const sourceCredentialBlocksRun = Boolean(
+    selectedSource && sourceDirectRunSupported && selectedSource.credential_mode === "reference",
+  );
+  const sourceRunReady = Boolean(
+    roleCanRunScans &&
+      !managedTrialSession &&
+      selectedSource?.enabled &&
+      sourceDirectRunSupported &&
+      !sourceCredentialBlocksRun,
+  );
+  const sourceRunDisabledReason = !selectedSource
+    ? "Select a source to run."
+    : !sourceDirectRunSupported
+      ? "Push and runtime sources receive evidence externally and cannot run directly."
+      : sourceCredentialBlocksRun
+        ? "Credential references are governance metadata and cannot execute this source. Detach the reference first."
+        : !selectedSource.enabled
+          ? "Enable this source before running it."
+          : undefined;
   const repoUrlValid = isHttpRepoUrl(repoUrlInput);
   const repoUrlInvalid = target === "repository" && repoUrlInput.trim().length > 0 && !repoUrlValid;
   const repoScanReady = roleCanRunScans && !managedTrialSession && (target !== "repository" || repoUrlValid);
@@ -390,7 +421,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
         >
           <div className="space-y-5 p-5 sm:p-6">
             <div>
-              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-400">Configure</p>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-800 dark:text-emerald-400">Configure</p>
               <h2 className="mt-1 text-base font-semibold text-[color:var(--foreground)]">
                 {scanMode === "connected"
                   ? "Select a connected cloud boundary"
@@ -398,6 +429,13 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                     ? "Run a registered evidence source"
                     : "Choose what the control plane can inspect"}
               </h2>
+              <p className="mt-2 text-xs text-[color:var(--text-secondary)]">
+                {scanMode === "connected"
+                  ? "Runs inventory and implemented CIS checks for the selected connection and its configured scope. CIS benchmarks are one part of cloud security posture management."
+                  : scanMode === "scheduled"
+                    ? "Runs the selected source with its saved collection settings."
+                    : "The selected target and options determine what runs; a scan does not enable every capability. Review the collection plan before starting."}
+              </p>
             </div>
             {scanMode === "connected" && (
               <ConnectedAccountPanel
@@ -416,7 +454,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                   {(
                     [
                       { id: "repository" as const, label: "Public repo", icon: Link2 },
-                      { id: "workstation" as const, label: "Workstation", icon: Bot },
+                      { id: "workstation" as const, label: "Mounted project", icon: Bot },
                       { id: "containers" as const, label: "Containers", icon: Container },
                       { id: "kubernetes" as const, label: "Kubernetes", icon: Server },
                     ] as const
@@ -429,7 +467,10 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                         type="button"
                         role="tab"
                         aria-selected={active}
-                        onClick={() => setTarget(option.id)}
+                        onClick={() => {
+                          setTarget(option.id);
+                          setError("");
+                        }}
                         className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
                           active
                             ? "border-emerald-600/50 bg-emerald-500/10 text-[color:var(--foreground)]"
@@ -482,14 +523,21 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                 )}
 
                 {target === "workstation" && (
-                  <ListInput
-                    placeholder="/path/to/agent-project"
-                    value={apInput}
-                    onChange={setApInput}
-                    onAdd={() => addToList("agent_projects", apInput, () => setApInput(""))}
-                    items={form.agent_projects ?? []}
-                    onRemove={(i) => removeFromList("agent_projects", i)}
-                  />
+                  <div className="space-y-3">
+                    <ListInput
+                      placeholder="projects/agent"
+                      value={apInput}
+                      onChange={setApInput}
+                      onAdd={() => addToList("agent_projects", apInput, () => setApInput(""))}
+                      items={form.agent_projects ?? []}
+                      onRemove={(i) => removeFromList("agent_projects", i)}
+                    />
+                    <p className="text-sm text-ink-secondary">Use a project mounted on this control plane.</p>
+                    <details className="text-xs leading-5 text-ink-secondary">
+                      <summary className="w-fit cursor-pointer">Operator setup and path boundary</summary>
+                      <p className="mt-2">Enter a path relative to <code className="font-mono">AGENT_BOM_API_SCAN_ROOT</code>, not a path on the browser machine or an absolute server path. An administrator must set <code className="font-mono">AGENT_BOM_API_LOCAL_PATH_SCANS=enabled</code> and mount the intended project inside that root.</p>
+                    </details>
+                  </div>
                 )}
 
                 {target === "containers" && (
@@ -521,6 +569,10 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                       />
                       <span className="text-sm text-[color:var(--foreground)]">Scan pods in current kube context</span>
                     </label>
+                    <p className="text-xs text-[color:var(--text-tertiary)]" data-testid="k8s-ambient-note">
+                      Uses the API server&apos;s own service account or kubeconfig, so it needs an admin and an operator
+                      setting AGENT_BOM_API_K8S_SCANS=1.
+                    </p>
                     {form.k8s ? (
                       <input
                         id="k8s-namespace-filter"
@@ -543,7 +595,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                     </summary>
                     <div className="space-y-3 border-t border-[color:var(--border-subtle)] px-4 py-3">
                       <ListInput
-                        placeholder="Terraform directory"
+                        placeholder="terraform/prod"
                         value={tfInput}
                         onChange={setTfInput}
                         onAdd={() => addToList("tf_dirs", tfInput, () => setTfInput(""))}
@@ -552,7 +604,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                       />
                       <input
                         type="text"
-                        placeholder="GitHub Actions repo path"
+                        placeholder="repos/app"
                         className="w-full rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-sm"
                         value={form.gha_path ?? ""}
                         onChange={(e) => setForm((f) => ({ ...f, gha_path: e.target.value || undefined }))}
@@ -586,7 +638,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
             )}
 
             {error ? (
-              <p className="rounded-lg border border-red-900/60 bg-red-950/30 px-3 py-2 text-sm text-red-400">{error}</p>
+              <p role="alert" className="rounded-lg border border-[color:var(--severity-critical-border)] bg-[color:var(--severity-critical-bg)] px-3 py-2 text-sm text-[color:var(--severity-critical)]">{error}</p>
             ) : null}
 
             <div className="border-t border-[color:var(--border-subtle)] pt-5">
@@ -602,7 +654,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                   type="button"
                   onClick={handleCloudScan}
                   disabled={authLoading || loading || !cloudScanReady}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[color:var(--accent)] px-4 py-3 text-sm font-semibold text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
                 >
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                   {loading ? "Starting collectors…" : "Run cloud scan"} <ArrowRight className="h-4 w-4" />
@@ -612,7 +664,8 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                   type="button"
                   onClick={handleSourceRun}
                   disabled={authLoading || loading || !sourceRunReady}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
+                  title={sourceRunDisabledReason}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[color:var(--accent)] px-4 py-3 text-sm font-semibold text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
                 >
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                   {loading ? "Starting source…" : "Run source"} <ArrowRight className="h-4 w-4" />
@@ -621,7 +674,7 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
                 <button
                   type="submit"
                   disabled={authLoading || loading || !repoScanReady}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[color:var(--accent)] px-4 py-3 text-sm font-semibold text-[color:var(--accent-contrast)] transition hover:bg-[color:var(--accent-strong)] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-48"
                 >
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                   {loading ? "Starting collectors…" : target === "repository" ? "Scan repository" : "Start scan"}
@@ -652,392 +705,6 @@ export function ScanForm({ initialConnectionId, initialPreset }: ScanFormProps) 
         <RelatedLink href="/sources">Data sources</RelatedLink>
         <RelatedLink href="/jobs">Scan jobs</RelatedLink>
       </nav>
-    </div>
-  );
-}
-
-function scanPlanCopy(mode: FormMode, target: AdhocScanTarget, enrich: boolean) {
-  if (mode === "connected") return "Provider inventory → CIS posture → identity context → findings, graph, and compliance evidence.";
-  if (mode === "scheduled") return "Connector health → source collection → normalized evidence → findings and audit trail.";
-  if (target === "repository") return `Agent and MCP discovery → dependencies, SBOM, secrets, IaC, and SAST → ${enrich ? "CVSS, EPSS, and KEV" : "local correlation"}.`;
-  if (target === "containers") return `Image manifest → package inventory → vulnerability matching → ${enrich ? "threat enrichment" : "local correlation"}.`;
-  if (target === "kubernetes") return "Workload discovery → Kubernetes posture → image evidence → graph correlation.";
-  return `Agent and MCP discovery → packages and secret indicators → ${enrich ? "threat enrichment" : "local correlation"} → prioritized findings.`;
-}
-
-function boundaryCopy(mode: FormMode, target: AdhocScanTarget): string {
-  if (mode === "connected") return "Read-only provider APIs. Agent BOM does not mutate cloud resources.";
-  if (mode === "scheduled") return "Runs the registered connector within its configured credential and tenant boundary.";
-  if (target === "repository") return "Shallow read-only clone and static parsing. Repository code is not executed.";
-  if (target === "kubernetes") return "Reads the selected kube context and namespace scope; it does not change workloads.";
-  return "Discovery and scanning are read-only. Runtime policy enforcement is a separate operating mode.";
-}
-
-function ScanAccessNotice({
-  authLoading,
-  managedTrialSession,
-  roleCanRunScans,
-}: {
-  authLoading: boolean;
-  managedTrialSession: boolean;
-  roleCanRunScans: boolean;
-}) {
-  if (authLoading) {
-    return (
-      <p role="status" className="mb-3 text-xs text-[color:var(--text-tertiary)]">
-        Checking scan permissions…
-      </p>
-    );
-  }
-  if (!roleCanRunScans) {
-    return (
-      <div
-        role="note"
-        className="mb-3 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-100"
-      >
-        Scans require the Contributor role or higher. Ask an administrator to grant scan access.
-      </div>
-    );
-  }
-  if (managedTrialSession) {
-    return (
-      <div
-        role="note"
-        className="mb-3 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-100"
-      >
-        Managed trial scans run from a verified AWS connection. Ad-hoc, data-source, and AI / ML execution stay unavailable in this environment.
-      </div>
-    );
-  }
-  return null;
-}
-
-function ScanWorkspacePanel({
-  chips,
-  mode,
-  target,
-  enrich,
-}: {
-  chips: ScanScopeChip[];
-  mode: FormMode;
-  target: AdhocScanTarget;
-  enrich: boolean;
-}) {
-  const plan = scanPlanCopy(mode, target, enrich);
-  const visibleChips = chips.slice(0, 4);
-  const extraChips = chips.slice(4);
-
-  return (
-    <div className="space-y-5">
-      <section className="rounded-xl border border-emerald-700/30 bg-emerald-500/[0.06] p-3" aria-label="Read-only boundary">
-        <div className="flex items-center gap-2 text-xs font-medium text-[color:var(--foreground)]">
-          <ShieldCheck className="h-4 w-4 text-emerald-400" />
-          Read-only boundary
-        </div>
-        <p className="mt-1.5 text-[11px] leading-4 text-[color:var(--text-secondary)]">{boundaryCopy(mode, target)}</p>
-      </section>
-
-      <details className="rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-2.5">
-        <summary className="cursor-pointer text-xs font-semibold text-[color:var(--foreground)]">
-          What this scan collects and produces
-        </summary>
-        <p className="mt-2 text-[11px] leading-5 text-[color:var(--text-secondary)]">{plan}</p>
-      </details>
-
-      <section aria-labelledby="scan-scope-heading">
-        <div className="flex items-center justify-between gap-3">
-          <h2 id="scan-scope-heading" className="text-xs font-semibold uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">
-            Scope now
-          </h2>
-          {mode === "adhoc" ? (
-            <span className="text-[10px] text-[color:var(--text-tertiary)]">{enrich ? "Enrichment on" : "Local evidence only"}</span>
-          ) : null}
-        </div>
-        <dl className="mt-2 divide-y divide-[color:var(--border-subtle)] rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3">
-          {visibleChips.map((chip) => (
-            <div key={`${chip.label}-${chip.value}`} className="grid grid-cols-[92px_minmax(0,1fr)] gap-2 py-2.5 text-[11px] leading-4">
-              <dt className="text-[color:var(--text-tertiary)]">{chip.label}</dt>
-              <dd className="break-words text-right text-[color:var(--foreground)]">{chip.value}</dd>
-            </div>
-          ))}
-        </dl>
-        {extraChips.length > 0 ? (
-          <details className="group mt-1.5 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)]">
-            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[10px] text-[color:var(--text-tertiary)] [&::-webkit-details-marker]:hidden">
-              {extraChips.length} more scope detail{extraChips.length === 1 ? "" : "s"}
-              <ChevronDown className="h-3 w-3 transition-transform group-open:rotate-180" />
-            </summary>
-            <dl className="divide-y divide-[color:var(--border-subtle)] border-t border-[color:var(--border-subtle)] px-3">
-              {extraChips.map((chip) => (
-                <div key={`${chip.label}-${chip.value}`} className="grid grid-cols-[92px_minmax(0,1fr)] gap-2 py-2.5 text-[11px] leading-4">
-                  <dt className="text-[color:var(--text-tertiary)]">{chip.label}</dt>
-                  <dd className="break-words text-right text-[color:var(--foreground)]">{chip.value}</dd>
-                </div>
-              ))}
-            </dl>
-          </details>
-        ) : null}
-      </section>
-
-    </div>
-  );
-}
-
-function ConnectedAccountPanel({
-  connections,
-  connectionsLoading,
-  connectionsError,
-  selectedConnectionId,
-  onSelectConnection,
-  selectedConnection,
-}: {
-  connections: CloudConnectionRecord[];
-  connectionsLoading: boolean;
-  connectionsError: string;
-  selectedConnectionId: string;
-  onSelectConnection: (id: string) => void;
-  selectedConnection: CloudConnectionRecord | null;
-}) {
-  if (connectionsLoading) return <p className="text-sm text-[color:var(--text-secondary)]">Loading…</p>;
-  if (connectionsError) return <p className="text-sm text-red-400">{connectionsError}</p>;
-  if (connections.length === 0) {
-    return (
-      <div className="space-y-3">
-        <p className="text-sm text-[color:var(--text-secondary)]">No accounts connected.</p>
-        <Link href="/connections" className="inline-flex items-center gap-1.5 text-sm text-emerald-400 hover:text-emerald-300">
-          Connect account <ArrowRight className="h-3.5 w-3.5" />
-        </Link>
-      </div>
-    );
-  }
-  return (
-    <div className="space-y-2">
-      <select
-        id="connection-picker"
-        aria-label="Account"
-        value={selectedConnectionId}
-        onChange={(event) => onSelectConnection(event.target.value)}
-        className="w-full rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2.5 text-sm text-[color:var(--foreground)] focus:border-emerald-600 focus:outline-none"
-      >
-        {connections.map((connection) => (
-          <option key={connection.id} value={connection.id}>
-            {providerDisplayName(connection.provider)} · {connection.display_name}
-          </option>
-        ))}
-      </select>
-      {selectedConnection && !isScannableConnection(selectedConnection) ? (
-        <p className="text-xs text-amber-300">Provider not scannable yet.</p>
-      ) : null}
-      {selectedConnection && isScannableConnection(selectedConnection) && selectedConnection.status !== "active" ? (
-        <p className="text-xs text-amber-300">Verify this connection before running its first scan.</p>
-      ) : null}
-    </div>
-  );
-}
-
-function ScheduledSourcePanel({
-  sources,
-  sourcesLoading,
-  sourcesUnavailable,
-  selectedSourceId,
-  onSelectSource,
-}: {
-  sources: SourceRecord[];
-  sourcesLoading: boolean;
-  sourcesUnavailable: boolean;
-  selectedSourceId: string;
-  onSelectSource: (id: string) => void;
-}) {
-  if (sourcesLoading) return <p className="text-sm text-[color:var(--text-secondary)]">Loading…</p>;
-  if (sourcesUnavailable) {
-    return <p className="text-sm text-[color:var(--text-secondary)]">Data sources are unavailable for this session.</p>;
-  }
-  if (sources.length === 0) {
-    return (
-      <Link href="/sources" className="inline-flex items-center gap-1.5 text-sm text-emerald-400 hover:text-emerald-300">
-        Register data source <ArrowRight className="h-3.5 w-3.5" />
-      </Link>
-    );
-  }
-  return (
-    <select
-      id="source-picker"
-      aria-label="Source"
-      value={selectedSourceId}
-      onChange={(event) => onSelectSource(event.target.value)}
-      className="w-full rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2.5 text-sm focus:border-emerald-600 focus:outline-none"
-    >
-      {sources.map((source) => (
-        <option key={source.source_id} value={source.source_id}>
-          {source.display_name} · {source.kind}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function RepoSurfaceCatalog() {
-  return (
-    <details className="group rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)]">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-xs text-[color:var(--text-secondary)] [&::-webkit-details-marker]:hidden">
-        <span>
-          {REPO_SCAN_SURFACES.length} surfaces auto-detected · {repoScanLanguageSummary()}
-        </span>
-        <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180" />
-      </summary>
-      <div className="border-t border-[color:var(--border-subtle)] px-3 py-3">
-        <div className="flex flex-wrap gap-1.5">
-          {REPO_SCAN_SURFACES.map((surface) => (
-            <span
-              key={surface.id}
-              title={surface.detail}
-              className="rounded-full border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-2 py-0.5 text-[10px] text-[color:var(--text-secondary)]"
-            >
-              {surface.label}
-            </span>
-          ))}
-        </div>
-        <p className="mt-2 text-[10px] text-[color:var(--text-tertiary)]">
-          Shallow read-only clone. Optional Semgrep SAST reports findings, clean, skipped, or failed explicitly. SaaS connectors use{" "}
-          <Link href="/sources" className="text-emerald-400 hover:text-emerald-300">Data Sources</Link>, not git URLs.
-        </p>
-      </div>
-    </details>
-  );
-}
-
-function ContainerTargetPanel({
-  imageInput,
-  setImageInput,
-  onAdd,
-  queuedImages,
-  onRemove,
-  showBulkImages,
-  setShowBulkImages,
-  bulkText,
-  setBulkText,
-  applyBulk,
-  parseBulkImages,
-  fileInputRef,
-  handleFileUpload,
-}: {
-  imageInput: string;
-  setImageInput: (value: string) => void;
-  onAdd: () => void;
-  queuedImages: string[];
-  onRemove: (index: number) => void;
-  showBulkImages: boolean;
-  setShowBulkImages: (value: boolean | ((current: boolean) => boolean)) => void;
-  bulkText: string;
-  setBulkText: (value: string) => void;
-  applyBulk: () => void;
-  parseBulkImages: (text: string) => string[];
-  fileInputRef: React.RefObject<HTMLInputElement | null>;
-  handleFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
-}) {
-  return (
-    <div className="space-y-3">
-      <ListInput
-        placeholder="nginx:1.25 or ghcr.io/org/app:v1"
-        value={imageInput}
-        onChange={setImageInput}
-        onAdd={onAdd}
-        items={[]}
-        onRemove={() => {}}
-      />
-      <button
-        type="button"
-        onClick={() => setShowBulkImages((current) => !current)}
-        className="text-xs text-[color:var(--text-tertiary)] hover:text-[color:var(--foreground)]"
-      >
-        {showBulkImages ? "Hide bulk add" : "Bulk add images"}
-      </button>
-      {showBulkImages ? (
-        <textarea
-          placeholder={"# one image per line"}
-          value={bulkText}
-          onChange={(e) => setBulkText(e.target.value)}
-          rows={3}
-          className="w-full resize-y rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 font-mono text-xs"
-        />
-      ) : null}
-      {showBulkImages ? (
-        <div className="flex gap-2">
-          <button type="button" onClick={applyBulk} disabled={!bulkText.trim()} className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs text-white disabled:opacity-40">
-            Add {parseBulkImages(bulkText).length || 0}
-          </button>
-          <input ref={fileInputRef} type="file" accept=".txt,.csv,.list" onChange={handleFileUpload} className="hidden" />
-          <button type="button" onClick={() => fileInputRef.current?.click()} className="rounded-lg border border-[color:var(--border-subtle)] px-3 py-1.5 text-xs">
-            Import file
-          </button>
-        </div>
-      ) : null}
-      {queuedImages.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {queuedImages.map((item, i) => (
-            <span key={i} className="flex items-center gap-1 rounded-md border border-[color:var(--border-subtle)] px-2 py-0.5 font-mono text-[10px]">
-              {item}
-              <button type="button" onClick={() => onRemove(i)} aria-label={`Remove ${item}`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function RelatedLink({ href, children }: { href: string; children: React.ReactNode }) {
-  return (
-    <Link href={href} className="text-[color:var(--text-secondary)] transition-colors hover:text-emerald-400">
-      {children}
-    </Link>
-  );
-}
-
-function ListInput({
-  placeholder, value, onChange, onAdd, items, onRemove,
-}: {
-  placeholder: string;
-  value: string;
-  onChange: (v: string) => void;
-  onAdd: () => void;
-  items: string[];
-  onRemove: (i: number) => void;
-}) {
-  return (
-    <div className="space-y-2">
-      <div className="flex gap-2">
-        <input
-          type="text"
-          placeholder={placeholder}
-          className="flex-1 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-sm text-[color:var(--foreground)] focus:border-emerald-600 focus:outline-none"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); onAdd(); } }}
-        />
-        <button
-          type="button"
-          onClick={onAdd}
-          className="flex items-center gap-1 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-xs text-[color:var(--foreground)] transition-colors hover:border-[color:var(--border-strong)]"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add
-        </button>
-      </div>
-      {items.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {items.map((item, i) => (
-            <span key={i} className="flex items-center gap-1.5 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1 font-mono text-xs text-[color:var(--foreground)]">
-              {item}
-              <button type="button" onClick={() => onRemove(i)}>
-                <X className="h-3 w-3 text-[color:var(--text-tertiary)] hover:text-[color:var(--foreground)]" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
     </div>
   );
 }

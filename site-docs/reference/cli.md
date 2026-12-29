@@ -42,6 +42,7 @@ verbs are additive entry points that delegate to the underlying implementations.
 
 | Command | Description |
 |---------|-------------|
+| `runtime` | Manage identity-bound profiles with `profiles create/validate/list/test`; consume durable activity with `feed --cursor-file PATH --follow` |
 | `proxy` | Run an MCP server through the agent-bom security proxy |
 | `watch` | Watch MCP client configuration files for drift and alert on new risks |
 | `audit` | View and analyze a proxy audit JSONL log |
@@ -68,12 +69,14 @@ verbs are additive entry points that delegate to the underlying implementations.
 | `graph` | Export the transitive dependency graph from a scan report |
 | `graph-evidence` | Export retained graph snapshot history or a signed evidence manifest digest |
 | `graph-paths` | Query ranked attack paths and exposure paths for a scan from the graph store |
+| `graph-correlate` | Create, inspect, and list provenance-rich correlations across retained graph snapshots |
 | `compliance` | Evaluate a framework's pass/fail posture; `eval --framework <id>` exits non-zero on failure for CI gating |
 | `mesh` | Show lightweight agent/MCP topology without CVE scanning |
 | `report` | History, diff, pipeline-event artifacts, local queries, analytics, dashboard, and compliance narrative workflows |
 | `findings` | List normalized findings, manage the triage queue, record decisions, and export signed OpenVEX evidence |
 | `findings push` | Push normalized findings or Trivy / Grype / Syft JSON to `POST /v1/findings/bulk` on the control plane |
-| `findings list` | List findings from the control plane; prints lifecycle columns when bulk-ingest metadata is present |
+| `findings list` | List findings from the control plane; prints lifecycle columns when bulk-ingest metadata is present; `--fix available` or `--fix none` filters by recorded fix |
+| `findings affected` | Am I affected? Answer for an advisory id or a package (`name` / `name@version`) across retained scans: verdict, exposure window, fix state, affected assets and reach |
 | `attest` | Sign tenant-bound SBOM DSSE-PAE attestations and per-instance MCP scan attestations; verify against explicit Ed25519 trust policies |
 | `attest mcp sign` | Sign a completed scan JSON into a DSSE MCP scan attestation for one server |
 | `attest mcp verify` | Verify an MCP scan attestation (optional `--accept` consumes replay once) |
@@ -140,6 +143,7 @@ metadata or environment defaults.
 | `trust` | Show data access, network, auth, and storage boundaries |
 | `auth` | Configure dashboard authentication — guided browser SSO / OIDC setup |
 | `auth setup-oidc` | Interactive/non-interactive wizard that emits validated OIDC env config (e.g. Sign in with Google) |
+| `auth mint-admin-key` | Mint the first admin API key of a self-hosted control plane into the persistent key store (run inside the API container) |
 | `fleet` | Manage AI agent fleet discovery, lifecycle, and posture |
 | `fleet sync` | Discover local MCP agents and push inventory to `POST /v1/fleet/sync` |
 | `cost` | LLM FinOps posture — spend forecast and chargeback rollups (read-only) |
@@ -154,6 +158,7 @@ metadata or environment defaults.
 | `api` | Start the REST API server |
 | `schedule` | Manage recurring scan schedules |
 | `remediate` | Generate a prioritized remediation plan; with explicit `--apply`, patch supported dependency manifests |
+| `verify-remediation` | Capture and compare installed Python metadata against one pinned advisory; retain scoped evidence |
 | `teardown` | Legacy reference cleanup only; the supported EKS platform uses a reviewed `terraform destroy` from `deploy/terraform/platform-eks` |
 
 ### Database And Utilities
@@ -163,6 +168,8 @@ metadata or environment defaults.
 | `db` | Manage the local vulnerability database |
 | `db freshness` | Show the structured vuln-data freshness indicator (sources, age, staleness) surfaced on every scan, API, and MCP tool |
 | `db framework-status` | Show bundled framework catalog freshness |
+| `db prune` | Preview (default) or, with `--yes`, remove stale current-estate projection caches from the local state directory |
+| `db reencrypt-secrets` | Rewrite legacy and unbound stored secrets as AES-256-GCM bound to their tenant and record under the primary connections key; `--dry-run` counts only |
 | `doctor` | Check environment readiness for scanning |
 | `self-audit` | Audit this agent-bom deployment's own security and governance posture (auth, tenant isolation, audit-log integrity, secret sealing) with honest pass/fail/warn/unknown results. The tenant-scoped governance audit-chain integrity is verified per tenant against the durable audit store on the API/UI (`GET /v1/self-posture`) — the CLI shows it as an honest unknown |
 | `capabilities` | Show every gated capability, current state, and exact unlock path without printing secret values |
@@ -171,6 +178,7 @@ metadata or environment defaults.
 | `plugins` | Inspect extension plugin registry status without loading third-party plugin code |
 | `profiles` | Manage named CLI profiles for repeatable scan contexts |
 | `proxy-bootstrap` | Generate managed endpoint onboarding material |
+| `activity` | Review local Claude Code and Codex session history: MCP usage, unused servers, risky actions and installed packages (local only) |
 | `samples` | Create bundled sample inputs for demos and first runs |
 | `demo` | Inspect the bundled fictional enterprise evidence story in a table or as normalized JSON |
 | `sidecar-injector` | Run the TLS admission webhook for sidecar injection |
@@ -181,6 +189,7 @@ metadata or environment defaults.
 
 - `check` supports terminal output by default plus `--format json` for machine-readable pre-install verdicts.
 - `report history` and `report diff` support `--format json` for CI and automation.
+- `report impact after.json --before before.json -o impact.html` creates a local, expandable impact brief. Counts retain distinct identities; missing findings do not verify fixes. Omit `--before` for a single scan or use `--format json` for structured output.
 - `report pipeline-events <scan-job.json>` exports structured scan progress as JSONL for DAG/dashboard consumers.
 - `report query "SELECT ..."` runs read-only SQL against the local scan analytics store.
 - `remediate` is read-only by default and supports `--format json` as the machine-readable remediation contract.
@@ -190,18 +199,27 @@ metadata or environment defaults.
   - For the complete report, add `--agent-mode-full` (sets `data_mode: "full"` and inlines the legacy full payload), or write full JSON to disk with `agent-bom agents -o report.json --format json`. `data.full_report` records this on every summary payload.
   - `--agent-token-budget <TOKENS>` further trims either shape to an approximate JSON token budget.
 - Use `agent-bom agents -f <format> -o <path>` for SARIF, HTML, SBOM, and richer environment exports.
+- An interactive `scan` (stdout is a terminal, no CI environment variable such as `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL` or `TF_BUILD`, no agent mode, no gate such as `--fail-on-*`, `--warn-on`, `--policy`, `--baseline`, `--delta` or `--push-url`, and no machine format such as SARIF, CycloneDX, SPDX, JUnit or CSV) bounds source analysis so a first look at a large repository returns quickly: code analysis reads at most 500 source files (entrypoints and server files first), the secret scan 1,000 files and the AI-component scan 1,000 files, in sorted path order. A scan that stops at a budget says so on the console and in the report (`analysis_coverage.status: partial`, `ai_inventory.secrets.complete: false`, `coverage_warnings`, `scan_run.issues`) and is never reported clean; because incomplete coverage fails closed, it exits non-zero. Every other scan analyses every eligible file, as before. `--full-analysis` forces full analysis; `--quick` applies the budget anywhere, including CI. The `secrets` and `code` commands and API scans keep their own limits.
+- `scan -f json` writes report schema 1.0 by default in 0.115.x. `--report-format v2` (or `AGENT_BOM_REPORT_FORMAT=v2`) writes schema 2.0, where each compliance control, package, asset and provenance record is written once and referenced by ID (`findings[].control_refs` into `compliance_controls`, `package_ref`, `asset_ref`, `finding_ref`, `*_provenance_ref` into `provenance`) and `packing.transforms` lists the rewrites; `expand_report` in `agent_bom.output.report_packing` restores the 1.0 document exactly, and every agent-bom command that reads a report does so. **Deprecation:** 0.116.0 makes 2.0 the default; `--report-format v1` (alias `legacy`) keeps 1.0. An interactive `scan -f json -o <file>` prints a one-line notice to stderr; CI, `--log-json`, `-q` and an explicit `--report-format` suppress it. `scan --push-url` already sends 2.0 to a control plane that lists it in `GET /version` `report_schema_versions`. See [contracts/v2](https://github.com/koda-ai-studio/agent-bom/blob/main/contracts/v2/README.md).
+- JSON written to a file (`-o report.json`, CycloneDX, SPDX, SARIF, badge, graph) is compact; stdout stays indented. The parsed document is unchanged. `--pretty-json` (or `AGENT_BOM_PRETTY_JSON=1`) writes indented files. See [Output](../api/output.md).
+- `scan` reports code-analysis relationships as counts: `ai_inventory.ast_analysis.stats` holds `total_call_edges`, `total_cfg_edges` and `total_dependency_symbol_reach`, and `relationships_included` is `false`. Add `--include-code-graph` to list every call-graph, control-flow and dependency-reach row (`relationships_included: true`); on a large repository that adds hundreds of thousands of rows to the report. Code findings and reachability use the full analysis either way; only the listed rows change.
 - Use `agent-bom agents -f sarif -o -` when you need SARIF on stdout for piping.
 - `where` is available both as `agent-bom where` and `agent-bom mcp where`.
 - `agent-bom verify` and `agent-bom verify agent-bom` both self-verify the installed package.
 - `cloud aws` / `cloud azure` / `cloud gcp` (and `cloud scan --provider <name>`) exit non-zero when an explicitly requested provider hard-fails discovery or its CIS benchmark because the provider SDK is not installed or credentials are absent/invalid. The helpful `pip install 'agent-bom[<provider>]'` / credential-setup message is still printed. A genuinely empty-but-successful scan (credentials present, no AI resources) still exits 0, and one provider failing never aborts the others — every requested provider is still attempted, the exit code only reflects that one hard-failed. `cloud scan --provider all` only scans auto-detected configured clouds, so unconfigured clouds are skipped (not failed) and the run stays at exit 0.
-- `secrets` accepts `--offline` as a no-op for parity with `agents`/`scan`; secret scanning is always local and never makes network calls, so shared CI invocations that pass `--offline` work unchanged.
+- `secrets` is local by default. For source you are authorized to check against providers, run `agent-bom secrets . --validate-credentials --format json -o secrets.json`. This explicitly sends found GitHub user tokens (`ghp_`, `gho_`, `ghu_`) to `GET https://api.github.com/user` and Stripe keys to `GET https://api.stripe.com/v1/balance`. Provider response bodies are not read or saved. Inspect each finding's `validation_status`: `valid` means authentication succeeded at check time; `invalid` means the provider returned 401; `unknown` covers unsupported credentials, permissions, rate limits, transport errors, and exhausted check budgets. Default scans omit this field. `--offline` rejects `--validate-credentials` before scanning.
+- Validation uses at most 20 distinct credential checks per scan, a two-second timeout per network operation, no retries or redirects, and no ambient proxy configuration. Duplicate supported credentials share a digest-only cache. AWS access keys remain `unknown` because a key ID alone cannot authenticate; key-pair association is not supported. PII is never validated. Invalid or unknown credentials remain findings with their original severity and exit behavior: remove the exposed secret and review its history. This flag is available only on the dedicated `secrets` CLI; API, scheduled, MCP, and general `scan` paths do not enable live validation.
+- `secrets` reports directory-policy and linked-worktree exclusions as `pruned_directories`, separately from repository `ignored_paths`. Exclusions, unreadable files, and exhausted traversal budgets set `complete: false`. The console displays coverage warnings; both JSON and console exit `2` for incomplete coverage when no finding already requires exit `1`. To inspect an excluded `env` or `build` subtree, name it explicitly: `agent-bom secrets ./env --format json`. Counts describe excluded ancestors, not unenumerated files inside them.
+- `secrets` does not report template placeholders as credentials: `{{ ... }}` actions, `${VAR}`/`$VAR` references, printf verbs (`postgres://%v:%v@%v`), `<placeholder>` values and a value that only repeats its key name (`password = "password"`). Files under `testdata/`, `__fixtures__/` or `__mocks__/` are still scanned; their findings are reported at `low` severity with a `downgrade_reason` so a real credential left in a fixture stays visible.
+- Shared filesystem discovery also records exclusions and traversal limits in `coverage_warnings`, including scanners that return only discovered paths. `excluded_count` counts skipped ancestors or limit events, not files inside an unvisited tree. A stderr warning identifies the coverage gap without exposing local paths. For a full project report, run `agent-bom scan --project . --format json -o report.json`, inspect `coverage_warnings`, then scan an excluded subtree explicitly if it is in scope.
+- Repository scans submitted through the API retain the same coverage evidence in `ai_inventory.secrets`, including when there are zero findings. Secret-scan coverage warnings also appear as `scanner_coverage_gap` issues from `secret-scan` in `scan_run`, making its outcome `partial`. This applies to reports with dependency inventory and reports containing only static findings; a detected secret alone does not make execution incomplete.
 
 ## Headless control-plane ingest
 
 Use these when CI, a laptop, or an MCP client needs to push evidence into a
 running control plane without opening the dashboard.
 
-See also [docs/INGEST_PATHS.md](https://github.com/msaad00/agent-bom/blob/main/docs/INGEST_PATHS.md)
+See also [docs/INGEST_PATHS.md](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/INGEST_PATHS.md)
 for the full SARIF / Trivy / Grype matrix and the `findings push` vs
 `--external-scan` tradeoff.
 
@@ -213,7 +231,7 @@ agent-bom findings push ./trivy.json \
   --source trivy
 
 # Full local scan depth from an external report (no control plane required)
-agent-bom agents --external-scan ./findings.sarif -f json -o report.json  # imports; does not execute Semgrep
+agent-bom agents --external-scan ./findings.sarif -f json -o report.json  # imports; does not execute any SAST producer
 agent-bom agents --external-scan ./trivy.json -f json -o report.json
 
 # List findings back from the control plane (lifecycle columns when present)
@@ -232,7 +250,7 @@ compliance, exports) and merges with discovered MCP context; use it for CI gates
 and air-gap reports. Tool-agnostic SARIF from any conforming producer is
 auto-detected on both paths (#3585).
 
-**VM / registry matrix:** scan with Trivy (`trivy rootfs` or `trivy image`), then
+**VM / registry matrix:** scan with an external image scanner (`trivy rootfs` or `trivy image` output), then
 either `--external-scan` for local depth or `findings push` for control-plane
 queue. Registry sweeps: `agent-bom cloud registry-scan --provider ecr --region …`.
 
@@ -254,18 +272,47 @@ Remote HTTP endpoints still require HTTPS (or
 before invoking the CLI to suppress the background PyPI version check (it starts
 before subcommand flags are parsed).
 
+## Large reports
+
+JSON-family outputs (`json`, `sarif`, `cyclonedx`, `spdx`, `spdx2`) are written
+by one streaming writer: each top-level section, and each item of a top-level
+list, is encoded separately, so encoding holds one finding at a time rather than
+a second copy of the whole document (the report object itself is still built in
+memory). The file is published by atomic same-directory replacement. A `.gz`
+suffix writes a deterministic gzip stream (no name or timestamp in the header);
+the demo report shrinks about 15x (see `docs/perf/report-volume.md`). `report diff`, `--sbom` and the other report
+readers detect gzip from the content. SBOM imports inflate at most 10 MiB.
+
 ## Common flags
 
 ```bash
-# Output format
-agent-bom agents -f json|html|sarif|csv|cyclonedx|spdx
+# Output format: console, json, html, pdf, sarif, cyclonedx, spdx, spdx2, junit,
+# csv, parquet, markdown, plain, prometheus, graph, graph-html, mermaid, svg, badge
+agent-bom agents -f sarif
 
 # Output file
 agent-bom agents -o report.json
 agent-bom check requests@2.33.0 -e pypi -f json -o check.json
+# No version: checks the latest stable release (pre-releases skipped); the result's
+# version_source is registry_latest, or registry_latest_prerelease when only pre-releases exist
+agent-bom check lodash -e npm -f json
 agent-bom report diff before.json after.json -f json -o diff.json
+# Inspect diff.json: comparison.status must be comparable before absent findings
+# count as resolved. Partial, inventory-only, legacy or mismatched-scope reports
+# retain unverified_absences and exit 1. Rescan the same project completely.
 agent-bom report pipeline-events scan-job.json -o pipeline-events.jsonl
+
+# gzip: a .gz suffix on a json, sarif, cyclonedx, spdx or spdx2 output writes gzip
+agent-bom agents -f json -o report.json.gz
+agent-bom agents -f sarif -o report.sarif.gz
+agent-bom agents -f cyclonedx -o bom.cdx.json.gz
+agent-bom report diff before.json.gz after.json        # report diff and --sbom read gzip input
 agent-bom report query "SELECT severity, COUNT(*) AS count FROM scan_findings GROUP BY severity" --format json
+
+# Outdated local vuln data fails closed (check exits 2, scan exits 1); air-gap opt-out and strict gate
+agent-bom check lodash@4.17.21 -e npm --offline --allow-stale-db   # or AGENT_BOM_ALLOW_STALE_DB=1
+agent-bom check lodash@4.17.21 -e npm --require-fresh-db           # exit 3 on a DB older than AGENT_BOM_DB_STALE_DAYS
+agent-bom scan . --offline --allow-stale-db
 
 # Assistant / automation envelope (bounded summary by default)
 agent-bom agents --agent-mode
@@ -302,6 +349,16 @@ agent-bom agents --generate-vex --vex-output vex.json
 # Config directory
 agent-bom agents --config-dir /path/to/configs
 
+# Repeatable inputs: every value is scanned into one report
+agent-bom agents -p ./service-a -p ./service-b
+agent-bom agents --sbom a.cdx.json --sbom-name svc-a --sbom b.cdx.json --sbom-name svc-b
+agent-bom agents --inventory fleet-a.json --inventory fleet-b.json
+# --config-dir and --external-scan repeat the same way. --repo, --policy, --vex,
+# --baseline, --ignore-file and --correlate take one value and reject a repeat.
+# With several -p projects, secret scanning, source/reachability analysis, model
+# and dataset detection, and the manifest-tree summary cover the first project;
+# the scan records this as a `multi_project_primary_scope` notice.
+
 # Self-scan (scan agent-bom's own installed dependencies)
 agent-bom agents --self-scan
 
@@ -324,13 +381,13 @@ The `--repo <URL>` flag scans a public git repository by link without a local ch
 See [CLI Debug Guide](cli-debug.md) for quiet/logging behavior, stdout vs file output, discovery triage, and package verification workflows.
 
 Use the
-[Inaccurate Finding](https://github.com/msaad00/agent-bom/issues/new?template=inaccurate_finding.yml)
+[Inaccurate Finding](https://github.com/koda-ai-studio/agent-bom/issues/new?template=inaccurate_finding.yml)
 template for false positives, false negatives, wrong severity/advisory mapping,
 or misleading remediation. Include sanitized JSON/SARIF output and public
 evidence; do not post secrets, private source code, private package names, or
 customer data.
 The repository includes a
-[sanitized inaccurate-finding report example](https://github.com/msaad00/agent-bom/blob/main/docs/INACCURATE_FINDING_REPORT.md)
+[sanitized inaccurate-finding report example](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/INACCURATE_FINDING_REPORT.md)
 with a copy-paste-safe issue body.
 
 For the JSON contract behind `agent-bom remediate`, see [`remediate` Output
@@ -354,3 +411,18 @@ Contract](remediate-output.md).
 | `AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS` | Allow HTTP / loopback outbound URLs for local fleet sync pilots | Only when pushing to local HTTP endpoints |
 | `AGENT_BOM_SKIP_UPDATE_CHECK` / `AGENT_BOM_OFFLINE` | Suppress background PyPI version check on CLI startup | Air-gap / offline installs |
 | `AGENT_BOM_REGISTRY_MAX_IMAGES` / `AGENT_BOM_REGISTRY_MAX_TAGS_PER_REPO` | Cap the `cloud registry-scan` work list | Only for registry sweeps |
+
+
+## Recheck advisories for baseline versions
+
+```bash
+agent-bom report rescan before.json --output recheck.json --md recheck.md
+```
+
+The JSON and Markdown artifacts distinguish still-reported, newly reported,
+no-longer-reported, and unverified advisories. Incomplete lookups exit 2;
+remaining or newly reported advisories exit 1. The receipt identifies itself as
+`advisory_recheck` with `remediation_verified: false`: it queries the versions
+recorded in `before.json`, without inspecting installed state. After changing a
+project, run a new project scan and compare its evidence; use
+`agent-bom verify-remediation --help` for installed Python metadata verification.

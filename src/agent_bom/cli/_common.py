@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +20,37 @@ import click
 from rich.console import Console
 
 from agent_bom import __version__
-from agent_bom.graph.severity import SEVERITY_POLICY_ORDER
-from agent_bom.mcp_blocklist import sanitize_security_intelligence_entry
+from agent_bom.core.severity import SEVERITY_POLICY_ORDER
 from agent_bom.output.brand_tokens import cli_banner_plain
-from agent_bom.security import sanitize_env_vars, sanitize_sensitive_payload
+
+__all__ = [
+    "BANNER",
+    "LISTEN_PORT_RANGE",
+    "OPTIONAL_PORT_RANGE",
+    "PORT_RANGE",
+    "SEVERITY_ORDER",
+    "logger",
+    "read_json_file_for_cli",
+    "rich_log_handler_during_progress",
+]
 
 logger = logging.getLogger(__name__)
+
+# Compatibility re-exports, resolved on first access so every CLI start does not
+# import the inventory and security stacks.
+_LAZY_REEXPORTS: dict[str, tuple[str, str]] = {
+    "_build_agents_from_inventory": ("agent_bom.inventory", "build_agents_from_inventory"),
+    "_coerce_agent_type_for_inventory": ("agent_bom.inventory", "coerce_agent_type_for_inventory"),
+    "sanitize_env_vars": ("agent_bom.security", "sanitize_env_vars"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_REEXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(importlib.import_module(target[0]), target[1])
+
 
 # Canonical CLI lockup — product name agent-bom, mark is BOM-with-agent-O.
 BANNER = cli_banner_plain(version=__version__)
@@ -99,156 +131,33 @@ def _make_console(quiet: bool = False, output_format: str = "console", no_color:
 
 def _sync_runtime_consoles(console: Console) -> None:
     """Point shared module-level consoles at the active CLI console."""
-    for module_name in (
-        "agent_bom.scanners",
-        "agent_bom.enrichment",
-        "agent_bom.resolver",
-        "agent_bom.transitive",
-        "agent_bom.parsers",
-    ):
+    for module_name in RUNTIME_CONSOLE_MODULES:
         try:
             module = importlib.import_module(module_name)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not sync console for %s: %s", module_name, exc)
             continue
-        if hasattr(module, "console"):
-            setattr(module, "console", console)
+        for attr in ("console", "_console"):
+            if isinstance(getattr(module, attr, None), Console):
+                setattr(module, attr, console)
 
 
-def _coerce_agent_type_for_inventory(raw_value: object, *, agent_name: str):
-    """Map unknown pushed-inventory agent types to custom without aborting scans."""
-    from agent_bom.models import AgentType
-
-    value = str(raw_value or "custom").strip() or "custom"
-    try:
-        return AgentType(value)
-    except ValueError:
-        logger.warning("Unknown inventory agent_type %r for %s; treating as custom", value, agent_name)
-        return AgentType.CUSTOM
-
-
-def _build_agents_from_inventory(inventory_data: dict, source_path: str) -> list:
-    """Build Agent objects from parsed inventory dict (JSON or CSV)."""
-    from agent_bom.asset_provenance import sanitize_discovery_provenance
-    from agent_bom.models import Agent, MCPServer, MCPTool, Package, TransportType
-
-    agents = []
-    inventory_provenance = sanitize_discovery_provenance(
-        inventory_data.get("discovery_provenance"),
-        defaults={
-            "source_type": "operator_pushed_inventory",
-            "observed_via": ["operator_inventory"],
-            "source": inventory_data.get("source"),
-            "collector": "inventory",
-            "confidence": "high",
-        },
-    )
-    for agent_data in inventory_data.get("agents", []):
-        mcp_servers = []
-        agent_provenance = sanitize_discovery_provenance(
-            agent_data.get("discovery_provenance"),
-            defaults={
-                **(inventory_provenance or {}),
-                "source": agent_data.get("source", inventory_data.get("source")),
-            },
-        )
-        for server_data in agent_data.get("mcp_servers", []):
-            # Parse pre-populated tools (e.g. from Snowflake/cloud inventory)
-            tools = []
-            for tool_data in server_data.get("tools", []):
-                if isinstance(tool_data, str):
-                    tools.append(MCPTool(name=tool_data, description=""))
-                elif isinstance(tool_data, dict):
-                    tools.append(
-                        MCPTool(
-                            name=tool_data.get("name", ""),
-                            description=tool_data.get("description", ""),
-                            input_schema=tool_data.get("input_schema"),
-                        )
-                    )
-
-            # Parse pre-known packages (e.g. from cloud asset scan)
-            packages = []
-            package_provenance = sanitize_discovery_provenance(
-                server_data.get("discovery_provenance"),
-                defaults=agent_provenance,
-            )
-            for pkg_data in server_data.get("packages", []):
-                if isinstance(pkg_data, str):
-                    if "@" in pkg_data:
-                        name, version = pkg_data.rsplit("@", 1)
-                    else:
-                        name, version = pkg_data, "unknown"
-                    packages.append(
-                        Package(
-                            name=name,
-                            version=version,
-                            ecosystem="unknown",
-                            discovery_provenance=package_provenance,
-                        )
-                    )
-                elif isinstance(pkg_data, dict):
-                    packages.append(
-                        Package(
-                            name=pkg_data.get("name", ""),
-                            version=pkg_data.get("version", "unknown"),
-                            ecosystem=pkg_data.get("ecosystem", "unknown"),
-                            purl=pkg_data.get("purl"),
-                            discovery_provenance=sanitize_discovery_provenance(
-                                pkg_data.get("discovery_provenance"),
-                                defaults=package_provenance,
-                            ),
-                        )
-                    )
-
-            server = MCPServer(
-                name=server_data.get("name", ""),
-                command=server_data.get("command", ""),
-                args=server_data.get("args", []),
-                env=sanitize_env_vars(server_data.get("env", {})),
-                transport=TransportType(server_data.get("transport", "stdio")),
-                url=server_data.get("url"),
-                config_path=agent_data.get("config_path"),
-                working_dir=server_data.get("working_dir"),
-                mcp_version=server_data.get("mcp_version"),
-                security_blocked=bool(server_data.get("security_blocked", False)),
-                security_warnings=list(server_data.get("security_warnings", []) or []),
-                security_intelligence=[
-                    sanitize_security_intelligence_entry(item)
-                    for item in (server_data.get("security_intelligence", []) or [])
-                    if isinstance(item, dict)
-                ],
-                discovery_provenance=package_provenance,
-                tools=tools,
-                packages=packages,
-            )
-            mcp_servers.append(server)
-
-        sanitized_metadata = {}
-        if isinstance(agent_data.get("metadata"), dict):
-            metadata_payload = sanitize_sensitive_payload(agent_data.get("metadata", {}))
-            sanitized_metadata = metadata_payload if isinstance(metadata_payload, dict) else {}
-
-        agent = Agent(
-            name=agent_data.get("name", "unknown"),
-            agent_type=_coerce_agent_type_for_inventory(
-                agent_data.get("agent_type", agent_data.get("type", "custom")),
-                agent_name=agent_data.get("name", "unknown"),
-            ),
-            config_path=agent_data.get("config_path", source_path),
-            mcp_servers=mcp_servers,
-            version=agent_data.get("version"),
-            source=agent_data.get("source", inventory_data.get("source")),
-            source_id=agent_data.get("source_id"),
-            device_fingerprint=agent_data.get("device_fingerprint"),
-            metadata=sanitized_metadata,
-            discovered_at=agent_data.get("discovered_at") or agent_data.get("first_seen") or "",
-            last_seen=agent_data.get("last_seen") or agent_data.get("last_seen_at"),
-            discovery_provenance=agent_provenance,
-        )
-        agents.append(agent)
-
-    return agents
+# Every module that binds a module-level progress console, including modules that
+# imported another module's console by name, so -q and --log-json reach all of them.
+RUNTIME_CONSOLE_MODULES: tuple[str, ...] = (
+    "agent_bom.scanners",
+    "agent_bom.scanners.scan_options",
+    "agent_bom.scanners.package_scan",
+    "agent_bom.enrichment",
+    "agent_bom.resolver",
+    "agent_bom.transitive",
+    "agent_bom.parsers",
+    "agent_bom.discovery",
+    "agent_bom.discovery.config_parsers",
+    "agent_bom.discovery.coverage",
+    "agent_bom.ai_components.call_state",
+    "agent_bom.ai_enrich",
+)
 
 
 _update_check_result: str | None = None
@@ -259,7 +168,7 @@ _update_check_done = threading.Event()
 # upgraded through its own tool (running pip against a frozen binary, pipx venv,
 # uv tool, or Homebrew Cellar is a no-op at best and corrupts the install at
 # worst). The releases page is the upgrade path for standalone frozen binaries.
-_RELEASES_URL = "https://github.com/msaad00/agent-bom/releases/latest"
+_RELEASES_URL = "https://github.com/koda-ai-studio/agent-bom/releases/latest"
 # Published container image; override with AGENT_BOM_DOCKER_IMAGE.
 _DEFAULT_DOCKER_IMAGE = "agentbom/agent-bom"
 
@@ -272,8 +181,6 @@ def _detect_install_method() -> tuple[str, str]:
     must only *execute* the command when ``method == "pip"`` — for every other
     method the string is what the operator should run themselves.
     """
-    import os
-    import sys
 
     truthy = {"1", "true", "yes", "on"}
 
@@ -295,7 +202,7 @@ def _detect_install_method() -> tuple[str, str]:
     try:
         parts.append(str(Path(__file__).resolve()))
     except OSError:
-        pass
+        pass  # unresolvable path: leave it out of the fingerprint
     argv = getattr(sys, "argv", None)
     if argv:
         parts.append(str(argv[0] or ""))
@@ -317,7 +224,6 @@ def _update_check_cache_file() -> Path:
     tiny CloudShell home) when the operator redirects state; otherwise uses the
     per-user XDG cache dir.
     """
-    import os
 
     state_dir = os.environ.get("AGENT_BOM_STATE_DIR")
     base = Path(state_dir) if state_dir else Path.home() / ".cache" / "agent-bom"
@@ -325,8 +231,6 @@ def _update_check_cache_file() -> Path:
 
 
 def _should_skip_update_check() -> bool:
-    import os
-    import sys
 
     truthy = {"1", "true", "yes", "on"}
     if os.environ.get("AGENT_BOM_SKIP_UPDATE_CHECK", "").strip().lower() in truthy:
@@ -338,13 +242,54 @@ def _should_skip_update_check() -> bool:
     # ``agent-bom agents --demo --offline``.
     if "--offline" in sys.argv:
         return True
-    return False
+    return _update_notice_hidden(sys.argv[1:])
+
+
+_QUIET_FLAGS = frozenset({"-q", "--quiet", "--agent-mode", "--json", "--log-json"})
+
+
+def _update_notice_hidden(args: list[str]) -> bool:
+    """True when this run can never show the update notice.
+
+    Quiet runs, machine-readable output and the stdio MCP server print no
+    notice, so they make no PyPI request for one either.
+    """
+    if _QUIET_FLAGS.intersection(args):
+        return True
+    if any(arg.startswith("--format=") and arg != "--format=console" for arg in args):
+        return True
+    for flag, value in zip(args, args[1:]):
+        if flag in ("-f", "--format") and value != "console":
+            return True
+    return any(first == "mcp" and second == "server" for first, second in zip(args, args[1:]))
+
+
+_RELEASE_VERSION_RE = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
+
+
+def _update_notice_for(latest: str) -> str | None:
+    """The notice for ``latest``, or None unless it is a plain release version newer than this one."""
+    if not _RELEASE_VERSION_RE.fullmatch(latest):
+        return None
+    running = re.match(r"(\d+)\.(\d+)\.(\d+)", __version__)
+    current = tuple(int(x) for x in running.groups()) if running else (0, 0, 0)
+    if tuple(int(x) for x in latest.split(".")) <= current:
+        return None
+    _, upgrade_command = _detect_install_method()
+    return f"[yellow]Update available:[/yellow] agent-bom {__version__} → [bold]{latest}[/bold]\n  Run: [cyan]{upgrade_command}[/cyan]"
+
+
+def _with_security_notice(update_notice: str | None) -> str | None:
+    """Add a warning when the running version has published advisories or was yanked."""
+    from agent_bom.cli._self_advisories import vulnerable_notice
+
+    security = vulnerable_notice(__version__, _detect_install_method()[1])
+    return "\n".join(part for part in (security, update_notice) if part) or None
 
 
 def _check_for_update_bg() -> None:
     """Background thread: compare __version__ against PyPI latest. Non-blocking."""
     global _update_check_result  # noqa: PLW0603
-    import errno
 
     if _should_skip_update_check():
         _update_check_result = None
@@ -355,31 +300,27 @@ def _check_for_update_bg() -> None:
         cache_file = _update_check_cache_file()
         cache_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Only hit PyPI once per 24 hours
-        import time
-
+        # The stamp holds PyPI's latest version, never the rendered notice: the
+        # notice names the installed version, which changes on upgrade.
+        latest = ""
         if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 86400:
-            _update_check_result = cache_file.read_text().strip() or None
-            _update_check_done.set()
+            cached = cache_file.read_text(encoding="utf-8").strip()
+            if _RELEASE_VERSION_RE.fullmatch(cached):
+                latest = cached
+
+        fetched = not latest
+        if fetched:
+            from agent_bom.http_client import fetch_json
+
+            data = fetch_json("https://pypi.org/pypi/agent-bom/json", timeout=5)
+            latest = str(data["info"]["version"]).strip()
+
+        msg = _with_security_notice(_update_notice_for(latest))
+        if not fetched:
+            _update_check_result = msg
             return
-
-        from agent_bom.http_client import fetch_json
-
-        data = fetch_json("https://pypi.org/pypi/agent-bom/json", timeout=5)
-        latest = data["info"]["version"]
-
-        def _vt(v: str) -> tuple[int, ...]:
-            return tuple(int(x) for x in v.split(".") if x.isdigit())
-
-        if _vt(latest) > _vt(__version__):
-            _, upgrade_command = _detect_install_method()
-            msg = (
-                f"[yellow]Update available:[/yellow] agent-bom {__version__} → [bold]{latest}[/bold]\n  Run: [cyan]{upgrade_command}[/cyan]"
-            )
-        else:
-            msg = ""
         try:
-            cache_file.write_text(msg)
+            cache_file.write_text(latest if _RELEASE_VERSION_RE.fullmatch(latest) else "", encoding="utf-8")
         except OSError as exc:
             # A full disk must not lose the update notice or crash the scan —
             # degrade to no-cache (the result is still served this run).
@@ -387,7 +328,7 @@ def _check_for_update_bg() -> None:
                 logger.debug("Disk full writing update-check stamp %s — skipping cache", cache_file)
             else:
                 logger.debug("Could not write update-check stamp %s: %s", cache_file, exc)
-        _update_check_result = msg or None
+        _update_check_result = msg
     except Exception:  # noqa: BLE001
         _update_check_result = None
     finally:
@@ -404,8 +345,6 @@ def _print_update_notice(console: Console) -> None:
 
 def _check_optional_dep(name: str) -> str:
     """Return 'found (vX.Y.Z)' or 'not installed' for an optional binary dep."""
-    import shutil
-    import subprocess
 
     path = shutil.which(name)
     if not path:

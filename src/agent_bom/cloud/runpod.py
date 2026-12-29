@@ -17,6 +17,7 @@ from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, Tran
 from agent_bom.security import sanitize_text
 
 from .base import CloudDiscoveryError
+from .collection_errors import COLLECTION_ERRORS, CollectionError, CollectionStatus, collection_warning, inventory_list
 from .normalization import build_cloud_origin, build_package_purl
 
 logger = logging.getLogger(__name__)
@@ -72,13 +73,141 @@ def _graphql(query: str, api_key: str) -> dict:
         )
     if resp is None:
         raise CloudDiscoveryError("RunPod: request failed after retries")
-    if resp.status_code == 401:
-        raise CloudDiscoveryError("RunPod: invalid API key (HTTP 401)")
     resp.raise_for_status()
     data = resp.json()
-    if "errors" in data:
-        raise CloudDiscoveryError(f"RunPod GraphQL error: {data['errors']}")
-    return data.get("data", {})
+    if not isinstance(data, dict):
+        raise CollectionError(CollectionStatus.UNAVAILABLE)
+    if data.get("errors"):
+        raise CollectionError(_graphql_failure_status(data["errors"]))
+    if not isinstance(data.get("data"), dict):
+        raise CollectionError(CollectionStatus.UNAVAILABLE)
+    return data["data"]
+
+
+def _graphql_failure_status(errors: object) -> CollectionStatus:
+    """Classify structured GraphQL codes, never provider message text."""
+    if not isinstance(errors, list):
+        return CollectionStatus.UNAVAILABLE
+    statuses = set()
+    for error in errors:
+        extensions = error.get("extensions") if isinstance(error, dict) else None
+        code = extensions.get("code") if isinstance(extensions, dict) else None
+        if code in ("FORBIDDEN", "UNAUTHENTICATED"):
+            statuses.add(CollectionStatus.DENIED)
+        elif code in ("TOO_MANY_REQUESTS", "RATE_LIMITED"):
+            statuses.add(CollectionStatus.THROTTLED)
+        else:
+            statuses.add(CollectionStatus.UNAVAILABLE)
+    return next(iter(statuses)) if len(statuses) == 1 else CollectionStatus.UNAVAILABLE
+
+
+def _pod_image_inventory(image: str) -> tuple[list[Package], dict | None]:
+    """Return the pod image's container-image package and best-effort container SBOM."""
+    packages = []
+    container_sbom = None
+    if image:
+        img_name = image.split(":")[0].replace("/", "-")
+        img_version = image.split(":")[-1] if ":" in image else "latest"
+        packages.append(
+            Package(
+                name=img_name,
+                version=img_version,
+                ecosystem="container-image",
+                purl=build_package_purl(
+                    ecosystem="container-image",
+                    name=img_name,
+                    version=img_version,
+                ),
+            )
+        )
+        try:
+            from agent_bom.cloud.container_sbom import scan_container_image
+
+            container_sbom = scan_container_image(image).to_dict()
+        except COLLECTION_ERRORS as exc:
+            logger.debug("RunPod image assessment unavailable (%s)", sanitize_text(type(exc).__name__))
+    return packages, container_sbom
+
+
+def _pod_agent(pod: dict) -> Agent:
+    """Build the agent for one RunPod GPU pod."""
+    pod_id = pod.get("id", "unknown")
+    pod_name = pod.get("name", pod_id)
+    image = pod.get("imageName", "")
+    gpu_count = pod.get("gpuCount", 0)
+    status = pod.get("desiredStatus", "unknown")
+    machine = pod.get("machine") or {}
+    gpu_model = machine.get("gpuDisplayName", "GPU")
+    location = machine.get("location", "unknown")
+
+    packages, container_sbom = _pod_image_inventory(image)
+
+    server = MCPServer(
+        name=f"runpod:{pod_name}",
+        transport=TransportType.UNKNOWN,
+        packages=packages,
+        tools=[MCPTool(name=pod_name, description=f"RunPod {gpu_model}x{gpu_count} ({location})")],
+    )
+
+    return Agent(
+        name=f"runpod:{pod_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"runpod://pod/{pod_id}",
+        source="runpod-pod",
+        version=status,
+        mcp_servers=[server],
+        metadata={
+            "gpu_type": gpu_model,
+            "gpu_count": gpu_count,
+            "location": location,
+            "image": image,
+            "container_sbom": container_sbom,
+            "container_sbom_status": "assessed" if container_sbom and container_sbom.get("config_assessed") else "not_assessed",
+            "cloud_origin": build_cloud_origin(
+                provider="runpod",
+                service="compute",
+                resource_type="gpu-pod",
+                resource_id=pod_id,
+                resource_name=pod_name,
+                raw_identity={"id": pod_id, "image": image, "location": location},
+            ),
+        },
+    )
+
+
+def _endpoint_agent(ep: dict) -> Agent:
+    """Build the agent for one RunPod serverless endpoint."""
+    ep_id = ep.get("id", "unknown")
+    ep_name = ep.get("name", ep_id)
+    gpu_ids = ep.get("gpuIds", "")
+
+    server = MCPServer(
+        name=f"runpod-serverless:{ep_name}",
+        transport=TransportType.SSE,
+        url=f"https://api.runpod.ai/v2/{ep_id}/run",
+        tools=[MCPTool(name=ep_name, description=f"RunPod serverless endpoint ({gpu_ids})")],
+    )
+
+    return Agent(
+        name=f"runpod-serverless:{ep_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"runpod://serverless/{ep_id}",
+        source="runpod-serverless",
+        version="serverless",
+        mcp_servers=[server],
+        metadata={
+            "gpu_ids": gpu_ids,
+            "endpoint_id": ep_id,
+            "cloud_origin": build_cloud_origin(
+                provider="runpod",
+                service="serverless",
+                resource_type="endpoint",
+                resource_id=ep_id,
+                resource_name=ep_name,
+                raw_identity={"id": ep_id, "gpu_ids": gpu_ids},
+            ),
+        },
+    )
 
 
 def discover(
@@ -103,120 +232,28 @@ def discover(
     # ── GPU Pods ──────────────────────────────────────────────────────────────
     try:
         data = _graphql(_PODS_QUERY, resolved_key)
-        pods = data.get("myself", {}).get("pods", []) or []
+        pods = inventory_list(data.get("myself"), "pods")
 
         for pod in pods:
-            pod_id = pod.get("id", "unknown")
-            pod_name = pod.get("name", pod_id)
-            image = pod.get("imageName", "")
-            gpu_count = pod.get("gpuCount", 0)
-            status = pod.get("desiredStatus", "unknown")
-            machine = pod.get("machine") or {}
-            gpu_model = machine.get("gpuDisplayName", "GPU")
-            location = machine.get("location", "unknown")
-
-            packages = []
-            container_sbom = None
-            if image:
-                img_name = image.split(":")[0].replace("/", "-")
-                img_version = image.split(":")[-1] if ":" in image else "latest"
-                packages.append(
-                    Package(
-                        name=img_name,
-                        version=img_version,
-                        ecosystem="container-image",
-                        purl=build_package_purl(
-                            ecosystem="container-image",
-                            name=img_name,
-                            version=img_version,
-                        ),
-                    )
-                )
-                try:
-                    from agent_bom.cloud.container_sbom import scan_container_image
-
-                    container_sbom = scan_container_image(image).to_dict()
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Container SBOM scan skipped for %s: %s", image, sanitize_text(exc))
-
-            server = MCPServer(
-                name=f"runpod:{pod_name}",
-                transport=TransportType.UNKNOWN,
-                packages=packages,
-                tools=[MCPTool(name=pod_name, description=f"RunPod {gpu_model}x{gpu_count} ({location})")],
-            )
-
-            agent = Agent(
-                name=f"runpod:{pod_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"runpod://pod/{pod_id}",
-                source="runpod-pod",
-                version=status,
-                mcp_servers=[server],
-                metadata={
-                    "gpu_type": gpu_model,
-                    "gpu_count": gpu_count,
-                    "location": location,
-                    "image": image,
-                    "container_sbom": container_sbom,
-                    "cloud_origin": build_cloud_origin(
-                        provider="runpod",
-                        service="compute",
-                        resource_type="gpu-pod",
-                        resource_id=pod_id,
-                        resource_name=pod_name,
-                        raw_identity={"id": pod_id, "image": image, "location": location},
-                    ),
-                },
-            )
+            agent = _pod_agent(pod)
             agents.append(agent)
+        skipped = sum(1 for agent in agents if agent.metadata["image"] and agent.metadata["container_sbom_status"] == "not_assessed")
+        if skipped:
+            warnings.append(f"runpod:pods:unavailable: Container image SBOM not assessed for {skipped} pod(s). Assessment incomplete.")
 
-    except CloudDiscoveryError as exc:
-        warnings.append(str(exc))
-    except Exception as exc:
-        warnings.append(f"RunPod pods discovery error: {exc}")
+    except COLLECTION_ERRORS as exc:
+        warnings.append(collection_warning("runpod", "pods", exc))
 
     # ── Serverless Endpoints ──────────────────────────────────────────────────
     try:
         data = _graphql(_ENDPOINTS_QUERY, resolved_key)
-        endpoints = data.get("myself", {}).get("endpoints", []) or []
+        endpoints = inventory_list(data.get("myself"), "endpoints")
 
         for ep in endpoints:
-            ep_id = ep.get("id", "unknown")
-            ep_name = ep.get("name", ep_id)
-            gpu_ids = ep.get("gpuIds", "")
+            agents.append(_endpoint_agent(ep))
 
-            server = MCPServer(
-                name=f"runpod-serverless:{ep_name}",
-                transport=TransportType.SSE,
-                url=f"https://api.runpod.ai/v2/{ep_id}/run",
-                tools=[MCPTool(name=ep_name, description=f"RunPod serverless endpoint ({gpu_ids})")],
-            )
-
-            agent = Agent(
-                name=f"runpod-serverless:{ep_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"runpod://serverless/{ep_id}",
-                source="runpod-serverless",
-                version="serverless",
-                mcp_servers=[server],
-                metadata={
-                    "gpu_ids": gpu_ids,
-                    "endpoint_id": ep_id,
-                    "cloud_origin": build_cloud_origin(
-                        provider="runpod",
-                        service="serverless",
-                        resource_type="endpoint",
-                        resource_id=ep_id,
-                        resource_name=ep_name,
-                        raw_identity={"id": ep_id, "gpu_ids": gpu_ids},
-                    ),
-                },
-            )
-            agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"RunPod serverless discovery error: {exc}")
+    except COLLECTION_ERRORS as exc:
+        warnings.append(collection_warning("runpod", "endpoints", exc))
 
     attach_envelope_to_agents(
         agents,

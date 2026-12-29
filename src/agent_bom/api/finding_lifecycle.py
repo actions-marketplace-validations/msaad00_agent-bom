@@ -9,32 +9,88 @@ scan sighting inserts into the log (L2).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from agent_bom.api.compliance_hub_store import _cvss_value, _severity_rank, compute_effective_reach_score
+from agent_bom.api.finding_rank import compute_effective_reach_score
+from agent_bom.api.storage.hub_filters import _cvss_value, _redact_finding, _severity_rank
 from agent_bom.canonical_ids import canonical_finding_id, canonical_id
+from agent_bom.domain.asset_identity import canonical_asset_id, finding_asset_occurrence_id
+
+__all__ = [
+    "FindingLifecycleMetrics",
+    "_CURRENT_LIFECYCLE_ORIGIN_INDEX_POSTGRES",
+    "_CURRENT_LIFECYCLE_POSTGRES_DDL",
+    "_CURRENT_LIFECYCLE_POSTGRES_OBSERVATIONS_LEGACY_DDL",
+    "_CURRENT_LIFECYCLE_SORT_INDEXES_POSTGRES",
+    "_CURRENT_LIFECYCLE_SORT_INDEXES_SQLITE",
+    "_CURRENT_LIFECYCLE_SQLITE_DDL",
+    "apply_observation_to_current",
+    "collect_present_canonical_ids",
+    "enriched_finding_payload",
+    "ingest_asset_key",
+    "ingest_asset_scope",
+    "lifecycle_fields",
+    "lifecycle_metrics",
+    "merge_status_on_observation",
+    "normalize_observed_at",
+    "observation_at_least",
+    "resolve_canonical_id",
+    "validated_observed_at",
+]
 
 FindingLifecycleMetrics = dict[str, Any]
+
+
+def observation_at_least(observed_at: str, prior_at: str, *, strictly: bool = False) -> bool:
+    """Compare recorded instants, including offsets and subsecond precision.
+
+    Unparseable historical times cannot authorize replacing or resolving state.
+    Legacy naive values retain their established UTC interpretation.
+    """
+    try:
+        values = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (observed_at, prior_at)]
+        left, right = [value if value.tzinfo else value.replace(tzinfo=timezone.utc) for value in values]
+        return left > right if strictly else left >= right
+    except (ValueError, TypeError):
+        return False
 
 
 def normalize_observed_at(value: str | datetime | None) -> str:
     """Return a UTC ISO-8601 timestamp suitable for monotone comparisons."""
     if value is None or value == "":
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    text = str(value).strip()
-    if text.endswith("Z"):
-        return text
-    if "+" in text[10:] or text.endswith("+00:00"):
-        try:
-            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except ValueError:
-            return text
-    return text
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return str(value).strip()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_MAX_FUTURE_OBSERVATION = timedelta(days=1)
+
+
+def validated_observed_at(value: Any) -> str:
+    """A client's observation time, or ``ValueError``.
+
+    An unparseable time cannot be compared and would never resolve; one far in
+    the future would outrank every later scan. Clock skew up to a day is tolerated.
+    """
+    if value in (None, ""):
+        return normalize_observed_at(None)
+    if not isinstance(value, str):
+        raise ValueError("observed_at must be an ISO-8601 timestamp string")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("observed_at must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if parsed > datetime.now(timezone.utc) + _MAX_FUTURE_OBSERVATION:
+        raise ValueError("observed_at cannot be more than one day in the future")
+    return normalize_observed_at(parsed)
 
 
 def resolve_canonical_id(payload: dict[str, Any], *, source: str = "") -> str:
@@ -49,8 +105,21 @@ def resolve_canonical_id(payload: dict[str, Any], *, source: str = "") -> str:
     if not asset_stable:
         asset_type = str(asset.get("asset_type") or "external")
         identifier = asset.get("identifier") or f"{asset.get('name', '')}:{asset.get('location') or ''}"
-        asset_stable = canonical_id(asset_type, identifier)
+        asset_stable = canonical_asset_id(
+            asset_type,
+            identifier,
+            provider=asset.get("provider") or payload.get("provider"),
+            account_ref=asset.get("account_ref") or payload.get("account_ref"),
+            region=asset.get("region") or payload.get("region"),
+        )
 
+    asset_stable = finding_asset_occurrence_id(
+        asset_stable,
+        asset.get("identifier"),
+        provider=asset.get("provider") or payload.get("provider"),
+        account_ref=asset.get("account_ref") or payload.get("account_ref"),
+        region=asset.get("region") or payload.get("region"),
+    )
     rule = payload.get("vulnerability_id") or payload.get("cve_id") or payload.get("rule_id") or payload.get("title") or ""
     location = payload.get("location") or payload.get("file_path") or asset.get("location") or ""
     package = payload.get("package") or payload.get("package_name") or asset.get("name") or asset.get("identifier") or ""
@@ -58,6 +127,35 @@ def resolve_canonical_id(payload: dict[str, Any], *, source: str = "") -> str:
     if source and not payload.get("asset"):
         return canonical_finding_id(source, str(rule), str(location), str(package))
     return canonical_finding_id(str(asset_stable), str(rule), str(package), pkg_version, str(location))
+
+
+def lifecycle_fields(
+    status: str, *, first_seen: str, resolved_at: str | None, reopened_at: str | None, resolution_reason: str | None = None
+) -> dict[str, Any]:
+    """Public lifecycle fields; ``resolved_at`` and the reason describe a resolution still in force."""
+    resolved = status == "resolved"
+    return {
+        "status": status,
+        "resolved_at": resolved_at if resolved else None,
+        "resolution_reason": (resolution_reason or "no_longer_detected") if resolved else None,
+        "last_resolved_at": resolved_at,
+        "reopened_at": reopened_at,
+        "status_updated_at": resolved_at if resolved else (reopened_at if status == "reopened" else first_seen),
+    }
+
+
+def ingest_asset_scope(identifier: str) -> str:
+    """An opaque reconcile key, so a private asset identifier never reaches a stored overlay."""
+    return canonical_id("ingest-asset", identifier) if identifier else ""
+
+
+def ingest_asset_key(payload: dict[str, Any]) -> str:
+    """The asset a finding was reported on, compared to a batch's scanned assets; empty when none."""
+    raw_asset = payload.get("asset")
+    asset = raw_asset if isinstance(raw_asset, dict) else {}
+    return ingest_asset_scope(
+        str(asset.get("identifier") or asset.get("name") or asset.get("stable_id") or asset.get("canonical_id") or "")
+    )
 
 
 def lifecycle_metrics(payload: dict[str, Any]) -> FindingLifecycleMetrics:
@@ -90,6 +188,14 @@ def apply_observation_to_current(
     updated_at: str,
 ) -> dict[str, Any]:
     """Return the merged current-state row after a new observation timestamp."""
+    from agent_bom.graph.sla import merge_finding_sla
+
+    first_seen = (
+        str(existing["first_seen"])
+        if existing is not None and not observation_at_least(str(existing["first_seen"]), observed_at)
+        else observed_at
+    )
+    payload = merge_finding_sla(payload, (existing or {}).get("payload") or {}, first_seen=first_seen)
     if existing is None:
         return {
             "canonical_id": canonical_id,
@@ -108,25 +214,28 @@ def apply_observation_to_current(
         }
 
     prior_status = str(existing.get("status") or "open")
-    first_seen = observed_at if observed_at < str(existing["first_seen"]) else str(existing["first_seen"])
-    last_seen = observed_at if observed_at > str(existing["last_seen"]) else str(existing["last_seen"])
+    latest = observation_at_least(observed_at, str(existing["last_seen"]))
+    last_seen = observed_at if latest else str(existing["last_seen"])
     reopened_at = existing.get("reopened_at")
-    if prior_status == "resolved":
+    reopen = prior_status == "resolved" and observation_at_least(
+        observed_at, str(existing.get("resolved_at") or existing["last_seen"]), strictly=True
+    )
+    if reopen:
         reopened_at = observed_at
     return {
         "canonical_id": canonical_id,
         "first_seen": first_seen,
         "last_seen": last_seen,
-        "status": merge_status_on_observation(prior_status, is_new_row=False),
-        "severity": metrics["severity"],
-        "severity_rank": metrics["severity_rank"],
-        "cvss_score": metrics["cvss_score"],
-        "effective_reach_score": metrics["effective_reach_score"],
+        "status": "reopened" if reopen else prior_status,
+        "severity": metrics["severity"] if latest else existing["severity"],
+        "severity_rank": metrics["severity_rank"] if latest else existing["severity_rank"],
+        "cvss_score": metrics["cvss_score"] if latest else existing["cvss_score"],
+        "effective_reach_score": metrics["effective_reach_score"] if latest else existing["effective_reach_score"],
         "scan_count": int(existing.get("scan_count") or 0) + 1,
         "resolved_at": existing.get("resolved_at"),
         "reopened_at": reopened_at,
         "updated_at": updated_at,
-        "payload": payload,
+        "payload": payload if latest else merge_finding_sla(existing.get("payload") or {}, {}, first_seen=first_seen),
     }
 
 
@@ -193,8 +302,8 @@ def collect_present_canonical_ids(
     *,
     source: str = "",
 ) -> set[str]:
-    """Return canonical ids observed in a scan batch for resolve-reconcile."""
-    return {resolve_canonical_id(payload, source=source) for payload in findings}
+    """Canonical ids of a batch, identified as the store will: after redaction, without a client canonical_id."""
+    return {resolve_canonical_id(_redact_finding(payload), source=source) for payload in findings}
 
 
 def enriched_finding_payload(current_row: dict[str, Any]) -> dict[str, Any]:
@@ -212,10 +321,14 @@ def enriched_finding_payload(current_row: dict[str, Any]) -> dict[str, Any]:
     canonical = current_row.get("canonical_id")
     if canonical:
         payload["canonical_id"] = canonical
-    if current_row.get("resolved_at"):
-        payload["resolved_at"] = current_row["resolved_at"]
-    if current_row.get("reopened_at"):
-        payload["reopened_at"] = current_row["reopened_at"]
+    payload.update(
+        lifecycle_fields(
+            str(current_row.get("status") or "open"),
+            first_seen=str(current_row.get("first_seen") or ""),
+            resolved_at=current_row.get("resolved_at"),
+            reopened_at=current_row.get("reopened_at"),
+        )
+    )
     return payload
 
 
@@ -252,6 +365,30 @@ CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity
     ON hub_findings_current(tenant_id, severity_rank DESC, last_seen DESC, canonical_id ASC);
 """
 
+# Findings pages order text tie-breakers by code point (``finding_keyset``), and
+# a default-collation index cannot serve ``COLLATE "C"`` ordering. These twins of
+# the sort indexes keep every sorted page an ordered index scan. Created with the
+# sort indexes below, after the ordinal and origin columns exist.
+_COLLATED_TIE = 'last_seen COLLATE "C" DESC, canonical_id COLLATE "C" ASC'
+_CURRENT_LIFECYCLE_COLLATED_SORT_INDEXES_POSTGRES = (
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_reach_c "
+    f"ON hub_findings_current(tenant_id, effective_reach_score DESC, {_COLLATED_TIE})",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_cvss_c "
+    f"ON hub_findings_current(tenant_id, cvss_score DESC, {_COLLATED_TIE})",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_c "
+    f"ON hub_findings_current(tenant_id, severity_rank DESC, {_COLLATED_TIE})",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_origin_cvss_c "
+    f"ON hub_findings_current(tenant_id, origin, cvss_score DESC, {_COLLATED_TIE})",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_ordinal_c "
+    'ON hub_findings_current(tenant_id, ledger_ordinal ASC, first_seen COLLATE "C" ASC, canonical_id COLLATE "C" ASC)',
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_reach_c "
+    f"ON hub_findings_current(tenant_id, LOWER(severity), effective_reach_score DESC, {_COLLATED_TIE}) WHERE severity <> ''",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_cvss_c "
+    f"ON hub_findings_current(tenant_id, LOWER(severity), cvss_score DESC, {_COLLATED_TIE}) WHERE severity <> ''",
+    "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_open_reach_c "
+    f"ON hub_findings_current(tenant_id, effective_reach_score DESC, {_COLLATED_TIE}) WHERE status IN ('open', 'reopened')",
+)
+
 # Ordinal + severity-composite sort indexes for hub_findings_current, created
 # after the ``ledger_ordinal`` column migration (the column post-dates the base
 # DDL for pre-existing Postgres deployments, so these cannot live in the CREATE
@@ -271,6 +408,7 @@ _CURRENT_LIFECYCLE_SORT_INDEXES_POSTGRES = (
     "CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_open_reach "
     "ON hub_findings_current(tenant_id, effective_reach_score DESC, last_seen DESC, canonical_id ASC) "
     "WHERE status IN ('open', 'reopened')",
+    *_CURRENT_LIFECYCLE_COLLATED_SORT_INDEXES_POSTGRES,
 )
 
 # Origin-scoped composite index — created after the ``origin`` column migration

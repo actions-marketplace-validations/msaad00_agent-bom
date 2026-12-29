@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,6 +35,52 @@ def test_in_memory_put_and_get():
     assert store.get("test-123", all_tenants=True).job_id == "test-123"
 
 
+def test_in_memory_atomic_job_batch_rejects_cross_tenant_without_partial_write() -> None:
+    store = InMemoryJobStore()
+    with pytest.raises(ValueError, match="one tenant"):
+        store.put_many_atomic(
+            [
+                _make_job("tenant-a-job", tenant_id="tenant-a"),
+                _make_job("tenant-b-job", tenant_id="tenant-b"),
+            ]
+        )
+    assert store.list_all(all_tenants=True) == []
+
+
+def test_sqlite_atomic_job_batch_rolls_back_every_row_when_one_insert_aborts(tmp_path: Path) -> None:
+    store = SQLiteJobStore(str(tmp_path / "atomic-jobs.db"))
+    store._conn.execute(  # noqa: SLF001
+        """CREATE TRIGGER fail_second_atomic_job BEFORE INSERT ON jobs
+           WHEN NEW.job_id = 'child-fail'
+           BEGIN SELECT RAISE(ABORT, 'injected atomic write failure'); END"""
+    )
+    store._conn.commit()  # noqa: SLF001
+
+    with pytest.raises(Exception, match="injected atomic write failure"):
+        store.put_many_atomic(
+            [
+                _make_job("parent", tenant_id="tenant-a", child_job_ids=["child-fail"]),
+                _make_job("child-fail", tenant_id="tenant-a", parent_job_id="parent"),
+            ]
+        )
+
+    assert store.list_all(tenant_id="tenant-a") == []
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_atomic_repair_insert_returns_only_new_rows_and_preserves_winner(tmp_path: Path, backend: str) -> None:
+    store = InMemoryJobStore() if backend == "memory" else SQLiteJobStore(str(tmp_path / "repair-jobs.db"))
+    winner = _make_job("repair-child", tenant_id="tenant-a", target_index=1)
+    loser = _make_job("repair-child", tenant_id="tenant-a", target_index=99)
+
+    assert store.put_many_if_absent_atomic([winner]) == ["repair-child"]
+    assert store.put_many_if_absent_atomic([loser]) == []
+
+    persisted = store.get("repair-child", tenant_id="tenant-a")
+    assert persisted is not None
+    assert persisted.target_index == 1
+
+
 def test_in_memory_get_missing():
     store = InMemoryJobStore()
     assert store.get("nonexistent", all_tenants=True) is None
@@ -42,9 +89,11 @@ def test_in_memory_get_missing():
 def test_in_memory_delete():
     store = InMemoryJobStore()
     store.put(_make_job())
-    assert store.delete("test-123", all_tenants=True) is True
+    deleted = store.delete("test-123", all_tenants=True)
+    assert deleted is True
     assert store.get("test-123", all_tenants=True) is None
-    assert store.delete("test-123", all_tenants=True) is False
+    deleted = store.delete("test-123", all_tenants=True)
+    assert deleted is False
 
 
 def test_in_memory_list_all():
@@ -166,7 +215,7 @@ def test_completed_scan_refreshes_bounded_hot_cache(monkeypatch):
 
     assert len(store.list_all(all_tenants=True)) == 3
     assert len(stores._jobs) == 3
-    assert sorted(stores._jobs) == ["job-2", "job-3", "job-4"]
+    assert sorted(stores._jobs) == [("default", "job-2"), ("default", "job-3"), ("default", "job-4")]
     assert all(stores._jobs_is_compacted(job) for job in stores._jobs.values())
     assert all(store.get(job_id, all_tenants=True).result for job_id in ["job-2", "job-3", "job-4"])
 
@@ -240,7 +289,7 @@ def test_compacted_hot_cache_job_hydrates_full_scan_response(monkeypatch):
     stores._jobs_put(job.job_id, job)
     _run_scan_sync(job)
 
-    cached = stores._jobs["full-job"]
+    cached = stores._jobs[("default", "full-job")]
     assert stores._jobs_is_compacted(cached)
     assert cached.result != store.get("full-job", all_tenants=True).result
 
@@ -328,9 +377,11 @@ def test_sqlite_delete():
     try:
         store = SQLiteJobStore(db_path=db_path)
         store.put(_make_job())
-        assert store.delete("test-123", all_tenants=True) is True
+        deleted = store.delete("test-123", all_tenants=True)
+        assert deleted is True
         assert store.get("test-123", all_tenants=True) is None
-        assert store.delete("test-123", all_tenants=True) is False
+        deleted = store.delete("test-123", all_tenants=True)
+        assert deleted is False
     finally:
         Path(db_path).unlink(missing_ok=True)
 
@@ -467,6 +518,56 @@ def test_sqlite_cleanup_expired():
         assert store.get("j3", all_tenants=True) is None
     finally:
         Path(db_path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("ttl_seconds", [None, 3600])
+def test_scan_evidence_retention_is_bounded_and_honors_override(tmp_path, backend, ttl_seconds):
+    from agent_bom.api.findings_current import current_scan_jobs
+
+    store = InMemoryJobStore() if backend == "memory" else SQLiteJobStore(str(tmp_path / "jobs.db"))
+    now = datetime.now(timezone.utc)
+    for job_id, status, age in [
+        ("current", JobStatus.DONE, timedelta(hours=2)),
+        ("old", JobStatus.DONE, timedelta(days=91)),
+        ("failed", JobStatus.FAILED, timedelta(days=91)),
+        ("cancelled", JobStatus.CANCELLED, timedelta(days=91)),
+        ("running", JobStatus.RUNNING, timedelta(days=91)),
+    ]:
+        store.put(
+            _make_job(
+                job_id,
+                status=status,
+                tenant_id="retention-test",
+                completed_at=(now - age).isoformat() if status != JobStatus.RUNNING else None,
+                result={"findings": [{"id": "finding-1", "severity": "high"}]},
+            )
+        )
+
+    removed = store.cleanup_expired() if ttl_seconds is None else store.cleanup_expired(ttl_seconds)
+    assert removed == (3 if ttl_seconds is None else 4)
+    jobs = store.list_all(tenant_id="retention-test")
+    assert {job.job_id for job in jobs} == ({"current", "running"} if ttl_seconds is None else {"running"})
+    current = current_scan_jobs(jobs, since=None, scan_id=None)
+    assert sum(len(job.result["findings"]) for job in current) == (1 if ttl_seconds is None else 0)
+
+
+def test_sqlite_retained_evidence_survives_restart_with_tenant_scoped_deletion(tmp_path):
+    db_path = str(tmp_path / "jobs.db")
+    store = SQLiteJobStore(db_path)
+    completed_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    for tenant in ("tenant-a", "tenant-b"):
+        store.put(_make_job(tenant, JobStatus.DONE, tenant_id=tenant, completed_at=completed_at, result={"findings": []}))
+    assert store.cleanup_expired() == 0
+
+    reopened = SQLiteJobStore(db_path)
+    assert reopened.get("tenant-a", tenant_id="tenant-b") is None
+    assert reopened.get("tenant-a", tenant_id="tenant-a") is not None
+    deleted = reopened.delete("tenant-a", tenant_id="tenant-b")
+    assert not deleted
+    deleted = reopened.delete("tenant-a", tenant_id="tenant-a")
+    assert deleted
+    assert reopened.get("tenant-b", tenant_id="tenant-b") is not None
 
 
 def test_sqlite_cleanup_preserves_demo_estate_jobs():

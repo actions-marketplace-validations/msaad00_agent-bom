@@ -429,12 +429,14 @@ def test_verify_oidc_token_rejects_replayed_jti():
                     "header.payload.signature",
                     "https://example.com",
                     jwks_uri="https://example.com/.well-known/jwks.json",
+                    single_use=True,
                 )
                 with pytest.raises(OIDCError, match="jti already consumed"):
                     verify_oidc_token(
                         "header.payload.signature",
                         "https://example.com",
                         jwks_uri="https://example.com/.well-known/jwks.json",
+                        single_use=True,
                     )
 
 
@@ -560,7 +562,7 @@ def test_api_key_middleware_accepts_oidc_bearer_without_static_api_key(monkeypat
 
     app = FastAPI()
 
-    @app.get("/secure")
+    @app.get("/v1/auth/me")
     async def secure(request: Request):
         return {
             "tenant_id": request.state.tenant_id,
@@ -578,7 +580,7 @@ def test_api_key_middleware_accepts_oidc_bearer_without_static_api_key(monkeypat
     )
 
     client = TestClient(app)
-    resp = client.get("/secure", headers={"Authorization": "Bearer token"})
+    resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer token"})
     assert resp.status_code == 200
     assert resp.json() == {
         "tenant_id": "default",
@@ -608,7 +610,15 @@ def test_api_key_middleware_reports_shared_replay_state_outage_as_503(monkeypatc
     client = TestClient(app)
     response = client.get("/secure", headers={"Authorization": "Bearer eyJhbGciOiJSUzI1NiJ9.e30.signature"})
     assert response.status_code == 503
-    assert response.json() == {"detail": "Authentication state unavailable"}
+    body = response.json()
+    assert body["detail"] == "Authentication state unavailable"
+    assert body["error"] == {
+        "code": "SERVICE_UNAVAILABLE",
+        "message": body["detail"],
+        "details": body["detail"],
+        "correlation_id": body["error"]["correlation_id"],
+    }
+    assert body["error"]["correlation_id"]
 
 
 def test_middleware_oidc_failure_does_not_raise():
@@ -662,7 +672,7 @@ async def test_observability_metrics_are_tenant_scoped_when_tenant_present():
             ]
 
     request = SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-alpha"))
-    with patch("agent_bom.api.routes.observability._get_fleet_store", return_value=_FleetStore()):
+    with patch("agent_bom.api.observability_costs._get_fleet_store", return_value=_FleetStore()):
         response = await observability_routes._render_prometheus_metrics(request)
     body = response.body.decode("utf-8")
     assert "agent_bom_fleet_total 2" in body
@@ -677,7 +687,7 @@ async def test_observability_metrics_do_not_aggregate_fleet_without_tenant_conte
         def list_by_tenant(self, tenant_id: str):
             raise AssertionError("list_by_tenant should not be called without tenant context")
 
-    with patch("agent_bom.api.routes.observability._get_fleet_store", return_value=_FleetStore()):
+    with patch("agent_bom.api.observability_costs._get_fleet_store", return_value=_FleetStore()):
         response = await observability_routes._render_prometheus_metrics()
     body = response.body.decode("utf-8")
     assert "agent_bom_fleet_total 0" in body

@@ -293,7 +293,7 @@ class _DummyResponse:
 def test_check_uses_version_aware_ecosystem_resolution(monkeypatch):
     seen_ecosystems = []
 
-    def _fake_sync_get(url, timeout=3):  # noqa: ARG001
+    def _fake_sync_get(url, timeout=3, **_kwargs):  # noqa: ARG001
         host = urlparse(url).hostname or ""
         if host == "pypi.org":
             return _DummyResponse(200, {"releases": {"2.33.0": [{}]}})
@@ -317,7 +317,7 @@ def test_check_uses_version_aware_ecosystem_resolution(monkeypatch):
 
 
 def test_check_requires_explicit_ecosystem_when_name_stays_ambiguous(monkeypatch):
-    def _fake_sync_get(url, timeout=3):  # noqa: ARG001
+    def _fake_sync_get(url, timeout=3, **_kwargs):  # noqa: ARG001
         host = urlparse(url).hostname or ""
         if host == "pypi.org":
             return _DummyResponse(200, {"releases": {"1.0.0": [{}]}})
@@ -356,9 +356,18 @@ def test_sbom_missing_file_is_usage_error():
     assert "does not exist" in result.output
 
 
-def test_sbom_invalid_json_reports_stable_input_error(tmp_path):
+@pytest.mark.parametrize(
+    "document",
+    [
+        "not-json",
+        '{"bomFormat":"CycloneDX","api_key":"synthetic-sample-secret",',
+        '{"bomFormat":"CycloneDX","bomFormat":"CycloneDX"}',
+        '{"bomFormat":"CycloneDX","components":[],"ignored":NaN}',
+    ],
+)
+def test_sbom_invalid_json_reports_stable_input_error(tmp_path, document):
     bad_sbom = tmp_path / "bad.sbom.json"
-    bad_sbom.write_text("not-json")
+    bad_sbom.write_text(document)
 
     result = CliRunner().invoke(main, ["sbom", str(bad_sbom), "--offline"])
 
@@ -366,11 +375,12 @@ def test_sbom_invalid_json_reports_stable_input_error(tmp_path):
     assert "SBOM error: input is not valid JSON" in result.output
     assert "Expecting value" not in result.output
     assert "line 1 column 1" not in result.output
+    assert "synthetic-sample-secret" not in result.output
 
 
 def test_check_quiet_suppresses_scan_chatter(monkeypatch):
     async def _scan_packages(pkgs, **_kwargs):
-        import agent_bom.scanners as scanners
+        from agent_bom import scanners as scanners
 
         scanners.console.print("scanner noise that should stay hidden")
         for pkg in pkgs:
@@ -481,7 +491,7 @@ def test_check_sarif_output_is_machine_readable(monkeypatch):
     assert rule["properties"]["is_kev"] is True
     assert rule["properties"]["cwe_ids"] == ["CWE-200"]
     assert finding["ruleId"] == "CVE-2023-30861"
-    assert finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "pkg:pypi/flask@2.2.0"
+    assert finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "agent-bom-findings/package/pypi/flask@2.2.0"
 
 
 def test_check_agent_mode_rejects_sarif_format(monkeypatch):
@@ -560,11 +570,13 @@ def test_check_output_requires_json_format(monkeypatch):
 
 
 def test_check_without_version_exits_nonzero(monkeypatch):
-    """`check <pkg>` with no @version scans nothing, so it must not exit 0 —
-    a CI pre-install gate must never treat an unscanned package as clean."""
+    """Offline, `check <pkg>` with no @version cannot look up the latest
+    version and scans nothing, so it must not exit 0 — a CI pre-install gate
+    must never treat an unscanned package as clean. (Online, the latest
+    published version is checked: tests/test_cli_check_latest_version.py.)"""
     _patch_check_scan(monkeypatch, [])
 
-    result = CliRunner().invoke(main, ["check", "somepkg", "--ecosystem", "pypi"])
+    result = CliRunner().invoke(main, ["check", "somepkg", "--ecosystem", "pypi", "--offline"])
 
     assert result.exit_code != 0
     assert result.exit_code == 2
@@ -575,7 +587,7 @@ def test_check_without_version_json_reports_nonzero(monkeypatch):
     """Structured output for the no-version skip must also carry exit_code=2."""
     _patch_check_scan(monkeypatch, [])
 
-    result = CliRunner().invoke(main, ["check", "somepkg", "--ecosystem", "pypi", "--format", "json"])
+    result = CliRunner().invoke(main, ["check", "somepkg", "--ecosystem", "pypi", "--offline", "--format", "json"])
 
     assert result.exit_code == 2
     payload = json.loads(result.output)
@@ -678,10 +690,11 @@ def test_check_malicious_package_json_verdict(monkeypatch):
 
     assert result.exit_code == 1
     payload = json.loads(result.output)
-    assert payload["verdict"] == "malicious"
+    assert payload["verdict"] == "suspected_malicious"
     assert payload["exit_code"] == 1
     assert "Dependency confusion risk" in payload["message"]
-    assert payload["canonical_verdict"] == "malicious"
+    assert payload["canonical_verdict"] == "suspected_malicious"
+    assert payload["malicious_basis"] == "dependency_confusion"
     assert payload["is_malicious"] is True
     assert payload["malicious_reason"] == "Dependency confusion risk"
     assert payload["lookup_mode"] == "online"

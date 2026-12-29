@@ -12,10 +12,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  refresh-latest:
-    name: Rebuild and publish latest from latest release tag
+  release:
+    name: Verify published release source
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release_sha: ${{ steps.resolve.outputs.release_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-python
+        with:
+          python-version: '3.11'
+      - name: Resolve latest published release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/resolve_published_mcp_release.py
+
+  refresh-latest:
+    needs: release
+    name: Rebuild and publish latest from latest release tag
+    environment: docker-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -42,20 +67,19 @@ jobs:
 
       - name: Resolve latest release tag
         id: release
+        env:
+          RELEASE_SHA: ${{ needs.release.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           MAIN_SHA=$(git rev-parse HEAD)
-          git fetch --tags --force
-          TAG=$(git tag -l 'v*.*.*' --sort=-version:refname | head -n1)
-          if [ -z "$TAG" ]; then
-            echo "::error::No semver release tag found"
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
-          git checkout "$TAG"
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "version=$RELEASE_VERSION"
+            echo "main_sha=$MAIN_SHA"
+          } >> "$GITHUB_OUTPUT"
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Apply current runtime security overlay
         run: |
@@ -67,9 +91,46 @@ jobs:
           # vulnerable container after the default branch has the safe runtime.
           git checkout "${{ steps.release.outputs.main_sha }}" -- \
             Dockerfile \
+            .dockerignore \
             deploy/docker/runtime-security-requirements.txt \
+            deploy/docker/tornado-security-requirements.txt \
             .image-scan-ignore \
-            security/image-exceptions.yaml
+            docs/security/image-exceptions.yaml
+          # Release tags cut before the registry front doors moved under
+          # docs/registry/ still carry them at the repo root. Mirror them into
+          # the current layout so the overlaid Dockerfile, .dockerignore and
+          # Docker Hub sync resolve the same paths on either layout.
+          if [ ! -f docs/registry/PYPI_README.md ]; then
+            mkdir -p docs/registry
+            cp PYPI_README.md DOCKER_HUB_README.md DOCKER_HUB_UI_README.md docs/registry/
+            sed -i -E 's#^readme = "PYPI_README.md"$#readme = "docs/registry/PYPI_README.md"#' pyproject.toml
+            grep -qx 'readme = "docs/registry/PYPI_README.md"' pyproject.toml
+          fi
+
+      # Refresh the vulnerable connector only for the exact released lock.
+      # Verify the complete result before either platform enters the build.
+      - &snowflake-refresh
+        name: Refresh the released Snowflake connector
+        if: steps.release.outputs.tag == 'v0.116.0'
+        run: |
+          set -euo pipefail
+          echo '8de8bab9851cf869686553d195856412eee2da685a8218eb9fdb18b0d48476bb  uv.lock' | sha256sum -c -
+          uv lock --upgrade-package 'snowflake-connector-python==4.8.1'
+          echo '5b4454ea040aeb71c70318749a25fa1634361ff0508b25f02276294c753af1e4  uv.lock' | sha256sum -c -
+
+      - name: Keep the rebuilt release version on the overlaid Dockerfile
+        # main's Dockerfile carries the NEXT release in ARG VERSION once main is
+        # prepped. The code being rebuilt is still the tag's, so the image label
+        # and the storefront consistency check must say the tag's version.
+        env:
+          DOCKERFILE: Dockerfile
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          grep -q '^ARG VERSION=' "$DOCKERFILE"
+          sed -i.bak -E "s/^ARG VERSION=.*/ARG VERSION=${VERSION}/" "$DOCKERFILE"
+          rm -f "$DOCKERFILE.bak"
+          grep -qx "ARG VERSION=${VERSION}" "$DOCKERFILE"
 
       - name: Verify pyproject version matches release tag
         run: |
@@ -90,10 +151,10 @@ jobs:
           fi
 
       - name: Set up QEMU (multi-arch)
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Login to Docker Hub
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -101,33 +162,94 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - uses: ./.github/actions/setup-ui
+
+      - name: Bundle released dashboard
+        run: make build-ui
+
       - name: Build refresh candidate image
-        run: docker build -t agent-bom:latest-refresh-test .
+        run: docker build --no-cache -t agent-bom:latest-refresh-test .
 
       - name: Smoke test refresh candidate
         run: docker run --rm agent-bom:latest-refresh-test --version
+
+      - name: Dashboard refresh gate
+        run: |
+          set -euo pipefail
+          cleanup() {
+            status=$?
+            if [ $status -ne 0 ]; then
+              docker logs agent-bom-dashboard-refresh-smoke || true
+            fi
+            docker stop agent-bom-dashboard-refresh-smoke >/dev/null 2>&1 || true
+            exit $status
+          }
+          docker run --rm --entrypoint python agent-bom:latest-refresh-test -c '
+          import pathlib, sys
+          import agent_bom
+          index = pathlib.Path(agent_bom.__file__).parent / "ui_dist" / "index.html"
+          if not index.is_file():
+              sys.exit(f"packaged dashboard missing: {index} is not in the image")
+          print(f"packaged dashboard present: {index}")
+          '
+          docker run -d --rm --name agent-bom-dashboard-refresh-smoke -p 8422:8422 \
+            agent-bom:latest-refresh-test serve --host 0.0.0.0 --port 8422 --api-key release-gate-key
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8422/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          code=$(curl -sS -o /tmp/dashboard-root.html -w '%{http_code}' http://127.0.0.1:8422/)
+          if [ "$code" != "200" ]; then
+            echo "::error::GET / returned ${code}; the API image is not serving the bundled dashboard"
+            exit 1
+          fi
+          grep -q '/_next/static' /tmp/dashboard-root.html || {
+            echo "::error::GET / returned 200 but referenced no dashboard assets; the response is the API service card, not the packaged UI"
+            head -c 512 /tmp/dashboard-root.html
+            exit 1
+          }
+          echo "OK: the refresh candidate image serves the bundled dashboard at /"
 
       - name: Image vulnerability refresh gate
         # Self-hosted image gate (dogfood) using the snapshot scanner. Native
         # OS-layer (apk) + app-dependency scanning at MEDIUM+ severity
         # (agent-bom has no separate UNKNOWN tier), unfixable findings excluded
         # (= ignore-unfixed), and the .image-scan-ignore CVE allowlist.
+        # Scan the exact locally built archive, as CI does: a local RepoDigest
+        # does not prove registry publication, so signature discovery belongs
+        # to the published-image gates.
         run: |
-          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image agent-bom:latest-refresh-test \
+          set -euo pipefail
+          docker save agent-bom:latest-refresh-test -o "${RUNNER_TEMP}/refresh-candidate.tar"
+          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image --tar "${RUNNER_TEMP}/refresh-candidate.tar" \
             --ignore .image-scan-ignore \
             --exclude-unfixable \
+            --format sarif --output image-refresh.sarif \
             --fail-on-severity medium
+
+      - name: Preserve image scan evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: refresh-latest-scan-evidence
+          path: image-refresh.sarif
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Build and push refreshed latest
         id: build-push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
           build-args: VERSION=${{ steps.release.outputs.version }}
-          cache-from: type=gha,scope=refresh-api-latest
-          cache-to: type=gha,mode=max,scope=refresh-api-latest
+          # Rebuild every layer: the OS upgrade RUN lines and digest-pinned
+          # bases never change, so a cache hit would republish stale packages.
+          no-cache: true
           provenance: true
           sbom: true
           tags: |
@@ -136,9 +258,33 @@ jobs:
             org.opencontainers.image.version=${{ steps.release.outputs.version }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.title=agent-bom
-            org.opencontainers.image.description=Open security scanner for AI supply chain and infrastructure — agents, MCP, packages, containers, cloud, GPU, and runtime.
+            org.opencontainers.image.description=AI supply-chain BOM: agents, MCP servers, AI packages and recorded reach.
             org.opencontainers.image.created=${{ github.run_id }}
             org.opencontainers.image.revision=${{ steps.release.outputs.tag }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Sign refreshed API latest
+        run: cosign sign --yes "agentbom/agent-bom@${{ steps.build-push.outputs.digest }}"
+
+      - name: Verify refreshed API latest signature
+        run: |
+          set -euo pipefail
+          # Registry signatures can become visible after the image manifest.
+          for attempt in 1 2 3; do
+            if cosign verify \
+                --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/refresh-latest-container.yml@${{ github.ref }}" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "agentbom/agent-bom@${{ steps.build-push.outputs.digest }}"; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::Refreshed image signature did not verify after $attempt attempts"
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
 
       - name: Sync Docker Hub README
         env:
@@ -146,7 +292,7 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          SHORT_DESCRIPTION="Open security scanner for AI supply chain and infrastructure: agents, MCP, cloud, GPU, runtime."
+          SHORT_DESCRIPTION="AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach."
           TOKEN=$(curl -sf -X POST "https://hub.docker.com/v2/users/login" \
             -H "Content-Type: application/json" \
             -d "{\"username\":\"${DOCKERHUB_USERNAME}\",\"password\":\"${DOCKERHUB_TOKEN}\"}" \
@@ -156,7 +302,13 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$TOKEN"
-          DESCRIPTION=$(jq -Rs . < DOCKER_HUB_README.md)
+          PUBLISHED_README="$RUNNER_TEMP/DOCKER_HUB_README.published.md"
+          python scripts/render_docker_storefront.py \
+            --version "${{ steps.release.outputs.version }}" \
+            --input docs/registry/DOCKER_HUB_README.md --output "$PUBLISHED_README"
+          AGENT_BOM_RELEASE_FINALIZE=1 AGENT_BOM_DOCKER_README_PATH="$PUBLISHED_README" \
+            python scripts/check_release_consistency.py
+          DESCRIPTION=$(jq -Rs . < "$PUBLISHED_README")
           SHORT_DESCRIPTION_JSON=$(printf '%s' "$SHORT_DESCRIPTION" | jq -Rs .)
           RESPONSE_FILE=$(mktemp)
           HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" -X PATCH \
@@ -172,9 +324,11 @@ jobs:
           rm -f "$RESPONSE_FILE"
 
   refresh-ui-latest:
+    needs: release
     name: Rebuild and publish UI latest from latest release tag
+    environment: docker-release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -201,20 +355,19 @@ jobs:
 
       - name: Resolve latest release tag
         id: release
+        env:
+          RELEASE_SHA: ${{ needs.release.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           MAIN_SHA=$(git rev-parse HEAD)
-          git fetch --tags --force
-          TAG=$(git tag -l 'v*.*.*' --sort=-version:refname | head -n1)
-          if [ -z "$TAG" ]; then
-            echo "::error::No semver release tag found"
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
-          git checkout "$TAG"
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "version=$RELEASE_VERSION"
+            echo "main_sha=$MAIN_SHA"
+          } >> "$GITHUB_OUTPUT"
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Apply current UI runtime security overlay
         run: |
@@ -225,7 +378,18 @@ jobs:
           git checkout "${{ steps.release.outputs.main_sha }}" -- \
             ui/Dockerfile \
             .image-scan-ignore \
-            security/image-exceptions.yaml
+            docs/security/image-exceptions.yaml \
+            scripts/check_image_coverage_exceptions.py
+          # Release tags cut before the registry front doors moved under
+          # docs/registry/ still carry them at the repo root. Mirror them into
+          # the current layout so the overlaid Dockerfile, .dockerignore and
+          # Docker Hub sync resolve the same paths on either layout.
+          if [ ! -f docs/registry/PYPI_README.md ]; then
+            mkdir -p docs/registry
+            cp PYPI_README.md DOCKER_HUB_README.md DOCKER_HUB_UI_README.md docs/registry/
+            sed -i -E 's#^readme = "PYPI_README.md"$#readme = "docs/registry/PYPI_README.md"#' pyproject.toml
+            grep -qx 'readme = "docs/registry/PYPI_README.md"' pyproject.toml
+          fi
 
       - name: Verify UI package version matches release tag
         run: |
@@ -242,10 +406,10 @@ jobs:
           fi
 
       - name: Set up QEMU (multi-arch)
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Login to Docker Hub
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -254,7 +418,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build refresh candidate UI image
-        run: docker build -f ui/Dockerfile -t agent-bom-ui:latest-refresh-test ui
+        run: docker build --no-cache -f ui/Dockerfile -t agent-bom-ui:latest-refresh-test ui
 
       - name: Smoke test refresh candidate UI
         run: |
@@ -285,16 +449,42 @@ jobs:
         # image is Debian (node:bookworm-slim) based; native OS-layer (dpkg) +
         # app-dependency scanning at MEDIUM+ severity (agent-bom has no separate
         # UNKNOWN tier), unfixable findings excluded (= ignore-unfixed), and the
-        # .image-scan-ignore CVE allowlist.
+        # .image-scan-ignore CVE allowlist. The image's Node.js runtime is
+        # assessed against the Node.js security working group index. A partial
+        # exit (a runtime no source assessed) passes only when every gap is a
+        # reviewed, unexpired coverage exception for this image in
+        # docs/security/image-exceptions.yaml and nothing else blocks.
         run: |
-          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image agent-bom-ui:latest-refresh-test \
+          set -euo pipefail
+          docker save agent-bom-ui:latest-refresh-test -o "${RUNNER_TEMP}/refresh-candidate.tar"
+          status=0
+          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image --tar "${RUNNER_TEMP}/refresh-candidate.tar" \
             --ignore .image-scan-ignore \
             --exclude-unfixable \
-            --fail-on-severity medium
+            --format json --output image-refresh.json \
+            --fail-on-severity medium || status=$?
+          if [ "$status" -eq 1 ]; then
+            "${RUNNER_TEMP}/abom-scanner/bin/python" scripts/check_image_coverage_exceptions.py \
+              --report image-refresh.json \
+              --exceptions docs/security/image-exceptions.yaml \
+              --image agentbom/agent-bom-ui \
+              --fail-on-severity medium
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+
+      - name: Preserve image scan evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: refresh-ui-latest-scan-evidence
+          path: image-refresh.json
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Build and push refreshed UI latest
         id: build-push-ui
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ui
           file: ui/Dockerfile
@@ -302,8 +492,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             NEXT_PUBLIC_API_URL=
-          cache-from: type=gha,scope=refresh-ui-latest
-          cache-to: type=gha,mode=max,scope=refresh-ui-latest
+          # Rebuild every layer: the OS upgrade RUN lines and digest-pinned
+          # bases never change, so a cache hit would republish stale packages.
+          no-cache: true
           provenance: true
           sbom: true
           tags: |
@@ -315,6 +506,30 @@ jobs:
             org.opencontainers.image.description=Standalone browser UI for the self-hosted agent-bom control plane. Requires the agent-bom API image.
             org.opencontainers.image.created=${{ github.run_id }}
             org.opencontainers.image.revision=${{ steps.release.outputs.tag }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Sign refreshed UI latest
+        run: cosign sign --yes "agentbom/agent-bom-ui@${{ steps.build-push-ui.outputs.digest }}"
+
+      - name: Verify refreshed UI latest signature
+        run: |
+          set -euo pipefail
+          # Registry signatures can become visible after the image manifest.
+          for attempt in 1 2 3; do
+            if cosign verify \
+                --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/refresh-latest-container.yml@${{ github.ref }}" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "agentbom/agent-bom-ui@${{ steps.build-push-ui.outputs.digest }}"; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::Refreshed image signature did not verify after $attempt attempts"
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
 
       - name: Sync UI Docker Hub README
         env:
@@ -332,7 +547,7 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$TOKEN"
-          DESCRIPTION=$(jq -Rs . < DOCKER_HUB_UI_README.md)
+          DESCRIPTION=$(jq -Rs . < docs/registry/DOCKER_HUB_UI_README.md)
           SHORT_DESCRIPTION_JSON=$(printf '%s' "$SHORT_DESCRIPTION" | jq -Rs .)
           RESPONSE_FILE=$(mktemp)
           HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" -X PATCH \
@@ -348,13 +563,15 @@ jobs:
           rm -f "$RESPONSE_FILE"
 
   refresh-collector-latest:
+    needs: release
     name: Rebuild and publish collector latest from latest release tag
     # Rebuild the released collector with current reviewed runtime-security
     # overlays and base-image patches. Python/provider SDK versions stay frozen
     # to the release tag's uv.lock; version changes require a reviewed lockfile
     # update rather than silently drifting during a scheduled build.
+    environment: docker-release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -377,20 +594,19 @@ jobs:
 
       - name: Resolve latest release tag
         id: release
+        env:
+          RELEASE_SHA: ${{ needs.release.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           MAIN_SHA=$(git rev-parse HEAD)
-          git fetch --tags --force
-          TAG=$(git tag -l 'v*.*.*' --sort=-version:refname | head -n1)
-          if [ -z "$TAG" ]; then
-            echo "::error::No semver release tag found"
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
-          git checkout "$TAG"
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "version=$RELEASE_VERSION"
+            echo "main_sha=$MAIN_SHA"
+          } >> "$GITHUB_OUTPUT"
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Apply current runtime security overlay
         run: |
@@ -400,14 +616,40 @@ jobs:
           # old tag never keeps rebuilding a known-vulnerable collector.
           git checkout "${{ steps.release.outputs.main_sha }}" -- \
             deploy/docker/Dockerfile.collector \
+            deploy/docker/collector-security-requirements.txt \
+            deploy/docker/tornado-security-requirements.txt \
+            .dockerignore \
             .image-scan-ignore \
-            security/image-exceptions.yaml
+            docs/security/image-exceptions.yaml
+          # Release tags cut before the registry front doors moved under
+          # docs/registry/ still carry them at the repo root. Mirror them into
+          # the current layout so the overlaid Dockerfile, .dockerignore and
+          # Docker Hub sync resolve the same paths on either layout.
+          if [ ! -f docs/registry/PYPI_README.md ]; then
+            mkdir -p docs/registry
+            cp PYPI_README.md DOCKER_HUB_README.md DOCKER_HUB_UI_README.md docs/registry/
+            sed -i -E 's#^readme = "PYPI_README.md"$#readme = "docs/registry/PYPI_README.md"#' pyproject.toml
+            grep -qx 'readme = "docs/registry/PYPI_README.md"' pyproject.toml
+          fi
+
+      - *snowflake-refresh
+
+      - name: Keep the rebuilt release version on the overlaid Dockerfile
+        env:
+          DOCKERFILE: deploy/docker/Dockerfile.collector
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          grep -q '^ARG VERSION=' "$DOCKERFILE"
+          sed -i.bak -E "s/^ARG VERSION=.*/ARG VERSION=${VERSION}/" "$DOCKERFILE"
+          rm -f "$DOCKERFILE.bak"
+          grep -qx "ARG VERSION=${VERSION}" "$DOCKERFILE"
 
       - name: Set up QEMU (multi-arch)
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Login to Docker Hub
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -416,7 +658,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build refresh candidate collector image
-        run: docker build -f deploy/docker/Dockerfile.collector -t agent-bom-collector:latest-refresh-test .
+        run: docker build --no-cache -f deploy/docker/Dockerfile.collector -t agent-bom-collector:latest-refresh-test .
 
       - name: Smoke test refresh candidate
         run: |
@@ -424,23 +666,37 @@ jobs:
           docker run --rm --entrypoint python agent-bom-collector:latest-refresh-test -c "import boto3, azure.identity, google.cloud.resourcemanager_v3, snowflake.connector"
 
       - name: Image vulnerability refresh gate
+        # Scan the exact locally built archive (see the API refresh gate).
         run: |
-          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image agent-bom-collector:latest-refresh-test \
+          set -euo pipefail
+          docker save agent-bom-collector:latest-refresh-test -o "${RUNNER_TEMP}/refresh-candidate.tar"
+          "${RUNNER_TEMP}/abom-scanner/bin/agent-bom" image --tar "${RUNNER_TEMP}/refresh-candidate.tar" \
             --ignore .image-scan-ignore \
             --exclude-unfixable \
+            --format sarif --output image-refresh.sarif \
             --fail-on-severity medium
+
+      - name: Preserve image scan evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: refresh-collector-latest-scan-evidence
+          path: image-refresh.sarif
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Build and push refreshed collector latest
         id: build-push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: deploy/docker/Dockerfile.collector
           push: true
           platforms: linux/amd64,linux/arm64
           build-args: VERSION=${{ steps.release.outputs.version }}
-          cache-from: type=gha,scope=refresh-collector-latest
-          cache-to: type=gha,mode=max,scope=refresh-collector-latest
+          # Rebuild every layer: the OS upgrade RUN lines and digest-pinned
+          # bases never change, so a cache hit would republish stale packages.
+          no-cache: true
           provenance: true
           sbom: true
           tags: |
@@ -452,3 +708,27 @@ jobs:
             org.opencontainers.image.description=Read-only cloud collector — ships boto3/azure/google/snowflake SDKs independently of the control-plane release. No external MCP in the scan path.
             org.opencontainers.image.created=${{ github.run_id }}
             org.opencontainers.image.revision=${{ steps.release.outputs.tag }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Sign refreshed collector latest
+        run: cosign sign --yes "agentbom/agent-bom-collector@${{ steps.build-push.outputs.digest }}"
+
+      - name: Verify refreshed collector latest signature
+        run: |
+          set -euo pipefail
+          # Registry signatures can become visible after the image manifest.
+          for attempt in 1 2 3; do
+            if cosign verify \
+                --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/refresh-latest-container.yml@${{ github.ref }}" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "agentbom/agent-bom-collector@${{ steps.build-push.outputs.digest }}"; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::Refreshed image signature did not verify after $attempt attempts"
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done

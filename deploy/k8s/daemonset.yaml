@@ -21,9 +21,10 @@ spec:
       serviceAccountName: agent-bom
       containers:
         - name: monitor
-          image: agentbom/agent-bom:0.102.0
+          image: agentbom/agent-bom:0.116.0
           command: ["agent-bom"]
           args:
+            - "runtime"
             - "protect"
             - "--mode"
             - "http"

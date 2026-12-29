@@ -27,7 +27,7 @@ type DisplayDecision = DeployDecision | "insufficient-evidence";
 const VERDICTS: Record<DisplayDecision, Verdict> = {
   allow: {
     label: "GO",
-    detail: "No blocking exposure path reaches this candidate — safe to ship.",
+    detail: "The available evidence did not trigger a blocking rule for this candidate. Missing evidence remains unassessed; review permissions, runtime outcomes and deployment conditions.",
     icon: CheckCircle2,
     container:
       "border-[color:var(--status-success-border)] bg-[color:var(--status-success-bg)]",
@@ -53,6 +53,15 @@ const VERDICTS: Record<DisplayDecision, Verdict> = {
     badge:
       "border-[color:var(--status-danger-border)] bg-[color:var(--status-danger-bg)] text-[color:var(--status-danger)]",
     accent: "text-[color:var(--status-danger)]",
+  },
+  not_found: {
+    label: "NOT FOUND",
+    detail: "No exposure path in this snapshot names this candidate exactly (package name, name@version, purl, finding or node id). It was not evaluated; this is not an approval to deploy.",
+    icon: ShieldQuestion,
+    container: "border-[color:var(--status-warn-border)] bg-[color:var(--status-warn-bg)]",
+    badge:
+      "border-[color:var(--status-warn-border)] bg-[color:var(--status-warn-bg)] text-[color:var(--status-warn)]",
+    accent: "text-[color:var(--status-warn)]",
   },
   "insufficient-evidence": {
     label: "INSUFFICIENT EVIDENCE",
@@ -106,9 +115,11 @@ export function DeployGatePanel({ scanId }: { scanId?: string | undefined }) {
   }
 
   const displayDecision: DisplayDecision | null = result
-    ? result.matchedPathCount === 0 && result.matchedPaths.length === 0
-      ? "insufficient-evidence"
-      : result.decision
+    ? result.decision === "not_found"
+      ? "not_found"
+      : result.matchedPathCount === 0 && result.matchedPaths.length === 0
+        ? "insufficient-evidence"
+        : result.decision
     : null;
   const verdict = displayDecision ? VERDICTS[displayDecision] : null;
   const VerdictIcon = verdict?.icon ?? Rocket;
@@ -193,7 +204,9 @@ export function DeployGatePanel({ scanId }: { scanId?: string | undefined }) {
                 Max path risk
               </div>
               <div className={`font-mono text-2xl font-semibold ${verdict.accent}`}>
-                {displayDecision === "insufficient-evidence" ? "—" : result.maxRisk.toFixed(1)}
+                {displayDecision === "insufficient-evidence" || displayDecision === "not_found" || typeof result.maxRisk !== "number"
+                  ? "—"
+                  : result.maxRisk.toFixed(1)}
               </div>
               <div className="text-[10px] text-[color:var(--text-tertiary)]">
                 warn ≥ {result.thresholds.warnRisk} · block ≥ {result.thresholds.blockRisk}

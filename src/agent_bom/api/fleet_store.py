@@ -1,7 +1,7 @@
 """Fleet agent registry storage backends.
 
 Persistent storage for managed agent fleet with lifecycle states and trust scores.
-Follows the same pattern as ``store.py`` (Protocol + InMemory + SQLite).
+The ``FleetStore`` protocol lives in ``fleet_store_contract``; this module holds the in-memory and SQLite backends.
 """
 
 from __future__ import annotations
@@ -9,119 +9,20 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from enum import Enum
-from typing import Any, Protocol
+from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
-
+from agent_bom.api.fleet_identity import discovered_fleet_identity, fleet_agent_natural_key, match_discovered_fleet_agent
+from agent_bom.api.fleet_models import FleetAgent as FleetAgent
+from agent_bom.api.fleet_models import FleetEndpoint as FleetEndpoint
+from agent_bom.api.fleet_models import FleetLifecycleState as FleetLifecycleState
+from agent_bom.api.fleet_models import fleet_revision_values
+from agent_bom.api.fleet_store_contract import FleetStore as FleetStore
 from agent_bom.api.storage_schema import ensure_sqlite_schema_version
-from agent_bom.canonical_ids import canonical_agent_id
-from agent_bom.platform_invariants import normalize_tenant_id, normalize_timestamp, now_utc_iso
+from agent_bom.platform_invariants import normalize_tenant_id, now_utc_iso
 from agent_bom.security import sanitize_text
 
-# ─── Models ──────────────────────────────────────────────────────────────────
-
-
-class FleetLifecycleState(str, Enum):
-    DISCOVERED = "discovered"
-    PENDING_REVIEW = "pending_review"
-    APPROVED = "approved"
-    QUARANTINED = "quarantined"
-    DECOMMISSIONED = "decommissioned"
-
-
-class FleetAgent(BaseModel):
-    """A managed agent in the fleet registry."""
-
-    agent_id: str
-    canonical_id: str = ""
-    name: str
-    agent_type: str
-    config_path: str = ""
-    source_id: str = ""
-    device_fingerprint: str = ""
-    enrollment_name: str = ""
-    mdm_provider: str = ""
-    lifecycle_state: FleetLifecycleState = FleetLifecycleState.DISCOVERED
-    owner: str | None = None
-    environment: str | None = None
-    tags: list[str] = Field(default_factory=list)
-    trust_score: float = 0.0
-    trust_factors: dict[str, Any] = Field(default_factory=dict)
-    server_count: int = 0
-    package_count: int = 0
-    credential_count: int = 0
-    vuln_count: int = 0
-    tenant_id: str = "default"
-    last_discovery: str | None = None
-    last_scan: str | None = None
-    created_at: str = ""
-    updated_at: str = ""
-    notes: str = ""
-
-    @field_validator("tenant_id", mode="before")
-    @classmethod
-    def _normalize_tenant_id(cls, value: str | None) -> str:
-        normalized: str = normalize_tenant_id(value)
-        return normalized
-
-    @field_validator("last_discovery", "last_scan", "created_at", "updated_at", mode="before")
-    @classmethod
-    def _normalize_timestamps(cls, value: str | None) -> str | None:
-        normalized: str | None = normalize_timestamp(value)
-        return normalized
-
-    @model_validator(mode="after")
-    def _apply_defaults(self) -> FleetAgent:
-        if not self.created_at:
-            self.created_at = now_utc_iso()
-        if not self.updated_at:
-            self.updated_at = self.created_at
-        if not self.canonical_id:
-            self.canonical_id = canonical_agent_id(
-                self.agent_type,
-                self.name,
-                source_id=self.source_id,
-                device_fingerprint=self.device_fingerprint,
-            )
-        return self
-
-
-class FleetEndpoint(BaseModel):
-    """Privacy-safe latest workstation inventory for one enrolled endpoint."""
-
-    endpoint_id: str = Field(min_length=1, max_length=200)
-    tenant_id: str = "default"
-    platform: dict[str, str] = Field(default_factory=dict)
-    counts: dict[str, int | None] = Field(default_factory=dict)
-    collector_status: dict[str, str] = Field(default_factory=dict)
-    collector_messages: dict[str, str] = Field(default_factory=dict)
-    privacy: dict[str, bool] = Field(default_factory=dict)
-    completeness: str = "partial"
-    last_scan_id: str = ""
-    observed_at: str = ""
-    updated_at: str = ""
-
-    @field_validator("tenant_id", mode="before")
-    @classmethod
-    def _normalize_endpoint_tenant_id(cls, value: str | None) -> str:
-        return normalize_tenant_id(value)
-
-    @field_validator("observed_at", "updated_at", mode="before")
-    @classmethod
-    def _normalize_endpoint_timestamps(cls, value: str | None) -> str:
-        return normalize_timestamp(value) or ""
-
-    @model_validator(mode="after")
-    def _apply_endpoint_defaults(self) -> FleetEndpoint:
-        if not self.updated_at:
-            self.updated_at = now_utc_iso()
-        if not self.observed_at:
-            self.observed_at = self.updated_at
-        return self
-
-
 _ENDPOINT_COLLECTORS = ("applications", "processes", "services", "listeners", "containers", "images")
+__all__ = ["FleetStore", "discovered_fleet_identity", "fleet_agent_natural_key", "match_discovered_fleet_agent"]  # fmt: skip
 _ENDPOINT_COLLECTOR_STATUSES = frozenset({"complete", "partial", "unsupported", "unavailable", "permission_denied", "skipped"})
 
 
@@ -209,116 +110,15 @@ def endpoint_inventory_evidence(endpoint: FleetEndpoint) -> dict[str, Any]:
     }
 
 
-def fleet_agent_natural_key(agent_type: str, name: str, config_path: str) -> tuple[str, str, str]:
-    """Compatibility key for upgrading scanner-owned fleet rows in place."""
-    return (
-        (agent_type or "").strip().lower(),
-        (name or "").strip().lower(),
-        (config_path or "").strip().lower(),
-    )
-
-
-def match_discovered_fleet_agent(
-    existing_agents: list[FleetAgent],
-    *,
-    canonical_id: str,
-    agent_type: str,
-    name: str,
-    config_path: str,
-    previous_canonical_ids: list[str] | None = None,
-    claimed_agent_ids: set[str] | None = None,
-) -> FleetAgent | None:
-    """Match a discovery row across canonical-ID schema upgrades.
-
-    Natural identity is checked before legacy aliases because v1 aliases may
-    intentionally collide. A legacy alias is accepted only when exactly one
-    unclaimed persisted row carries it.
-    """
-    claimed = claimed_agent_ids if claimed_agent_ids is not None else set()
-    available = [agent for agent in existing_agents if agent.agent_id not in claimed]
-    current = [agent for agent in available if agent.canonical_id == canonical_id]
-    if len(current) == 1:
-        return current[0]
-
-    natural_key = fleet_agent_natural_key(agent_type, name, config_path)
-    natural = [agent for agent in available if fleet_agent_natural_key(agent.agent_type, agent.name, agent.config_path) == natural_key]
-    if len(natural) == 1:
-        return natural[0]
-
-    aliases = set(previous_canonical_ids or [])
-    legacy = [agent for agent in available if agent.canonical_id in aliases]
-    return legacy[0] if len(legacy) == 1 else None
-
-
-def _fleet_agent_identifiers(agent: Any) -> tuple[str, ...]:
-    """The names a relay caller may legitimately be known by, case-folded."""
-    return tuple((getattr(agent, field_name, "") or "").strip().lower() for field_name in ("name", "agent_id", "canonical_id"))
-
-
 def find_fleet_agent(store: Any, tenant_id: str, identifier: str) -> Any | None:
-    """Resolve one relay caller to its fleet row without paging the roster.
+    """Resolve an authenticated fleet ID exactly inside its tenant.
 
-    Quarantine is enforced in the relay's hot path, so this must cost a bounded
-    indexed read rather than materializing every agent in the tenant. A store
-    that predates ``find_by_identifier`` keeps working through the roster scan.
+    Labels and derived canonical aliases are not workload identities. The
+    tenant/agent primary-key lookup is bounded and does not scan the roster.
     """
-    finder = getattr(store, "find_by_identifier", None)
-    if finder is not None:
-        agent: Any | None = finder(tenant_id, identifier)
-        return agent
-    key = (identifier or "").strip().lower()
-    if not key:
+    if not identifier:
         return None
-    for candidate in store.list_by_tenant(tenant_id):
-        if key in _fleet_agent_identifiers(candidate):
-            return candidate
-    return None
-
-
-# ─── Protocol ────────────────────────────────────────────────────────────────
-
-
-class FleetStore(Protocol):
-    """Protocol for fleet agent persistence."""
-
-    def put(self, agent: FleetAgent) -> None: ...
-    def get(self, agent_id: str, *, tenant_id: str) -> FleetAgent | None: ...
-    def get_by_canonical_id(self, canonical_id: str, tenant_id: str | None = None) -> FleetAgent | None: ...
-    def get_by_name(self, name: str) -> FleetAgent | None: ...
-    def delete(self, agent_id: str, *, tenant_id: str) -> bool: ...
-    def list_all(self) -> list[FleetAgent]: ...
-    def list_summary(self) -> list[dict[str, Any]]: ...
-    def list_by_tenant(self, tenant_id: str) -> list[FleetAgent]: ...
-    def find_by_identifier(self, tenant_id: str, identifier: str) -> FleetAgent | None: ...
-    def query_by_tenant(
-        self,
-        tenant_id: str,
-        *,
-        state: str | None = None,
-        environment: str | None = None,
-        min_trust: float | None = None,
-        search: str | None = None,
-        include_quarantined: bool = False,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[FleetAgent], int]: ...
-    def list_tenants(self) -> list[dict[str, Any]]: ...
-    # ``agent_id`` is unique only WITHIN a tenant, so the tenant is a required
-    # keyword: an unscoped state change is a cross-tenant write.
-    def update_state(self, agent_id: str, state: FleetLifecycleState, *, tenant_id: str) -> bool: ...
-    def batch_put(self, agents: list[FleetAgent]) -> int: ...
-    def put_endpoint(self, endpoint: FleetEndpoint) -> None: ...
-    def get_endpoint(self, endpoint_id: str, *, tenant_id: str) -> FleetEndpoint | None: ...
-    def delete_endpoint(self, endpoint_id: str, *, tenant_id: str) -> bool: ...
-    def query_endpoints(
-        self,
-        tenant_id: str,
-        *,
-        search: str | None = None,
-        completeness: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[FleetEndpoint], int]: ...
+    return store.get(identifier, tenant_id=tenant_id)
 
 
 # ─── In-Memory ───────────────────────────────────────────────────────────────
@@ -392,16 +192,7 @@ class InMemoryFleetStore:
             return [a for a in self._agents.values() if a.tenant_id == tenant_id]
 
     def find_by_identifier(self, tenant_id: str, identifier: str) -> FleetAgent | None:
-        key = (identifier or "").strip().lower()
-        if not key:
-            return None
-        with self._lock:
-            for agent in self._agents.values():
-                if agent.tenant_id != tenant_id:
-                    continue
-                if key in _fleet_agent_identifiers(agent):
-                    return agent
-            return None
+        return self.get(identifier, tenant_id=tenant_id)
 
     def query_by_tenant(
         self,
@@ -444,6 +235,19 @@ class InMemoryFleetStore:
             for a in self._agents.values():
                 counts[a.tenant_id] = counts.get(a.tenant_id, 0) + 1
             return [{"tenant_id": tid, "agent_count": cnt} for tid, cnt in sorted(counts.items())]
+
+    def quarantine_if_current(self, agent_id: str, *, tenant_id: str, updated_at: str) -> bool:
+        with self._lock:
+            agent = self._agents.get((normalize_tenant_id(tenant_id), agent_id))
+            if (
+                not agent
+                or agent.updated_at != updated_at
+                or agent.lifecycle_state.value not in {"approved", "discovered", "pending_review"}
+            ):
+                return False
+            agent.lifecycle_state = FleetLifecycleState.QUARANTINED
+            agent.updated_at = now_utc_iso()
+            return True
 
     def update_state(self, agent_id: str, state: FleetLifecycleState, *, tenant_id: str) -> bool:
         with self._lock:
@@ -581,9 +385,9 @@ class SQLiteFleetStore:
             self._conn.execute("ALTER TABLE fleet_agents ADD COLUMN canonical_id TEXT NOT NULL DEFAULT ''")
         if "device_fingerprint" not in _table_columns(self._conn, "fleet_agents"):
             self._conn.execute("ALTER TABLE fleet_agents ADD COLUMN device_fingerprint TEXT NOT NULL DEFAULT ''")
+        self._migrate_to_tenant_scoped_key()  # first: the backfills below are tenant-scoped
         self._backfill_canonical_ids()
         self._backfill_device_fingerprints()
-        self._migrate_to_tenant_scoped_key()
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_fleet_name ON fleet_agents(name)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_fleet_canonical_id ON fleet_agents(canonical_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_fleet_tenant_canonical_id ON fleet_agents(tenant_id, canonical_id)")
@@ -639,12 +443,12 @@ class SQLiteFleetStore:
         self._conn.commit()
 
     def _backfill_canonical_ids(self) -> None:
-        rows = self._conn.execute("SELECT agent_id, data FROM fleet_agents WHERE canonical_id = ''").fetchall()
-        for agent_id, raw in rows:
+        rows = self._conn.execute("SELECT tenant_id, agent_id, data FROM fleet_agents WHERE canonical_id = ''").fetchall()
+        for tenant_id, agent_id, raw in rows:
             agent = FleetAgent.model_validate_json(raw)
             self._conn.execute(
-                "UPDATE fleet_agents SET canonical_id = ?, data = ? WHERE agent_id = ?",
-                (agent.canonical_id, agent.model_dump_json(), agent_id),
+                "UPDATE fleet_agents SET canonical_id = ?, data = ? WHERE tenant_id = ? AND agent_id = ?",
+                (agent.canonical_id, agent.model_dump_json(), tenant_id, agent_id),
             )
 
     def _backfill_device_fingerprints(self) -> None:
@@ -655,15 +459,15 @@ class SQLiteFleetStore:
         (the common case) keep a null/empty column and are never re-processed.
         """
         rows = self._conn.execute(
-            "SELECT agent_id, data FROM fleet_agents "
+            "SELECT tenant_id, agent_id, data FROM fleet_agents "
             "WHERE COALESCE(device_fingerprint, '') = '' "
             "AND COALESCE(json_extract(data, '$.device_fingerprint'), '') != ''"
         ).fetchall()
-        for agent_id, raw in rows:
+        for tenant_id, agent_id, raw in rows:
             agent = FleetAgent.model_validate_json(raw)
             self._conn.execute(
-                "UPDATE fleet_agents SET device_fingerprint = ? WHERE agent_id = ?",
-                (agent.device_fingerprint, agent_id),
+                "UPDATE fleet_agents SET device_fingerprint = ? WHERE tenant_id = ? AND agent_id = ?",
+                (agent.device_fingerprint, tenant_id, agent_id),
             )
 
     def put(self, agent: FleetAgent) -> None:
@@ -740,20 +544,7 @@ class SQLiteFleetStore:
         return [FleetAgent.model_validate_json(r[0]) for r in rows]
 
     def find_by_identifier(self, tenant_id: str, identifier: str) -> FleetAgent | None:
-        key = (identifier or "").strip().lower()
-        if not key:
-            return None
-        for column in ("name", "agent_id", "canonical_id"):
-            row = self._conn.execute(
-                # nosec B608 - ``column`` comes from the fixed literal tuple in
-                # the loop above; the values are bound.
-                f"SELECT data FROM fleet_agents WHERE lower({column}) = ? AND tenant_id = ? LIMIT 1",  # nosec B608
-                (key, tenant_id),
-            ).fetchone()
-            if row is not None:
-                agent: FleetAgent = FleetAgent.model_validate_json(row[0])
-                return agent
-        return None
+        return self.get(identifier, tenant_id=tenant_id)
 
     def query_by_tenant(
         self,
@@ -793,6 +584,18 @@ class SQLiteFleetStore:
     def list_tenants(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT tenant_id, COUNT(*) FROM fleet_agents GROUP BY tenant_id ORDER BY tenant_id").fetchall()
         return [{"tenant_id": r[0], "agent_count": r[1]} for r in rows]
+
+    def quarantine_if_current(self, agent_id: str, *, tenant_id: str, updated_at: str) -> bool:
+        stamp = now_utc_iso()
+        with self._conn as conn:
+            result = conn.execute(
+                """UPDATE fleet_agents SET lifecycle_state = 'quarantined', updated_at = ?,
+                       data = json_set(data, '$.lifecycle_state', 'quarantined', '$.updated_at', ?)
+                   WHERE agent_id = ? AND tenant_id = ? AND updated_at IN (?, ?)
+                     AND lifecycle_state IN ('approved', 'discovered', 'pending_review')""",
+                (stamp, stamp, agent_id, normalize_tenant_id(tenant_id), *fleet_revision_values(updated_at)),
+            )
+            return result.rowcount == 1
 
     def update_state(self, agent_id: str, state: FleetLifecycleState, *, tenant_id: str) -> bool:
         # agent_id is unique only WITHIN a tenant, so the predicate must carry

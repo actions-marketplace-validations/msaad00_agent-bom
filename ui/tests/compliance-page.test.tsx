@@ -1,11 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import CompliancePage from "@/app/compliance/page";
 
+const navigation = vi.hoisted(() => ({ query: "" }));
 vi.mock("next/navigation", () => ({
-  useSearchParams: () => new URLSearchParams(""),
+  useSearchParams: () => new URLSearchParams(navigation.query),
 }));
+beforeEach(() => { navigation.query = ""; });
 
 // Render next/link as a plain anchor so href assertions are deterministic and
 // no app-router context is required in the test environment.
@@ -86,10 +88,26 @@ const { compliance } = vi.hoisted(() => {
       latest_scan: "2026-07-14T00:00:00Z",
       has_mcp_context: true,
       has_agent_context: true,
+      framework_kinds: {
+        owasp_llm_top10: "applicability",
+        owasp_mcp_top10: "applicability",
+        mitre_atlas: "applicability",
+        owasp_agentic_top10: "applicability",
+        nist_ai_rmf: "scored",
+        eu_ai_act: "scored",
+        nist_csf: "scored",
+        iso_27001: "scored",
+        soc2: "scored",
+        cis_controls: "scored",
+        cmmc: "scored",
+        nist_800_53: "scored",
+        fedramp: "scored",
+        pci_dss: "scored",
+      },
       owasp_llm_top10: [
         control("LLM01", "Prompt Injection", "fail", 4),
-        control("LLM02", "Insecure Output Handling", "pass", 0),
-        control("LLM03", "Training Data Poisoning", "not_evaluated", 0, "no_completed_scan"),
+        control("LLM02", "Sensitive Information Disclosure", "pass", 0),
+        control("LLM04", "Data and Model Poisoning", "not_evaluated", 0, "no_completed_scan"),
       ],
       owasp_mcp_top10: [control("MCP01", "Tool Poisoning", "warning", 1)],
       mitre_atlas: [],
@@ -110,6 +128,10 @@ const { compliance } = vi.hoisted(() => {
         owasp_pass: 1,
         owasp_fail: 1,
         owasp_mcp_warn: 1,
+        // The scored rows sum to the headline's 25 evaluated controls (18 pass = 72%).
+        nist_pass: 18,
+        nist_warn: 7,
+        nist_fail: 0,
         aisvs_pass: 0,
         aisvs_fail: 0,
         aisvs_error: 0,
@@ -133,12 +155,83 @@ vi.mock("@/lib/api", async () => {
   };
 });
 
+it("labels the signed export as tenant-wide when viewing one scan", async () => {
+  navigation.query = "scan=scan-a";
+  render(<CompliancePage />);
+  expect(await screen.findByRole("button", { name: "Export tenant pack" })).toBeVisible();
+  expect(screen.getByText("Includes current tenant evidence; not limited to this scan.")).toBeVisible();
+});
+
 describe("CompliancePage (dense restyle)", () => {
+  it("opens the requested framework and still lets the reader select another", async () => {
+    navigation.query = "framework=owasp-mcp";
+    render(<CompliancePage />);
+    expect(await screen.findByText("MCP01")).toBeVisible();
+    expect(screen.queryByText("Prompt Injection")).not.toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId("compliance-frameworks-table")).getByText("LLM"));
+    expect(await screen.findByText("Prompt Injection")).toBeVisible();
+  });
+
+  it("follows framework changes in the URL without resetting manual selection", async () => {
+    navigation.query = "framework=owasp-mcp";
+    const view = render(<CompliancePage />);
+    await screen.findByText("MCP01");
+    navigation.query = "framework=cis-foundations";
+    view.rerender(<CompliancePage />);
+    expect(await screen.findByText("cis benchmark")).toBeVisible();
+  });
+
+  it("opens the control a finding links to inside its framework", async () => {
+    navigation.query = "framework=owasp-llm&control=LLM01";
+    render(<CompliancePage />);
+    expect(await screen.findByRole("dialog", { name: /Control details for LLM01/i })).toBeVisible();
+  });
+
+  it("explains when a requested framework is absent from the assessment", async () => {
+    navigation.query = "framework=missing-framework";
+    render(<CompliancePage />);
+    expect(await screen.findByText("Requested framework is unavailable in this assessment.")).toBeVisible();
+  });
+
+  it("labels frameworks without evaluated controls instead of showing a zero pass rate", async () => {
+    render(<CompliancePage />);
+    const table = await screen.findByTestId("compliance-frameworks-table");
+    const row = within(table).getByRole("button", { name: /AISVS OWASP AISVS/ });
+    expect(within(row).getByText("Not evaluated")).toBeVisible();
+    expect(within(row).queryByText("0%")).not.toBeInTheDocument();
+    expect(within(table).getByRole("columnheader", { name: "Assessment" })).toBeVisible();
+  });
+
+  it("says applicability catalogs are not scored instead of leaving a bare dash", async () => {
+    render(<CompliancePage />);
+    const table = await screen.findByTestId("compliance-frameworks-table");
+    for (const name of [/LLM OWASP LLM Top 10/, /MCP OWASP MCP Top 10/, /ATLAS MITRE ATLAS/]) {
+      const row = within(table).getByRole("button", { name });
+      expect(within(row).getByTestId("framework-not-scored")).toHaveTextContent("Not scored");
+      expect(within(row).queryByText("—")).not.toBeInTheDocument();
+    }
+  });
+
+  it("opens each benchmark in the detail pane and returns to framework controls", async () => {
+    render(<CompliancePage />);
+    await screen.findByText("Prompt Injection");
+    const table = screen.getByTestId("compliance-frameworks-table");
+    fireEvent.click(within(table).getByText("CIS Bench"));
+    expect(await within(screen.getByTestId("compliance-split")).findByText("cis benchmark")).toBeInTheDocument();
+    expect(screen.queryByText("Prompt Injection")).toBeNull();
+    fireEvent.click(within(table).getByText("AISVS"));
+    expect(await screen.findByRole("heading", { name: "OWASP AISVS benchmark" })).toBeInTheDocument();
+    expect(screen.getByText("No AISVS benchmark checks have been recorded.")).toBeInTheDocument();
+    fireEvent.click(within(table).getByText("LLM"));
+    expect(await screen.findByText("Prompt Injection")).toBeInTheDocument();
+    expect(screen.queryByText("cis benchmark")).toBeNull();
+  });
+
   it("renders KPI strip, frameworks table, and control detail via split layout", async () => {
     render(<CompliancePage />);
 
     const strip = await screen.findByTestId("compliance-kpi-strip");
-    expect(within(strip).getByText("Overall")).toBeInTheDocument();
+    expect(within(strip).getByText("Evaluated pass rate")).toBeInTheDocument();
     expect(within(strip).getByText("Passing")).toBeInTheDocument();
     expect(within(strip).getByText("Failing")).toBeInTheDocument();
 
@@ -174,6 +267,51 @@ describe("CompliancePage (dense restyle)", () => {
     );
   });
 
+  it.each(["detail", "matrix"])("preserves framework and snapshot from the %s drawer", async (view) => {
+    navigation.query = "scan=source%2F1";
+    render(<CompliancePage />);
+    await screen.findByTestId("compliance-kpi-strip");
+    if (view === "matrix") fireEvent.click(screen.getByRole("button", { name: "Matrix" }));
+    else expect(screen.getByRole("link", { name: /4 findings for LLM01/i })).toHaveAttribute(
+      "href", "/findings?scan=source%2F1&framework=owasp-llm&control=LLM01",
+    );
+    fireEvent.click(await screen.findByText("Prompt Injection"));
+    const drawer = await screen.findByRole("dialog", { name: /Control details for LLM01/i });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Actions" }));
+    expect(within(drawer).getByRole("link", { name: "View findings" })).toHaveAttribute(
+      "href", "/findings?scan=source%2F1&framework=owasp-llm&control=LLM01",
+    );
+    expect(within(drawer).getByRole("link", { name: "Browse remediation" })).toHaveAttribute(
+      "href", "/remediation?scan=source%2F1",
+    );
+    expect(within(drawer).getByRole("link", { name: "Evidence in security graph" })).toHaveAttribute(
+      "href", "/security-graph?lens=attack-path&framework=owasp-llm&control=LLM01&scan=source%2F1",
+    );
+  });
+
+  it("replaces the detail pane when a category filter hides the selected framework", async () => {
+    render(<CompliancePage />);
+    await screen.findByText("Prompt Injection");
+    fireEvent.click(screen.getByRole("button", { name: "cloud" }));
+    await waitFor(() => expect(screen.queryByText("Prompt Injection")).toBeNull());
+    const table = screen.getByTestId("compliance-frameworks-table");
+    const selected = table.querySelector('[data-selected="true"]');
+    expect(selected).not.toBeNull();
+    expect(selected).toHaveTextContent(/CIS|CMMC/);
+    expect(screen.queryByRole("heading", { name: "OWASP LLM Top 10" })).toBeNull();
+  });
+
+  it("colours a findings count by the control's status, never green on a failing control", async () => {
+    render(<CompliancePage />);
+    await screen.findByText("Prompt Injection");
+    const failing = screen.getByRole("link", { name: /4 findings for LLM01/i });
+    expect(failing.className).toMatch(/text-red-/);
+    expect(failing.className).not.toMatch(/accent|emerald|green/);
+    fireEvent.click(within(screen.getByTestId("compliance-frameworks-table")).getByText("MCP"));
+    const warning = await screen.findByRole("link", { name: /1 finding for MCP01/i });
+    expect(warning.className).toMatch(/text-amber-/);
+  });
+
   it("keeps a zero findings count non-interactive", async () => {
     render(<CompliancePage />);
     await screen.findByTestId("compliance-kpi-strip");
@@ -188,9 +326,9 @@ describe("CompliancePage (dense restyle)", () => {
   it("surfaces WHY a not-evaluated control was not scored in the dense list", async () => {
     render(<CompliancePage />);
     await screen.findByTestId("compliance-kpi-strip");
-    // LLM03 is not_evaluated with reason no_completed_scan → the row shows the
+    // LLM04 is not_evaluated with reason no_completed_scan → the row shows the
     // provenance, not a bare "Not evaluated".
-    await screen.findByText("Training Data Poisoning");
+    await screen.findByText("Data and Model Poisoning");
     const reasons = screen.getAllByTestId("control-evidence-reason");
     expect(reasons.some((el) => el.textContent === "No completed scan")).toBe(true);
   });
@@ -199,11 +337,11 @@ describe("CompliancePage (dense restyle)", () => {
     render(<CompliancePage />);
     await screen.findByTestId("compliance-kpi-strip");
 
-    const poisoning = await screen.findByText("Training Data Poisoning");
+    const poisoning = await screen.findByText("Data and Model Poisoning");
     fireEvent.click(poisoning);
 
     const drawer = await screen.findByRole("dialog", {
-      name: /Control details for LLM03/i,
+      name: /Control details for LLM04/i,
     });
     // Honest provenance line + an actionable "New Scan" link into /scan.
     expect(within(drawer).getByTestId("control-unscored-provenance")).toHaveTextContent(
@@ -228,16 +366,17 @@ describe("CompliancePage (dense restyle)", () => {
       name: "Control detail views",
     });
     expect(within(tabs).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-      "Overview",
       "Evidence",
+      "Overview",
       "Actions",
     ]);
-    expect(within(tabs).getByRole("tab", { name: "Overview" })).toHaveAttribute(
+    // A control with mapped findings opens on its evidence.
+    expect(within(tabs).getByRole("tab", { name: "Evidence" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    fireEvent.click(within(tabs).getByRole("tab", { name: "Evidence" }));
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Overview" }));
     expect(within(drawer).getByText(/no affected package or agent identities/i)).toBeInTheDocument();
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Actions" }));

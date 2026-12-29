@@ -5,6 +5,7 @@ import {
   attackPathRoleChain,
   attackPathSequenceLabels,
   buildGraphInvestigationHref,
+  buildFindingsHref,
   buildSecurityGraphHref,
   decodeGraphInvestigationParams,
   descriptiveAttackPathTitle,
@@ -16,6 +17,8 @@ import {
   mapAttackPathNodeType,
   matchesAttackPathFocus,
   mergeAttackPathGraphPages,
+  mergeGraphQueueContext,
+  initialInvestigationDirection,
   moveAttackPathSelection,
   rankedAttackPathRows,
   recommendedInteractionRiskActions,
@@ -23,10 +26,67 @@ import {
   summarizeInteractionRisks,
   toAttackCardNodes,
   toExposurePathFromAttackPath,
+  withCanonicalExposurePresentation,
 } from "@/lib/attack-paths";
 import { EntityType, type AttackPath, type UnifiedNode } from "@/lib/graph-schema";
 
 describe("attack path helpers", () => {
+  it("opens current findings without treating the estate generation as a historical scan", () => {
+    expect(buildFindingsHref({scanId: "current-estate:abc", cve: "CVE-2026-1234"})).toBe("/findings?cve=CVE-2026-1234");
+    expect(buildFindingsHref({scanId: "historical-1"})).toBe("/findings?scan=historical-1");
+  });
+  it("preserves the exact configuration finding and scan in follow-up actions", () => {
+    const finding = graphNode("misconfig:one", EntityType.MISCONFIGURATION, "Excess tool permissions");
+    finding.attributes = { finding_id: "finding-uuid" };
+    const path: AttackPath = { source: "agent:one", target: finding.id, hops: ["agent:one", finding.id], edges: [],
+      composite_risk: 5, summary: "", credential_exposure: ["TOKEN"], tool_exposure: [], vuln_ids: ["finding-uuid"] };
+    const actions = recommendedAttackPathActions(path, new Map([[finding.id, finding]]), { scanId: "scan-one" });
+    expect(actions[0]?.href).toBe("/findings?scan=scan-one&finding=finding-uuid");
+    for (const action of actions.filter(item => item.href.startsWith("/security-graph"))) {
+      const params = new URL(action.href, "http://local").searchParams;
+      expect(params.get("scan")).toBe("scan-one");
+      expect(params.get("root")).toBe("agent:one");
+      expect(params.get("lens")).toBe("lineage");
+    }
+    expect(actions[0]?.detail).not.toMatch(/confirmed root cause|exploit chain/);
+  });
+
+  it("round-trips explicit reverse traversal instead of changing the investigation", () => {
+    const href = buildGraphInvestigationHref({ rootId: "server:one", scanId: "scan-one", direction: "reverse" });
+    expect(decodeGraphInvestigationParams(new URL(href, "http://local").searchParams)).toMatchObject({ rootId: "server:one", direction: "reverse" });
+    expect(decodeGraphInvestigationParams(new URLSearchParams("root=server:one&direction=invalid"))?.direction).toBeUndefined();
+  });
+  it("matches a package name without dropping version or finding constraints", () => {
+    const path: AttackPath = { source: "package", target: "finding", hops: ["package", "finding"], edges: ["vulnerable_to"],
+      composite_risk: 0, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: ["CVE-2020-14343"] };
+    const nodes = new Map([["package", graphNode("package", EntityType.PACKAGE, "pyyaml@5.3")]]);
+    expect(matchesAttackPathFocus(path, nodes, { nodeId: "package", cve: "CVE-2020-14343", packageName: "pyyaml" })).toBe(true);
+    expect(matchesAttackPathFocus(path, nodes, { packageName: "pyyaml@6.0" })).toBe(false);
+    expect(matchesAttackPathFocus(path, nodes, { packageName: "yaml" })).toBe(false);
+    expect(matchesAttackPathFocus(path, nodes, { nodeId: "other", packageName: "pyyaml" })).toBe(false);
+    expect(matchesAttackPathFocus(path, nodes, { findingId: "unlinked-finding", nodeId: "package", cve: "CVE-2020-14343", packageName: "pyyaml" })).toBe(false);
+  });
+
+  it.each([null, undefined, "snapshot", {}])("keeps malformed legacy snapshot evidence unknown: %j", (snapshots) => {
+    const path = {
+      source: "a", target: "b", hops: ["a", "b"], edges: ["uses"],
+      composite_risk: 0, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [],
+      hop_evidence: [{ source_node_id: "a", target_node_id: "b", relationship: "uses", source_snapshot_ids: snapshots }],
+    } as unknown as AttackPath;
+    expect(toExposurePathFromAttackPath(path, new Map()).relationships[0]?.evidenceCount).toBeUndefined();
+  });
+
+  it.each([undefined, false, true, "true"])("requires explicit finding catalog evidence for KEV: %j", (catalogValue) => {
+    const path: AttackPath = { source: "agent", target: "finding", hops: ["agent", "finding"], edges: ["uses"],
+      composite_risk: 0, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [] };
+    const agent = graphNode("agent", EntityType.AGENT, "kevin KEV review agent");
+    agent.attributes.is_kev = true;
+    const finding = graphNode("finding", EntityType.VULNERABILITY, "CVE-2099-KEV-label");
+    finding.attributes.is_kev = catalogValue;
+    const pathEvidence = toExposurePathFromAttackPath(path, new Map([[agent.id, agent], [finding.id, finding]])).evidence;
+    expect(pathEvidence?.isKev).toBe(catalogValue === true ? true : undefined);
+  });
+
   function graphNode(id: string, entityType: EntityType, label: string): UnifiedNode {
     return {
       id,
@@ -48,6 +108,13 @@ describe("attack path helpers", () => {
     };
   }
 
+  it.each(["low", "medium", "none", "unknown"])("keeps known finding severity %s independent of path priority", (severity) => {
+    const path: AttackPath = { source: "finding", target: "agent", hops: ["finding", "agent"], edges: ["affects"], composite_risk: 9.9, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [] };
+    const finding = { ...graphNode("finding", EntityType.VULNERABILITY, "finding"), severity };
+    const agent = graphNode("agent", EntityType.AGENT, "agent");
+    expect(toExposurePathFromAttackPath(path, new Map([[finding.id, finding], [agent.id, agent]])).severity).toBe(severity === "unknown" ? "Unavailable" : severity);
+  });
+
   it("builds a stable key from source, target, and hops", () => {
     const path: AttackPath = {
       source: "pkg",
@@ -62,6 +129,29 @@ describe("attack path helpers", () => {
     };
 
     expect(attackPathKey(path)).toBe("pkg::agent::cve->pkg->server->agent");
+  });
+
+  it("keeps paths over the same hops through different relationships apart", () => {
+    const base: AttackPath = {
+      source: "bucket",
+      target: "store",
+      hops: ["bucket", "store"],
+      edges: ["exposed_to"],
+      composite_risk: 7,
+      summary: "",
+      credential_exposure: [],
+      tool_exposure: [],
+      vuln_ids: [],
+    };
+    const viaStores: AttackPath = { ...base, edges: ["stores"] };
+
+    // Fallback mirrors the backend exposure_path_id: hops plus per-hop relationships.
+    expect(attackPathKey(base)).toBe("bucket::store::bucket->store::exposed_to");
+    expect(attackPathKey(viaStores)).toBe("bucket::store::bucket->store::stores");
+    expect(attackPathKey(base)).not.toBe(attackPathKey(viaStores));
+    // The backend id wins whenever the row carries one.
+    expect(attackPathKey({ ...base, exposure_path: { id: "server-issued-id" } })).toBe("server-issued-id");
+    expect(attackPathKey({ ...base, exposure_path: { id: "" } })).toBe("bucket::store::bucket->store::exposed_to");
   });
 
   it("moves attack-path selection left and right with wraparound", () => {
@@ -220,30 +310,22 @@ describe("attack path helpers", () => {
     ]);
 
     expect(toAttackCardNodes(path, nodes)).toEqual([
-      { type: "cve", label: "CVE-2026-0002", severity: "critical" },
-      { type: "tool", label: "Run Shell", severity: "high" },
-      { type: "agent", label: "Claude Desktop", severity: "high" },
-      { type: "data", label: "Customers Pii", severity: "critical" },
+      { type: "cve", label: "CVE-2026-0002", severity: "critical", entityType: "vulnerability", attributes: expect.any(Object) },
+      { type: "tool", label: "Run Shell", severity: "high", entityType: "tool", attributes: expect.any(Object) },
+      { type: "agent", label: "Claude Desktop", severity: "high", entityType: "agent", attributes: expect.any(Object) },
+      { type: "data", label: "Customers Pii", severity: "critical", entityType: "data_store", attributes: {} },
     ]);
   });
 
-  it("keeps a descriptive backend title but replaces the generic 'Exposure path' with chain endpoints", () => {
+  it("names a path from recorded endpoints without promoting source prose to a conclusion", () => {
     const nodes = [
       { type: "identity" as const, label: "billing-service-account" },
       { type: "server" as const, label: "Postgres connector" },
       { type: "data" as const, label: "customers-pii" },
     ];
-    expect(descriptiveAttackPathTitle("CVE-2026-0002 via analyst-agent", nodes)).toBe(
-      "CVE-2026-0002 via analyst-agent",
-    );
-    expect(descriptiveAttackPathTitle("Exposure path", nodes)).toBe("billing-service-account → customers-pii");
-    expect(descriptiveAttackPathTitle("Exposure path via analyst-agent", nodes)).toBe(
-      "billing-service-account → customers-pii",
-    );
-    expect(descriptiveAttackPathTitle(undefined, [{ type: "data" as const, label: "customers-pii" }])).toBe(
-      "customers-pii",
-    );
-    expect(descriptiveAttackPathTitle(undefined, [])).toBe("Exposure path");
+    expect(descriptiveAttackPathTitle(nodes)).toBe("billing-service-account → customers-pii");
+    expect(descriptiveAttackPathTitle([{ type: "data" as const, label: "customers-pii" }])).toBe("customers-pii");
+    expect(descriptiveAttackPathTitle([])).toBe("Recorded path");
   });
 
   it("stamps unique 1..N ranks by sorted position even when path keys collide", () => {
@@ -340,6 +422,22 @@ describe("attack path helpers", () => {
     ]);
   });
 
+  it("retains different credential paths to the same agent finding", () => {
+    const nodes = new Map([
+      ["agent", graphNode("agent", EntityType.AGENT, "Agent")],
+      ["server", graphNode("server", EntityType.SERVER, "Server")],
+      ["credential-a", graphNode("credential-a", EntityType.CREDENTIAL, "TOKEN_A")],
+      ["credential-b", graphNode("credential-b", EntityType.CREDENTIAL_REF, "TOKEN_B")],
+      ["finding", graphNode("finding", EntityType.MISCONFIGURATION, "Credential reach")],
+    ]);
+    const paths: AttackPath[] = ["credential-a", "credential-b"].map(credential => ({
+      source: "agent", target: "finding", hops: ["agent", "server", credential, "finding"],
+      edges: ["uses", "exposes_cred", "vulnerable_to"], composite_risk: 28,
+      summary: "Modeled credential exposure", credential_exposure: [credential], tool_exposure: [], vuln_ids: ["Credential reach"],
+    }));
+    expect(dedupeAttackPathsForPresentation([...paths, paths[0]!], nodes)).toHaveLength(2);
+  });
+
   it("builds a focused security-graph href from canonical context", () => {
     expect(
       buildSecurityGraphHref({
@@ -382,7 +480,31 @@ describe("attack path helpers", () => {
       vuln_ids: ["CVE-2025-7783"],
     };
 
-    expect(attackPathRoleChain(path, nodes)).toBe("agent → server → package → finding");
+    expect(attackPathRoleChain(path, nodes)).toBe("agent → server → cloud → package → finding");
+  });
+
+  it("names each hop by its recorded kind, so a Snowflake to S3 chain is not 'data → server → data'", () => {
+    const withKind = (id: string, entityType: EntityType, resource_type: string, cloud_provider: string): UnifiedNode =>
+      ({ ...graphNode(id, entityType, id), attributes: { resource_type, cloud_provider } });
+    const nodes = new Map<string, UnifiedNode>([
+      ["t", withKind("t", EntityType.DATA_STORE, "table", "snowflake")],
+      ["s", withKind("s", EntityType.DATA_STORE, "stage", "snowflake")],
+      ["i", withKind("i", EntityType.CLOUD_RESOURCE, "storage_integration", "snowflake")],
+      ["b", withKind("b", EntityType.DATA_STORE, "bucket", "aws")],
+    ]);
+    const path: AttackPath = {
+      source: "t", target: "b", hops: ["t", "s", "i", "b"], edges: ["depends_on", "depends_on", "can_access"], composite_risk: 52,
+      summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [],
+    };
+    expect(attackPathRoleChain(path, nodes)).toBe("table → stage → integration → bucket");
+  });
+
+  it("preserves legacy mesh/context exact agent identifiers without applying them as display names", () => {
+    for (const lens of ["mesh", "context"]) {
+      expect(decodeGraphInvestigationParams(new URLSearchParams({ lens, agent: "agent:with spaces/+?" }))).toEqual({rootId: "agent:with spaces/+?", rootLabel: undefined});
+      expect(decodeGraphInvestigationParams(new URLSearchParams({lens, root: "server:exact", agent: "Old name"}))?.rootId).toBe("server:exact");
+    }
+    expect(decodeGraphInvestigationParams(new URLSearchParams({lens: "estate", agent: "Display name"}))).toBeNull();
   });
 
   it("decodes graph investigation roots from URL params", () => {
@@ -417,6 +539,41 @@ describe("attack path helpers", () => {
     expect(investigationRootForAttackPath(path, nodes, {})?.id).toBe("cve-1");
   });
 
+  it("counts canonical agent nodes separately from identity visual roles and duplicate labels", () => {
+    const ids = ["agent-a", "agent-b", "identity", "user", "group"];
+    const path: AttackPath = { source: ids[0]!, target: ids[4]!, hops: ids, edges: [],
+      composite_risk: 0, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [] };
+    const nodes = new Map<string, UnifiedNode>([
+      [ids[0]!, graphNode(ids[0]!, EntityType.AGENT, "reviewer")],
+      [ids[1]!, graphNode(ids[1]!, EntityType.AGENT, "reviewer")],
+      [ids[2]!, graphNode(ids[2]!, EntityType.SERVICE_ACCOUNT, "service-reviewer")],
+      [ids[3]!, graphNode(ids[3]!, EntityType.USER, "human-reviewer")],
+      [ids[4]!, graphNode(ids[4]!, EntityType.GROUP, "review-team")],
+    ]);
+    expect(labelsForAttackPathType(path, nodes, "agent")).toEqual(["Reviewer", "Reviewer"]);
+    const exposure = toExposurePathFromAttackPath(path, nodes);
+    expect(exposure.affectedAgents).toEqual(["Reviewer", "Reviewer"]);
+    expect(exposure.hops[0]).toMatchObject({ entityType: "agent", rawLabel: "reviewer", label: "Reviewer" });
+    expect(exposure.hops[2]).toMatchObject({ entityType: "service_account", rawLabel: "service-reviewer" });
+    const legacy = { ...exposure, affectedAgents: ["Reviewer", "service-reviewer", "human-reviewer"] };
+    expect(withCanonicalExposurePresentation(legacy, nodes).affectedAgents).toEqual(["Reviewer", "Reviewer"]);
+    expect(withCanonicalExposurePresentation(legacy, new Map()).affectedAgents).toEqual(legacy.affectedAgents);
+  });
+
+  it.each([
+    [EntityType.USER, "User identity"],
+    [EntityType.GROUP, "Identity group"],
+    [EntityType.ROLE, "Authorization role"],
+    [EntityType.SERVICE_ACCOUNT, "Service account"],
+    [EntityType.SERVICE_PRINCIPAL, "Service principal"],
+    [EntityType.MANAGED_IDENTITY, "Managed identity"],
+  ])("uses the recorded identity kind for %s subtitles", (entityType, subtitle) => {
+    const node = graphNode("identity", entityType, "Reviewer");
+    const path: AttackPath = { source: node.id, target: node.id, hops: [node.id], edges: [],
+      composite_risk: 0, summary: "", credential_exposure: [], tool_exposure: [], vuln_ids: [] };
+    expect(toExposurePathFromAttackPath(path, new Map([[node.id, node]])).source).toMatchObject({ kindLabel: "Identity", subtitle });
+  });
+
   it("adapts persisted attack paths into the shared exposure path contract", () => {
     const path: AttackPath = {
       source: "cve-1",
@@ -428,6 +585,22 @@ describe("attack path helpers", () => {
       credential_exposure: ["DATABASE_URL"],
       tool_exposure: ["execute_sql"],
       vuln_ids: ["CVE-2026-0002"],
+      hop_evidence: [
+        {
+          source_node_id: "pkg-1",
+          target_node_id: "server-1",
+          relationship: "deployed_on",
+          source_snapshot_ids: ["image-scan", "runtime-scan"],
+          evidence_tier: "runtime_observed",
+          confidence: 0.98,
+          freshness: "fresh",
+          runtime_observed_state: "observed",
+          direction: "directed",
+          traversable: true,
+          complete: true,
+          truncated: false,
+        },
+      ],
     };
     const nodes = new Map<string, UnifiedNode>([
       ["cve-1", graphNode("cve-1", EntityType.VULNERABILITY, "CVE-2026-0002")],
@@ -439,6 +612,9 @@ describe("attack path helpers", () => {
     const exposure = toExposurePathFromAttackPath(path, nodes, { rank: 1, scanId: "scan-1" });
 
     expect(exposure.rank).toBe(1);
+    expect(exposure.relationships[0]?.traversable).toBeUndefined();
+    expect(exposure.relationships[0]?.direction).toBeUndefined();
+    expect(exposure.relationships[1]?.traversable).toBe(true);
     expect(exposure.riskScore).toBe(9.4);
     expect(exposure.findings).toEqual(["CVE-2026-0002"]);
     expect(exposure.dependencyContext).toMatchObject({ packageName: "werkzeug", serverName: "database" });
@@ -446,6 +622,108 @@ describe("attack path helpers", () => {
     expect(exposure.reachableTools).toEqual(["execute_sql"]);
     expect(exposure.exposedCredentials).toEqual(["DATABASE_URL"]);
     expect(exposure.provenance).toEqual({ source: "graph_attack_path", scanId: "scan-1" });
+    const qualified = { ...exposure, reachability: "unknown", reachabilityBasis: ["incomplete_hop_evidence"] };
+    expect(toExposurePathFromAttackPath({ ...path, exposure_path: qualified }, nodes)).toEqual(qualified);
+    expect(exposure.relationships).toEqual([
+      expect.objectContaining({ source: "cve-1", target: "pkg-1", relationship: "not_recorded" }),
+      expect.objectContaining({
+        source: "pkg-1",
+        target: "server-1",
+        relationship: "deployed_on",
+        confidence: 0.98,
+        evidenceCount: 2,
+      }),
+      expect.objectContaining({ source: "server-1", target: "agent-1", relationship: "not_recorded" }),
+    ]);
+  });
+
+  it("preserves service, workload, container, identity, and data roles in a correlated path", () => {
+    const path: AttackPath = {
+      source: "service:api",
+      target: "data-store:records",
+      hops: [
+        "service:api",
+        "workload:api",
+        "container:api",
+        "identity:workload",
+        "data-store:records",
+      ],
+      edges: [],
+      composite_risk: 9.2,
+      summary: "Correlated workload path",
+      credential_exposure: [],
+      tool_exposure: [],
+      vuln_ids: [],
+    };
+    const nodes = new Map<string, UnifiedNode>([
+      ["service:api", graphNode("service:api", EntityType.SERVER, "public api service")],
+      ["workload:api", graphNode("workload:api", EntityType.AGENT, "api workload")],
+      ["container:api", graphNode("container:api", EntityType.CONTAINER, "api@sha256:abc")],
+      ["identity:workload", graphNode("identity:workload", EntityType.SERVICE_ACCOUNT, "api identity")],
+      ["data-store:records", graphNode("data-store:records", EntityType.DATA_STORE, "customer records")],
+    ]);
+
+    const hops = toExposurePathFromAttackPath(path, nodes).hops;
+    expect(hops.map((hop) => hop.kindLabel)).toEqual([
+      "Service",
+      "Workload",
+      "Container",
+      "Identity",
+      "Data asset",
+    ]);
+    expect(hops.map((hop) => hop.subtitle)).toEqual([
+      "Application service",
+      "Application workload",
+      "Digest sha256:abc",
+      "Service account",
+      "Data asset",
+    ]);
+    nodes.get("data-store:records")!.attributes.data_sensitivity = "restricted";
+    expect(toExposurePathFromAttackPath(path, nodes).hops.at(-1)?.subtitle).toBe("Restricted data asset");
+  });
+
+  it("corrects broad fix-first roles from canonical graph taxonomy without losing remediation", () => {
+    const broadPath = {
+      id: "ranked-path",
+      label: "Ranked path",
+      riskScore: 9.2,
+      severity: "critical",
+      source: { id: "service:api", label: "Public API", role: "server" as const },
+      target: { id: "data-store:records", label: "Records", role: "unknown" as const },
+      hops: [
+        { id: "service:api", label: "Public API", role: "server" as const },
+        { id: "container:api", label: "api image", role: "server" as const },
+        { id: "identity:workload", label: "api identity", role: "agent" as const },
+        { id: "data-store:records", label: "Records", role: "unknown" as const },
+      ],
+      relationships: [],
+      nodeIds: ["service:api", "container:api", "identity:workload", "data-store:records"],
+      edgeIds: [],
+      findings: [],
+      affectedAgents: [],
+      affectedServers: ["Public API"],
+      reachableTools: [],
+      exposedCredentials: [],
+      fix: { label: "Upgrade Pillow", href: "/remediation?cve=CVE-2023-4863" },
+    };
+    const nodes = new Map<string, UnifiedNode>([
+      ["service:api", graphNode("service:api", EntityType.SERVER, "public api service")],
+      ["container:api", graphNode("container:api", EntityType.CONTAINER, "api@sha256:abc")],
+      ["identity:workload", graphNode("identity:workload", EntityType.SERVICE_ACCOUNT, "api identity")],
+      ["data-store:records", graphNode("data-store:records", EntityType.DATA_STORE, "customer records")],
+    ]);
+
+    const exposure = withCanonicalExposurePresentation(broadPath, nodes);
+
+    expect(exposure.hops.map((hop) => hop.kindLabel)).toEqual([
+      "Service",
+      "Container",
+      "Identity",
+      "Data asset",
+    ]);
+    expect(exposure.source.kindLabel).toBe("Service");
+    expect(exposure.target.kindLabel).toBe("Data asset");
+    expect(exposure.fix).toEqual(broadPath.fix);
   });
 
   it("matches a focused attack path by cve, package, and agent labels", () => {
@@ -793,18 +1071,18 @@ describe("attack path helpers", () => {
     expect(recommendedAttackPathActions(path, nodes)).toEqual([
       {
         title: "Validate the lead finding",
-        detail: "Open the primary CVE evidence first so the exploit chain has a confirmed root cause.",
+        detail: "Review the finding, affected asset, and source evidence before choosing a fix.",
         href: "/findings?cve=CVE-2026-3434",
       },
       {
         title: "Inspect the exposed agent",
         detail: "Review the first affected agent and confirm its connected servers, tools, and configuration trust boundary.",
-        href: "/agents?name=Claude%20Desktop",
+        href: buildGraphInvestigationHref({ rootId: "agent-1", rootLabel: "Claude Desktop" }),
       },
       {
-        title: "Contain credential exposure",
-        detail: "Rotate or scope exposed secrets before you widen blast radius by exploring deeper topology.",
-        href: "/security-graph?lens=mesh",
+        title: "Review credential exposure",
+        detail: "Inspect the credential relationship and its scope before deciding whether to rotate or restrict it.",
+        href: buildGraphInvestigationHref({ rootId: path.source }),
       },
     ]);
   });
@@ -848,7 +1126,7 @@ describe("attack path helpers", () => {
     expect(recommendedAttackPathActions(path, new Map())).toContainEqual({
       title: "Open full graph for neighbor context",
       detail: "Use the full graph when you need broader topology, additional paths, or related assets outside this shortlist.",
-      href: "/security-graph?lens=lineage",
+      href: buildGraphInvestigationHref({ rootId: path.source }),
     });
   });
 
@@ -918,6 +1196,26 @@ describe("mergeAttackPathGraphPages", () => {
       pagination,
     });
 
+  it.each(["scan_id", "tenant_id", "created_at"] as const)("rejects pages from a different %s", field => {
+    const first = page([], [], [], { total: 2, offset: 0, limit: 1, has_more: true });
+    const second = { ...page([], [], [], { total: 2, offset: 1, limit: 1, has_more: false }), [field]: "different" };
+    expect(() => mergeAttackPathGraphPages(first, second)).toThrow(/different snapshot/);
+    expect(first.attack_paths).toEqual([]);
+  });
+
+  it("rejects a replaced generation even when tenant, scan and timestamp match", () => {
+    const first = { ...page([], [], [], { total: 2, offset: 0, limit: 1, has_more: true }), snapshot_generation: "old" };
+    const second = { ...page([], [], [], { total: 2, offset: 1, limit: 1, has_more: false }), snapshot_generation: "new" };
+    expect(() => mergeAttackPathGraphPages(first, second)).toThrow(/different snapshot/);
+  });
+
+  it("rejects a repeated or skipped page", () => {
+    const first = page([], [], [], { total: 4, offset: 0, limit: 1, has_more: true });
+    for (const offset of [0, 2]) {
+      expect(() => mergeAttackPathGraphPages(first, page([], [], [], { total: 4, offset, limit: 1, has_more: true }))).toThrow(/did not advance/);
+    }
+  });
+
   it("appends unique paths/nodes/edges and keeps latest pagination", () => {
     const first = page([path("a", "b", 9)], ["a", "b"], ["e1"], {
       total: 3,
@@ -946,7 +1244,7 @@ describe("mergeAttackPathGraphPages", () => {
 describe("graphPathQueueCounts", () => {
   it("keeps snapshot, materialization, transfer, render, and truncation counts distinct", () => {
     const graph = {
-      attack_paths: [{}, {}, {}],
+      attack_paths: ["a", "b", "c"].map((id) => ({ source: id, target: "z", hops: [id, "z"] })),
       pagination: { total: 84, offset: 0, limit: 3, has_more: true },
       completeness: { returned: 3, total: 84, truncated: true, reason: "path_page_limit" },
       count_metadata: {
@@ -963,8 +1261,50 @@ describe("graphPathQueueCounts", () => {
       materializedPaths: 84,
       derivedPaths: 0,
       returnedRows: 3,
+      queueRows: 3,
       renderedRows: 2,
       truncated: true,
     });
   });
+});
+
+
+describe("bounded root context", () => {
+  it("cannot import unrelated global queue nodes into a root investigation", () => {
+    const graph = { nodes: [{ id: "root" }], edges: [], attack_paths: [], completeness: { truncated: true, returned: 1 } } as unknown as import("@/lib/api-types").UnifiedGraphResponse;
+    const queue = { nodes: Array.from({ length: 6802 }, (_, i) => ({ id: `unrelated-${i}` })), edges: [], attack_paths: [] } as unknown as import("@/lib/api-types").UnifiedGraphResponse;
+    const result = mergeGraphQueueContext(graph, queue, true, false);
+    expect(result.nodes.map((node) => node.id)).toEqual(["root"]);
+    expect(result.completeness).toEqual(graph.completeness);
+    expect(mergeGraphQueueContext(graph, queue, false, false).nodes).toHaveLength(6803);
+  });
+});
+
+
+describe("initial investigation direction", () => {
+  it("keeps account traversal inside outgoing context and finds CVE dependents in reverse", () => {
+    expect(initialInvestigationDirection("account:gcp:northstar-001")).toBe("forward");
+    expect(initialInvestigationDirection("organization:example")).toBe("forward");
+    expect(initialInvestigationDirection("vuln:CVE-2023-45857")).toBe("reverse");
+    expect(initialInvestigationDirection("package:axios")).toBe("both");
+  });
+});
+
+it("counts only authoritative queue paths without inflating the snapshot", () => {
+  const path = (id: string) => ({ source: id, target: "target", hops: [id, "target"], edges: [], composite_risk: 1 }) as unknown as AttackPath;
+  const a = path("a"), b = path("b");
+  const graph = { attack_paths: [a, b], pagination: { total: 100, has_more: true } } as unknown as import("@/lib/api-types").UnifiedGraphResponse;
+  expect(graphPathQueueCounts(graph, 2)).toMatchObject({
+    returnedRows: 2, renderedRows: 2, snapshotTotal: 100, queueRows: 2,
+  });
+});
+
+
+it("never treats an opaque edge identifier as a relationship label", () => {
+  const path = { source: "a", target: "b", hops: ["a", "b"], edges: ["a->b:uses"], composite_risk: 0, summary: "Source relationship",
+    credential_exposure: [], tool_exposure: [], vuln_ids: [] };
+  const unknown = toExposurePathFromAttackPath(path, new Map());
+  expect(unknown.relationships[0]?.relationship).toBe("not_recorded");
+  expect(unknown.edgeIds).toEqual(["a->b:uses"]);
+  expect(toExposurePathFromAttackPath({ ...path, edges: ["uses"] }, new Map()).relationships[0]?.relationship).toBe("uses");
 });

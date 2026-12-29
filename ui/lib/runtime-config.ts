@@ -7,7 +7,7 @@ declare global {
   }
 }
 
-const DEFAULT_API_URL = "http://localhost:8422";
+const DEFAULT_API_URL = process.env.NEXT_PUBLIC_STATIC_DEMO === "1" ? "" : "http://localhost:8422";
 const DEFAULT_SIGN_IN_URL = "/login";
 
 function normalizeApiUrl(value: string | undefined | null): string | undefined {
@@ -51,7 +51,11 @@ export function getConfiguredApiUrl(): string {
 }
 
 export function getDisplayApiUrl(): string {
-  return getConfiguredApiUrl() || DEFAULT_API_URL;
+  const configured = getConfiguredApiUrl();
+  if (typeof window !== "undefined") {
+    return new URL(configured || "/", window.location.origin).href.replace(/\/$/, "");
+  }
+  return configured || DEFAULT_API_URL;
 }
 
 /**

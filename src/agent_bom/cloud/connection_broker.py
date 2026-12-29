@@ -6,7 +6,11 @@ short-lived, read-only cloud session / credential / connection that discovery
 runs against — the control plane never holds long-lived customer keys beyond the
 single encrypted secret per connection, which is decrypted only at broker time.
 
-All four providers are broker-enabled:
+Stored-secret brokers remain backward compatible. Explicit operator-bound Azure
+managed/workload identity and GCP workload identity also use the broker; those
+modes neither decrypt a stored secret nor fall back to ambient credentials.
+
+The stored-secret paths are:
 
 - **AWS** — ``sts:AssumeRole(RoleArn=role_ref, ExternalId=<decrypted
   external_id>)`` returns a ``boto3.Session`` backed by temporary credentials.
@@ -38,7 +42,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from agent_bom.api.connection_crypto import ConnectionSecretError, decrypt_secret
+from agent_bom.api.stored_secrets.binding import CLOUD_CONNECTION, ConnectionSecretError, open_stored_secret
 from agent_bom.cloud.base import CloudDiscoveryError
 
 if TYPE_CHECKING:
@@ -112,7 +116,9 @@ def _broker_aws(record: CloudConnectionRecord, *, session_name: str, duration_se
         raise CloudDiscoveryError("boto3 is required to broker AWS connections. Install with: pip install 'agent-bom[aws]'") from exc
 
     try:
-        external_id = decrypt_secret(record.external_id_encrypted)
+        external_id = open_stored_secret(
+            record.external_id_encrypted, kind=CLOUD_CONNECTION, tenant_id=record.tenant_id, record_id=record.id
+        )
     except ConnectionSecretError as exc:
         # Surface the failure mode, never the ciphertext or key detail.
         raise ConnectionBrokerError(f"Unable to access connection secret for {record.id}: {exc}") from exc
@@ -159,7 +165,7 @@ def _broker_aws(record: CloudConnectionRecord, *, session_name: str, duration_se
         ) from exc
     finally:
         # Drop the plaintext reference as soon as the call returns.
-        external_id = ""
+        del external_id
 
     creds = assumed.get("Credentials", {})
     # The "all regions" sentinel is not a real region — leave the session's
@@ -184,7 +190,7 @@ def _decrypt_or_fail(record: CloudConnectionRecord) -> str:
     clear the local reference as soon as the provider call returns.
     """
     try:
-        return decrypt_secret(record.external_id_encrypted)
+        return open_stored_secret(record.external_id_encrypted, kind=CLOUD_CONNECTION, tenant_id=record.tenant_id, record_id=record.id)
     except ConnectionSecretError as exc:
         # Surface the failure mode, never the ciphertext or key detail.
         raise ConnectionBrokerError(f"Unable to access connection secret for {record.id}: {exc}") from exc
@@ -220,7 +226,7 @@ def _broker_azure(record: CloudConnectionRecord) -> Any:
         raise ConnectionBrokerError(f"Azure credential construction failed for connection {record.id}.") from exc
     finally:
         # Drop the plaintext reference as soon as the credential is built.
-        client_secret = ""
+        del client_secret
 
 
 def _broker_gcp(record: CloudConnectionRecord) -> Any:
@@ -241,7 +247,7 @@ def _broker_gcp(record: CloudConnectionRecord) -> Any:
         key_info = json.loads(key_json)
     except (ValueError, TypeError) as exc:
         # Never echo the key material — only the failure mode.
-        key_json = ""
+        del key_json
         raise ConnectionBrokerError(f"GCP connection {record.id} service-account key is not valid JSON.") from exc
     try:
         return service_account.Credentials.from_service_account_info(key_info, scopes=[_GCP_READONLY_SCOPE])
@@ -250,8 +256,7 @@ def _broker_gcp(record: CloudConnectionRecord) -> Any:
         raise ConnectionBrokerError(f"GCP credential construction failed for connection {record.id}.") from exc
     finally:
         # Drop the plaintext key material and parsed copy as soon as we are done.
-        key_json = ""
-        key_info = {}
+        del key_json, key_info
 
 
 def connect_snowflake_keypair(
@@ -312,7 +317,7 @@ def connect_snowflake_keypair(
     try:
         return snowflake.connector.connect(**conn_kwargs)
     finally:
-        der = b""
+        del der
 
 
 # Bounded connect timeout (seconds) for a brokered database session so a wedged
@@ -361,7 +366,7 @@ def _broker_database(record: CloudConnectionRecord) -> Any:
         ) from exc
     finally:
         # Drop the plaintext DSN reference as soon as the connect returns.
-        dsn = ""  # noqa: F841
+        del dsn
 
 
 def _broker_snowflake(record: CloudConnectionRecord) -> Any:
@@ -402,7 +407,7 @@ def _broker_snowflake(record: CloudConnectionRecord) -> Any:
         logger.warning("Snowflake connection failed for connection %s", record.id)
         raise ConnectionBrokerError(f"Snowflake connection failed for connection {record.id}.") from exc
     finally:
-        pem = ""
+        del pem
 
 
 def broker_session(
@@ -427,7 +432,11 @@ def broker_session(
         CloudDiscoveryError: the provider SDK extra is not installed.
         ValueError: provider is unknown.
     """
+    from agent_bom.cloud.connection_workload import broker_workload, workload_mode
+
     provider = (record.provider or "").strip().lower()
+    if workload_mode(provider, record.auth_params):
+        return broker_workload(record)
     if provider == "aws":
         return _broker_aws(record, session_name=session_name, duration_seconds=duration_seconds)
     if provider == "azure":
@@ -436,6 +445,16 @@ def broker_session(
         return _broker_gcp(record)
     if provider == "snowflake":
         return _broker_snowflake(record)
+    if provider == "databricks":
+        from agent_bom.cloud.databricks_connection import workspace_client, workspace_host
+
+        try:
+            host = workspace_host(record.role_ref)
+            return workspace_client(host, _decrypt_or_fail(record))
+        except ImportError as exc:
+            raise CloudDiscoveryError("Install agent-bom[databricks] for Databricks connections.") from exc
+        except (ValueError, ConnectionSecretError) as exc:
+            raise ConnectionBrokerError("Invalid Databricks workspace or stored credential.") from exc
     if provider in _DATABASE_PROVIDERS:
         return _broker_database(record)
     raise ValueError(f"Unknown connection provider '{record.provider}'.")

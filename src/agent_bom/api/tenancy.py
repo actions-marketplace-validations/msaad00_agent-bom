@@ -2,21 +2,51 @@
 
 from __future__ import annotations
 
-from fastapi import HTTPException, Request
+import os
+from collections.abc import Awaitable, Callable
 
+from fastapi import HTTPException, Request
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import JSONResponse, Response
+
+from agent_bom.api.dashboard_not_found import non_api_not_found
+from agent_bom.api.demo_tenant_guard import demo_tenant_ingest_rejection
+from agent_bom.api.request_tenant import require_request_tenant_id as require_request_tenant_id
+from agent_bom.api.route_policy import route_policy
 from agent_bom.platform_invariants import normalize_tenant_id
 
 
-def require_request_tenant_id(request: Request) -> str:
-    """Return the middleware-established tenant id for an API request.
+async def call_with_request_tenant(
+    request: Request, call_next: RequestResponseEndpoint, *, authenticate: Callable[..., Awaitable[Response]] | None = None
+) -> Response:
+    """Reject incomplete identity before dispatch and restore database context."""
+    try:
+        tenant_id = require_request_tenant_id(request)
+    except HTTPException:
+        return JSONResponse(status_code=500, content={"detail": "Authenticated tenant context is unavailable"})
+    if route_policy(request.method, request.url.path) is None:
+        not_found = non_api_not_found(request.method, request.url.path)
+        if not_found is not None:
+            return not_found
+        return JSONResponse(status_code=403, content={"detail": "Forbidden — operation has no authorization policy"})
+    demo_rejection = demo_tenant_ingest_rejection(request.method, request.url.path, tenant_id)
+    if demo_rejection is not None:
+        return demo_rejection
+    request.state.tenant_id = tenant_id
+    if authenticate is not None:
+        from agent_bom.api.stream_authorization import bind_http_stream_authorization
 
-    Route handlers should not silently invent the default tenant. The API
-    middleware owns that fallback so a missing request tenant fails closed
-    instead of crossing into the single-tenant bucket by accident.
-    """
-    if not hasattr(request.state, "tenant_id"):
-        raise HTTPException(status_code=500, detail="Authenticated tenant context is unavailable")
-    return normalize_tenant_id(str(request.state.tenant_id))
+        bind_http_stream_authorization(request, authenticate)
+    if not os.environ.get("AGENT_BOM_POSTGRES_URL"):
+        return await call_next(request)
+
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+
+    token = set_current_tenant(tenant_id)
+    try:
+        return await call_next(request)
+    finally:
+        reset_current_tenant(token)
 
 
 # Legacy SDK bodies carry the schema default rather than a real tenant. Treat it

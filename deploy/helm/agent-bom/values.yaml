@@ -33,17 +33,17 @@
 
 image:
   repository: agentbom/agent-bom
-  tag: "0.102.0"
+  tag: "0.116.0"
   pullPolicy: IfNotPresent
 
 uiImage:
   repository: agentbom/agent-bom-ui
-  tag: "0.102.0"
+  tag: "0.116.0"
   pullPolicy: IfNotPresent
 
 runtimeImage:
   repository: agentbom/agent-bom
-  tag: "0.102.0"
+  tag: "0.116.0"
   pullPolicy: IfNotPresent
 
 # Cloud-SDK collector image (issue #4239). Ships the boto3/azure/google/snowflake
@@ -57,7 +57,7 @@ runtimeImage:
 # `image.tag`.
 collectorImage:
   repository: agentbom/agent-bom-collector
-  tag: "0.102.0"
+  tag: "0.116.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -83,7 +83,7 @@ tests:
   includeUi: true
   image:
     repository: agentbom/agent-bom
-    tag: "0.102.0"
+    tag: "0.116.0"
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -92,6 +92,19 @@ tests:
     limits:
       cpu: 100m
       memory: 128Mi
+
+# ─── NVD API key (optional) ──────────────────────────────────────────────────
+# Raises the NVD rate limit from 5 to 50 requests per 30s and widens the
+# `db update --source nvd` window from 14 to 120 days. Leave `name` empty to
+# run keyless. The key is read only from an existing Kubernetes Secret
+# (`kubectl create secret generic nvd-api --from-literal=NVD_API_KEY=...`);
+# the chart has no plaintext value. It is injected as NVD_API_KEY into the
+# scanner CronJob and the control-plane API, and agent-bom sends it only as
+# the `apiKey` header to services.nvd.nist.gov.
+nvdApiKey:
+  existingSecret:
+    name: ""
+    key: NVD_API_KEY
 
 scanner:
   enabled: true
@@ -111,8 +124,9 @@ scanner:
   # collectors (workloads, NetworkPolicy, RBAC, optional node config) over the
   # native service-account transport — no kubectl, no image discovery. It is
   # bound to the scanner service account, which carries the least-privilege
-  # read-only ClusterRole (get/list on pods/namespaces/nodes/networkpolicies/
-  # RBAC; no secrets, no mutation, no nodes/proxy).
+  # read-only ClusterRole (get/list on pods/namespaces/nodes/services/
+  # endpointslices/ingresses/networkpolicies/RBAC; no secrets, no mutation,
+  # no nodes/proxy).
   kspm:
     enabled: false
     schedule: "0 */6 * * *"
@@ -273,8 +287,13 @@ monitor:
 # ─────────────────────────────────────────────────────────────────────────────
 gateway:
   enabled: false
-  replicas: 2
+  # local: one writer with a restart-stable PVC. postgres: shared delivery
+  # leases for a tenant-bound replica set; requires a migrated shared DB and
+  # a dedicated control-plane delivery credential in gateway.envFrom.
+  auditBackend: local
+  replicas: 1
   autoscaling:
+    # Requires auditBackend: postgres. Local file delivery remains single-writer.
     enabled: false
     minReplicas: 2
     maxReplicas: 6
@@ -312,6 +331,14 @@ gateway:
     # Optional URL for --from-control-plane discovery.
     # Example: https://agent-bom.internal.example.com
     url: ""
+  # Writable state for local delivery. Shared Postgres delivery needs no PVC.
+  stateDir: /tmp/agent-bom
+  # Local delivery uses one writer and Recreate rollouts. Keep disabled for
+  # shared Postgres delivery; never mount one local spool into multiple pods.
+  persistence:
+    enabled: false
+    existingClaim: ""
+    mountPath: /var/lib/agent-bom
   # Optional runtime policy JSON path (mounted via extraVolumes + extraVolumeMounts).
   policyPath: ""
   # In-process policy file reload interval; requires policyPath when > 0.
@@ -327,6 +354,18 @@ gateway:
   runtimeRateLimitPerTenantPerMinute: 0
   # Fail closed unless runtime rate limiting uses a shared backend.
   requireSharedRateLimit: false
+  # Opt-in graph-derived runtime enforcement. The global default remains off.
+  # bundleUrl must target GET /v1/graph/correlations/{id}/runtime-facts and the
+  # signing key file must be mounted through extraVolumes/extraVolumeMounts.
+  graphReachability:
+    enforcement: "off"
+    bundleUrl: ""
+    tenant: default
+    signingKeyFile: ""
+    pollSeconds: 30
+    # allow preserves legacy missing-evidence behavior. deny is explicit strict
+    # fail-closed mode and requires a valid, content-bound, complete v2 bundle.
+    failureMode: "allow"
   # Canonical managed client-profile enforcement. Set profileEnvironment when
   # using warn/enforce. Enforced gateways must share the control plane's
   # authoritative Postgres identity/profile store. Set gateway.envFrom to the
@@ -338,6 +377,11 @@ gateway:
   profileEnforcement: "off"
   profileEnvironment: ""
   profileIssuer: "agent-bom"
+  # Poisoned tool descriptions / injected tool results. "alert" (default)
+  # audits detections and forwards traffic unchanged; "enforce" strips
+  # poisoned tools from tools/list and withholds injected results.
+  # See docs/RUNTIME_FAIL_MODES.md.
+  injectionMode: "alert"
   # OCR-scan image responses for leaked credentials/PII.
   detectVisualLeaks: false
   # Allow startup to continue when OCR runtime support is unavailable.
@@ -352,6 +396,7 @@ gateway:
   #
   # Where `agent-bom-gateway-auth` contains:
   #   AGENT_BOM_GATEWAY_BEARER_TOKEN=<token for incoming gateway clients>
+  #   AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT=<absolute ISO-8601 UTC expiry within one hour>
   #   AGENT_BOM_CONTROL_PLANE_TOKEN=<token for gateway control-plane discovery>
   env: []
   envFrom: []
@@ -446,10 +491,41 @@ teardownHooks:
 
 controlPlane:
   enabled: false
+  # Ingress-only policy for the API and UI pods: their own namespace and the
+  # ingress controller namespaces below may connect; other namespaces may not.
+  # Egress is untouched. Add monitoring or mesh namespaces via additionalIngress.
+  networkPolicy:
+    enabled: true
+    ingressNamespaces:
+      - ingress-nginx
+    # Sources outside the cluster admitted to the API and UI ports, for a
+    # NodePort or LoadBalancer Service: the client or load balancer ranges, or
+    # the node CIDRs when externalTrafficPolicy is Cluster (traffic arrives
+    # from the node). A NodePort or LoadBalancer Service with neither these nor
+    # additionalIngress fails rendering, since the policy would drop its traffic.
+    ingressCIDRs: []
+    additionalIngress: []
+    # Worker pods (controlPlane.worker) admit no peer ingress by default; their
+    # port answers kubelet probes only. Add rules here, e.g. for metrics scraping.
+    workerAdditionalIngress: []
   # Provider label for diagnostics and evidence only. It never changes the
   # PostgreSQL protocol contract or upgrades compatibility into certification.
   postgres:
     provider: auto
+    # Per API or worker process: the main agent_bom_app pool keeps minSize
+    # connections open and grows to maxSize; small fixed pools (admission 4,
+    # idempotency 4, maintenance 4) and up to 4 graph builds come on top.
+    pool:
+      minSize: 2
+      maxSize: 20
+    # Role CONNECTION LIMITs the migration Job applies after every upgrade
+    # (raised, never lowered). 0 derives each from pool.maxSize and the largest
+    # API plus worker replica count, including the 25% rolling-update surge;
+    # a value below that demand fails rendering. Postgres max_connections must
+    # cover both limits plus its reserved connections.
+    connectionLimits:
+      app: 0
+      maintenance: 0
     verification:
       enabled: true
       hooks: post-install,post-upgrade
@@ -488,6 +564,19 @@ controlPlane:
     enabled: false
     maxConcurrency: 4
     # pollSeconds: 60
+  # Correlate each completed multi-target scan batch into one immutable graph
+  # snapshot. Enabled by default only affects supported durable job/graph stores;
+  # in-memory and experimental Neptune backends no-op with a bounded metric.
+  # Automatic runs require fresh evidence and never infer cohorts from source
+  # labels, mutable tags, or tenant-latest snapshots.
+  autoCorrelation:
+    enabled: true
+    maxAgeHours: 168
+  # Structured logs for the API and worker pods. When true, sets
+  # AGENT_BOM_LOG_JSON=1: every line, including the startup summary and the
+  # Uvicorn access log (queries stripped), is one JSON object. Off by default.
+  logging:
+    json: false
   serviceMesh:
     enabled: false
     provider: istio
@@ -514,7 +603,7 @@ controlPlane:
       annotations: {}
       folder: agent-bom
     prometheusRule:
-      enabled: true
+      enabled: false
       namespace: ""
       labels: {}
       annotations: {}
@@ -551,6 +640,34 @@ controlPlane:
       # IRSA for async findings export to customer S3 (set eks.amazonaws.com/role-arn).
       annotations: {}
       automountServiceAccountToken: true
+    # Source address for authentication failure limits. Behind an ingress the
+    # API sees only the ingress pods, so without these every client shares one
+    # budget and about ten bad logins refuse everyone, including valid keys.
+    # hops: trusted proxies appending to X-Forwarded-For (usually 1).
+    # cidrs: networks the API sees those proxies connect from (pod or node
+    # CIDRs). Enabling controlPlane.ingress without them fails rendering, unless
+    # fromSecret reads both from the Secret named in secretName (keys
+    # AGENT_BOM_TRUSTED_PROXY_HOPS and AGENT_BOM_TRUSTED_PROXY_CIDRS; a pod whose
+    # Secret lacks either does not start), or sharedSourceAccepted records that
+    # one shared budget is intended.
+    trustedProxy:
+      hops: 0
+      cidrs: []
+      fromSecret: false
+      secretName: ""
+      sharedSourceAccepted: false
+    # A clustered or production API (more than one replica, HPA or KEDA, or
+    # AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT / AGENT_BOM_DEPLOYMENT_ENV=production)
+    # listening beyond loopback refuses to start unless requests are attested:
+    # trusted-proxy auth (AGENT_BOM_TRUST_PROXY_AUTH=1 with
+    # AGENT_BOM_TRUST_PROXY_AUTH_SECRET and AGENT_BOM_TRUST_PROXY_AUTH_ISSUER)
+    # or app-native mTLS (AGENT_BOM_TLS_CERT_FILE, _KEY_FILE, _CLIENT_CA_FILE,
+    # _REQUIRE_CLIENT_CERT). Rendering fails when api.env shows neither, unless
+    # fromSecret records that a Secret in api.envFrom supplies them.
+    listenerAttestation:
+      fromSecret: false
+    # Shared-state guards use the largest initial/scaler/fallback count, not
+    # merely the number of pods present at installation time.
     replicas: 2
     autoscaling:
       enabled: false
@@ -593,6 +710,18 @@ controlPlane:
     env:
       - name: AGENT_BOM_API_LOCAL_PATH_SCANS
         value: "disabled"
+      # Surfaces that use the API pod's own credentials stay off unless set here;
+      # they then answer admins only. See docs/AUTH_SSO.md "Server credentials".
+      # - name: AGENT_BOM_API_K8S_SCANS            # k8s scans + KSPM live posture
+      #   value: "1"
+      # - name: AGENT_BOM_API_K8S_CONTEXTS         # contexts a request may select
+      #   value: "staging"
+      # - name: AGENT_BOM_API_CONNECTOR_SCANS      # Jira/ServiceNow/Slack env tokens
+      #   value: "1"
+      # - name: AGENT_BOM_API_MODEL_HUB_CREDENTIALS
+      #   value: "1"
+      # - name: AGENT_BOM_AMBIENT_CREDENTIALS_TENANT  # multi-tenant: owning tenant
+      #   value: "platform"
       # Retention knobs (global default, optional per-tenant JSON overrides, analytics cap).
       # Per-tenant overrides can also be persisted via the control-plane tenant retention store.
       # - name: AGENT_BOM_GRAPH_RETENTION_DAYS
@@ -607,6 +736,14 @@ controlPlane:
       #   value: "250000"
       # - name: AGENT_BOM_ANALYTICS_MAX_PACKAGES
       #   value: "500000"
+      # Durable export workers use a separate bounded pool (0 makes an API-only producer).
+      # - name: AGENT_BOM_API_REPORT_WORKERS
+      #   value: "2"
+      # Local artifacts across replicas require a shared mount plus an explicit acknowledgement:
+      # - name: AGENT_BOM_REPORT_ARTIFACT_DIR
+      #   value: "/mnt/shared/report-artifacts"
+      # - name: AGENT_BOM_REPORT_ARTIFACT_SHARED
+      #   value: "1"
       # Async findings exports: upload completed artifacts to customer S3 (IRSA recommended).
       # - name: AGENT_BOM_REPORT_S3_BUCKET
       #   value: "my-org-agent-bom-reports"
@@ -621,12 +758,29 @@ controlPlane:
       enabled: true
       type: ClusterIP
       annotations: {}
+    # Allow headroom for graph and scan payloads, response caching, and concurrent
+    # cold reads. Measure peak resident memory against the deployed inventory.
+    # Push sizing: peak API memory during POST /v1/results/push grows with the
+    # estate in the push, far faster than the body size. Measured peaks
+    # (scripts/qualification/performance.py, one push in flight):
+    #   agents  body     SQLite   Postgres
+    #   25      <1 MB    335 MB   333 MB
+    #   1,000   3.8 MB   730 MB   789 MB
+    #   5,000   18 MB    2.4 GB   4.1 GB   (116,907 package instances)
+    # The 2Gi default fits pushes of about 1,000 agents. At 5,000 agents a 2Gi
+    # pod was OOM-killed on both backends (committed data recovered after the
+    # restart). For ~5,000 agents per push set at least 3Gi on SQLite or 5Gi
+    # on Postgres, or split the estate into smaller pushes. The 192 MiB
+    # AGENT_BOM_API_RESULT_PUSH_MAX_BYTES default is a body cap, not a sizing
+    # promise: no listed limit parses a push that large. With
+    # controlPlane.worker.enabled the queued ingest runs on worker pods, which
+    # need the same envelope.
     resources:
       requests:
-        memory: "256Mi"
+        memory: "512Mi"
         cpu: "100m"
       limits:
-        memory: "1Gi"
+        memory: "2Gi"
         cpu: "1000m"
     livenessProbe:
       httpGet:
@@ -634,25 +788,99 @@ controlPlane:
         port: http
       initialDelaySeconds: 10
       periodSeconds: 30
-    # /readyz goes 503 as soon as graceful shutdown begins so the service
-    # endpoint drains before Kubernetes sends SIGTERM. The drain window is
-    # AGENT_BOM_SHUTDOWN_DRAIN_SECONDS (default 25s); keep that under
-    # terminationGracePeriodSeconds so the pod exits cleanly.
+      timeoutSeconds: 5
+      failureThreshold: 3
+    # /readyz returns 503 from the moment SIGTERM arrives; the API pod's
+    # pre-stop sleep (controlPlane.api.shutdown) lets the Service endpoint
+    # drain before that. At start-up it also stays 503 (current_graph_prewarming)
+    # while recent tenants' current graphs are built, for at most
+    # AGENT_BOM_CURRENT_GRAPH_PREWARM_READY_SECONDS (default 120s), so no read is
+    # routed to a cold replica. Liveness and the startupProbe use /health and
+    # never wait on that warm-up.
     readinessProbe:
       httpGet:
         path: /readyz
         port: http
       initialDelaySeconds: 5
       periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
     startupProbe:
       httpGet:
         path: /health
         port: http
       failureThreshold: 18
       periodSeconds: 5
-    # Leaves a 5s margin over the default 25s drain window for in-flight
-    # requests to finish before Kubernetes force-kills the pod.
-    terminationGracePeriodSeconds: 30
+      timeoutSeconds: 5
+    # Termination: the pod keeps serving for preStopSleepSeconds while
+    # Kubernetes removes it from Service endpoints, then SIGTERM stops the
+    # listener, in-flight requests get up to gracefulShutdownSeconds, and
+    # background work (scans, report jobs) up to drainSeconds. Their sum plus
+    # 5 s must fit terminationGracePeriodSeconds, or rendering fails.
+    shutdown:
+      preStopSleepSeconds: 10
+      gracefulShutdownSeconds: 10
+      drainSeconds: 25
+    terminationGracePeriodSeconds: 60
+  # Optional scan/ingest worker split. When enabled, a second Deployment runs
+  # the API image with AGENT_BOM_API_ROLE=worker: it drains the shared Postgres
+  # scan_dispatch_queue (scan jobs and queued pushed-result ingest) and binds
+  # the HTTP port only for probes. No Service or Ingress routes to it. API pods
+  # switch to AGENT_BOM_API_ROLE=api (serve HTTP, no claim loop), and both get
+  # AGENT_BOM_DISTRIBUTED_SCANS=1. Requires controlPlane.postgresSecrets.enabled.
+  # Image, args, env, envFrom, Postgres Secrets, service account, security
+  # context, volumes and probes are inherited from controlPlane.api.
+  worker:
+    enabled: false
+    replicas: 2
+    autoscaling:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: null
+      behavior: {}
+      # KEDA scaling on claimable queue depth (postgresql trigger). Replaces the
+      # CPU HPA when enabled. The query counts rows a worker can claim: pending,
+      # or running with an expired lease.
+      keda:
+        enabled: false
+        pollingIntervalSeconds: 30
+        cooldownSeconds: 300
+        # Claimable jobs per worker replica before scaling out.
+        queueDepthPerReplica: "4"
+        # Required: a TriggerAuthentication (or ClusterTriggerAuthentication)
+        # whose `connection` parameter is a Postgres URL for the MAINTENANCE
+        # role with the RLS bypass flag set, for example
+        #   postgresql://agent_bom_maintenance:...@host:5432/agent_bom?sslmode=require&options=-c%20app.bypass_rls%3D1
+        # scan_dispatch_queue is under forced row-level security; the app role,
+        # or a session without app.bypass_rls=1, counts zero rows and the
+        # worker would never scale out.
+        authenticationRef:
+          name: ""
+          kind: TriggerAuthentication
+        triggers: []  # set non-empty to fully replace the default queue-depth trigger
+        fallback:
+          failureThreshold: 3
+          replicas: 2
+        advanced: {}
+    # Workers parse queued pushes and run scans: keep at least the API envelope.
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "100m"
+      limits:
+        memory: "2Gi"
+        cpu: "1000m"
+    # Empty falls back to the chart-wide nodeSelector / tolerations / affinity.
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    # Worker-only env appended after controlPlane.api.env.
+    extraEnv: []
+    # Covers controlPlane.api.shutdown graceful and drain seconds plus 5 s;
+    # workers serve no Service, so they skip the pre-stop sleep.
+    terminationGracePeriodSeconds: 45
   ui:
     enabled: true
     replicas: 2
@@ -685,18 +913,23 @@ controlPlane:
         port: http
       initialDelaySeconds: 10
       periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 3
     readinessProbe:
       httpGet:
         path: /
         port: http
       initialDelaySeconds: 5
       periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
     startupProbe:
       httpGet:
         path: /
         port: http
       failureThreshold: 18
       periodSeconds: 5
+      timeoutSeconds: 5
   ingress:
     enabled: false
     className: ""
@@ -858,6 +1091,8 @@ livenessProbe:
     port: protect
   initialDelaySeconds: 5
   periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 readinessProbe:
   httpGet:
@@ -865,6 +1100,8 @@ readinessProbe:
     port: protect
   initialDelaySeconds: 2
   periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 startupProbe:
   httpGet:
@@ -872,6 +1109,7 @@ startupProbe:
     port: protect
   failureThreshold: 12
   periodSeconds: 5
+  timeoutSeconds: 5
 
 networkPolicy:
   enabled: true

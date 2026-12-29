@@ -37,16 +37,31 @@ if [ -z "$VERSION" ]; then
 fi
 python scripts/bump-version.py "$VERSION" --check || fail=1
 
+step "exact main SHA has completed full CI and runtime acceptance"
+CANDIDATE_SHA="$(git rev-parse HEAD)"
+RELEASE_REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+for workflow in ci.yml runtime-acceptance.yml; do
+  python scripts/check_release_main_ci.py --repo "$RELEASE_REPO" --sha "$CANDIDATE_SHA" --workflow "$workflow" || fail=1
+done
+
 step "tag is new + changelog documents it"
 # Every check above answers "are the managed files consistent with the version
 # string I was handed?" — none of them asks whether that version already
 # shipped. This script printed "safe to tag" for 0.99.0 five days after
 # v0.99.0 was tagged and published, with 24 commits since.
 python scripts/check_release_tag_is_new.py "$VERSION" || fail=1
+python scripts/assemble_changelog.py --check --expect-empty || fail=1
+python scripts/render_release_highlights.py --tag "$VERSION" || fail=1
+
+step "release-time artifacts (pull requests do not regenerate these)"
+python scripts/product_metrics_snapshot.py --check --release || fail=1
 python scripts/check_release_consistency.py || fail=1
 python scripts/check_product_surface_contract.py || fail=1
 python scripts/export_openapi.py --check || fail=1
 python scripts/generate_agent_capability_manifest.py --check || fail=1
+
+step "bundled ATLAS catalog freshness (ignore operator caches)"
+AGENT_BOM_ATLAS_CATALOG_MODE=bundled python -m agent_bom db framework-status --framework atlas --stale-after-days 180 --fail-on-stale --format json || fail=1
 
 if [ "$fail" -ne 0 ]; then
   printf '\nPRE-FLIGHT FAILED — do NOT push a release tag.\n' >&2

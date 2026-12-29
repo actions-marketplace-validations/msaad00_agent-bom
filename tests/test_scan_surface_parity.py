@@ -29,6 +29,7 @@ from agent_bom.models import (
     TransportType,
     Vulnerability,
 )
+from agent_bom.output.report_packing import load_report_document
 
 
 def _trunc(s: str) -> str:
@@ -113,10 +114,11 @@ async def test_mcp_scan_emits_graph_derived_categories():
     result = await scan_impl(
         config_path="/tmp/estate",
         offline=True,
+        detail="full",
         _run_scan_pipeline=_pipeline,
         _truncate_response=_trunc,
     )
-    payload = json.loads(result)
+    payload = load_report_document(json.loads(result))
     cats = _categories_from_json(payload)
     assert "COMBINATION" in cats, f"MCP dropped graph-derived category; got {cats}"
     assert "CVE" in cats
@@ -139,6 +141,7 @@ async def test_mcp_matches_api_categories():
         await scan_impl(
             config_path="/tmp/estate",
             offline=True,
+            detail="full",
             _run_scan_pipeline=_pipeline,
             _truncate_response=_trunc,
         )
@@ -189,7 +192,7 @@ def test_default_cli_scan_surfaces_combination():
     # critical finding is a failed security verdict.
     assert result.exit_code == 1, result.output
     # The console prints a status banner before the JSON document.
-    payload = json.loads(result.output[result.output.index("{") :])
+    payload = load_report_document(json.loads(result.output[result.output.index("{") :]))
     cats = _categories_from_json(payload)
     assert "COMBINATION" in cats, f"default CLI dropped graph-derived category; got {cats}"
     # Graph-derived findings and dependency reachability share the same graph
@@ -207,7 +210,7 @@ async def test_mcp_verify_integrity_populates_the_model_verdict(monkeypatch):
     provenance at all — so an MCP caller asking for verification got a scan with
     no verdict in it.
     """
-    import agent_bom.integrity as integrity_mod
+    from agent_bom import integrity as integrity_mod
     from agent_bom.mcp_tools.scanning import scan_impl
 
     agents, brs = _seeded_estate()
@@ -230,6 +233,7 @@ async def test_mcp_verify_integrity_populates_the_model_verdict(monkeypatch):
             offline=False,
             auto_update_db=False,
             verify_integrity=True,
+            detail="full",
             _run_scan_pipeline=_pipeline,
             _truncate_response=_trunc,
         )
@@ -245,7 +249,7 @@ async def test_mcp_verify_integrity_populates_the_model_verdict(monkeypatch):
 @pytest.mark.asyncio
 async def test_verify_packages_fetches_each_identity_once_and_applies_to_every_instance(monkeypatch):
     """One derivation for the whole estate: dedup by identity, apply to all copies."""
-    import agent_bom.integrity as integrity_mod
+    from agent_bom import integrity as integrity_mod
     from agent_bom.integrity import verify_packages
 
     calls: list[str] = []
@@ -285,7 +289,7 @@ async def test_registry_outage_is_not_recorded_as_an_absent_attestation(monkeypa
     to ``bool(False)`` publishes "we asked and the answer was no" — the verdict a
     release gate blocks on — from an outage.
     """
-    import agent_bom.integrity as integrity_mod
+    from agent_bom import integrity as integrity_mod
     from agent_bom.integrity import verify_packages
 
     async def _integrity(_package, _client):
@@ -319,7 +323,7 @@ async def test_registry_outage_is_not_recorded_as_an_absent_attestation(monkeypa
 )
 async def test_provenance_status_maps_to_the_verdict_it_earns(monkeypatch, status, expected_attested):
     """Only an answered question yields a boolean."""
-    import agent_bom.integrity as integrity_mod
+    from agent_bom import integrity as integrity_mod
     from agent_bom.integrity import verify_packages
 
     async def _integrity(_package, _client):
@@ -368,3 +372,70 @@ def test_default_cli_toxic_count_is_single_honest_number():
     # The legacy "N detected (…critical, …high)" wording must not appear; the
     # single reconciled toxic line uses "finding(s)".
     assert "detected (" not in result.output
+
+
+def _cli_json_with_injected_path(edges: list[str]) -> dict:
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from agent_bom.cli import main
+    from agent_bom.graph import attack_path_fusion
+    from agent_bom.graph.builder import _package_node_id_from_parts
+    from agent_bom.graph.container import AttackPath
+
+    agents, brs = _seeded_estate()
+    pkg = agents[0].mcp_servers[0].packages[0]
+    real_fusion = attack_path_fusion.apply_attack_path_fusion
+
+    def fusion_with_injected_path(graph):
+        stats = real_fusion(graph)
+        package_node = _package_node_id_from_parts(pkg.name, pkg.version, pkg.ecosystem, pkg.purl)
+        assert package_node in graph.nodes, sorted(n for n in graph.nodes if n.startswith("pkg:"))
+        graph.attack_paths.append(
+            AttackPath(
+                source="agent:assistant",
+                target="vuln:CVE-2024-9999",
+                hops=["agent:assistant", "server:gh", package_node, "vuln:CVE-2024-9999"],
+                edges=edges,
+                vuln_ids=["CVE-2024-9999"],
+            )
+        )
+        return stats
+
+    with (
+        patch("agent_bom.cli.agents.discover_all", return_value=agents),
+        patch("agent_bom.cli.agents.scan_agents_sync", return_value=brs),
+        patch("agent_bom.cli.agents.extract_packages", return_value=[pkg]),
+        patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=None),
+        patch("agent_bom.vex.is_vex_suppressed", return_value=False),
+        patch.object(attack_path_fusion, "apply_attack_path_fusion", fusion_with_injected_path),
+    ):
+        result = CliRunner().invoke(main, ["scan", "--no-auto-update-db", "--format", "json"], catch_exceptions=False)
+    return load_report_document(json.loads(result.output[result.output.index("{") :]))
+
+
+def _cve_rows(payload: dict) -> tuple[dict, dict]:
+    (blast_row,) = [row for row in payload["blast_radius"] if row.get("vulnerability_id") == "CVE-2024-9999"]
+    (finding_row,) = [row for row in payload["findings"] if row.get("finding_type") == "CVE" and row.get("cve_id") == "CVE-2024-9999"]
+    return blast_row, finding_row
+
+
+def test_default_cli_scan_projects_evidence_bearing_graph_path_onto_rows():
+    blast_row, finding_row = _cve_rows(_cli_json_with_injected_path(["invoked", "depends_on", "vulnerable_to"]))
+
+    assert blast_row["graph_reachable"] is True
+    assert blast_row["graph_min_hop_distance"] == 2
+    assert blast_row["graph_reachable_from_agents"] == ["agent:assistant"]
+    assert finding_row["graph_reachable"] is True
+    assert finding_row["graph_reachable_from_agents"] == ["agent:assistant"]
+
+
+def test_default_cli_scan_labels_topology_only_graph_path_likely():
+    blast_row, finding_row = _cve_rows(_cli_json_with_injected_path(["uses", "depends_on", "vulnerable_to"]))
+
+    assert blast_row["graph_reachable"] is True
+    assert blast_row["graph_min_hop_distance"] == 2
+    assert finding_row["graph_reachable"] is True
+    assert blast_row["reachability"] == "likely"
+    assert finding_row["reachability"] == "likely"

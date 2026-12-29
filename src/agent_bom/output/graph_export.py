@@ -1,13 +1,8 @@
 """Export transitive dependency graphs in standalone formats.
 
-Loads a saved ``agent-bom scan --format json`` report and rebuilds the
-agent → server → package → CVE graph for export as:
-
-- **JSON** — machine-readable nodes/edges list
-- **DOT** — Graphviz (render with ``dot -Tsvg deps.dot -o deps.svg``)
-- **Mermaid** — embed in markdown, GitHub issues, Notion, etc.
-- **GraphML** — yEd / Gephi / NetworkX compatible, with AIBOM-typed attributes
-- **Neo4j Cypher** — importable into Neo4j with AIBOM node labels and relationships
+Rebuild the agent → server → package → CVE graph from a saved scan report.
+Formats: JSON nodes/edges, Graphviz DOT, Mermaid, GraphML and Neo4j Cypher.
+GraphML and Cypher retain typed AIBOM attributes and relationships.
 
 Usage::
 
@@ -24,7 +19,16 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Union
 
+from agent_bom.canonical_ids import mcp_server_graph_id_for
+from agent_bom.constants import is_credential_key
+from agent_bom.core.severity import SEVERITY_THRESHOLD_LABELS, severity_band_rank
+from agent_bom.graph.agent_projection import AgentScope, inventory_label, inventory_scope, repository_manifest_node_id
+from agent_bom.graph.compat import export_entity_type
 from agent_bom.output.finding_views import sanitize_output_text, with_output_sanitizer_cache
+from agent_bom.output.package_attributes import _package_node_attributes
+from agent_bom.output.report_packing import load_report_document
+from agent_bom.output.technique_evidence import copy_atlas_graph_receipts
+from agent_bom.output.unified_projection import merge_unified_graph
 from agent_bom.security import sanitize_sensitive_payload
 
 # ── Internal graph representation ──────────────────────────────────────────────
@@ -49,13 +53,23 @@ class _Node:
 
 
 class _Edge:
-    __slots__ = ("source", "target", "kind", "evidence")
+    """Canonical relationship with a legacy JSON kind for older consumers."""
 
-    def __init__(self, source: str, target: str, kind: str, evidence: dict[str, Any] | None = None) -> None:
+    __slots__ = ("source", "target", "kind", "relationship", "evidence")
+
+    def __init__(
+        self, source: str, target: str, kind: str, evidence: dict[str, Any] | None = None, relationship: str | None = None
+    ) -> None:
         self.source = source
         self.target = target
         self.kind = kind
+        self.relationship = relationship or kind
         self.evidence = _compact_attributes(evidence)
+
+    @property
+    def display_kind(self) -> str:
+        """Do not present a legacy platform label as physical hosting."""
+        return self.relationship if self.relationship == "platform_for" else self.kind
 
 
 class DepGraph:
@@ -64,7 +78,8 @@ class DepGraph:
     def __init__(self) -> None:
         self._nodes: dict[str, _Node] = {}
         self._edges: list[_Edge] = []
-        self._edge_set: set[tuple[str, str, str]] = set()
+        self._edge_set: dict[tuple[str, str, str], _Edge] = {}
+        self._relationships: set[tuple[str, str, str]] = set()
 
     def add_node(self, node_id: str, label: str, kind: str, severity: str = "", attributes: dict[str, Any] | None = None) -> None:
         if node_id not in self._nodes:
@@ -72,11 +87,18 @@ class DepGraph:
         elif attributes:
             self._nodes[node_id].attributes.update(_compact_attributes(attributes))
 
-    def add_edge(self, source: str, target: str, kind: str, evidence: dict[str, Any] | None = None) -> None:
+    def add_edge(
+        self, source: str, target: str, kind: str, evidence: dict[str, Any] | None = None, relationship: str | None = None
+    ) -> None:
         key = (source, target, kind)
-        if key not in self._edge_set:
-            self._edge_set.add(key)
-            self._edges.append(_Edge(source, target, kind, evidence))
+        stored = self._edge_set.get(key)
+        configured_by = (evidence or {}).get("configured_by")
+        if stored is None:
+            self._edge_set[key] = _Edge(source, target, kind, evidence, relationship)
+            self._edges.append(self._edge_set[key])
+            self._relationships.add((source, target, self._edge_set[key].relationship))
+        elif isinstance(configured_by, list):
+            stored.evidence["configured_by"] = sorted({*stored.evidence.get("configured_by", []), *configured_by})
 
     @property
     def nodes(self) -> list[_Node]:
@@ -85,6 +107,9 @@ class DepGraph:
     @property
     def edges(self) -> list[_Edge]:
         return list(self._edges)
+
+    def has_relationship(self, source: str, target: str, relationship: str) -> bool:
+        return (source, target, relationship) in self._relationships
 
     def node_count(self) -> int:
         return len(self._nodes)
@@ -138,20 +163,19 @@ def _sanitized_graph(graph: DepGraph) -> DepGraph:
             target,
             sanitize_output_text(edge.kind),
             evidence=evidence if isinstance(evidence, dict) else {},
+            relationship=sanitize_output_text(edge.relationship),
         )
     return safe
 
 
 def _credential_names_from_server(server: dict[str, Any]) -> list[str]:
     env_vars = server.get("credential_env_vars")
-    if isinstance(env_vars, list):
-        return sorted({str(item) for item in env_vars if str(item).strip()})
-    env = server.get("env")
-    if not isinstance(env, dict):
-        return []
-    from agent_bom.constants import is_credential_key
-
-    return sorted({key for key in env if is_credential_key(key)})
+    if not isinstance(env_vars, list):
+        env = server.get("env")
+        env_vars = [key for key in env if is_credential_key(key)] if isinstance(env, dict) else []
+    embedded = server.get("embedded_credential_names", [])
+    embedded = embedded if isinstance(embedded, list) else []
+    return sorted({item for item in [*env_vars, *embedded] if isinstance(item, str) and item.strip()})
 
 
 def _tool_names_from_server(server: dict[str, Any]) -> list[str]:
@@ -183,48 +207,29 @@ def _agent_node_attributes(agent: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _package_node_attributes(pkg: dict[str, Any]) -> dict[str, Any]:
-    raw_version_provenance = pkg.get("version_provenance")
-    version_provenance: dict[str, Any]
-    if isinstance(raw_version_provenance, dict):
-        version_provenance = raw_version_provenance
-    else:
-        discovery = pkg.get("discovery_provenance")
-        if isinstance(discovery, dict) and isinstance(discovery.get("version_provenance"), dict):
-            version_provenance = discovery["version_provenance"]
-        else:
-            version_provenance = {}
-    version_source = version_provenance.get("version_source") or pkg.get("version_source")
-    version_confidence = version_provenance.get("confidence") or pkg.get("version_confidence")
-    return _compact_attributes(
-        {
-            "name": pkg.get("name"),
-            "version": pkg.get("version"),
-            "ecosystem": pkg.get("ecosystem"),
-            "purl": pkg.get("purl"),
-            "version_source": version_source,
-            "version_confidence": version_confidence,
-            "version_provenance": version_provenance,
-        }
-    )
-
-
 def build_graph_from_scan_data(data: dict[str, Any]) -> DepGraph:
     """Build a :class:`DepGraph` from an in-memory scan JSON report."""
     graph = DepGraph()
 
     for agent in data.get("agents", []):
-        agent_name = agent.get("name", "unknown-agent")
+        scope = inventory_scope(agent)
         source = agent.get("source") or "local"
-        source_id = f"provider:{source}"
-        graph.add_node(source_id, source, "provider", attributes={"provider": source})
-
-        agent_id = f"agent:{agent_name}"
-        graph.add_node(agent_id, agent_name, "agent", attributes=_agent_node_attributes(agent))
-        graph.add_edge(source_id, agent_id, "hosts")
+        agent_id = scope.agent_id
+        if scope.static_inventory:
+            # SBOM imports and repository manifests are inventory, not running agents.
+            graph.add_node(agent_id, inventory_label(scope), scope.inventory_type.value, attributes=_agent_node_attributes(agent))
+        else:
+            source_id = f"provider:{source}"
+            graph.add_node(source_id, source, "provider", attributes={"provider": source})
+            graph.add_node(agent_id, agent.get("name", "unknown-agent"), "agent", attributes=_agent_node_attributes(agent))
+            graph.add_edge(source_id, agent_id, "hosts", relationship="platform_for")
 
         for server in agent.get("mcp_servers", []):
             srv_name = server.get("name", "unknown-server")
+            if scope.static_inventory:
+                srv_id = _add_static_inventory_server(graph, scope, srv_name)
+                _add_server_packages(graph, server, srv_id, "contains" if scope.sbom_import else "depends_on")
+                continue
             has_creds = server.get("has_credentials", False)
             if server.get("security_blocked"):
                 srv_kind = "server_blocked"
@@ -233,24 +238,22 @@ def build_graph_from_scan_data(data: dict[str, Any]) -> DepGraph:
             else:
                 srv_kind = "server_cred" if has_creds else "server"
 
-            srv_id = f"server:{agent_name}/{srv_name}"
+            srv_id = mcp_server_graph_id_for(server, agent)
             graph.add_node(srv_id, srv_name, srv_kind)
             graph.add_edge(agent_id, srv_id, "uses")
 
             tool_ids: list[tuple[str, str]] = []
             for tool_name in _tool_names_from_server(server):
-                tool_id = f"tool:{agent_name}/{srv_name}/{tool_name}"
+                tool_id = f"tool:{srv_id}:{tool_name}"
                 graph.add_node(tool_id, tool_name, "tool", attributes={"server": srv_id})
                 graph.add_edge(srv_id, tool_id, "provides_tool")
                 tool_ids.append((tool_name, tool_id))
 
             for cred_name in _credential_names_from_server(server):
-                # Env-var names are credential slots, not globally identifying
-                # secret material.  Scope them to the server to prevent the
-                # export from inventing cross-server reachability.
+                # Server-scoped slots; configured_by names the agents that set them.
                 cred_id = f"cred:{srv_id}:{cred_name}"
                 graph.add_node(cred_id, cred_name, "credential", attributes={"server": srv_id})
-                graph.add_edge(srv_id, cred_id, "exposes_cred")
+                graph.add_edge(srv_id, cred_id, "exposes_cred", evidence={"configured_by": [agent_id]})
                 for tool_name, tool_id in tool_ids:
                     graph.add_edge(
                         cred_id,
@@ -266,81 +269,54 @@ def build_graph_from_scan_data(data: dict[str, Any]) -> DepGraph:
                         },
                     )
 
-            for pkg in server.get("packages", []):
-                pkg_name = pkg.get("name", "?")
-                pkg_ver = pkg.get("version", "")
-                pkg_eco = pkg.get("ecosystem", "")
-                is_direct = pkg.get("is_direct", True)
-                dep_depth = pkg.get("dependency_depth", 0)
-                vulns = pkg.get("vulnerabilities", [])
-
-                pkg_kind = "pkg_vuln" if vulns else ("pkg_transitive" if not is_direct else "pkg")
-                pkg_id = f"pkg:{pkg_eco}/{pkg_name}@{pkg_ver}"
-                pkg_label = f"{pkg_name}@{pkg_ver}" if pkg_ver else pkg_name
-                if dep_depth and dep_depth > 0:
-                    pkg_label += f" (depth {dep_depth})"
-                pkg_attributes = _package_node_attributes(pkg)
-                graph.add_node(pkg_id, pkg_label, pkg_kind, attributes=pkg_attributes)
-                graph.add_edge(
-                    srv_id,
-                    pkg_id,
-                    "depends_on",
-                    evidence={"version_provenance": pkg_attributes.get("version_provenance")},
-                )
-
-                for vuln in vulns:
-                    vuln_id_str = vuln.get("id", "UNKNOWN")
-                    severity = vuln.get("severity", "unknown").lower()
-                    cve_id = f"cve:{vuln_id_str}"
-                    graph.add_node(cve_id, vuln_id_str, "cve", severity)
-                    graph.add_edge(pkg_id, cve_id, "affects")
+            _add_server_packages(graph, server, srv_id, "depends_on")
 
     _merge_unified_graph_evidence(graph, data)
     return graph
 
 
-# Cloud / identity / posture entity types the thin local walker doesn't produce
-# but the cloud-aware unified builder does (cloud inventory, CIEM, CIS, Snowflake
-# objects, exfil, RBAC, …). Pulled in so `agent-bom graph` shows the cloud estate
-# instead of a local-only graph.
-_CLOUD_ENTITY_TYPES = frozenset(
-    {
-        "cloud_resource",
-        "resource",
-        "data_store",
-        "misconfiguration",
-        "org",
-        "account",
-        "user",
-        "group",
-        "role",
-        "policy",
-        "service_account",
-        "service_principal",
-        "federated_identity",
-        "access_grant",
-        "access_policy",
-        "environment",
-        "fleet",
-        "cluster",
-        "infra",
-    }
-)
+def _add_static_inventory_server(graph: DepGraph, scope: AgentScope, srv_name: str) -> str:
+    """An SBOM's components hang off its file node; a repository manifest is its own directory."""
+    if scope.sbom_import:
+        return scope.agent_id
+    manifest_id = repository_manifest_node_id(scope, srv_name)
+    graph.add_node(manifest_id, srv_name, "directory", attributes={"inventory_role": "manifest_dependencies"})
+    graph.add_edge(scope.agent_id, manifest_id, "contains")
+    return manifest_id
+
+
+def _add_server_packages(graph: DepGraph, server: dict[str, Any], srv_id: str, relationship: str) -> None:
+    for pkg in server.get("packages", []):
+        pkg_name = pkg.get("name", "?")
+        pkg_ver = pkg.get("version", "")
+        pkg_eco = pkg.get("ecosystem", "")
+        is_direct = pkg.get("is_direct", True)
+        dep_depth = pkg.get("dependency_depth", 0)
+        vulns = pkg.get("vulnerabilities", [])
+
+        pkg_kind = "pkg_vuln" if vulns else ("pkg_transitive" if is_direct is False else "pkg")
+        pkg_attributes = {**_package_node_attributes(pkg), "legacy_id": f"pkg:{pkg_eco}/{pkg_name}@{pkg_ver}"}
+        pkg_id = str(pkg_attributes["canonical_node_id"])
+        pkg_label = f"{pkg_name}@{pkg_ver}" if pkg_ver else pkg_name
+        if dep_depth and dep_depth > 0:
+            pkg_label += f" (depth {dep_depth})"
+        graph.add_node(pkg_id, pkg_label, pkg_kind, attributes=pkg_attributes)
+        graph.add_edge(srv_id, pkg_id, relationship, evidence={"version_provenance": pkg_attributes.get("version_provenance")})
+
+        for vuln in vulns:
+            vid = vuln.get("id", "UNKNOWN")
+            severity = vuln.get("severity", "unknown").lower()
+            cve_id = f"vuln:{vid}"
+            graph.add_node(cve_id, vid, "cve", severity, attributes={"canonical_node_id": cve_id, "legacy_id": f"cve:{vid}"})
+            graph.add_edge(pkg_id, cve_id, "affects", relationship="vulnerable_to")
 
 
 def _merge_unified_graph_evidence(graph: DepGraph, data: dict[str, Any]) -> None:
-    """Merge unified-only cloud, identity, and source evidence into the DepGraph.
+    """Complete the legacy projection with every canonical node and relationship it lacks.
 
-    The CLI graph export historically walked only agents→servers→tools→creds→
-    packages→CVEs, so cloud-inventory, CIEM (HAS_PERMISSION), CIS misconfigs, and
-    the Snowflake object/exfil/identity graphs were invisible. This reuses
-    ``build_unified_graph_from_report`` (the single source of cloud graph truth)
-    and grafts its cloud/identity/posture nodes + edges onto the DepGraph so every
-    existing serializer (json/dot/mermaid/graphml/cypher) shows the full estate.
-    Source-discovered MCP and framework tools also originate only in the
-    unified graph; graft those tool/file nodes so graph export does not discard
-    their provenance.
-    Best-effort: never raises into the export path.
+    The export then carries the same node and edge sets the persisted scan
+    graph serves for this report. Enrichment failure retains the base
+    agent/server/package/CVE projection.
     """
     try:
         from agent_bom.graph.builder import build_unified_graph_from_report
@@ -349,32 +325,8 @@ def _merge_unified_graph_evidence(graph: DepGraph, data: dict[str, Any]) -> None
     except Exception:  # noqa: BLE001 — graph export must not fail on cloud enrichment
         return
 
-    added: set[str] = set()
-    for node in unified.nodes.values():
-        etype = node.entity_type.value if hasattr(node.entity_type, "value") else str(node.entity_type)
-        is_ast_tool = etype == "tool" and node.attributes.get("discovery_source") == "ast_analysis"
-        is_ast_source = etype == "source_file" and "ast_analysis" in node.data_sources
-        is_ast_entrypoint = etype == "code_module" and node.attributes.get("node_kind") == "application_entrypoint"
-        if (
-            etype not in _CLOUD_ENTITY_TYPES and not is_ast_tool and not is_ast_source and not is_ast_entrypoint
-        ) or node.id in graph._nodes:
-            continue
-        graph.add_node(
-            node.id,
-            node.label or node.id,
-            etype,
-            severity=str(getattr(node, "severity", "") or ""),
-            attributes=dict(node.attributes or {}),
-        )
-        added.add(node.id)
-
-    edges = unified.edges.values() if isinstance(unified.edges, dict) else unified.edges
-    for edge in edges:
-        # Only graft edges that touch at least one freshly-added cloud node and
-        # whose endpoints both exist, so we don't create dangling references.
-        if (edge.source in added or edge.target in added) and edge.source in graph._nodes and edge.target in graph._nodes:
-            rel = edge.relationship.value if hasattr(edge.relationship, "value") else str(edge.relationship)
-            graph.add_edge(edge.source, edge.target, rel, evidence=dict(getattr(edge, "evidence", {}) or {}))
+    copy_atlas_graph_receipts(graph, unified)
+    merge_unified_graph(graph, unified)
 
 
 def load_graph_from_scan(scan_path: Union[str, Path]) -> DepGraph:
@@ -390,8 +342,7 @@ def load_graph_from_scan(scan_path: Union[str, Path]) -> DepGraph:
         ValueError: If the file is not a valid agent-bom JSON report.
         FileNotFoundError: If the path does not exist.
     """
-    path = Path(scan_path)
-    data = json.loads(path.read_text())
+    data = load_report_document(json.loads(Path(scan_path).read_text(encoding="utf-8")))
 
     if data.get("document_type") != "AI-BOM":
         raise ValueError(f"{scan_path} does not appear to be an agent-bom JSON report (missing 'document_type: AI-BOM')")
@@ -473,7 +424,7 @@ def to_dot(graph: DepGraph, title: str = "agent-bom dependency graph") -> str:
 
     lines.append("    // edges")
     for edge in graph.edges:
-        lines.append(f'    {_dot_id(edge.source)} -> {_dot_id(edge.target)} [label="{edge.kind}"]')
+        lines.append(f'    {_dot_id(edge.source)} -> {_dot_id(edge.target)} [label="{edge.display_kind}"]')
 
     lines.append("}")
     return "\n".join(lines)
@@ -481,7 +432,6 @@ def to_dot(graph: DepGraph, title: str = "agent-bom dependency graph") -> str:
 
 _MERMAID_DEFAULT_MAX_NODES = 80
 _MERMAID_DEFAULT_MAX_EDGES = 240
-_MERMAID_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 _MERMAID_KIND_PRIORITY = {
     "cve": 0,
     "pkg_vuln": 1,
@@ -506,7 +456,7 @@ def _mermaid_priority_nodes(graph: DepGraph) -> list[_Node]:
     """
     nodes = graph.nodes
     insertion_order = {node.id: index for index, node in enumerate(nodes)}
-    priority = {node.id: _MERMAID_SEVERITY_RANK.get(node.severity.lower(), 0) for node in nodes}
+    priority = {node.id: len(SEVERITY_THRESHOLD_LABELS) - severity_band_rank(node.severity) for node in nodes}
 
     # Edges point from estate roots toward findings. Propagate the highest
     # downstream severity back through predecessors. Each node can advance at
@@ -637,20 +587,18 @@ def to_mermaid(
     for edge in visible_edges:
         src = _safe_id(edge.source)
         tgt = _safe_id(edge.target)
-        lines.append(f"    {src} -->|{edge.kind}| {tgt}")
+        lines.append(f"    {src} -->|{edge.display_kind}| {tgt}")
 
     return "\n".join(lines)
 
 
 @with_output_sanitizer_cache
-def to_json(graph: DepGraph) -> dict:
-    """Return a JSON-serialisable representation of the graph.
+def to_json(graph: DepGraph, *, scan_id: str | None = None, tenant_id: str | None = None) -> dict:
+    """Serialize sanitized dependency evidence, preserving legacy aliases and receipt objects.
 
-    Args:
-        graph: Populated dependency graph.
-
-    Returns:
-        Dict with ``nodes``, ``edges``, and ``stats`` keys.
+    Nodes and edges are the persisted scan graph's for the same report: each
+    edge's ``relationship`` is the persisted one, while the package →
+    vulnerability edge keeps its legacy ``affects`` label on ``kind``.
     """
     graph = _sanitized_graph(graph)
     return {
@@ -659,12 +607,19 @@ def to_json(graph: DepGraph) -> dict:
                 "id": n.id,
                 "label": n.label,
                 "kind": n.kind,
+                "entity_type": export_entity_type(n.kind, n.id),
                 "severity": n.severity,
                 "attributes": n.attributes,
             }
             for n in graph.nodes
         ],
-        "edges": [{"source": e.source, "target": e.target, "kind": e.kind, "evidence": e.evidence} for e in graph.edges],
+        "edges": [
+            {"source": e.source, "target": e.target, "kind": e.kind, "relationship": e.relationship, "evidence": e.evidence}
+            for e in graph.edges
+        ],
+        "schema_version": "1",
+        **({"scan_id": scan_id} if scan_id is not None else {}),
+        **({"tenant_id": tenant_id} if tenant_id is not None else {}),
         "stats": {
             "node_count": graph.node_count(),
             "edge_count": graph.edge_count(),
@@ -691,6 +646,7 @@ _NEO4J_LABELS: dict[str, str] = {
 # AIBOM edge kind → Neo4j relationship type
 _NEO4J_REL_TYPES: dict[str, str] = {
     "hosts": "HOSTS",
+    "hosted_on": "HOSTED_ON",
     "uses": "USES_SERVER",
     "depends_on": "DEPENDS_ON",
     "affects": "AFFECTS",
@@ -714,7 +670,6 @@ _GRAPHML_KEYS = [
 
 
 def _xml_escape(text: str) -> str:
-    """Escape special XML characters."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;")
 
 
@@ -770,7 +725,7 @@ def to_graphml(graph: DepGraph) -> str:
         src = _xml_escape(edge.source)
         tgt = _xml_escape(edge.target)
         lines.append(f'    <edge id="e{i}" source="{src}" target="{tgt}">')
-        lines.append(f'      <data key="relationship">{_xml_escape(edge.kind)}</data>')
+        lines.append(f'      <data key="relationship">{_xml_escape(edge.display_kind)}</data>')
         if edge.evidence:
             lines.append(f'      <data key="evidence_json">{_xml_escape(json.dumps(edge.evidence, sort_keys=True))}</data>')
         lines.append("    </edge>")
@@ -844,10 +799,11 @@ def to_cypher(graph: DepGraph) -> str:
     lines.append("")
     lines.append("// ── Create relationships ──")
 
+    node_labels = {node.id: _NEO4J_LABELS.get(node.kind, "Unknown") for node in graph.nodes}
     for edge in graph.edges:
-        src_label = _NEO4J_LABELS.get(next((n.kind for n in graph.nodes if n.id == edge.source), ""), "Unknown")
-        tgt_label = _NEO4J_LABELS.get(next((n.kind for n in graph.nodes if n.id == edge.target), ""), "Unknown")
-        rel_type = _NEO4J_REL_TYPES.get(edge.kind, edge.kind.upper())
+        src_label = node_labels.get(edge.source, "Unknown")
+        tgt_label = node_labels.get(edge.target, "Unknown")
+        rel_type = _NEO4J_REL_TYPES.get(edge.display_kind, edge.display_kind.upper())
         src_id = _cypher_str(edge.source)
         tgt_id = _cypher_str(edge.target)
 

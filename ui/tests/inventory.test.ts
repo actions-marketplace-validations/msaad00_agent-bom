@@ -5,6 +5,7 @@ import {
   ASSET_KINDS,
   assetKindForEntityType,
   buildInventory,
+  inventoryAssetToRow,
   dataSourceOptions,
   filterAssetRows,
   mergeGraphPages,
@@ -210,9 +211,9 @@ describe("buildInventory", () => {
 
 describe("filterAssetRows / sort / summary", () => {
   const rows: AssetRow[] = [
-    baseRow({ id: "a", label: "requests", severity: "critical", severityRank: 4, findingCount: 3, criticalCount: 2, dataSources: ["sbom"] }),
-    baseRow({ id: "b", label: "flask", severity: "low", severityRank: 1, findingCount: 0, dataSources: ["image-scan"] }),
-    baseRow({ id: "c", label: "boto3", severity: "high", severityRank: 3, findingCount: 1, highCount: 1, dataSources: ["sbom"] }),
+    baseRow({ id: "a", label: "requests", severity: "critical", severityRank: 5, findingCount: 3, criticalCount: 2, dataSources: ["sbom"] }),
+    baseRow({ id: "b", label: "flask", severity: "low", severityRank: 2, findingCount: 0, dataSources: ["image-scan"] }),
+    baseRow({ id: "c", label: "boto3", severity: "high", severityRank: 4, findingCount: 1, highCount: 1, dataSources: ["sbom"] }),
   ];
 
   it("filters by query across label and data source", () => {
@@ -296,4 +297,15 @@ describe("mergeGraphPages", () => {
     expect(merged.edges.map((e) => e.id)).toEqual(["CVE-1->a", "CVE-2->c"]);
     expect(merged.pagination).toEqual(second.pagination);
   });
+});
+
+it("preserves blueprint assets returned by the inventory API", () => {
+  const row = inventoryAssetToRow({ id: "blueprint-1", name: "Approved service blueprint", type: "blueprint" } as Parameters<typeof inventoryAssetToRow>[0]);
+  expect(row).toMatchObject({ id: "blueprint-1", kind: "code", label: "Approved service blueprint" });
+});
+
+it("preserves risk assessment through projected inventory assets", () => {
+  const base = { id: "agent", name: "Agent", type: "agent", risk: 0 } as Parameters<typeof inventoryAssetToRow>[0];
+  expect(inventoryAssetToRow(base)?.riskAssessment?.status).toBe("not_assessed");
+  expect(inventoryAssetToRow({ ...base, risk_assessment: { status: "assessed", basis: "test", scope: "node" } })?.riskAssessment?.status).toBe("assessed");
 });

@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from agent_bom.core.settings import env_flag, env_str
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,12 +86,25 @@ def _deliver_event(
         return False
 
 
+def _probe(config: "SIEMConfig", url: str, headers: dict[str, str]) -> bool:
+    """Health-check GET through the delivery outbound policy (URL guard plus DNS-pinned connect)."""
+    from agent_bom.delivery import http_probe
+
+    outcome = http_probe(url, headers, 5.0, allow_private_networks=config.allow_private_networks)
+    return outcome.http_status == 200
+
+
 class SIEMConnector(Protocol):
     """Protocol for SIEM integrations."""
 
-    def send_event(self, event: dict) -> bool: ...
-    def send_batch(self, events: list[dict]) -> int: ...
-    def health_check(self) -> bool: ...
+    def send_event(self, event: dict) -> bool:
+        """Send one event; return whether it was accepted."""
+
+    def send_batch(self, events: list[dict]) -> int:
+        """Send a batch of events; return how many were accepted."""
+
+    def health_check(self) -> bool:
+        """Return whether the SIEM endpoint is reachable."""
 
 
 @dataclass
@@ -138,18 +153,7 @@ class SplunkHEC:
         return sum(1 for e in events if self.send_event(e))
 
     def health_check(self) -> bool:
-        import httpx
-
-        try:
-            resp = httpx.get(
-                f"{self.url}/services/collector/health/1.0",
-                headers={"Authorization": f"Splunk {self.config.token}"},
-                verify=self.config.verify_ssl,
-                timeout=5,
-            )
-            return resp.status_code == 200
-        except Exception:
-            return False
+        return _probe(self.config, f"{self.url}/services/collector/health/1.0", {"Authorization": f"Splunk {self.config.token}"})
 
 
 class DatadogLogs:
@@ -163,7 +167,7 @@ class DatadogLogs:
         payload = {
             "ddsource": "agent-bom",
             "ddtags": f"source:agent-bom,type:{event.get('type', 'scan_alert')}",
-            "hostname": os.environ.get("HOSTNAME", "agent-bom"),
+            "hostname": env_str("HOSTNAME", "agent-bom"),
             "message": json.dumps(event),
         }
 
@@ -226,21 +230,10 @@ class ElasticsearchConnector:
         return sum(1 for e in events if self.send_event(e))
 
     def health_check(self) -> bool:
-        import httpx
-
         headers: dict[str, str] = {}
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
-        try:
-            resp = httpx.get(
-                f"{self.url}/_cluster/health",
-                headers=headers,
-                verify=self.config.verify_ssl,
-                timeout=5,
-            )
-            return resp.status_code == 200
-        except Exception:
-            return False
+        return _probe(self.config, f"{self.url}/_cluster/health", headers)
 
 
 # ── Registry ────────────────────────────────────────────────────────
@@ -304,15 +297,15 @@ def create_from_env() -> SIEMConnector | None:
         AGENT_BOM_SIEM_TOKEN: auth token
         AGENT_BOM_SIEM_INDEX: index/sourcetype (optional)
     """
-    siem_type = os.environ.get("AGENT_BOM_SIEM_TYPE", "")
+    siem_type = env_str("AGENT_BOM_SIEM_TYPE")
     if not siem_type:
         return None
 
     config = SIEMConfig(
         name=siem_type,
-        url=os.environ.get("AGENT_BOM_SIEM_URL", ""),
-        token=os.environ.get("AGENT_BOM_SIEM_TOKEN", ""),
-        index=os.environ.get("AGENT_BOM_SIEM_INDEX", ""),
-        allow_private_networks=os.environ.get("AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS", "").strip().lower() in {"1", "true", "yes", "on"},
+        url=env_str("AGENT_BOM_SIEM_URL"),
+        token=env_str("AGENT_BOM_SIEM_TOKEN"),
+        index=env_str("AGENT_BOM_SIEM_INDEX"),
+        allow_private_networks=env_flag("AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS"),
     )
     return create_connector(siem_type, config)

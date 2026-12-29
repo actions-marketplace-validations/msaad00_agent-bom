@@ -151,6 +151,45 @@ def test_startup_orphan_cleanup_fails_active_jobs() -> None:
     assert metrics.scan_jobs_active() == 0
 
 
+@pytest.mark.parametrize("distributed", [True, False])
+def test_startup_preserves_shared_jobs_only_when_distributed_dispatch_is_enabled(monkeypatch, distributed) -> None:
+    from agent_bom.api.postgres_job_store import PostgresJobStore
+
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgres://unused/dispatch-test")
+    monkeypatch.setenv("AGENT_BOM_DISTRIBUTED_SCANS", "1" if distributed else "0")
+    # Use the real dispatch-capable store type, replacing only database I/O.
+    store = object.__new__(PostgresJobStore)
+    jobs = [
+        _job("queued", JobStatus.PENDING).model_copy(update={"tenant_id": "tenant-a"}),
+        _job("other-worker", JobStatus.RUNNING).model_copy(update={"tenant_id": "tenant-b"}),
+        _job("failed", JobStatus.FAILED).model_copy(update={"tenant_id": "tenant-b", "error": "source failure"}),
+        _job("done", JobStatus.DONE).model_copy(update={"tenant_id": "tenant-a"}),
+    ]
+    writes = []
+    monkeypatch.setattr(store, "list_all", lambda **kwargs: jobs)
+    monkeypatch.setattr(
+        store,
+        "list_summary",
+        lambda **kwargs: [{"job_id": job.job_id, "tenant_id": job.tenant_id} for job in jobs if job.status == kwargs["status"]],
+    )
+    monkeypatch.setattr(store, "get", lambda job_id, **kwargs: next(job for job in jobs if job.job_id == job_id))
+    monkeypatch.setattr(store, "put", lambda job: writes.append(job.job_id))
+    assert fail_orphaned_active_scan_jobs(store) == (0 if distributed else 2)
+    assert [job.status for job in jobs[:2]] == ([JobStatus.PENDING, JobStatus.RUNNING] if distributed else [JobStatus.FAILED] * 2)
+    assert sorted(writes) == ([] if distributed else ["other-worker", "queued"])
+    assert jobs[2].status == JobStatus.FAILED and jobs[2].error == "source failure"
+    assert jobs[3].status == JobStatus.DONE
+
+
+def test_distributed_environment_does_not_preserve_in_process_store_orphans(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgres://unused/dispatch-test")
+    monkeypatch.setenv("AGENT_BOM_DISTRIBUTED_SCANS", "1")
+    store = InMemoryJobStore()
+    store.put(_job("local-orphan", JobStatus.RUNNING))
+    assert fail_orphaned_active_scan_jobs(store) == 1
+    assert store.get("local-orphan", all_tenants=True).status == JobStatus.FAILED
+
+
 @pytest.mark.parametrize("cleanup", [fail_stale_active_scan_jobs, fail_orphaned_active_scan_jobs])
 def test_cross_tenant_reconciliation_rebinds_each_job_before_write(cleanup) -> None:
     from datetime import datetime, timezone
@@ -194,7 +233,34 @@ def test_cross_tenant_reconciliation_rebinds_each_job_before_write(cleanup) -> N
             "now": datetime(2026, 4, 28, 1, 0, tzinfo=timezone.utc),
         }
     assert cleanup(store, **kwargs) == 2
-    assert store.write_tenants == [
+    assert sorted(store.write_tenants) == [
         ("tenant-a-job", "tenant-a"),
         ("tenant-b-job", "tenant-b"),
     ]
+
+
+@pytest.mark.parametrize("status", [JobStatus.PENDING, JobStatus.RUNNING])
+def test_periodic_reaper_leaves_distributed_jobs_to_lease_recovery(monkeypatch, status):
+    from datetime import datetime, timezone
+
+    from agent_bom.api import server
+    from agent_bom.api.postgres_job_store import PostgresJobStore
+
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgres://unused/dispatch-test")
+    monkeypatch.setenv("AGENT_BOM_DISTRIBUTED_SCANS", "1")
+    store = object.__new__(PostgresJobStore)
+    job = _job("live-lease", status)
+    writes = []
+    monkeypatch.setattr(
+        store, "list_summary", lambda **kw: [{"job_id": job.job_id, "tenant_id": job.tenant_id}] if kw["status"] == status else []
+    )
+    monkeypatch.setattr(store, "get", lambda *a, **kw: job)
+    monkeypatch.setattr(store, "put", lambda job: writes.append(job.status))
+    monkeypatch.setattr(store, "unrecoverable_dispatch_rows", lambda *a: [])
+    monkeypatch.setattr(store, "stranded_pushed_jobs", lambda *a: [])
+    monkeypatch.setattr(server, "_jobs", {job.job_id: job})
+    now = datetime(2026, 4, 29, tzinfo=timezone.utc)
+    assert fail_stale_active_scan_jobs(store, timeout_seconds=1800, now=now) == 0
+    server._fail_stuck_running_jobs(store, now)
+    assert job.status == status
+    assert writes == []

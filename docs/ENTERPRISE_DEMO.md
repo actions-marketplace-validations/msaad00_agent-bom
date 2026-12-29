@@ -25,9 +25,9 @@ returned count and the true total for each list, and `summary` /
 
 ```json
 "bounds": {
-  "events":       {"returned": 200, "total": 12171, "limit": 200, "truncated": true},
-  "correlations": {"returned":  50, "total":  2322, "limit":  50, "truncated": true},
-  "findings":     {"returned": 100, "total":  2682, "limit": 100, "truncated": true}
+  "events":       {"returned": 200, "total": 12219, "limit": 200, "truncated": true},
+  "correlations": {"returned":  50, "total":  2326, "limit":  50, "truncated": true},
+  "findings":     {"returned": 100, "total":  2676, "limit": 100, "truncated": true}
 }
 ```
 
@@ -42,13 +42,23 @@ curl -fsS http://127.0.0.1:8422/v1/demo-estate/status | jq
 ```
 
 `graph_alignment=aligned` means the default graph and the explicit
-`showcase_snapshot_id` both serve the fictional estate. `operator_default`
-means a real or imported operator scan remains the default; the response names
-that snapshot and separately says whether the synthetic showcase is still
-addressable. `reason=operator_snapshot_preserved` confirms the bootstrap saw
-and retained that owner; `operator_snapshot_became_default` means ownership
-changed after the last bootstrap. The demo never replaces newer operator
-evidence to make its own link work.
+`showcase_snapshot_id` both serve the fictional estate. `unavailable` means no
+graph has been seeded yet. `blocked` (`reason=non_demo_snapshot_present`) means
+the demo's store already holds a non-demo snapshot: the bootstrap seeds nothing
+next to it, and the response withholds that snapshot's id so no demo surface
+links to it or labels it as sample data.
+
+Demo data never mixes with product data: with `AGENT_BOM_DEMO_ESTATE=1`, every
+local store resolves under `AGENT_BOM_DEMO_STATE_DIR` (default
+`<state dir>/demo-estate`). See [DEPLOY_PLATFORM.md](DEPLOY_PLATFORM.md#local-pilot-fastest-proof).
+
+The demo tenant also refuses real evidence. On a `--demo-estate` server, ingest
+operations addressed to the demo tenant (`POST /v1/results/push`, fleet sync,
+scan and source runs, cloud, compliance, VEX, OCSF, proxy-audit, runtime-event
+and trace ingest) return `409 Conflict` for every role, before the route handler
+runs. Send real results to a server started without `--demo-estate`, or to
+a separate tenant. See
+[RUNTIME_FAIL_MODES.md](RUNTIME_FAIL_MODES.md#demo-tenant-ingest).
 
 The primary story follows one trace through:
 
@@ -64,6 +74,16 @@ show an Azure privilege change, partial GCP credential activity, and an
 enforced multi-provider remediation. GCP remains `partial` with
 `rate_limited_after_page_2`; the demo never turns missing evidence into a
 complete posture claim.
+
+## Agent configuration relationships
+
+In the graph, generated third-party agents name explicit synthetic model and
+framework dependencies. Select an agent to inspect its `serves_model` and
+`uses_framework` relationships; the fleet's agent type uses the same framework
+record. Framework nodes represent shared logical dependencies, not observed
+runtime deployments. These associations do not prove an invocation, data
+transfer, or exploitability. Agents with only a model-family label remain
+unlinked until an exact model reference is supplied.
 
 ## Posture findings over the estate
 
@@ -125,11 +145,10 @@ python scripts/install_helm_profile.py synthetic-enterprise-story --print-comman
 python scripts/install_helm_profile.py synthetic-enterprise-story
 ```
 
-The profile is single-node SQLite, seeds only the synthetic estate, disables
-the scanner, and grants anonymous viewer access. Change the example ingress
-host before installation. For a shared or persistent environment, remove
-`AGENT_BOM_ALLOW_UNAUTHENTICATED_API`, configure API-key or OIDC authentication,
-and keep synthetic and live collection in separate deployments.
+The profile is single-node SQLite, seeds only the synthetic estate, and disables
+the scanner. Sign in with the `AGENT_BOM_API_KEYS` key from that Secret; a
+`:viewer` key suits a read-only demonstration. Change the example ingress host
+before installation. Keep synthetic and live collection in separate deployments.
 
 Validate the rendered profile without installing it:
 

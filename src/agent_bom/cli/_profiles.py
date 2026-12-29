@@ -11,7 +11,9 @@ from typing import Any
 import click
 
 from agent_bom.cli._grouped_help import SuggestingGroup
+from agent_bom.cli._param_source import is_explicit, parameter_source
 from agent_bom.cli._tenant import TENANT_ENV_VAR
+from agent_bom.core.settings import env_is_set, env_opt, env_path, env_raw
 
 CONFIG_ENV_VAR = "AGENT_BOM_CONFIG"
 PROFILE_ENV_VAR = "AGENT_BOM_PROFILE"
@@ -29,8 +31,7 @@ _INLINE_SECRET_KEYS = {
 
 def default_config_path() -> Path:
     """Return the operator config path, honoring the explicit env override."""
-    configured = os.environ.get(CONFIG_ENV_VAR)
-    return Path(configured).expanduser() if configured else DEFAULT_CONFIG_PATH.expanduser()
+    return env_path(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH.expanduser()
 
 
 def load_profiles_config(path: Path | None = None) -> dict[str, Any]:
@@ -89,7 +90,7 @@ def _reject_inline_secrets(name: str, profile: dict[str, Any]) -> None:
 
 def resolve_profile_name(explicit: str | None = None, data: dict[str, Any] | None = None) -> str | None:
     """Resolve the active profile name from explicit input, env, then config."""
-    for candidate in (explicit, os.environ.get(PROFILE_ENV_VAR), (data or {}).get("current_profile")):
+    for candidate in (explicit, env_opt(PROFILE_ENV_VAR), (data or {}).get("current_profile")):
         if isinstance(candidate, str) and candidate.strip():
             name = candidate.strip()
             if not _PROFILE_NAME_RE.match(name):
@@ -116,7 +117,7 @@ def load_active_profile(explicit: str | None = None) -> tuple[str | None, dict[s
 def apply_profile_environment(profile: dict[str, Any]) -> None:
     """Apply environment-only profile values without overriding the process env."""
     tenant_id = _string_value(profile, "tenant_id", "tenant")
-    if tenant_id and not os.environ.get(TENANT_ENV_VAR):
+    if tenant_id and not env_raw(TENANT_ENV_VAR):
         os.environ[TENANT_ENV_VAR] = tenant_id
 
 
@@ -130,10 +131,8 @@ def profile_default(
     """Return a profile value only when the current CLI value was not explicit."""
     if not profile:
         return current
-    if ctx is not None:
-        source = ctx.get_parameter_source(param_name)
-        if source in {click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT}:
-            return current
+    if is_explicit(ctx, param_name):
+        return current
     for key in keys or (param_name,):
         value = profile.get(key)
         if value is not None and value != "":
@@ -149,14 +148,12 @@ def profile_env_default(
     env_ref_key: str,
 ) -> str | None:
     """Resolve a profile default from an environment-variable reference."""
-    if ctx is not None:
-        source = ctx.get_parameter_source(param_name)
-        if source in {click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT}:
-            return current
+    if is_explicit(ctx, param_name):
+        return current
     env_name = _string_value(profile, env_ref_key)
     if not env_name:
         return current
-    return os.environ.get(env_name) or current
+    return env_opt(env_name) or current
 
 
 def _string_value(profile: dict[str, Any], *keys: str) -> str | None:
@@ -213,19 +210,12 @@ def apply_scan_profile_defaults(
         return output, output_format, preset, nvd_api_key, push_url, push_api_key, clickhouse_url
     apply_profile_environment(profile)
     ctx = click.get_current_context(silent=True)
-    output_source = ctx.get_parameter_source("output") if ctx is not None else None
-    format_source = ctx.get_parameter_source("output_format") if ctx is not None else None
-    explicit_output = output_source in {click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT}
-    explicit_format = format_source in {click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT}
-    # When `scan` is invoked via ``ctx.invoke`` from a sibling command
-    # (`sbom`, `image`, `iac`, …), Click reports the parameter source as
-    # DEFAULT even though the caller passed an explicit value. Treat a
-    # truthy caller value as a request to honor it; otherwise fall back to
-    # the active profile default. Without this guard, a profile that pins
-    # ``output = "agent-bom-report.json"`` overrides ``agent-bom sbom -o
-    # custom.json`` because the source is DEFAULT.
-    caller_supplied_output = bool(output)
-    caller_supplied_format = bool(output_format) and output_format != "console"
+    explicit_output = is_explicit(ctx, "output")
+    explicit_format = is_explicit(ctx, "output_format")
+    # A bare ``ctx.invoke`` (not ``invoke_forwarding``) records no source at all;
+    # then a non-default caller value is the only signal of intent.
+    caller_supplied_output = parameter_source(ctx, "output") is None and bool(output)
+    caller_supplied_format = parameter_source(ctx, "output_format") is None and bool(output_format) and output_format != "console"
 
     profile_output = (
         output
@@ -246,10 +236,10 @@ def apply_scan_profile_defaults(
     # but stays quiet in agent-mode to keep automation logs clean).
     from agent_bom.cli._agent_mode import AGENT_MODE_ENV_VAR
 
-    auto_active = not (os.environ.get(PROFILE_ENV_VAR) or "").strip()
+    auto_active = not env_is_set(PROFILE_ENV_VAR)
     user_chose = explicit_output or explicit_format or caller_supplied_output or caller_supplied_format
     quiet = bool(ctx.params.get("quiet")) if ctx is not None else False
-    agent_mode_active = agent_mode or bool((os.environ.get(AGENT_MODE_ENV_VAR) or "").strip())
+    agent_mode_active = agent_mode or env_is_set(AGENT_MODE_ENV_VAR)
     banner = active_profile_banner(
         name,
         profile_format,
@@ -299,7 +289,8 @@ def write_profile_template(path: Path, name: str, *, force: bool = False) -> Non
                 'clickhouse_url = ""',
                 "",
             ]
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -311,13 +302,13 @@ def set_current_profile(path: Path, name: str) -> None:
     profiles = _profiles(data)
     if name not in profiles:
         raise click.ClickException(_missing_profile_message(name, path, profiles))
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     line = f'current_profile = "{name}"'
     if re.search(r"(?m)^current_profile\s*=", text):
         text = re.sub(r'(?m)^current_profile\s*=\s*["\'][^"\']*["\']\s*$', line, text, count=1)
     else:
         text = f"{line}\n{text}"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
 
 @click.group("profiles", cls=SuggestingGroup)

@@ -11,7 +11,8 @@ import logging
 import re
 from pathlib import Path
 
-from agent_bom.models import Agent, AgentType, MCPServer, Package
+from agent_bom.models import Agent, AgentType, MCPServer, Package, ServerSurface
+from agent_bom.parsers.install_commands import parse_install_commands
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +102,27 @@ def _extract_code_cells(notebook_path: Path) -> list[str]:
 def _parse_pip_packages(line: str) -> list[tuple[str, str]]:
     """Parse package names and versions from a pip install line."""
     results = []
-    # Remove flags like -q, --quiet, -U, --upgrade, --no-cache-dir
-    cleaned = re.sub(r"\s-[-\w]+(?:\s+\S+)?", " ", line)
-    for match in _PKG_SPEC_RE.finditer(cleaned):
+    # One requirement per shell token: ``"anthropic>=2.0.0,<3"`` is a single
+    # package with a version range, not ``anthropic`` plus a package called ``3``.
+    for _ecosystem, token in parse_install_commands(f"pip install {line}").packages:
+        match = _PKG_SPEC_RE.match(token)
+        if not match:
+            continue
         name = match.group(1).strip()
         version = match.group(2) or ""
-        # Skip if it looks like a flag or URL
-        if name.startswith("-") or name.startswith("http") or name.startswith("git+"):
-            continue
         if name:
             results.append((name, version))
     return results
+
+
+def _credential_env_vars(source: str) -> list[str]:
+    """Credential environment variables a notebook reads, once each in order of first use."""
+    names: list[str] = []
+    for match in _CRED_ENV_RE.finditer(source):
+        env_name = next((group for group in match.groups() if group), "")
+        if env_name not in names:
+            names.append(env_name)
+    return names
 
 
 def scan_jupyter_notebooks(
@@ -148,7 +159,6 @@ def scan_jupyter_notebooks(
 
         full_source = "\n".join(code_cells)
         seen_packages: dict[str, str] = {}  # name -> version
-        credential_env_vars: list[str] = []
 
         # 1. Detect AI library imports
         for match in _AI_IMPORT_RE.finditer(full_source):
@@ -167,10 +177,7 @@ def scan_jupyter_notebooks(
                     seen_packages[base_name] = version
 
         # 3. Detect credential env vars
-        for match in _CRED_ENV_RE.finditer(full_source):
-            env_name = next((group for group in match.groups() if group), "")
-            if env_name not in credential_env_vars:
-                credential_env_vars.append(env_name)
+        credential_env_vars = _credential_env_vars(full_source)
 
         # 4. Detect hardcoded API keys (warning only)
         for match in _HARDCODED_KEY_RE.finditer(full_source):
@@ -202,6 +209,7 @@ def scan_jupyter_notebooks(
             args=[str(nb_path.name)],
             env=env_dict,
             packages=packages,
+            surface=ServerSurface.NOTEBOOK,
         )
 
         # Build Agent

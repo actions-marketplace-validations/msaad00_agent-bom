@@ -1,18 +1,32 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.msaad00/agent-bom",
-  "description": "Security scanner and graph for agentic infrastructure — agents, MCP, runtime, and blast radius.",
+  "name": "io.github.koda-ai-studio/agent-bom",
+  "description": "AI supply-chain BOM: agents, MCP servers, packages and recorded reach. Scan and investigate via MCP.",
   "title": "agent-bom",
-  "version": "0.102.0",
+  "version": "0.116.0",
   "repository": {
-    "url": "https://github.com/msaad00/agent-bom",
+    "url": "https://github.com/koda-ai-studio/agent-bom",
     "source": "github"
   },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://agent-bom-mcp.up.railway.app/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional. Without it, only the read-only lookup tools (check, intel_lookup) answer. A deployment bearer token unlocks the rest.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "agent-bom",
-      "version": "0.102.0",
+      "version": "0.116.0",
       "transport": {
         "type": "stdio"
       },

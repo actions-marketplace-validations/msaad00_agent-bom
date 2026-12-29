@@ -9,11 +9,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 
+from agent_bom.core.verbose_hint import verbose_hint
 from agent_bom.output.brand_tokens import lane_title
 from agent_bom.output.compact import _compact_detail
+from agent_bom.output.next_steps import graph_dashboard_command
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -75,7 +78,7 @@ def print_collapsed_warnings(
         con.print(f"  [yellow]{prefix}[/yellow] {_compact_detail(warning, 100)}")
     remaining = len(clean) - min(len(clean), max_visible)
     if remaining > 0:
-        con.print(f"  [dim]… {remaining} more warning(s) — use --verbose to expand[/dim]")
+        con.print(f"  [dim]… {remaining} more warning(s) — use {verbose_hint()} to expand[/dim]")
 
 
 def print_provider_discovery_result(
@@ -115,18 +118,16 @@ def print_benchmark_line(
     )
 
 
-def print_scan_next_steps(con: Console, report: AIBOMReport, *, quiet: bool = False) -> None:
-    """Footer with graph / report / drill-down commands."""
+def print_scan_next_steps(con: Console, report: AIBOMReport, *, quiet: bool = False, target: str = ".") -> None:
+    """Footer with graph / report / drill-down commands for the same scan ``target`` (e.g. ``--demo``)."""
     if quiet:
         return
 
+    scan = f"agent-bom scan {target}".rstrip()
     steps: list[str] = []
     if getattr(report, "total_agents", 0):
-        steps.append("agent-bom scan . -f graph-html -o agent-bom-graph.html")
-    if getattr(report, "total_vulnerabilities", 0) or getattr(report, "critical_vulns", None):
-        steps.append("agent-bom scan . -f html -o agent-bom-report.html")
-    else:
-        steps.append("agent-bom scan . -f html -o agent-bom-report.html")
+        steps.append(f"{scan} -f graph-html -o agent-bom-graph.html")
+    steps.append(f"{scan} -f html -o agent-bom-report.html")
 
     cis_attrs = (
         "cis_benchmark_data",
@@ -138,8 +139,9 @@ def print_scan_next_steps(con: Console, report: AIBOMReport, *, quiet: bool = Fa
         steps.append("agent-bom cloud scan --verbose --show-passed   # full CIS plan")
 
     print_section_divider(con, "Next")
+    con.print(f"  [cyan]→[/cyan] [bold]See the security graph in the local dashboard:[/bold] {escape(graph_dashboard_command(target))}")
     for step in steps:
-        con.print(f"  [cyan]→[/cyan] {step}")
+        con.print(f"  [cyan]→[/cyan] {escape(step)}")
 
 
 def render_connect_card(con: Console, *, title: str, role_summary: str, body: str, next_command: str) -> None:

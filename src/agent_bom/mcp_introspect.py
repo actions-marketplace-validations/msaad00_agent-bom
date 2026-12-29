@@ -1,16 +1,16 @@
 """MCP Runtime Introspection — connect to live MCP servers for tool/resource discovery.
 
-Read-only introspection: connects to running MCP servers via the MCP protocol,
+Protocol-read-only introspection: connects to running MCP servers via the MCP protocol,
 calls ``tools/list``, ``resources/list``, and ``prompts/list`` to discover actual runtime capabilities,
 and compares them against config-declared data to detect drift.
 
-Requires ``mcp`` SDK.  Install with::
-
-    pip install mcp
+Requires the optional MCP SDK.
 
 Security guarantees:
-- **Read-only**: Only calls ``initialize``, ``tools/list``, ``resources/list``, and ``prompts/list``.
+- **Protocol read-only**: Discovery, capability listings, and bounded linked Apps resource reads.
   Never calls ``tools/call``.
+- **Execution-gated**: Security-blocked servers are never connected to or launched;
+  callers can also disable stdio process execution entirely.
 - **Timeout-guarded**: Every connection attempt has a configurable timeout.
 - **Clean shutdown**: All server subprocesses are terminated on exit.
 """
@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from agent_bom.discovery.identity import server_identity_key
+from agent_bom.discovery.mcp_metadata import apps_resource_evidence, capability_items, listing_status
+from agent_bom.discovery.mcp_metadata import ui_metadata as _ui_metadata
 from agent_bom.mcp_tool_rules import evaluate_tool
 from agent_bom.models import MCPPrompt, MCPResource, MCPServer, MCPTool, TransportType
 from agent_bom.security import sanitize_sensitive_payload, sanitize_text
@@ -32,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 # Default timeout for connecting to an MCP server (seconds)
 DEFAULT_TIMEOUT = 10.0
+INTROSPECTION_BLOCKED_ERROR = "Introspection blocked by security policy"
+STDIO_APPROVAL_REQUIRED_ERROR = "Stdio command execution requires explicit approval"
 _PATH_HINT_RE = re.compile(r"(path|file|dir|cwd|workspace)", re.IGNORECASE)
 _URL_HINT_RE = re.compile(r"(url|uri|endpoint|host|domain|webhook)", re.IGNORECASE)
 _SHELL_HINT_RE = re.compile(r"(cmd|command|shell|exec|script)", re.IGNORECASE)
@@ -72,6 +76,7 @@ class ServerIntrospection:
     runtime_resources: list[MCPResource] = field(default_factory=list)
     runtime_prompts: list[MCPPrompt] = field(default_factory=list)
     error: Optional[str] = None
+    surface_status: dict[str, str] = field(default_factory=dict)
     tool_schema_findings: list[str] = field(default_factory=list)
     tool_schema_rule_findings: list[dict] = field(default_factory=list)
     resource_findings: list[str] = field(default_factory=list)
@@ -83,6 +88,8 @@ class ServerIntrospection:
     dangerous_combinations: list[str] = field(default_factory=list)
     risk_justification: str = ""
     tool_risk_profiles: list[dict] = field(default_factory=list)
+    # Hidden-instruction / unsafe-instruction hits in live tool descriptors.
+    description_findings: list[dict] = field(default_factory=list)
 
     # Drift analysis
     tools_added: list[str] = field(default_factory=list)
@@ -120,6 +127,7 @@ class ServerIntrospection:
             "server_name": _safe_runtime_text(self.server_name, max_len=300),
             "server_identity": _safe_runtime_value(self.server_identity, max_len=300),
             "success": self.success,
+            "surface_status": dict(self.surface_status),
             "protocol_version": _safe_runtime_value(self.protocol_version, max_len=100),
             "auth_mode": _safe_runtime_value(self.auth_mode, max_len=100),
             "configured_fingerprint": self.configured_fingerprint,
@@ -148,6 +156,7 @@ class ServerIntrospection:
             "dangerous_combinations": _safe_runtime_value(self.dangerous_combinations),
             "risk_justification": _safe_runtime_value(self.risk_justification),
             "tool_risk_profiles": _safe_runtime_value(self.tool_risk_profiles),
+            "description_findings": _safe_runtime_value(self.description_findings),
             "error": _safe_runtime_value(self.error),
         }
         if include_runtime_objects:
@@ -155,6 +164,9 @@ class ServerIntrospection:
                 {
                     "name": _safe_runtime_text(t.name, max_len=300),
                     "description": _safe_runtime_text(t.description, max_len=1000),
+                    "output_schema": _safe_runtime_value(t.output_schema),
+                    "annotations": _safe_runtime_value(t.annotations),
+                    "ui_metadata": _safe_runtime_value(t.ui_metadata),
                     "schema_findings": _safe_runtime_value(t.schema_findings),
                     "schema_rule_findings": _safe_runtime_value(t.schema_rule_findings),
                     "risk_score": t.risk_score,
@@ -247,6 +259,7 @@ def _runtime_server_fingerprint(
         resources=resources,
         prompts=prompts,
         registry_id=server.registry_id,
+        connection_metadata=server.connection_metadata,
     )
     return runtime_server.fingerprint
 
@@ -328,35 +341,25 @@ def _lint_prompt(prompt: MCPPrompt) -> list[str]:
 
 
 def _apply_runtime_risk(server: MCPServer, result: ServerIntrospection) -> None:
-    """Compute capability-aware tool/server risk from live introspection data."""
-    from agent_bom.risk_analyzer import score_server_risk, score_tool_risk
+    """Compute capability-aware tool/server risk, including descriptor poisoning, from live data."""
+    from agent_bom.scanners.mcp_descriptor_risk import apply_runtime_risk
 
-    tool_profiles = [score_tool_risk(tool).to_dict() for tool in result.runtime_tools]
-    tool_profiles.sort(key=lambda item: (item["risk_score"], item["tool_name"]), reverse=True)
-    result.tool_risk_profiles = tool_profiles
-
-    server_profile = score_server_risk(result.runtime_tools, credentials=server.credential_names)
-    result.capability_risk_score = round(server_profile.risk_score, 2)
-    result.capability_risk_level = server_profile.risk_level
-    result.capability_counts = server_profile.capabilities
-    result.capability_tools = server_profile.capability_tools
-    result.dangerous_combinations = server_profile.dangerous_combinations
-    result.risk_justification = server_profile.justification
+    apply_runtime_risk(server, result)
 
 
 async def introspect_server(
     server: MCPServer,
     timeout: float = DEFAULT_TIMEOUT,
+    *,
+    allow_stdio: bool = True,
 ) -> ServerIntrospection:
     """Introspect a single MCP server.
 
     Connects via the server's configured transport, performs the MCP handshake,
     and queries tools/list + resources/list.
 
-    Only stdio and SSE transports are supported for introspection.
+    Stdio, SSE, and Streamable HTTP transports are supported for introspection.
     """
-    _check_mcp_sdk()
-
     result = ServerIntrospection(
         server_name=server.name,
         success=False,
@@ -368,83 +371,108 @@ async def introspect_server(
         configured_prompt_count=len(server.prompts),
     )
 
+    if server.security_blocked:
+        result.error = INTROSPECTION_BLOCKED_ERROR
+        return result
+    if server.transport == TransportType.STDIO and not allow_stdio:
+        result.error = STDIO_APPROVAL_REQUIRED_ERROR
+        return result
+
+    _check_mcp_sdk()
+
     if server.transport == TransportType.STDIO:
         if not server.command:
             result.error = "No command configured for stdio server"
             return result
         return await _introspect_stdio(server, result, timeout)
 
-    elif server.transport in (TransportType.SSE, TransportType.STREAMABLE_HTTP):
+    elif server.transport == TransportType.SSE:
         if not server.url:
             result.error = f"No URL configured for {server.transport.value} server"
             return result
         return await _introspect_sse(server, result, timeout)
+
+    elif server.transport == TransportType.STREAMABLE_HTTP:
+        if not server.url:
+            result.error = f"No URL configured for {server.transport.value} server"
+            return result
+        return await _introspect_streamable_http(server, result, timeout)
 
     else:
         result.error = f"Unsupported transport: {server.transport.value}"
         return result
 
 
-async def _introspect_stdio(
-    server: MCPServer,
-    result: ServerIntrospection,
-    timeout: float,
-) -> ServerIntrospection:
-    """Introspect via stdio transport (subprocess)."""
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    params = StdioServerParameters(
-        command=server.command,
-        args=server.args,
-        env=server.env or None,
-    )
+async def _introspect_stdio(server: MCPServer, result: ServerIntrospection, timeout: float) -> ServerIntrospection:
+    from mcp import Client, StdioServerParameters
 
     try:
         async with asyncio.timeout(timeout):
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    init_result = await session.initialize()
-                    result.protocol_version = getattr(init_result, "protocolVersion", None)
-
-                    result = await _query_capabilities(session, server, result)
-
+            async with Client(StdioServerParameters(command=server.command, args=server.args, env=server.env or None)) as client:
+                result.protocol_version = client.protocol_version
+                return await _query_capabilities(client, server, result)
     except TimeoutError:
         result.error = f"Connection timed out after {timeout}s"
     except Exception as exc:
         result.error = _safe_runtime_text(exc)
-
     return result
 
 
-async def _introspect_sse(
-    server: MCPServer,
-    result: ServerIntrospection,
-    timeout: float,
+async def _introspect_sse(server: MCPServer, result: ServerIntrospection, timeout: float) -> ServerIntrospection:
+    return await _introspect_remote(server, result, timeout, legacy_sse=True)
+
+
+async def _introspect_streamable_http(server: MCPServer, result: ServerIntrospection, timeout: float) -> ServerIntrospection:
+    return await _introspect_remote(server, result, timeout)
+
+
+async def _introspect_remote(
+    server: MCPServer, result: ServerIntrospection, timeout: float, *, legacy_sse: bool = False
 ) -> ServerIntrospection:
-    """Introspect via SSE transport (HTTP connection to running server)."""
-    from mcp import ClientSession
+    import httpx2
+    from mcp import Client
     from mcp.client.sse import sse_client
+    from mcp.client.streamable_http import streamable_http_client
+
+    from agent_bom.discovery.mcp_metadata import scan_auth_headers
 
     if not server.url:
         result.error = "Server URL is not set"
         return result
-
     try:
+        headers = scan_auth_headers(server)
+        if server.auth_mode == "configured-http-auth" and not headers:
+            result.error = "Authentication configured; operator scan credentials required (AGENT_BOM_MCP_SCAN_AUTH_FILE)"
+            return result
         async with asyncio.timeout(timeout):
-            async with sse_client(server.url) as (read, write):  # type: ignore[arg-type]
-                async with ClientSession(read, write) as session:
-                    init_result = await session.initialize()
-                    result.protocol_version = getattr(init_result, "protocolVersion", None)
-
-                    result = await _query_capabilities(session, server, result)
-
+            async with httpx2.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False) as http:
+                transport = (
+                    sse_client(server.url, headers=headers, timeout=timeout)
+                    if legacy_sse
+                    else streamable_http_client(server.url, http_client=http)
+                )
+                async with Client(transport, mode="legacy" if legacy_sse else "auto") as client:
+                    result.protocol_version = client.protocol_version
+                    return await _query_capabilities(client, server, result)
     except TimeoutError:
         result.error = f"Connection timed out after {timeout}s"
     except Exception as exc:
         result.error = _safe_runtime_text(exc)
-
     return result
+
+
+def _runtime_tool(tool) -> MCPTool:
+    runtime_tool = MCPTool(
+        name=tool.name,
+        description=getattr(tool, "description", "") or "",
+        input_schema=getattr(tool, "input_schema", None),
+        output_schema=getattr(tool, "output_schema", None),
+        annotations=tool.annotations.model_dump(by_alias=True, exclude_none=True) if getattr(tool, "annotations", None) is not None else {},
+        ui_metadata=_ui_metadata(getattr(tool, "meta", None)),
+    )
+    runtime_tool.schema_findings = _lint_tool_schema(runtime_tool)
+    runtime_tool.schema_rule_findings = [finding.to_dict() for finding in evaluate_tool(runtime_tool)]
+    return runtime_tool
 
 
 async def _query_capabilities(
@@ -452,21 +480,18 @@ async def _query_capabilities(
     server: MCPServer,
     result: ServerIntrospection,
 ) -> ServerIntrospection:
-    """Query tools/list, resources/list, and prompts/list from an active MCP session."""
-
+    """Query capability lists and record partial coverage per surface."""
     # ── Tools ──────────────────────────────────────────────────────────
     tools_ok = False
+    app_reads = 0
     try:
-        tools_result = await session.list_tools()
-        for tool in tools_result.tools:
-            runtime_tool = MCPTool(
-                name=tool.name,
-                description=getattr(tool, "description", "") or "",
-                input_schema=getattr(tool, "inputSchema", None),
-            )
-            runtime_tool.schema_findings = _lint_tool_schema(runtime_tool)
-            runtime_tool.schema_rule_findings = [finding.to_dict() for finding in evaluate_tool(runtime_tool)]
+        for tool in await capability_items(session, "list_tools", "tools"):
+            runtime_tool = _runtime_tool(tool)
             result.runtime_tools.append(runtime_tool)
+            uri = runtime_tool.ui_metadata.get("resourceUri")
+            if isinstance(uri, str) and uri.startswith("ui://") and app_reads < 16:
+                app_reads += 1
+                runtime_tool.ui_metadata.update(await apps_resource_evidence(session, uri))
         tools_ok = True
     except Exception as exc:
         logger.warning("tools/list failed for %s: %s — drift detection skipped", _safe_runtime_text(server.name), _safe_runtime_text(exc))
@@ -474,13 +499,12 @@ async def _query_capabilities(
     # ── Resources ──────────────────────────────────────────────────────
     resources_ok = False
     try:
-        resources_result = await session.list_resources()
-        for resource in resources_result.resources:
+        for resource in await capability_items(session, "list_resources", "resources"):
             runtime_resource = MCPResource(
                 uri=str(getattr(resource, "uri", "")),
                 name=getattr(resource, "name", "") or "",
                 description=getattr(resource, "description", "") or "",
-                mime_type=getattr(resource, "mimeType", None),
+                mime_type=getattr(resource, "mime_type", None),
             )
             runtime_resource.content_findings = _lint_resource(runtime_resource)
             result.runtime_resources.append(runtime_resource)
@@ -495,8 +519,7 @@ async def _query_capabilities(
         logger.debug("prompts/list unsupported for %s", server.name)
     else:
         try:
-            prompts_result = await list_prompts()
-            for prompt in prompts_result.prompts:
+            for prompt in await capability_items(session, "list_prompts", "prompts"):
                 args: list[dict[str, object]] = []
                 for arg in getattr(prompt, "arguments", []) or []:
                     args.append(
@@ -517,7 +540,10 @@ async def _query_capabilities(
         except Exception as exc:
             logger.warning("prompts/list failed for %s: %s", _safe_runtime_text(server.name), _safe_runtime_text(exc))
 
-    result.success = True
+    result.surface_status = listing_status(tools_ok, resources_ok, prompts_ok, list_prompts is not None)
+    result.success = tools_ok or resources_ok or prompts_ok
+    if not tools_ok:
+        result.error = "Tools unavailable; runtime inventory is incomplete"
 
     # ── Drift detection ────────────────────────────────────────────────
     # Only compare tools if tools/list succeeded — otherwise empty runtime_tools
@@ -557,6 +583,8 @@ async def introspect_servers(
     servers: list[MCPServer],
     timeout: float = DEFAULT_TIMEOUT,
     max_concurrent: int = 5,
+    *,
+    allow_stdio: bool = True,
 ) -> IntrospectionReport:
     """Introspect multiple MCP servers with concurrency control.
 
@@ -568,19 +596,21 @@ async def introspect_servers(
     Returns:
         IntrospectionReport with all results and warnings.
     """
-    _check_mcp_sdk()
-
     report = IntrospectionReport()
     semaphore = asyncio.Semaphore(max_concurrent)
 
     async def _introspect_with_semaphore(server: MCPServer) -> ServerIntrospection:
         async with semaphore:
-            return await introspect_server(server, timeout)
+            return await introspect_server(server, timeout, allow_stdio=allow_stdio)
 
     # Only introspect servers that have enough config to connect
     introspectable = []
     for server in servers:
-        if server.transport == TransportType.STDIO and server.command:
+        if server.security_blocked:
+            report.warnings.append(f"Skipping {_safe_runtime_text(server.name, max_len=300)}: {INTROSPECTION_BLOCKED_ERROR.lower()}")
+        elif server.transport == TransportType.STDIO and server.command and not allow_stdio:
+            report.warnings.append(f"Skipping {_safe_runtime_text(server.name, max_len=300)}: {STDIO_APPROVAL_REQUIRED_ERROR.lower()}")
+        elif server.transport == TransportType.STDIO and server.command:
             introspectable.append(server)
         elif server.transport in (TransportType.SSE, TransportType.STREAMABLE_HTTP) and server.url:
             introspectable.append(server)
@@ -588,8 +618,11 @@ async def introspect_servers(
             report.warnings.append(f"Skipping {server.name}: no command/URL for {server.transport.value} transport")
 
     if not introspectable:
-        report.warnings.append("No servers eligible for introspection")
+        if not report.warnings:
+            report.warnings.append("No servers eligible for introspection")
         return report
+
+    _check_mcp_sdk()
 
     tasks = [_introspect_with_semaphore(s) for s in introspectable]
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -613,9 +646,11 @@ async def introspect_servers(
 def introspect_servers_sync(
     servers: list[MCPServer],
     timeout: float = DEFAULT_TIMEOUT,
+    *,
+    allow_stdio: bool = True,
 ) -> IntrospectionReport:
     """Synchronous wrapper for introspect_servers."""
-    return asyncio.run(introspect_servers(servers, timeout))
+    return asyncio.run(introspect_servers(servers, timeout, allow_stdio=allow_stdio))
 
 
 # ── Health Checks ────────────────────────────────────────────────────────────
@@ -655,8 +690,6 @@ async def health_check_servers(
     """
     import time
 
-    _check_mcp_sdk()
-
     semaphore = asyncio.Semaphore(max_concurrent)
 
     async def _probe(server: MCPServer) -> HealthStatus:
@@ -673,19 +706,25 @@ async def health_check_servers(
                 error=result.error,
             )
 
+    blocked = [HealthStatus(server_name=s.name, reachable=False, error=INTROSPECTION_BLOCKED_ERROR) for s in servers if s.security_blocked]
     eligible = [
         s
         for s in servers
-        if (s.transport == TransportType.STDIO and s.command)
-        or (s.transport in (TransportType.SSE, TransportType.STREAMABLE_HTTP) and s.url)
+        if not s.security_blocked
+        and (
+            (s.transport == TransportType.STDIO and s.command)
+            or (s.transport in (TransportType.SSE, TransportType.STREAMABLE_HTTP) and s.url)
+        )
     ]
 
     if not eligible:
-        return []
+        return blocked
+
+    _check_mcp_sdk()
 
     tasks = [_probe(s) for s in eligible]
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-    results: list[HealthStatus] = []
+    results: list[HealthStatus] = blocked
     for server, outcome in zip(eligible, outcomes, strict=False):
         if isinstance(outcome, BaseException):
             results.append(

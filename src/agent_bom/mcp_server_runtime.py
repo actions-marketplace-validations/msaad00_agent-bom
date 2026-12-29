@@ -10,20 +10,24 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import AbstractSet, Any, Awaitable, Callable, TypeVar
 
+from agent_bom.core.estate_read_boundary import estate_read_boundary
+from agent_bom.mcp_tenant import bound_postgres_tenant
+from agent_bom.mcp_tools.dispatch import _TOOL_ERROR_TYPES as _TOOL_ERROR_TYPES
+from agent_bom.mcp_tools.dispatch import ToolErrorPayload as ToolErrorPayload
+from agent_bom.mcp_tools.dispatch import record_completion as _record_completion
+from agent_bom.mcp_tools.dispatch import resolve_tool_path, tool_result_error
+from agent_bom.mcp_tools.estate_refusal import retryable_estate_refusal
+from agent_bom.mcp_tools.public_tier import anonymous_caller_key, is_public_token
+from agent_bom.mcp_tools.request_identity import verified_access_token
 from agent_bom.security import sanitize_log_label
 
 _ToolReturn = TypeVar("_ToolReturn")
-
-try:
-    from mcp.server.fastmcp.exceptions import ToolError as _FastMCPToolError
-except ModuleNotFoundError:  # pragma: no cover - base CLI installs do not include MCP extras
-    _TOOL_ERROR_TYPES: tuple[type[BaseException], ...] = ()
-else:
-    _TOOL_ERROR_TYPES = (_FastMCPToolError,)
+__all__ = ["resolve_tool_path", "tool_result_error"]  # fmt: skip
 
 
 def validate_ecosystem(ecosystem: str, valid_ecosystems: AbstractSet[str]) -> str:
@@ -42,9 +46,114 @@ def validate_cve_id(cve_id: str, cve_re, ghsa_re) -> str:  # noqa: ANN001
     return cleaned
 
 
+_MAX_REPORTED_TRUNCATIONS = 50
+_STRING_CAPS: tuple[int | None, ...] = (None, 2000, 400, 80)
+
+
+def _trim_json(
+    node: Any,
+    path: str,
+    list_cap: int,
+    str_cap: int | None,
+    lists: dict[str, dict[str, int]],
+    counters: dict[str, int],
+) -> Any:
+    if isinstance(node, dict):
+        return {key: _trim_json(value, f"{path}.{key}", list_cap, str_cap, lists, counters) for key, value in node.items()}
+    if isinstance(node, list):
+        kept = node[:list_cap]
+        if len(node) > list_cap:
+            counters["lists"] += 1
+            seen = lists.get(path)
+            if seen is not None:
+                seen["total"] = max(seen["total"], len(node))
+            elif len(lists) < _MAX_REPORTED_TRUNCATIONS:
+                lists[path] = {"total": len(node), "returned": len(kept)}
+        child = f"{path}[*]"
+        return [_trim_json(value, child, list_cap, str_cap, lists, counters) for value in kept]
+    if isinstance(node, str) and str_cap is not None and len(node) > str_cap:
+        counters["strings"] += 1
+        return node[:str_cap]
+    return node
+
+
+def _render_trimmed(doc: Any, original_length: int, list_cap: int, str_cap: int | None) -> tuple[str, dict[str, int]]:
+    lists: dict[str, dict[str, int]] = {}
+    counters = {"lists": 0, "strings": 0}
+    body = _trim_json(doc, "$", list_cap, str_cap, lists, counters)
+    meta = {
+        "message": (
+            "Response exceeded the MCP response budget; lists and long strings were shortened. "
+            "Use more specific parameters or paged follow-ups."
+        ),
+        "original_length": original_length,
+        "max_list_items": list_cap,
+        "max_string_chars": str_cap,
+        "lists": lists,
+        "lists_truncated": counters["lists"],
+        "strings_truncated": counters["strings"],
+    }
+    out: dict[str, Any] = {"_truncated": True, "_truncation": meta}
+    if isinstance(body, dict):
+        out.update((key, value) for key, value in body.items() if key not in out)
+    else:
+        out["data"] = body
+    return json.dumps(out, separators=(",", ":"), default=str), counters
+
+
+def _bounded_json(response_str: str, max_response_chars: int) -> str | None:
+    """Shrink a JSON document to fit the budget while keeping it valid JSON.
+
+    Lists are cut to a common item cap and, if still needed, long strings are
+    shortened. Shortened lists are reported with their original length so the
+    caller knows exactly what was left out.
+    """
+    try:
+        doc = json.loads(response_str)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict | list):
+        return None
+    # Pretty-printed payloads can fit once re-serialized compactly.
+    compact = json.dumps(doc, separators=(",", ":"), default=str)
+    if len(compact) <= max_response_chars:
+        return compact
+    original_length = len(response_str)
+    for str_cap in _STRING_CAPS:
+        best, _ = _render_trimmed(doc, original_length, 0, str_cap)
+        if len(best) > max_response_chars:
+            continue
+        # Gallop up from small caps so each render stays near the budget size
+        # (never re-walking the whole document), then bisect the last interval.
+        low, cap, high = 0, 1, None
+        while high is None:
+            rendered, cut = _render_trimmed(doc, original_length, cap, str_cap)
+            if len(rendered) > max_response_chars:
+                high = cap - 1
+            elif cut["lists"] == 0:
+                return rendered
+            else:
+                best, low = rendered, cap
+                cap *= 2
+        while low < high:
+            mid = (low + high + 1) // 2
+            rendered, _ = _render_trimmed(doc, original_length, mid, str_cap)
+            if len(rendered) <= max_response_chars:
+                best, low = rendered, mid
+            else:
+                high = mid - 1
+        return best
+    return None
+
+
 def truncate_response(response_str: str, max_response_chars: int) -> str:
     if len(response_str) <= max_response_chars:
         return response_str
+    # Shrink JSON structurally so the result always parses, instead of
+    # slicing the document mid-value into a string preview.
+    bounded = _bounded_json(response_str, max_response_chars)
+    if bounded is not None:
+        return bounded
     # MCP tool results are JSON contracts. Appending a second JSON object to a
     # sliced first object produced invalid JSON on large estates.
     envelope: dict[str, object] = {
@@ -75,13 +184,44 @@ def truncate_response(response_str: str, max_response_chars: int) -> str:
     return "{}" if max_response_chars >= 2 else "0" if max_response_chars == 1 else ""
 
 
+def mcp_workspace_roots() -> list[Path]:
+    """Operator-configured roots MCP path arguments may resolve into besides HOME.
+
+    Read from ``AGENT_BOM_MCP_WORKSPACE_ROOTS`` (``os.pathsep``-separated) at
+    call time. Relative entries and filesystem roots are ignored so a
+    misconfiguration can never widen the sandbox to the whole disk.
+    """
+    roots: list[Path] = []
+    for raw in os.environ.get("AGENT_BOM_MCP_WORKSPACE_ROOTS", "").split(os.pathsep):
+        entry = raw.strip()
+        if not entry:
+            continue
+        candidate = Path(entry).expanduser()
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            continue
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved == Path(resolved.anchor) or resolved in roots:
+            continue
+        roots.append(resolved)
+    return roots
+
+
+_WORKSPACE_ROOTS_HINT = " - set AGENT_BOM_MCP_WORKSPACE_ROOTS to allow it"
+
+
 def safe_path(path_str: str) -> Path:
     from agent_bom.security import SecurityError, validate_path
 
     try:
-        return validate_path(path_str, restrict_to_home=True)
+        return validate_path(path_str, restrict_to_home=True, allowed_roots=mcp_workspace_roots())
     except SecurityError as exc:
-        raise ValueError(str(exc)) from exc
+        message = str(exc)
+        if "outside home directory" in message:
+            message += _WORKSPACE_ROOTS_HINT
+        raise ValueError(message) from exc
 
 
 def _log_value(value: object, *, max_len: int = 160) -> str:
@@ -210,34 +350,14 @@ def tool_metrics_snapshot(
     }
 
 
-def _verified_token_caller(current_request: Any) -> str | None:
-    """Return a stable caller key bound to the verified access token, if any.
-
-    Keying the rate-limit window on the authenticated identity (the token's
-    ``client_id`` or, failing that, a hash of the token material) means a caller
-    cannot reset its window simply by opening a fresh connection. Returns None
-    when no verified token is attached so unauthenticated/local callers fall
-    back to the per-connection label.
-    """
-    holders: list[Any] = []
-    for holder_name in ("access_token", "auth", "token"):
-        holder = getattr(current_request, holder_name, None)
-        if holder is not None:
-            holders.append(holder)
-    experimental = getattr(current_request, "experimental", None)
-    if experimental is not None:
-        for holder_name in ("access_token", "auth", "token"):
-            holder = getattr(experimental, holder_name, None)
-            if holder is not None:
-                holders.append(holder)
-    for holder in holders:
-        client_id = getattr(holder, "client_id", None)
-        if client_id and str(client_id).strip():
-            return f"token-client:{str(client_id).strip()}"
-        for token_attr in ("token", "access_token", "jti"):
-            raw = getattr(holder, token_attr, None)
-            if isinstance(raw, str) and raw.strip():
-                return f"token-hash:{hashlib.sha256(raw.strip().encode()).hexdigest()[:32]}"
+def _verified_token_caller(token: Any) -> str | None:
+    """Bind rate windows and audit identity to a verified token principal."""
+    if token is None:
+        return None
+    if token.client_id and token.client_id.strip():
+        return f"token-client:{token.client_id.strip()}"
+    if token.token:
+        return f"token-hash:{hashlib.sha256(token.token.encode()).hexdigest()[:32]}"
     return None
 
 
@@ -251,23 +371,9 @@ def current_tool_request(request_ctx_getter: Callable[[], Any]) -> dict[str, str
     client_id = getattr(meta, "client_id", None) if meta else None
     session = getattr(current_request, "session", None)
     session_label = f"session-{id(session) % 1_000_000}" if session is not None else "local"
-    auth_scopes: set[str] = set()
-    for holder_name in ("access_token", "auth", "token"):
-        holder = getattr(current_request, holder_name, None)
-        scopes = getattr(holder, "scopes", None)
-        if isinstance(scopes, list | tuple | set):
-            auth_scopes.update(str(scope).strip().lower() for scope in scopes if str(scope).strip())
-    experimental = getattr(current_request, "experimental", None)
-    for holder_name in ("access_token", "auth", "token"):
-        holder = getattr(experimental, holder_name, None) if experimental is not None else None
-        scopes = getattr(holder, "scopes", None)
-        if isinstance(scopes, list | tuple | set):
-            auth_scopes.update(str(scope).strip().lower() for scope in scopes if str(scope).strip())
-    # Prefer the verified access-token identity so a hostile caller cannot reset
-    # its rate-limit window by reconnecting (which mints a fresh per-connection
-    # session object id). The client-declared meta.client_id is only a fallback
-    # for unauthenticated/local transports.
-    verified_caller = _verified_token_caller(current_request)
+    token = verified_access_token(current_request)
+    auth_scopes = {scope.strip().lower() for scope in token.scopes if scope.strip()} if token is not None else set()
+    verified_caller = anonymous_caller_key(current_request) if is_public_token(token) else _verified_token_caller(token)
     return {
         "caller": verified_caller or client_id or session_label,
         "client_id": client_id,
@@ -430,6 +536,24 @@ def authorize_destructive_tool(
     return None
 
 
+def _authorize_dispatch(
+    tool_name: str, request_meta: dict[str, str | None], kwargs: dict[str, Any], required_scope: str | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Use the same verified actor and effective role in async and sync workers."""
+    actor = request_meta.get("caller") or "mcp-operator"
+    kwargs["_authenticated_actor"] = actor
+    denial = authorize_destructive_tool(
+        tool_name,
+        operator_role=str(kwargs.get("operator_role", "") or ""),
+        operator_scopes=str(kwargs.get("operator_scopes", "") or ""),
+        auth_scopes=str(request_meta.get("auth_scopes", "") or ""),
+        required_scope=required_scope,
+    )
+    if denial is None and "operator_role" in kwargs:
+        kwargs["operator_role"] = "admin"
+    return actor, denial
+
+
 async def execute_tool_async(
     tool_name: str,
     handler: Callable[..., Awaitable[_ToolReturn]],
@@ -450,16 +574,139 @@ async def execute_tool_async(
 ) -> _ToolReturn | str:
     request_meta = request_meta_factory()
     if destructive:
-        authenticated_actor = request_meta.get("client_id") or request_meta.get("caller") or "mcp-operator"
-        kwargs.setdefault("_authenticated_actor", authenticated_actor)
-        auth_scopes = str(request_meta.get("auth_scopes", "") or "")
-        denial = authorize_destructive_tool(
+        authenticated_actor, denial = _authorize_dispatch(tool_name, request_meta, kwargs, required_scope)
+        if denial is not None:
+            log_caller = _log_value(request_meta["caller"])
+            log_actor = _log_value(str(authenticated_actor or "unset"))
+            record_tool_metric_fn(tool_name, elapsed_ms=0, success=False, error="forbidden")
+            record_tool_request_fn(
+                tool_name,
+                caller=request_meta["caller"],
+                client_id=request_meta["client_id"],
+                request_id=request_meta["request_id"],
+                status="forbidden",
+                elapsed_ms=0,
+                error="forbidden",
+            )
+            logger.warning(
+                "mcp tool forbidden: %s caller=%s actor=%r",
+                tool_name,
+                log_caller,
+                log_actor,
+            )
+            return ToolErrorPayload(truncate_response_fn(json.dumps(denial)))
+    log_caller = _log_value(request_meta["caller"])
+    log_request_id = _log_value(request_meta["request_id"])
+    retry_after = check_caller_rate_limit_fn(request_meta["caller"] or "local")
+    if retry_after is not None:
+        record_tool_metric_fn(tool_name, elapsed_ms=0, success=False, error="rate limited")
+        record_tool_request_fn(
             tool_name,
-            operator_role=str(kwargs.get("operator_role", "") or ""),
-            operator_scopes=str(kwargs.get("operator_scopes", "") or ""),
-            auth_scopes=auth_scopes,
-            required_scope=required_scope,
+            caller=request_meta["caller"],
+            client_id=request_meta["client_id"],
+            request_id=request_meta["request_id"],
+            status="rate_limited",
+            elapsed_ms=0,
+            error="rate limited",
         )
+        logger.warning("mcp tool rate limited: %s caller=%s retry_after=%.3fs", tool_name, log_caller, retry_after)
+        return ToolErrorPayload(
+            truncate_response_fn(
+                json.dumps(
+                    {
+                        "error": f"Tool '{tool_name}' exceeded the caller rate limit",
+                        "tool": tool_name,
+                        "rate_limited": True,
+                        "retry_after_seconds": retry_after,
+                    }
+                )
+            )
+        )
+    start = time.perf_counter()
+    logger.info("mcp tool start: %s caller=%s request_id=%s", tool_name, log_caller, log_request_id)
+    try:
+        async with get_tool_semaphore_fn():
+            with bound_postgres_tenant(), estate_read_boundary():
+                result = await asyncio.wait_for(handler(*args, **kwargs), timeout=timeout_seconds)
+    except TimeoutError:
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        record_tool_metric_fn(
+            tool_name,
+            elapsed_ms=elapsed_ms,
+            success=False,
+            timed_out=True,
+            error=f"timed out after {timeout_seconds:.1f}s",
+        )
+        record_tool_request_fn(
+            tool_name,
+            caller=request_meta["caller"],
+            client_id=request_meta["client_id"],
+            request_id=request_meta["request_id"],
+            status="timeout",
+            elapsed_ms=elapsed_ms,
+            error=f"timed out after {timeout_seconds:.1f}s",
+        )
+        logger.warning("mcp tool timed out: %s caller=%s after %.1fs", tool_name, log_caller, timeout_seconds)
+        return ToolErrorPayload(
+            truncate_response_fn(
+                json.dumps(
+                    {
+                        "error": f"Tool '{tool_name}' timed out after {timeout_seconds:.1f}s",
+                        "tool": tool_name,
+                        "timed_out": True,
+                    }
+                )
+            )
+        )
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        refusal = retryable_estate_refusal(exc)
+        if refusal is not None:
+            _record_completion(
+                tool_name, refusal, elapsed_ms, request_meta, log_caller, record_tool_metric_fn, record_tool_request_fn, logger
+            )
+            return ToolErrorPayload(truncate_response_fn(refusal))
+        sanitized = _log_value(sanitize_error_fn(exc), max_len=200)
+        record_tool_metric_fn(tool_name, elapsed_ms=elapsed_ms, success=False, error=sanitized)
+        record_tool_request_fn(
+            tool_name,
+            caller=request_meta["caller"],
+            client_id=request_meta["client_id"],
+            request_id=request_meta["request_id"],
+            status="error",
+            elapsed_ms=elapsed_ms,
+            error=sanitized,
+        )
+        logger.warning("mcp tool failed: %s caller=%s (%s)", tool_name, log_caller, sanitized)
+        if _is_tool_error(exc):
+            _raise_sanitized_tool_error(exc, sanitized)
+        return ToolErrorPayload(truncate_response_fn(_error_payload(tool_name, sanitized)))
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    _record_completion(tool_name, result, elapsed_ms, request_meta, log_caller, record_tool_metric_fn, record_tool_request_fn, logger)
+    return result
+
+
+async def execute_tool_sync_async(
+    tool_name: str,
+    handler: Callable[..., _ToolReturn],
+    /,
+    *args,
+    timeout_seconds: float,
+    request_meta_factory: Callable[[], dict[str, str | None]],
+    check_caller_rate_limit_fn: Callable[[str], float | None],
+    record_tool_metric_fn: Callable[..., None],
+    record_tool_request_fn: Callable[..., None],
+    truncate_response_fn: Callable[[str], str],
+    get_tool_semaphore_fn: Callable[[], asyncio.Semaphore],
+    sanitize_error_fn: Callable[[Exception], str],
+    logger,
+    destructive: bool = False,
+    required_scope: str | None = None,
+    **kwargs,
+) -> _ToolReturn | str:
+    request_meta = request_meta_factory()
+    if destructive:
+        authenticated_actor, denial = _authorize_dispatch(tool_name, request_meta, kwargs, required_scope)
         if denial is not None:
             log_caller = _log_value(request_meta["caller"])
             log_actor = _log_value(str(authenticated_actor or "unset"))
@@ -480,114 +727,6 @@ async def execute_tool_async(
                 log_actor,
             )
             return truncate_response_fn(json.dumps(denial))
-        if "operator_role" in kwargs and _scope_set(auth_scopes) & {"admin", "operator", "admin:*", "*"}:
-            kwargs["operator_role"] = "admin"
-    log_caller = _log_value(request_meta["caller"])
-    log_request_id = _log_value(request_meta["request_id"])
-    retry_after = check_caller_rate_limit_fn(request_meta["caller"] or "local")
-    if retry_after is not None:
-        record_tool_metric_fn(tool_name, elapsed_ms=0, success=False, error="rate limited")
-        record_tool_request_fn(
-            tool_name,
-            caller=request_meta["caller"],
-            client_id=request_meta["client_id"],
-            request_id=request_meta["request_id"],
-            status="rate_limited",
-            elapsed_ms=0,
-            error="rate limited",
-        )
-        logger.warning("mcp tool rate limited: %s caller=%s retry_after=%.3fs", tool_name, log_caller, retry_after)
-        return truncate_response_fn(
-            json.dumps(
-                {
-                    "error": f"Tool '{tool_name}' exceeded the caller rate limit",
-                    "tool": tool_name,
-                    "rate_limited": True,
-                    "retry_after_seconds": retry_after,
-                }
-            )
-        )
-    start = time.perf_counter()
-    logger.info("mcp tool start: %s caller=%s request_id=%s", tool_name, log_caller, log_request_id)
-    try:
-        async with get_tool_semaphore_fn():
-            result = await asyncio.wait_for(handler(*args, **kwargs), timeout=timeout_seconds)
-    except TimeoutError:
-        elapsed_ms = int((time.perf_counter() - start) * 1000)
-        record_tool_metric_fn(
-            tool_name,
-            elapsed_ms=elapsed_ms,
-            success=False,
-            timed_out=True,
-            error=f"timed out after {timeout_seconds:.1f}s",
-        )
-        record_tool_request_fn(
-            tool_name,
-            caller=request_meta["caller"],
-            client_id=request_meta["client_id"],
-            request_id=request_meta["request_id"],
-            status="timeout",
-            elapsed_ms=elapsed_ms,
-            error=f"timed out after {timeout_seconds:.1f}s",
-        )
-        logger.warning("mcp tool timed out: %s caller=%s after %.1fs", tool_name, log_caller, timeout_seconds)
-        return truncate_response_fn(
-            json.dumps(
-                {
-                    "error": f"Tool '{tool_name}' timed out after {timeout_seconds:.1f}s",
-                    "tool": tool_name,
-                    "timed_out": True,
-                }
-            )
-        )
-    except Exception as exc:
-        elapsed_ms = int((time.perf_counter() - start) * 1000)
-        sanitized = _log_value(sanitize_error_fn(exc), max_len=200)
-        record_tool_metric_fn(tool_name, elapsed_ms=elapsed_ms, success=False, error=sanitized)
-        record_tool_request_fn(
-            tool_name,
-            caller=request_meta["caller"],
-            client_id=request_meta["client_id"],
-            request_id=request_meta["request_id"],
-            status="error",
-            elapsed_ms=elapsed_ms,
-            error=sanitized,
-        )
-        logger.warning("mcp tool failed: %s caller=%s (%s)", tool_name, log_caller, sanitized)
-        if _is_tool_error(exc):
-            _raise_sanitized_tool_error(exc, sanitized)
-        return truncate_response_fn(_error_payload(tool_name, sanitized))
-    elapsed_ms = int((time.perf_counter() - start) * 1000)
-    record_tool_metric_fn(tool_name, elapsed_ms=elapsed_ms, success=True)
-    record_tool_request_fn(
-        tool_name,
-        caller=request_meta["caller"],
-        client_id=request_meta["client_id"],
-        request_id=request_meta["request_id"],
-        status="ok",
-        elapsed_ms=elapsed_ms,
-    )
-    logger.info("mcp tool ok: %s caller=%s (%dms)", tool_name, log_caller, elapsed_ms)
-    return result
-
-
-async def execute_tool_sync_async(
-    tool_name: str,
-    handler: Callable[..., _ToolReturn],
-    /,
-    *args,
-    timeout_seconds: float,
-    request_meta_factory: Callable[[], dict[str, str | None]],
-    check_caller_rate_limit_fn: Callable[[str], float | None],
-    record_tool_metric_fn: Callable[..., None],
-    record_tool_request_fn: Callable[..., None],
-    truncate_response_fn: Callable[[str], str],
-    get_tool_semaphore_fn: Callable[[], asyncio.Semaphore],
-    sanitize_error_fn: Callable[[Exception], str],
-    logger,
-    **kwargs,
-) -> _ToolReturn | str:
-    request_meta = request_meta_factory()
     log_caller = _log_value(request_meta["caller"])
     log_request_id = _log_value(request_meta["request_id"])
     retry_after = check_caller_rate_limit_fn(request_meta["caller"] or "local")
@@ -617,10 +756,11 @@ async def execute_tool_sync_async(
         start = time.perf_counter()
         logger.info("mcp tool start: %s caller=%s request_id=%s", tool_name, log_caller, log_request_id)
         try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(handler, *args, **kwargs),
-                timeout=timeout_seconds,
-            )
+            with bound_postgres_tenant(), estate_read_boundary():
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(handler, *args, **kwargs),
+                    timeout=timeout_seconds,
+                )
         except asyncio.TimeoutError:
             elapsed_ms = int((time.perf_counter() - start) * 1000)
             record_tool_metric_fn(
@@ -651,6 +791,12 @@ async def execute_tool_sync_async(
             )
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - start) * 1000)
+            refusal = retryable_estate_refusal(exc)
+            if refusal is not None:
+                _record_completion(
+                    tool_name, refusal, elapsed_ms, request_meta, log_caller, record_tool_metric_fn, record_tool_request_fn, logger
+                )
+                return truncate_response_fn(refusal)
             sanitized = _log_value(sanitize_error_fn(exc), max_len=200)
             record_tool_metric_fn(tool_name, elapsed_ms=elapsed_ms, success=False, error=sanitized)
             record_tool_request_fn(
@@ -667,37 +813,27 @@ async def execute_tool_sync_async(
                 _raise_sanitized_tool_error(exc, sanitized)
             return truncate_response_fn(_error_payload(tool_name, sanitized))
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-        record_tool_metric_fn(tool_name, elapsed_ms=elapsed_ms, success=True)
-        record_tool_request_fn(
-            tool_name,
-            caller=request_meta["caller"],
-            client_id=request_meta["client_id"],
-            request_id=request_meta["request_id"],
-            status="ok",
-            elapsed_ms=elapsed_ms,
-        )
-        logger.info("mcp tool ok: %s caller=%s (%dms)", tool_name, log_caller, elapsed_ms)
+        _record_completion(tool_name, result, elapsed_ms, request_meta, log_caller, record_tool_metric_fn, record_tool_request_fn, logger)
         return result
 
 
 def get_registry_data(registry_cache: dict | None, registry_path: Path) -> dict:
     if registry_cache is None:
-        return json.loads(registry_path.read_text())
+        return json.loads(registry_path.read_text(encoding="utf-8"))
     return registry_cache
 
 
 def get_registry_data_raw(registry_raw_cache: str | None, registry_path: Path) -> str:
     if registry_raw_cache is None:
-        return registry_path.read_text()
+        return registry_path.read_text(encoding="utf-8")
     return registry_raw_cache
 
 
 def check_mcp_sdk() -> None:
     """Verify the MCP SDK is present AND exposes the entry point we build on.
 
-    Checking only ``import mcp`` was not enough: mcp 2.x removed
-    ``mcp.server.fastmcp``, so the import succeeded while the server could not
-    start, and the user was told to install a package they already had.
+    Check the SDK 2 server entry point so an older installed SDK receives
+    an actionable upgrade message before startup.
     """
     try:
         import mcp  # noqa: F401
@@ -705,7 +841,7 @@ def check_mcp_sdk() -> None:
         raise ImportError("mcp SDK is required for the MCP server. Install with: pip install 'agent-bom[mcp-server]'") from None
 
     try:
-        import mcp.server.fastmcp  # noqa: F401
+        import mcp.server.mcpserver  # noqa: F401
     except ImportError:
         installed = ""
         try:
@@ -716,7 +852,6 @@ def check_mcp_sdk() -> None:
             installed = ""
         raise ImportError(
             f"The installed mcp SDK is incompatible{installed}: it does not provide "
-            "'mcp.server.fastmcp', which agent-bom's MCP server is built on. mcp 2.x "
-            "removed that module. Install a supported release with: "
-            "pip install 'mcp<2'  (agent-bom pins mcp>=1.26,<2)"
+            "'mcp.server.mcpserver', which agent-bom's MCP server is built on. "
+            "Install a supported release with: pip install 'mcp>=2.3,<3'"
         ) from None

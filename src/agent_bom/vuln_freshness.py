@@ -18,10 +18,17 @@ Design notes:
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+from agent_bom.advisory_ids import STALE_RECEIPT_WARNINGS
+from agent_bom.core.timestamps import parse_timestamp as _parse_ts
+from agent_bom.domain.report_payloads import OSVResponseCachePayload, VulnerabilityFreshnessPayload
 
 # Default freshness target: refresh / mark stale once the cache crosses a day.
 DEFAULT_MAX_AGE_HOURS = 24
@@ -74,8 +81,12 @@ def offline_env() -> bool:
     Mirrors the CLI ``--offline`` flag for callers (MCP, server) that have no
     Click context. Any truthy-ish value enables it.
     """
-    raw = os.environ.get("AGENT_BOM_VULN_DB_OFFLINE", "")
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return _env_flag("AGENT_BOM_VULN_DB_OFFLINE")
+
+
+def _env_flag(name: str) -> bool:
+    """Truthy-ish boolean environment flag (``1``/``true``/``yes``/``on``)."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -106,6 +117,15 @@ class VulnDataFreshness:
     stale: bool = False
     danger: bool = False
     max_age_hours: int = DEFAULT_MAX_AGE_HOURS
+    # Set when the local cache cannot be trusted regardless of its age: its
+    # freshness metadata is unreadable, or a newer agent-bom wrote its schema.
+    integrity_issue: str | None = None
+    # Feeds whose last sync was partial (rate-limited, timed out or capped):
+    # ``[{"source": "NVD", "reason": "truncated"}]``.
+    partial_sources: list[dict[str, str]] = field(default_factory=list)
+    # OSV ecosystems the local archive holds when it is not the full archive.
+    # Packages in any other ecosystem are answered by live OSV, not by this cache.
+    osv_scope: list[str] = field(default_factory=list)
 
     @property
     def age_days(self) -> int | None:
@@ -114,10 +134,18 @@ class VulnDataFreshness:
             return None
         return self.age_hours // 24
 
-    def to_dict(self) -> dict:
-        """JSON-serializable view for API / MCP / report embedding."""
-        return {
-            "mode": self.mode,
+    def to_dict(self, *, osv_performance: dict | None = None, epss_source: dict | None = None) -> VulnerabilityFreshnessPayload:
+        """Report observed OSV response-cache use separately from feed-sync age.
+
+        Other providers may still use the network; a cache hit does not prove
+        an offline scan or establish the response cache's advisory freshness.
+        ``epss_source`` (an ``EpssSourceSummary`` dict) states which EPSS
+        source — local table, cache or live backfill — scored the findings.
+        """
+        cache_hits = (osv_performance or {}).get("cache_hits", 0)
+        cache: OSVResponseCachePayload = {"packages": cache_hits, "live_queries": (osv_performance or {}).get("queries_sent", 0)}
+        payload: VulnerabilityFreshnessPayload = {
+            "mode": "live-with-cache" if self.mode == "live" and cache_hits else self.mode,
             "sources": list(self.sources),
             "last_updated": self.last_updated,
             "age_hours": self.age_hours,
@@ -127,6 +155,17 @@ class VulnDataFreshness:
             "danger": self.danger,
             "max_age_hours": self.max_age_hours,
         }
+        if self.integrity_issue:
+            payload["integrity_issue"] = self.integrity_issue
+        if self.partial_sources:
+            payload["partial_sources"] = [dict(item) for item in self.partial_sources]
+        if self.osv_scope:
+            payload["osv_scope"] = list(self.osv_scope)
+        if cache_hits:
+            payload["osv_response_cache"] = cache
+        if epss_source:
+            payload["epss"] = dict(epss_source)
+        return payload
 
     def summary_line(self) -> str:
         """One-line, plain-text (no Rich markup) freshness statement.
@@ -135,17 +174,29 @@ class VulnDataFreshness:
         "No local vulnerability DB found" warning, and reusable by any other
         text surface. Markup-free so it is safe for logs and JSON notes.
         """
+        line = self._base_summary()
+        for item in self.partial_sources:
+            line += f"; {item['source']} sync partial ({item['reason']}) — rerun `agent-bom db update`"
+        if self.osv_scope:
+            line += f"; OSV archive scoped to {', '.join(self.osv_scope)}; other ecosystems are checked live"
+        return line
+
+    def _base_summary(self) -> str:
         if self.mode == "bundled-demo":
             noun = "advisory" if self.record_count == 1 else "advisories"
-            return f"Vuln data: bundled demo advisory DB ({self.record_count} curated {noun})"
+            return f"Vuln data: bundled demo advisory DB ({self.record_count} curated {noun} in catalog)"
         sources = "+".join(self.sources) if self.sources else "OSV"
         if self.mode == "live":
             return f"Vuln data: {sources} live (no local cache — run `agent-bom db update` for faster offline scans)"
+        if self.mode == "offline" and not self.record_count and self.last_updated is None and not self.integrity_issue:
+            return "Vuln data: no local cache (offline — network skipped); run `agent-bom db update` before scanning offline"
         age = _humanize_age(self.age_hours)
         if self.mode == "offline":
             base = f"Vuln data: {sources} local cache, {age} (offline — network skipped)"
         else:
             base = f"Vuln data: {sources} local cache, {age}"
+        if self.integrity_issue:
+            return f"{base} — {self.integrity_issue}; results may miss recent CVEs"
         if self.danger:
             return f"{base} — results may miss recent CVEs; run `agent-bom db update`"
         if self.stale:
@@ -176,40 +227,132 @@ def _humanize_age(age_hours: int | None) -> str:
     return f"updated {age_hours // 24}d ago"
 
 
-def _read_sync_meta(db_path: Path) -> list[tuple[str, str | None, int]]:
-    """Return ``(source, last_synced, record_count)`` rows, or [] on any error.
+def _read_sync_meta(db_path: Path) -> tuple[list[tuple[str, str | None, int]] | None, int | None]:
+    """Return ``(rows, schema_version)`` for the local cache; never raises.
 
-    Opens the cache read-only and never raises — a corrupt or locked DB simply
-    looks like "no cache" to callers.
+    ``rows`` is ``[]`` when there is no usable cache (no file, not a database,
+    no ``sync_meta`` table) — the scanner cannot read local advisories from it
+    either, so the network backs the scan. It is ``None`` when ``sync_meta``
+    exists but cannot be read: local hits may still be served, so the caller
+    must treat the cache as untrusted rather than absent.
     """
-    import sqlite3
-
+    if not db_path.exists():
+        return [], None
     try:
-        if not db_path.exists():
-            return []
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(sync_meta)").fetchall()}
-            if not cols:
-                return []
-            rows = conn.execute("SELECT source, last_synced, record_count FROM sync_meta").fetchall()
-        finally:
-            conn.close()
-    except Exception:
-        return []
-    return [(str(r[0]), r[1], int(r[2] or 0)) for r in rows]
-
-
-def _parse_ts(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
+    except sqlite3.Error:
+        return [], None
     try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+        return _query_sync_meta(conn)
+    finally:
+        conn.close()
+
+
+def _query_sync_meta(conn: sqlite3.Connection) -> tuple[list[tuple[str, str | None, int]] | None, int | None]:
+    try:
+        if not conn.execute("PRAGMA table_info(sync_meta)").fetchall():
+            return [], None
+    except sqlite3.Error:
+        return [], None
+    try:
+        rows = [(str(r[0]), r[1], int(r[2] or 0)) for r in conn.execute("SELECT source, last_synced, record_count FROM sync_meta")]
+    except (sqlite3.Error, TypeError, ValueError):
+        return None, None
+    try:
+        version_row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    except sqlite3.Error:
+        version_row = None
+    return rows, int(version_row[0]) if version_row and version_row[0] is not None else None
+
+
+def _read_partial_sources(db_path: Path, label: Callable[[str], str]) -> list[dict[str, str]]:
+    """Sources whose sync metadata records ``status: partial``; never raises."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute("SELECT source, metadata_json FROM sync_meta WHERE metadata_json LIKE '%\"partial\"%'").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    partial: list[dict[str, str]] = []
+    for source, raw in sorted(rows):
+        try:
+            meta = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(meta, dict) and meta.get("status") == "partial":
+            partial.append({"source": label(str(source)), "reason": str(meta.get("partial_reason") or "unknown")})
+    return partial
+
+
+def _read_osv_coverage(db_path: Path) -> dict[str, object]:
+    """The OSV source's sync metadata; empty when absent or unreadable. Never raises."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        row = conn.execute("SELECT metadata_json FROM sync_meta WHERE source = 'osv'").fetchone()
+        meta = json.loads(row[0]) if row and row[0] else {}
+    except (sqlite3.Error, json.JSONDecodeError, TypeError):
+        return {}
+    finally:
+        conn.close()
+    return meta if isinstance(meta, dict) else {}
+
+
+def osv_archive_scope(db_path: Path) -> list[str]:
+    """Ecosystems a scoped OSV archive holds; empty for a full, legacy or absent one."""
+    meta = _read_osv_coverage(db_path)
+    if meta.get("coverage") != "selected_ecosystems":
+        return []
+    ecosystems = meta.get("ecosystems")
+    return [str(item) for item in ecosystems if isinstance(item, str)] if isinstance(ecosystems, list) else []
+
+
+def local_osv_is_scoped() -> bool:
+    """Whether the configured local OSV archive holds only selected ecosystems."""
+    return bool(osv_archive_scope(vuln_db_path()))
+
+
+def osv_archive_is_full(db_path: Path) -> bool:
+    """True when the last sync recorded the all-ecosystems archive."""
+    return _read_osv_coverage(db_path).get("coverage") == "all_ecosystems"
+
+
+def _schema_issue(schema_version: int | None) -> str | None:
+    from agent_bom.db.schema import CODE_SCHEMA_VERSION
+
+    if schema_version is not None and schema_version > CODE_SCHEMA_VERSION:
+        return f"local vulnerability DB schema v{schema_version} is newer than this agent-bom (v{CODE_SCHEMA_VERSION})"
+    return None
+
+
+def _without_cache(rows: list | None, *, offline: bool, threshold: int) -> VulnDataFreshness:
+    """Snapshot for an absent cache (``[]``) or one whose freshness is unreadable (``None``)."""
+    if rows is None:
+        return VulnDataFreshness(
+            mode="offline" if offline else "local",
+            stale=True,
+            danger=True,
+            max_age_hours=threshold,
+            integrity_issue="local vulnerability DB freshness metadata is unreadable",
+        )
+    # No usable local cache. Offline mode is a danger state — we cannot reach
+    # the live APIs and have nothing cached.
+    if offline:
+        return VulnDataFreshness(mode="offline", sources=[], stale=True, danger=True, max_age_hours=threshold)
+    return VulnDataFreshness(mode="live", sources=list(_LIVE_SOURCES), stale=False, danger=False, max_age_hours=threshold)
+
+
+def vuln_db_path() -> Path:
+    """The local vulnerability DB this process reads (``AGENT_BOM_DB_PATH``, else the state dir default)."""
+    from agent_bom.db import schema
+
+    return schema.DB_PATH
 
 
 def compute_freshness(
@@ -230,34 +373,16 @@ def compute_freshness(
         threshold_hours: Staleness threshold override; defaults to the env-
             resolved :func:`max_age_hours`.
     """
-    from agent_bom.db.schema import DB_PATH
-
-    resolved_path = db_path or DB_PATH
+    resolved_path = db_path or vuln_db_path()
     reference = now or datetime.now(timezone.utc)
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
     threshold = threshold_hours if threshold_hours is not None else max_age_hours()
 
-    rows = _read_sync_meta(resolved_path)
-
+    rows, schema_version = _read_sync_meta(resolved_path)
     if not rows:
-        # No usable local cache. Offline mode is a danger state — we cannot
-        # reach the live APIs and have nothing cached.
-        if offline:
-            return VulnDataFreshness(
-                mode="offline",
-                sources=[],
-                stale=True,
-                danger=True,
-                max_age_hours=threshold,
-            )
-        return VulnDataFreshness(
-            mode="live",
-            sources=list(_LIVE_SOURCES),
-            stale=False,
-            danger=False,
-            max_age_hours=threshold,
-        )
+        return _without_cache(rows, offline=offline, threshold=threshold)
+    integrity_issue = _schema_issue(schema_version)
 
     # Defer to intel_lookup for the canonical id→label map so freshness labels
     # never drift from the advisory-source catalog.
@@ -297,14 +422,15 @@ def compute_freshness(
             age_hours=None,
             record_count=record_count,
             stale=True,
-            danger=offline,
+            danger=offline or integrity_issue is not None,
             max_age_hours=threshold,
+            integrity_issue=integrity_issue,
         )
 
     age_seconds = max(0.0, (reference - oldest).total_seconds())
     age_hours = int(age_seconds // 3600)
     stale = age_hours >= threshold
-    danger = age_hours >= STALE_DANGER_HOURS or offline and stale
+    danger = age_hours >= STALE_DANGER_HOURS or offline and stale or integrity_issue is not None
 
     return VulnDataFreshness(
         mode="offline" if offline else "local",
@@ -315,6 +441,9 @@ def compute_freshness(
         stale=stale,
         danger=danger,
         max_age_hours=threshold,
+        integrity_issue=integrity_issue,
+        partial_sources=_read_partial_sources(resolved_path, _label),
+        osv_scope=osv_archive_scope(resolved_path),
     )
 
 
@@ -338,10 +467,36 @@ def should_refresh(
     # Missing cache (live mode) or stale local cache → refresh.
     if freshness.mode == "live":
         return True
-    return freshness.stale
+    return local_db_outdated(freshness)
 
 
-def freshness_note(freshness: VulnDataFreshness) -> dict:
+def local_db_outdated(freshness: VulnDataFreshness) -> bool:
+    """True when results rest on a local cache that ``db freshness`` warns about.
+
+    The single rule every surface (scanner, CLI ``check``, MCP, REST) uses to
+    decide that local advisories cannot stand alone: online callers re-query
+    OSV, offline callers must report the result as possibly incomplete. It is
+    exactly the condition under which ``agent-bom db freshness`` stops printing
+    a green check — the configured threshold *or* the clear-danger age.
+    """
+    if freshness.mode == "local" or (freshness.mode == "offline" and (freshness.sources or freshness.integrity_issue)):
+        return freshness.stale or freshness.danger
+    # No local cache at all: live mode is backed by the network, and offline
+    # with nothing cached is already a hard failure upstream.
+    return False
+
+
+def local_data_age_text(freshness: VulnDataFreshness) -> str:
+    """Plain-text age phrase for warnings, e.g. ``61 days old``."""
+    days = freshness.age_days
+    if days is None:
+        return "of unknown age"
+    if days >= 1:
+        return f"{days} day{'s' if days != 1 else ''} old"
+    return f"{freshness.age_hours} hour{'s' if freshness.age_hours != 1 else ''} old"
+
+
+def freshness_note(freshness: VulnDataFreshness) -> VulnerabilityFreshnessPayload:
     """Compact freshness note for embedding in JSON report metadata."""
     return freshness.to_dict()
 
@@ -364,8 +519,39 @@ def db_stale_days_threshold() -> int:
 
 def require_fresh_db_env() -> bool:
     """True when ``AGENT_BOM_REQUIRE_FRESH_DB`` opts into the stale-DB gate."""
-    raw = os.environ.get("AGENT_BOM_REQUIRE_FRESH_DB", "")
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return _env_flag("AGENT_BOM_REQUIRE_FRESH_DB")
+
+
+# Set for one CLI invocation by ``--allow-stale-db`` (reset when it ends).
+_allow_stale_db_flag = False
+
+
+def set_allow_stale_db(value: bool) -> None:
+    """Scope the ``--allow-stale-db`` opt-out to the running CLI command."""
+    global _allow_stale_db_flag  # noqa: PLW0603
+    _allow_stale_db_flag = bool(value)
+
+
+def allow_stale_db() -> bool:
+    """True when the operator accepts outdated local vuln data as complete.
+
+    The air-gap opt-out from failing closed: ``--allow-stale-db`` for the
+    running command, or ``AGENT_BOM_ALLOW_STALE_DB`` for any surface (CLI,
+    MCP, API). Results still report ``completeness: incomplete``.
+    """
+    if _allow_stale_db_flag:
+        return True
+    return _env_flag("AGENT_BOM_ALLOW_STALE_DB")
+
+
+def accepted_scan_warnings() -> frozenset[str]:
+    """Scanner warnings that are informational, not coverage gaps, for this run.
+
+    ``--allow-stale-db`` / ``AGENT_BOM_ALLOW_STALE_DB`` accepts old local data,
+    so the range-receipt warnings for rows it cannot verify stay visible in
+    ``scan_run.issues`` without turning the outcome partial.
+    """
+    return STALE_RECEIPT_WARNINGS if allow_stale_db() else frozenset()
 
 
 def db_staleness(

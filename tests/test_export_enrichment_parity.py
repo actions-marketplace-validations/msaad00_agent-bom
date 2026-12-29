@@ -221,6 +221,7 @@ def _report_with_assessment() -> tuple[AIBOMReport, str]:
         AIFindingAssessment(
             finding_id=finding.id,
             classification="true_positive",
+            verdict="confirmed",
             confidence="high",
             false_positive_likelihood="low",
             rationale="Reachable RCE in a running server.",
@@ -252,7 +253,7 @@ def test_sarif_result_without_assessment_has_no_ai_props() -> None:
 def test_html_vuln_table_shows_ai_assessment() -> None:
     report, _ = _report_with_assessment()
     html = _vuln_table(report, report.blast_radii)
-    assert "true_positive" in html
+    assert "confirmed" in html
     # false-positive likelihood must be surfaced on the annotated row.
     assert "FP" in html or "false" in html.lower()
 
@@ -277,7 +278,8 @@ def test_html_vuln_table_shows_reachability_unknown_when_absent() -> None:
     report = _report_with_reachability(None)
     html = _vuln_table(report, report.blast_radii)
     assert 'data-reachability="unknown"' in html
-    assert "Unknown" in html
+    assert 'data-reach="unknown"' in html
+    assert "No reachability verdict" in html
 
 
 def test_markdown_findings_table_shows_reachability() -> None:
@@ -518,7 +520,7 @@ def _spdx3_package_statements(report: AIBOMReport) -> list[str]:
 
     doc = to_spdx(report)
     pkg = next(node for node in doc["@graph"] if node.get("name") == "flask")
-    return [str(a.get("statement") or "") for a in pkg.get("annotation", [])]
+    return [str(n.get("statement") or "") for n in doc["@graph"] if n.get("type") == "Annotation" and n["subject"] == pkg["spdxId"]]
 
 
 def _spdx2_package_comments(report: AIBOMReport) -> list[str]:

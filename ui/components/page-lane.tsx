@@ -7,8 +7,8 @@ export function PageScopeChip({ lane }: { lane: PageLane }) {
     <span
       className="inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
       style={{
-        borderColor: `${meta.accent}55`,
-        backgroundColor: `${meta.accent}14`,
+        borderColor: `color-mix(in srgb, ${meta.accent} 33%, transparent)`,
+        backgroundColor: `color-mix(in srgb, ${meta.accent} 8%, transparent)`,
         color: meta.accent,
       }}
     >
@@ -64,10 +64,10 @@ export function PageLaneHeader({
 
 export function CatalogBanner() {
   return (
-    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-100/90">
-      <span className="font-medium text-amber-50">Reference catalog only.</span>{" "}
+    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-100/90">
+      <span className="font-medium text-amber-950 dark:text-amber-50">Reference catalog only.</span>{" "}
       Capability risk scores what an MCP server can do (filesystem, SQL, cloud APIs) — not CVE patch status or your live inventory.
-      Use <span className="font-medium text-amber-50">agent-bom</span> and <span className="font-medium text-amber-50">Findings</span> for tenant inventory and vulnerabilities.
+      Use <span className="font-medium text-amber-950 dark:text-amber-50">agent-bom</span> and <span className="font-medium text-amber-950 dark:text-amber-50">Findings</span> for tenant inventory and vulnerabilities.
     </div>
   );
 }

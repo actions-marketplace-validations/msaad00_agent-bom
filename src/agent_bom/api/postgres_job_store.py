@@ -1,16 +1,12 @@
-"""PostgreSQL-backed scan job persistence.
-
-Split out of ``postgres_store.py`` (issue #1522) with no behavior change;
-``postgres_store`` re-exports :class:`PostgresJobStore` for import stability.
-
-Requires ``pip install 'agent-bom[postgres]'``.
-"""
+"""PostgreSQL-backed scan jobs and committed tenant evidence revisions."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from agent_bom.api import job_status_count_cache
 from agent_bom.api.postgres_common import (
@@ -22,37 +18,67 @@ from agent_bom.api.postgres_common import (
     reset_current_tenant,
     set_current_tenant,
 )
+from agent_bom.api.scan_snapshot_store import discard_job_snapshot
+from agent_bom.api.storage.finding_digest_schema import POSTGRES_FINDING_DIGESTS_V1
+from agent_bom.api.storage.finding_history_adapters import PostgresFindingLifecycle, postgres_history_backfill, postgres_history_read
+from agent_bom.api.storage.finding_history_schema import POSTGRES_FINDING_HISTORY_V1
+from agent_bom.api.storage.finding_lifecycle_schema import POSTGRES_FINDING_LIFECYCLE_V1, forget_job_evidence
+from agent_bom.api.storage.job_detail_reads import json_column, postgres_detail_projection, postgres_status_view
+from agent_bom.api.storage.job_payload_cache import JobPayloadCache, postgres_done_versions, postgres_versioned_jobs, read_versioned_jobs
+from agent_bom.api.storage.job_read_projections import postgres_demo_exists, postgres_pending_dispatch_count
+from agent_bom.api.storage.job_revisions import POSTGRES_JOB_REVISIONS_V1, read_postgres_job_revision
+from agent_bom.api.storage.jobs import put_job, require_job_tenant
+from agent_bom.api.storage.jobs_schema import JOBS_SCHEMA_VERSION, POSTGRES_TENANT_KEYS
+from agent_bom.api.storage.postgres_finding_digests import PostgresFindingDigests
+from agent_bom.api.storage.postgres_job_dispatch import (
+    ENQUEUE_DISPATCH_SQL,
+    POSTGRES_DISPATCH_QUEUE,
+    postgres_fail_dispatch_job,
+    postgres_put_with_request_lease,
+    postgres_stranded_pushed_jobs,
+    postgres_unrecoverable_dispatch_rows,
+)
+from agent_bom.api.storage.sql import connection_session
 from agent_bom.api.storage_schema import ensure_postgres_schema_version
 from agent_bom.api.store import DEMO_ESTATE_TRIGGERED_BY, _literal_like_pattern, _require_tenant_scope
+from agent_bom.config import API_JOB_TTL_SECONDS as _JOB_TTL_SECONDS
+from agent_bom.config import API_SCAN_MAX_ATTEMPTS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterator
 
     from psycopg import Connection
     from psycopg_pool import ConnectionPool
 
     from .server import ScanJob
 
-_JOB_TTL_SECONDS = 3600
 
-
-class PostgresJobStore:
-    """PostgreSQL-backed scan job persistence."""
-
+class PostgresJobStore(PostgresFindingLifecycle, PostgresFindingDigests):
+    finding_history_read = postgres_history_read
+    backfill_finding_history = postgres_history_backfill
+    has_usable_demo_job = postgres_demo_exists
+    pending_dispatch_count = postgres_pending_dispatch_count
+    put_with_request_lease = postgres_put_with_request_lease
+    unrecoverable_dispatch_rows = postgres_unrecoverable_dispatch_rows
+    stranded_pushed_jobs = postgres_stranded_pushed_jobs
+    fail_dispatch_job = postgres_fail_dispatch_job
+    get_status_view = postgres_status_view
+    done_job_versions = postgres_done_versions
+    jobs_with_versions = postgres_versioned_jobs
+    get_detail_projection = postgres_detail_projection
     retains_job_objects_in_memory = False
 
     def __init__(self, pool: ConnectionPool | None = None, maintenance_pool: ConnectionPool | None = None) -> None:
         self._pool = pool or _get_pool()
         self._maintenance_pool = maintenance_pool
+        self._payloads = JobPayloadCache()
         self._init_tables()
 
     @contextmanager
     def _scope_connection(self, *, all_tenants: bool = False) -> Iterator[Connection]:
         """Use the app pool by default and maintenance only for explicit global work."""
         if all_tenants:
-            # Reconciliation and retention can run on every worker tick. Their
-            # job lifecycle events are audited separately, so avoid producing a
-            # signed bypass event (and stack walk) for each bounded sweep.
+            # Job lifecycle events already audit these frequent reconciliation/retention sweeps.
             with bypass_tenant_rls(audit=False, warn=False):
                 with _maintenance_connection(self._maintenance_pool) as conn:
                     yield conn
@@ -62,7 +88,7 @@ class PostgresJobStore:
 
     def _init_tables(self) -> None:
         with self._pool.connection() as conn:
-            if not ensure_postgres_schema_version(conn, "scan_jobs"):
+            if not ensure_postgres_schema_version(conn, "scan_jobs", version=JOBS_SCHEMA_VERSION):
                 return
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS scan_jobs (
@@ -176,121 +202,144 @@ class PostgresJobStore:
                 "ON cis_benchmark_checks(team_id, cloud, status, priority, measured_at DESC)"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cis_checks_scan ON cis_benchmark_checks(scan_id)")
-            # Shared dispatch queue for multi-replica work-stealing. Ordinary
-            # app sessions remain tenant-bound; only the distinct maintenance
-            # principal may claim routing rows across tenants.
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS scan_dispatch_queue (
-                    job_id           TEXT PRIMARY KEY REFERENCES scan_jobs(job_id) ON DELETE CASCADE,
-                    tenant_id        TEXT NOT NULL,
-                    created_at       TEXT NOT NULL,
-                    status           TEXT NOT NULL DEFAULT 'pending',
-                    claimed_by       TEXT,
-                    lease_expires_at TEXT
-                )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_pending ON scan_dispatch_queue(status, created_at)")
+            conn.execute(POSTGRES_DISPATCH_QUEUE)
+            conn.execute(POSTGRES_TENANT_KEYS)
             _ensure_tenant_rls(conn, "scan_jobs", "team_id")
             _ensure_tenant_rls(conn, "cis_benchmark_checks", "team_id")
             _ensure_tenant_rls(conn, "scan_dispatch_queue", "tenant_id")
+            conn.execute(POSTGRES_JOB_REVISIONS_V1 + POSTGRES_FINDING_HISTORY_V1 + POSTGRES_FINDING_LIFECYCLE_V1)
+            conn.execute(POSTGRES_FINDING_DIGESTS_V1)
             conn.commit()
 
+    def overview_evidence_revision(self, tenant_id: str) -> str:
+        return read_postgres_job_revision(self._pool, tenant_id)
+
     def put(self, job: ScanJob) -> None:
-        data = job.model_dump_json()
         with _tenant_connection(self._pool) as conn:
-            # scan_jobs.team_id references the teams registry (FK root) in the
-            # migration-owned schema; tenants are created dynamically, so the
-            # tenant's team row is provisioned on first write (idempotent).
-            conn.execute(
-                "INSERT INTO teams (team_id, name, slug) VALUES (%s, %s, %s) ON CONFLICT (team_id) DO NOTHING",
-                (job.tenant_id, job.tenant_id, job.tenant_id),
-            )
-            conn.execute(
-                """INSERT INTO scan_jobs (
-                       job_id, status, created_at, completed_at, team_id, batch_id, parent_job_id,
-                       child_job_ids, target, target_index, target_count, schedule_id, triggered_by, data
-                   )
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s)
-                   ON CONFLICT (job_id) DO UPDATE SET
-                     status = EXCLUDED.status,
-                     completed_at = EXCLUDED.completed_at,
-                     team_id = EXCLUDED.team_id,
-                     batch_id = EXCLUDED.batch_id,
-                     parent_job_id = EXCLUDED.parent_job_id,
-                     child_job_ids = EXCLUDED.child_job_ids,
-                     target = EXCLUDED.target,
-                     target_index = EXCLUDED.target_index,
-                     target_count = EXCLUDED.target_count,
-                     schedule_id = EXCLUDED.schedule_id,
-                     triggered_by = EXCLUDED.triggered_by,
-                     data = EXCLUDED.data""",
-                (
-                    job.job_id,
-                    job.status.value,
-                    job.created_at,
-                    job.completed_at,
-                    job.tenant_id,
-                    getattr(job, "batch_id", None),
-                    getattr(job, "parent_job_id", None),
-                    json.dumps(getattr(job, "child_job_ids", []) or []),
-                    json.dumps(getattr(job, "target", None)) if getattr(job, "target", None) is not None else None,
-                    getattr(job, "target_index", None),
-                    getattr(job, "target_count", None),
-                    getattr(job, "schedule_id", None),
-                    getattr(job, "triggered_by", None),
-                    data,
-                ),
-            )
-            self._replace_cis_checks(conn, job)
+            self._put_on_connection(conn, job)
             conn.commit()
         job_status_count_cache.invalidate_tenant(job.tenant_id)
 
-    def get(self, job_id: str, tenant_id: str | None = None, *, all_tenants: bool = False) -> ScanJob | None:
-        from .server import ScanJob
+    def _put_on_connection(self, conn: Connection, job: ScanJob, *, if_absent: bool = False) -> int:
+        require_job_tenant(job.tenant_id)
+        conn.execute(
+            "INSERT INTO teams (team_id, name, slug) VALUES (%s, %s, %s) ON CONFLICT (team_id) DO NOTHING",
+            (job.tenant_id, job.tenant_id, job.tenant_id),
+        )
+        inserted = put_job(connection_session(conn, "postgres"), "postgres", job, if_absent=if_absent)
+        if not if_absent or inserted == 1:
+            self._replace_cis_checks(conn, job)
+        return inserted
 
+    def put_many_atomic(self, jobs: list[ScanJob]) -> None:
+        """Commit a same-tenant parent/child set in one Postgres transaction."""
+        if not jobs:
+            return
+        tenants = {job.tenant_id for job in jobs}
+        if len(tenants) != 1:
+            raise ValueError("atomic job batches must belong to one tenant")
+        tenant_id = jobs[0].tenant_id
+        with _tenant_connection(self._pool) as conn:
+            for job in jobs:
+                self._put_on_connection(conn, job)
+            conn.commit()
+        job_status_count_cache.invalidate_tenant(tenant_id)
+
+    def put_many_if_absent_atomic(self, jobs: list[ScanJob]) -> list[str]:
+        if not jobs:
+            return []
+        if len({job.tenant_id for job in jobs}) != 1:
+            raise ValueError("atomic job batches must belong to one tenant")
+        tenant_id = jobs[0].tenant_id
+        inserted: list[str] = []
+        with _tenant_connection(self._pool) as conn:
+            for job in jobs:
+                if self._put_on_connection(conn, job, if_absent=True) == 1:
+                    inserted.append(job.job_id)
+            conn.commit()
+        job_status_count_cache.invalidate_tenant(tenant_id)
+        return inserted
+
+    def put_many_and_enqueue_atomic(self, jobs: list[ScanJob], dispatch_jobs: list[ScanJob]) -> None:
+        """Commit a batch and its distributed dispatch handoff together."""
+
+        if not jobs:
+            return
+        tenants = {job.tenant_id for job in jobs}
+        if len(tenants) != 1 or any(job.tenant_id not in tenants for job in dispatch_jobs):
+            raise ValueError("atomic job batches must belong to one tenant")
+        job_ids = {job.job_id for job in jobs}
+        if any(job.job_id not in job_ids for job in dispatch_jobs):
+            raise ValueError("dispatch jobs must belong to the atomic job batch")
+        tenant_id = jobs[0].tenant_id
+        with _tenant_connection(self._pool) as conn:
+            for job in jobs:
+                self._put_on_connection(conn, job)
+            for job in dispatch_jobs:
+                conn.execute(ENQUEUE_DISPATCH_SQL, (job.job_id, job.tenant_id, job.created_at))
+            conn.commit()
+        job_status_count_cache.invalidate_tenant(tenant_id)
+
+    def put_many_if_absent_and_enqueue_atomic(self, jobs: list[ScanJob]) -> list[str]:
+        """Insert missing jobs and their distributed handoff in one transaction."""
+
+        if not jobs:
+            return []
+        if len({job.tenant_id for job in jobs}) != 1:
+            raise ValueError("atomic job batches must belong to one tenant")
+        tenant_id = jobs[0].tenant_id
+        inserted: list[str] = []
+        with _tenant_connection(self._pool) as conn:
+            for job in jobs:
+                if self._put_on_connection(conn, job, if_absent=True) != 1:
+                    continue
+                inserted.append(job.job_id)
+                conn.execute(
+                    """INSERT INTO scan_dispatch_queue (job_id, tenant_id, created_at, status)
+                       VALUES (%s, %s, %s, 'pending')
+                       ON CONFLICT (tenant_id, job_id) DO NOTHING""",
+                    (job.job_id, job.tenant_id, job.created_at),
+                )
+            conn.commit()
+        job_status_count_cache.invalidate_tenant(tenant_id)
+        return inserted
+
+    def get(self, job_id: str, tenant_id: str | None = None, *, all_tenants: bool = False) -> ScanJob | None:
         _require_tenant_scope(tenant_id, all_tenants, "PostgresJobStore.get()")
+        where, params = (
+            (" WHERE job_id = %s", (job_id,)) if tenant_id is None else (" WHERE job_id = %s AND team_id = %s", (job_id, tenant_id))
+        )
         with self._scope_connection(all_tenants=all_tenants) as conn:
-            if tenant_id is None:
-                row = conn.execute("SELECT data FROM scan_jobs WHERE job_id = %s", (job_id,)).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT data FROM scan_jobs WHERE job_id = %s AND team_id = %s",
-                    (job_id, tenant_id),
-                ).fetchone()
-            if row is None:
-                return None
-            raw = row[0] if isinstance(row[0], str) else json.dumps(row[0])
-            return ScanJob.model_validate_json(raw)
+            jobs = read_versioned_jobs(conn, self._payloads, where, params, tenant_id, "LIMIT 2")
+        if len(jobs) > 1:
+            raise ValueError("Ambiguous job identity requires a tenant_id")
+        return jobs[0] if jobs else None
 
     def delete(self, job_id: str, tenant_id: str | None = None, *, all_tenants: bool = False) -> bool:
         _require_tenant_scope(tenant_id, all_tenants, "PostgresJobStore.delete()")
         with self._scope_connection(all_tenants=all_tenants) as conn:
             if tenant_id is None:
-                cursor = conn.execute("DELETE FROM scan_jobs WHERE job_id = %s", (job_id,))
+                cursor = conn.execute("DELETE FROM scan_jobs WHERE job_id = %s RETURNING team_id", (job_id,))
+                deleted_tenants = [row[0] for row in cursor.fetchall()]
             else:
                 cursor = conn.execute(
                     "DELETE FROM scan_jobs WHERE job_id = %s AND team_id = %s",
                     (job_id, tenant_id),
                 )
+            forget_job_evidence(connection_session(conn, "postgres"), deleted_tenants if tenant_id is None else [tenant_id], job_id)
             conn.commit()
             if tenant_id is not None:
                 job_status_count_cache.invalidate_tenant(tenant_id)
-            return int(cursor.rowcount) > 0
+                self._payloads.forget(tenant_id, job_id)
+        for owner in deleted_tenants if tenant_id is None else []:
+            discard_job_snapshot(owner, job_id, deleted=True)
+        return discard_job_snapshot(tenant_id, job_id, deleted=int(cursor.rowcount) > 0)
 
     def list_all(self, tenant_id: str | None = None, *, all_tenants: bool = False) -> list:
-        from .server import ScanJob
-
         _require_tenant_scope(tenant_id, all_tenants, "PostgresJobStore.list_all()")
-
+        where, params = ("", ()) if tenant_id is None else (" WHERE team_id = %s", (tenant_id,))
         with self._scope_connection(all_tenants=all_tenants) as conn:
-            if tenant_id is None:
-                rows = conn.execute("SELECT data FROM scan_jobs ORDER BY created_at DESC").fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT data FROM scan_jobs WHERE team_id = %s ORDER BY created_at DESC",
-                    (tenant_id,),
-                ).fetchall()
-            return [ScanJob.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])) for r in rows]
+            return read_versioned_jobs(conn, self._payloads, where, params, tenant_id, "ORDER BY created_at DESC")
 
     def list_summary(
         self,
@@ -303,14 +352,6 @@ class PostgresJobStore:
         status: object | None = None,
     ) -> list[dict]:
         _require_tenant_scope(tenant_id, all_tenants, "PostgresJobStore.list_summary()")
-
-        def _json_column(row: tuple, index: int, default: str, expected_type: type) -> object:
-            if len(row) <= index:
-                return json.loads(default)
-            value = row[index]
-            if isinstance(value, expected_type):
-                return value
-            return json.loads(value or default)
 
         base_sql = """SELECT job_id, team_id, status, created_at, completed_at, triggered_by, schedule_id,
                              batch_id, parent_job_id, child_job_ids, target, target_index, target_count
@@ -349,8 +390,8 @@ class PostgresJobStore:
                     "schedule_id": row[6] if len(row) > 6 else None,
                     "batch_id": row[7] if len(row) > 7 else None,
                     "parent_job_id": row[8] if len(row) > 8 else None,
-                    "child_job_ids": _json_column(row, 9, "[]", list),
-                    "target": _json_column(row, 10, "null", dict),
+                    "child_job_ids": json_column(row, 9, "[]", list),
+                    "target": json_column(row, 10, "null", dict),
                     "target_index": row[11] if len(row) > 11 else None,
                     "target_count": row[12] if len(row) > 12 else None,
                 }
@@ -581,28 +622,24 @@ class PostgresJobStore:
 
     def enqueue_for_dispatch(self, job: ScanJob) -> None:
         """Register a persisted job in the shared queue for work-stealing."""
-        tenant_id = job.tenant_id or "default"
+        tenant_id = require_job_tenant(job.tenant_id)
         token = set_current_tenant(tenant_id)
         try:
             with _tenant_connection(self._pool) as conn:
-                conn.execute(
-                    """INSERT INTO scan_dispatch_queue (job_id, tenant_id, created_at, status)
-                       VALUES (%s, %s, %s, 'pending')
-                       ON CONFLICT (job_id) DO NOTHING""",
-                    (job.job_id, tenant_id, job.created_at),
-                )
+                conn.execute(ENQUEUE_DISPATCH_SQL, (job.job_id, tenant_id, job.created_at))
                 conn.commit()
         finally:
             reset_current_tenant(token)
 
-    def claim_next(self, worker_id: str, lease_seconds: int) -> ScanJob | None:
+    def claim_next(self, worker_id: str, lease_seconds: int, max_attempts: int = API_SCAN_MAX_ATTEMPTS) -> ScanJob | None:
         """Atomically claim the oldest claimable job and return its full ScanJob.
 
         Claims a ``pending`` row, or a ``running`` row whose lease has expired
-        (the owning node died), using ``FOR UPDATE SKIP LOCKED`` so concurrent
-        claimers on other replicas never block or double-claim. Returns ``None``
-        when nothing is claimable.
+        (the owning node died) and which has attempts left, using
+        ``FOR UPDATE SKIP LOCKED`` so concurrent claimers on other replicas never
+        block or double-claim. Returns ``None`` when nothing is claimable.
         """
+        claim_owner = f"{worker_id}:{uuid4().hex}"
         # Dispatch polling is a high-frequency internal maintenance loop. The
         # queue/job lifecycle emits its own business audit events; do not emit
         # a signed RLS-scope activation record on every idle poll.
@@ -613,10 +650,12 @@ class PostgresJobStore:
                         WHERE status = 'pending'
                            OR (status = 'running'
                                AND lease_expires_at IS NOT NULL
-                               AND lease_expires_at < {self._NOW_ISO})
+                               AND lease_expires_at < {self._NOW_ISO}
+                               AND attempts < %s)
                         ORDER BY created_at ASC
                         FOR UPDATE SKIP LOCKED
                         LIMIT 1""",  # nosec B608 - _NOW_ISO is a fixed SQL fragment, no user input
+                    (int(max_attempts),),
                 ).fetchone()
                 if row is None:
                     conn.commit()
@@ -624,43 +663,61 @@ class PostgresJobStore:
                 job_id, tenant_id = row[0], row[1]
                 conn.execute(
                     f"""UPDATE scan_dispatch_queue
-                        SET status = 'running', claimed_by = %s, lease_expires_at = {self._LEASE_ISO}
-                        WHERE job_id = %s""",  # nosec B608 - _LEASE_ISO is a fixed SQL fragment
-                    (worker_id, int(lease_seconds), job_id),
+                        SET status = 'running', claimed_by = %s, lease_expires_at = {self._LEASE_ISO}, attempts = attempts + 1
+                        WHERE job_id = %s AND tenant_id = %s""",  # nosec B608 - _LEASE_ISO is a fixed SQL fragment
+                    (claim_owner, int(lease_seconds), job_id, tenant_id),
                 )
                 conn.commit()
         # Load the full job under its own tenant context so the RLS-scoped read
         # succeeds and the running job carries the correct tenant.
         token = set_current_tenant(tenant_id)
         try:
-            return self.get(job_id, tenant_id=tenant_id)
+            job = self.get(job_id, tenant_id=tenant_id)
+            if job is not None:
+                job._dispatch_claim_owner = claim_owner
+            return job
         finally:
             reset_current_tenant(token)
 
-    def renew_leases(self, job_ids: Iterable[str], lease_seconds: int) -> None:
-        """Extend the lease on the given in-flight jobs (heartbeat)."""
-        ids = [j for j in job_ids]
-        if not ids:
+    def renew_leases(self, claims: Mapping[tuple[str, str], str], lease_seconds: int) -> None:
+        """Heartbeat only exact claim owners; stale workers cannot renew successors."""
+        if not isinstance(claims, Mapping) or any(
+            not isinstance(key, tuple)
+            or len(key) != 2
+            or any(not isinstance(part, str) or not part.strip() for part in key)
+            or not isinstance(owner, str)
+            or not owner
+            for key, owner in claims.items()
+        ):
+            raise ValueError("Dispatch lease renewal requires claim ownership")
+        if not claims:
             return
         with bypass_tenant_rls(audit=False, warn=False):
             with _maintenance_connection(self._maintenance_pool) as conn:
                 conn.execute(
                     f"""UPDATE scan_dispatch_queue
                         SET lease_expires_at = {self._LEASE_ISO}
-                        WHERE status = 'running' AND job_id = ANY(%s)""",  # nosec B608 - fixed fragment
-                    (int(lease_seconds), ids),
+                        WHERE status IN ('running', 'request') AND (tenant_id, job_id, claimed_by) IN
+                            (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]))""",  # nosec B608 - fixed fragment
+                    (int(lease_seconds), [key[0] for key in claims], [key[1] for key in claims], list(claims.values())),
                 )
                 conn.commit()
 
-    def complete_dispatch(self, job_id: str) -> None:
-        """Remove a finished job from the dispatch queue."""
+    def complete_dispatch(self, job_id: str, *, tenant_id: str, claim_owner: str) -> None:
+        """Remove only the finished claim, leaving any successor claim intact."""
+        require_job_tenant(tenant_id)
+        if not isinstance(claim_owner, str) or not claim_owner:
+            raise ValueError("Dispatch completion requires claim ownership")
         with bypass_tenant_rls(audit=False, warn=False):
             with _maintenance_connection(self._maintenance_pool) as conn:
-                conn.execute("DELETE FROM scan_dispatch_queue WHERE job_id = %s", (job_id,))
+                conn.execute(
+                    "DELETE FROM scan_dispatch_queue WHERE job_id = %s AND claimed_by = %s AND tenant_id = %s",
+                    (job_id, claim_owner, tenant_id),
+                )
                 conn.commit()
 
-    def requeue_expired_leases(self) -> int:
-        """Reset jobs whose lease expired (dead node) back to pending. Returns count."""
+    def requeue_expired_leases(self, max_attempts: int = API_SCAN_MAX_ATTEMPTS) -> int:
+        """Reset jobs whose lease expired (dead node) and that have attempts left. Returns count."""
         with bypass_tenant_rls(audit=False, warn=False):
             with _maintenance_connection(self._maintenance_pool) as conn:
                 cursor = conn.execute(
@@ -668,17 +725,12 @@ class PostgresJobStore:
                         SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL
                         WHERE status = 'running'
                           AND lease_expires_at IS NOT NULL
-                          AND lease_expires_at < {self._NOW_ISO}""",  # nosec B608 - fixed fragment
+                          AND lease_expires_at < {self._NOW_ISO}
+                          AND attempts < %s""",  # nosec B608 - fixed fragment
+                    (int(max_attempts),),
                 )
                 conn.commit()
                 return int(cursor.rowcount)
-
-    def pending_dispatch_count(self) -> int:
-        """Number of jobs waiting to be claimed (operator/metrics visibility)."""
-        with bypass_tenant_rls(audit=False, warn=False):
-            with _maintenance_connection(self._maintenance_pool) as conn:
-                row = conn.execute("SELECT COUNT(*) FROM scan_dispatch_queue WHERE status = 'pending'").fetchone()
-                return int(row[0]) if row else 0
 
     def _replace_cis_checks(self, conn: Connection, job: ScanJob) -> None:
         result = getattr(job, "result", None)

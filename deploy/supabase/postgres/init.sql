@@ -135,10 +135,10 @@ END $$;
 CREATE INDEX IF NOT EXISTS idx_jobs_status  ON scan_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON scan_jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_team_status  ON scan_jobs(team_id, status);
-CREATE INDEX IF NOT EXISTS idx_jobs_team_created ON scan_jobs(team_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_jobs_batch ON scan_jobs(team_id, batch_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_jobs_parent ON scan_jobs(team_id, parent_job_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON scan_jobs(team_id, schedule_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_jobs_team_created ON scan_jobs(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_jobs_batch ON scan_jobs(team_id, batch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_jobs_parent ON scan_jobs(team_id, parent_job_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_jobs_schedule ON scan_jobs(team_id, schedule_id, created_at DESC);
 
 -- ── Table: CIS Benchmark Checks ──────────────────────────────────────────────
 -- Normalized cloud CIS benchmark observations extracted from scan JSON blobs.
@@ -381,7 +381,10 @@ CREATE TABLE IF NOT EXISTS trend_history (
     low           INTEGER NOT NULL DEFAULT 0,
     posture_score REAL NOT NULL DEFAULT 0,
     posture_grade TEXT NOT NULL DEFAULT '',
-    scan_id       TEXT
+    scan_id       TEXT,
+    -- Nullable: legacy rows never measured KEV; migration 20261022_01 adds it
+    -- to databases bootstrapped before this column shipped.
+    kev_count     INTEGER CHECK (kev_count >= 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_trend_history_team_ts ON trend_history(team_id, timestamp DESC);
@@ -437,12 +440,11 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     PRIMARY KEY (id, scan_id, tenant_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_pg_graph_nodes_entity_type ON graph_nodes(entity_type);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_nodes_scan ON graph_nodes(tenant_id, scan_id);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_nodes_scan_order
     ON graph_nodes(tenant_id, scan_id, severity_id DESC, risk_score DESC, label);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_nodes_scan_id_cover
-    ON graph_nodes(tenant_id, scan_id, id) INCLUDE (attributes);
+    ON graph_nodes(tenant_id, scan_id, id);
 
 CREATE TABLE IF NOT EXISTS graph_edges (
     source_id    TEXT NOT NULL,
@@ -470,8 +472,6 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     PRIMARY KEY (source_id, target_id, relationship, scan_id, tenant_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_pg_graph_edges_scan ON graph_edges(tenant_id, scan_id);
-CREATE INDEX IF NOT EXISTS idx_pg_graph_edges_scan_source ON graph_edges(tenant_id, scan_id, source_id);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_edges_snapshot_key
     ON graph_edges(tenant_id, scan_id, source_id, target_id, relationship);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_edges_scan_target ON graph_edges(tenant_id, scan_id, target_id);
@@ -524,10 +524,38 @@ CREATE TABLE IF NOT EXISTS graph_snapshots (
     risk_summary TEXT DEFAULT '{}',
     node_type_counts TEXT DEFAULT NULL,
     analysis_status TEXT NOT NULL DEFAULT '{}',
+    snapshot_kind TEXT NOT NULL DEFAULT 'scan' CHECK (snapshot_kind IN ('scan', 'correlation')),
+    correlation_id TEXT DEFAULT NULL,
+    evidence_manifest_sha256 TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (scan_id, tenant_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_graph_snapshots_recent ON graph_snapshots(tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS graph_correlation_runs (
+    correlation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    idempotency_key TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'complete', 'failed')),
+    max_age_hours INTEGER NOT NULL CHECK (max_age_hours BETWEEN 1 AND 8760),
+    allow_stale INTEGER NOT NULL DEFAULT 0 CHECK (allow_stale IN (0, 1)),
+    input_manifest TEXT NOT NULL DEFAULT '[]',
+    result_manifest TEXT NOT NULL DEFAULT '{}',
+    manifest_sha256 TEXT NOT NULL DEFAULT '',
+    output_scan_id TEXT NOT NULL DEFAULT '',
+    failure_code TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    completed_at TEXT NOT NULL DEFAULT '',
+    execution_owner TEXT NOT NULL DEFAULT '',
+    execution_lease_expires_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (correlation_id, tenant_id),
+    UNIQUE (tenant_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_graph_correlation_runs_recent
+    ON graph_correlation_runs(tenant_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS attack_paths (
     source_node         TEXT NOT NULL,
@@ -543,10 +571,14 @@ CREATE TABLE IF NOT EXISTS attack_paths (
     reachability        TEXT DEFAULT 'unknown',
     reachability_basis  TEXT DEFAULT '[]',
     technique_mappings  TEXT DEFAULT '[]',
+    hop_evidence        TEXT DEFAULT '[]',
+    analysis            TEXT DEFAULT '{}',
     scan_id             TEXT NOT NULL,
     tenant_id           TEXT NOT NULL DEFAULT 'default',
     computed_at         TEXT NOT NULL,
-    PRIMARY KEY (source_node, target_node, scan_id, tenant_id)
+    finding_ids         TEXT DEFAULT '[]',
+    path_key            TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, scan_id, path_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_attack_paths_scan ON attack_paths(tenant_id, scan_id);
@@ -566,6 +598,140 @@ CREATE TABLE IF NOT EXISTS interaction_risks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_interaction_risks_scan ON interaction_risks(tenant_id, scan_id);
+
+CREATE TABLE IF NOT EXISTS graph_attack_paths (
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    scan_id             TEXT NOT NULL,
+    snapshot_generation TEXT NOT NULL DEFAULT '',
+    path_key            TEXT NOT NULL,
+    path_kind           TEXT NOT NULL,
+    derivation_version  INTEGER NOT NULL,
+    rank_index          INTEGER NOT NULL,
+    source_node         TEXT NOT NULL,
+    target_node         TEXT NOT NULL,
+    hop_count           INTEGER NOT NULL DEFAULT 0,
+    composite_risk      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    queue_rank          INTEGER NOT NULL DEFAULT 0,
+    severity_rank       INTEGER NOT NULL DEFAULT 0,
+    has_credential      INTEGER NOT NULL DEFAULT 0,
+    source_type         TEXT NOT NULL DEFAULT '',
+    source_vendor       TEXT NOT NULL DEFAULT '',
+    target_vendor       TEXT NOT NULL DEFAULT '',
+    path_json           TEXT NOT NULL,
+    computed_at         TEXT NOT NULL,
+    fix_first_rank      INTEGER NOT NULL DEFAULT 0,
+    presentation_index  INTEGER NOT NULL DEFAULT 0,
+    target_crown_jewel  INTEGER NOT NULL DEFAULT 0,
+    remediation_binding TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, scan_id, path_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_rank ON graph_attack_paths(tenant_id, scan_id, rank_index);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_source
+    ON graph_attack_paths(tenant_id, scan_id, source_node, rank_index);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_queue ON graph_attack_paths(tenant_id, scan_id, queue_rank);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_vendor
+    ON graph_attack_paths(tenant_id, scan_id, source_vendor, target_vendor, queue_rank);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_target
+    ON graph_attack_paths(tenant_id, scan_id, target_node, hop_count);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_fix_first
+    ON graph_attack_paths(tenant_id, scan_id, fix_first_rank);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_presentation
+    ON graph_attack_paths(tenant_id, scan_id, presentation_index, fix_first_rank);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_crown_jewel
+    ON graph_attack_paths(tenant_id, scan_id, rank_index) WHERE target_crown_jewel = 1;
+
+-- snapshot_stats' unfiltered relationship breakdown, stored at write time (NULL: computed live).
+ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS relationship_counts TEXT;
+-- Filtered attack-path queue: per-facet path counts written with the path rows, and the KEV facet.
+ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS path_facet_counts TEXT;
+-- Per-entity-type node, severity and edge counts: type-filtered snapshot_stats (NULL: computed live).
+ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS stats_breakdown TEXT;
+-- The unfiltered inventory summary's counts, recorded by the transaction that writes the snapshot.
+ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS inventory_summary TEXT;
+ALTER TABLE graph_attack_paths ADD COLUMN IF NOT EXISTS is_kev INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_facets
+    ON graph_attack_paths(tenant_id, scan_id, queue_rank, severity_rank, has_credential, is_kev, source_type);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_attack_paths_kev
+    ON graph_attack_paths(tenant_id, scan_id, is_kev, queue_rank, severity_rank, has_credential, source_type);
+
+-- Large-scope drill roll-ups, the top level and scope-finding rows stored with each snapshot.
+CREATE TABLE IF NOT EXISTS graph_drill_scopes (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    scan_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    parent_index INTEGER NOT NULL DEFAULT -1,
+    child_count INTEGER NOT NULL,
+    edges TEXT NOT NULL DEFAULT '[]',
+    overlap INTEGER NOT NULL DEFAULT 0,
+    edge_blob BYTEA,
+    extra TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (tenant_id, scan_id, parent_id)
+);
+
+CREATE TABLE IF NOT EXISTS graph_drill_children (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    scan_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    child_id TEXT COLLATE "C" NOT NULL,
+    worst_severity_rank INTEGER NOT NULL,
+    descendant_count INTEGER NOT NULL,
+    direct_child_count INTEGER NOT NULL,
+    is_container INTEGER NOT NULL,
+    aggregate TEXT NOT NULL,
+    disclosure TEXT NOT NULL DEFAULT '{}',
+    node_index INTEGER NOT NULL DEFAULT -1,
+    members BYTEA,
+    occurrences BYTEA,
+    PRIMARY KEY (tenant_id, scan_id, parent_id, child_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_graph_drill_children_rank
+    ON graph_drill_children(tenant_id, scan_id, parent_id, worst_severity_rank DESC, descendant_count DESC, child_id);
+
+CREATE INDEX IF NOT EXISTS idx_pg_graph_drill_children_child ON graph_drill_children(tenant_id, scan_id, child_id);
+
+CREATE TABLE IF NOT EXISTS graph_drill_finding_ids (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    scan_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, scan_id, finding_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS graph_drill_findings (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    scan_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    label TEXT,
+    severity TEXT,
+    PRIMARY KEY (tenant_id, scan_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS graph_drill_contributions (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    scan_id TEXT NOT NULL,
+    finding_position INTEGER NOT NULL,
+    holder_position INTEGER NOT NULL,
+    issue_key TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, scan_id, finding_position, holder_position, issue_key)
+);
+
+-- Source node ids replaced by asset canonicalization, per tenant and snapshot.
+CREATE TABLE IF NOT EXISTS graph_node_aliases (
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    alias_id         TEXT NOT NULL,
+    canonical_id     TEXT NOT NULL,
+    entity_type      TEXT NOT NULL DEFAULT '',
+    identity_version TEXT NOT NULL DEFAULT '',
+    scan_id          TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, scan_id, alias_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_graph_node_aliases_canonical ON graph_node_aliases(tenant_id, canonical_id);
+CREATE INDEX IF NOT EXISTS idx_pg_graph_node_aliases_alias ON graph_node_aliases(tenant_id, alias_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS graph_filter_presets (
     name        TEXT NOT NULL,
@@ -614,8 +780,6 @@ CREATE INDEX IF NOT EXISTS idx_pg_graph_node_search_severity
     ON graph_node_search(tenant_id, scan_id, severity);
 CREATE INDEX IF NOT EXISTS idx_pg_graph_node_search_trgm
     ON graph_node_search USING gin (search_text gin_trgm_ops);
-CREATE INDEX IF NOT EXISTS idx_pg_graph_node_search_lower_trgm
-    ON graph_node_search USING gin (LOWER(search_text) gin_trgm_ops);
 
 -- ── Tables: OSV Scan Cache ────────────────────────────────────────────────────
 
@@ -843,6 +1007,9 @@ CREATE TABLE IF NOT EXISTS api_rate_limit_hits (
 CREATE INDEX IF NOT EXISTS idx_api_rate_limit_hits_bucket_hit_at
     ON api_rate_limit_hits (bucket_key, hit_at);
 
+CREATE INDEX IF NOT EXISTS idx_api_rate_limit_hits_hit_at
+    ON api_rate_limit_hits (hit_at);
+
 -- ══════════════════════════════════════════════════════════════════════════════
 -- TENANT RLS HELPERS + POLICIES
 -- ══════════════════════════════════════════════════════════════════════════════
@@ -855,19 +1022,31 @@ DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
         CREATE ROLE agent_bom_rls_maintenance NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    ELSE
-        ALTER ROLE agent_bom_rls_maintenance NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    ELSIF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance'
+                  AND (rolcanlogin OR rolsuper OR rolbypassrls)) THEN
+        RAISE EXCEPTION 'agent_bom_rls_maintenance must be NOLOGIN NOSUPERUSER NOBYPASSRLS';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_maintenance') THEN
         CREATE ROLE agent_bom_maintenance LOGIN NOSUPERUSER NOBYPASSRLS;
-    ELSE
-        ALTER ROLE agent_bom_maintenance LOGIN NOSUPERUSER NOBYPASSRLS;
+    ELSIF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_maintenance'
+                  AND (NOT rolcanlogin OR rolsuper OR rolbypassrls)) THEN
+        RAISE EXCEPTION 'agent_bom_maintenance must be LOGIN NOSUPERUSER NOBYPASSRLS';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
         REVOKE agent_bom_rls_maintenance FROM agent_bom_app;
     END IF;
     GRANT agent_bom_rls_maintenance TO agent_bom_maintenance;
-    EXECUTE format('GRANT agent_bom_rls_maintenance TO %I WITH ADMIN OPTION', session_user);
+    -- PostgreSQL 16+ rejects a redundant ADMIN self-grant by a non-superuser.
+    -- Preserve an existing direct ADMIN membership; otherwise require the grant.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_auth_members AS membership
+        JOIN pg_roles AS granted_role ON granted_role.oid = membership.roleid
+        JOIN pg_roles AS member_role ON member_role.oid = membership.member
+        WHERE granted_role.rolname = 'agent_bom_rls_maintenance'
+          AND member_role.rolname = session_user AND membership.admin_option
+    ) THEN
+        EXECUTE format('GRANT agent_bom_rls_maintenance TO %I WITH ADMIN OPTION', session_user);
+    END IF;
 END
 $$;
 
@@ -1163,6 +1342,24 @@ BEGIN
 END
 $$;
 
+ALTER TABLE graph_correlation_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_correlation_runs FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_correlation_runs'
+          AND policyname = 'graph_correlation_runs_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_correlation_runs_tenant_isolation ON graph_correlation_runs
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
 ALTER TABLE attack_paths ENABLE ROW LEVEL SECURITY;
 ALTER TABLE attack_paths FORCE ROW LEVEL SECURITY;
 
@@ -1175,6 +1372,132 @@ BEGIN
           AND policyname = 'attack_paths_tenant_isolation'
     ) THEN
         CREATE POLICY attack_paths_tenant_isolation ON attack_paths
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_attack_paths ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_attack_paths FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_attack_paths'
+          AND policyname = 'graph_attack_paths_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_attack_paths_tenant_isolation ON graph_attack_paths
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_drill_children ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_drill_children FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_drill_children'
+          AND policyname = 'graph_drill_children_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_drill_children_tenant_isolation ON graph_drill_children
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_drill_scopes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_drill_scopes FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_drill_scopes'
+          AND policyname = 'graph_drill_scopes_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_drill_scopes_tenant_isolation ON graph_drill_scopes
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_drill_finding_ids ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_drill_finding_ids FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_drill_finding_ids'
+          AND policyname = 'graph_drill_finding_ids_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_drill_finding_ids_tenant_isolation ON graph_drill_finding_ids
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_drill_findings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_drill_findings FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_drill_findings'
+          AND policyname = 'graph_drill_findings_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_drill_findings_tenant_isolation ON graph_drill_findings
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_drill_contributions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_drill_contributions FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_drill_contributions'
+          AND policyname = 'graph_drill_contributions_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_drill_contributions_tenant_isolation ON graph_drill_contributions
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END
+$$;
+
+ALTER TABLE graph_node_aliases ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_node_aliases FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'graph_node_aliases'
+          AND policyname = 'graph_node_aliases_tenant_isolation'
+    ) THEN
+        CREATE POLICY graph_node_aliases_tenant_isolation ON graph_node_aliases
             USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
             WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
     END IF;
@@ -1405,8 +1728,8 @@ $$;
 -- which reads /run/secrets/postgres_app_password. An empty GUC means a
 -- misconfigured secret, so we RAISE EXCEPTION and abort loudly at the real
 -- root cause — never limp on to create a broken passwordless app role. An
--- unset GUC (NULL) is the out-of-band path used by Alembic migrations, the
--- integration-test bootstrap, and wrapper-less local dev, where the app role
+-- unset GUC (NULL) is the out-of-band path used by migrations without runtime
+-- credentials, integration-test bootstrap, and wrapper-less local dev, where the app role
 -- is provisioned separately — skip creation here instead of aborting.
 DO $$
 DECLARE
@@ -1424,7 +1747,13 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
             EXECUTE format('CREATE ROLE agent_bom_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD %L', app_pass);
         ELSE
-            EXECUTE format('ALTER ROLE agent_bom_app NOSUPERUSER NOBYPASSRLS PASSWORD %L', app_pass);
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app'
+                       AND (NOT rolcanlogin OR rolsuper OR rolbypassrls)) THEN
+                RAISE EXCEPTION 'agent_bom_app must be LOGIN NOSUPERUSER NOBYPASSRLS';
+            END IF;
+            -- Managed Postgres admins cannot ALTER SUPERUSER/BYPASSRLS, even
+            -- to repeat an already-false value. Validate, then rotate only.
+            EXECUTE format('ALTER ROLE agent_bom_app PASSWORD %L', app_pass);
         END IF;
 
         -- Connection limit: prevent app from exhausting all connections
@@ -1473,7 +1802,7 @@ DECLARE
 BEGIN
     maintenance_pass := current_setting('init.maintenance_password', true);
     IF maintenance_pass IS NOT NULL AND maintenance_pass != '' THEN
-        EXECUTE format('ALTER ROLE agent_bom_maintenance LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD %L', maintenance_pass);
+        EXECUTE format('ALTER ROLE agent_bom_maintenance PASSWORD %L', maintenance_pass);
     ELSIF maintenance_pass = '' THEN
         RAISE EXCEPTION 'init.maintenance_password is empty — /run/secrets/postgres_maintenance_password had no value';
     ELSE
@@ -1529,6 +1858,22 @@ $$;
 GRANT USAGE ON SCHEMA public TO agent_bom_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO agent_bom_readonly;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO agent_bom_readonly;
+
+-- Only the migration identity moves the Alembic ledger. Broad DML grants and
+-- default privileges reach alembic_version too, so runtime roles keep read
+-- access (schema probes) and lose every write. Alembic creates the table
+-- after this file on a fresh bootstrap; migration 20261023_02 revokes then.
+DO $ledger$
+BEGIN
+    IF to_regclass('public.alembic_version') IS NOT NULL THEN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.alembic_version FROM agent_bom_app;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.alembic_version FROM agent_bom_rls_maintenance;
+        END IF;
+    END IF;
+END $ledger$;
 
 -- Database-owned authority for short-lived tenant-binding claims. The shared
 -- application role can set arbitrary custom GUCs, but it cannot read or alter
@@ -1605,6 +1950,50 @@ BEGIN
 END
 $tenant_binding_roles$;
 
+-- Graph planner statistics after a large save (migration 20261114_01): the
+-- DML-only app role may analyze graph_nodes and graph_edges through this one
+-- function and nothing else.
+CREATE OR REPLACE FUNCTION public.abom_analyze_graph_tables()
+RETURNS INTEGER
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $analyze$
+DECLARE
+  v_analyzed INTEGER := 0;
+  v_recent TIMESTAMPTZ;
+BEGIN
+  -- One caller at a time; a concurrent call returns at once instead of queueing.
+  IF NOT pg_try_advisory_xact_lock(hashtext('agent_bom.analyze_graph_tables')) THEN
+    RETURN 0;
+  END IF;
+  SELECT greatest(last_analyze, last_autoanalyze) INTO v_recent
+    FROM pg_stat_user_tables WHERE relid = 'public.graph_nodes'::regclass;
+  IF v_recent IS NULL OR v_recent < clock_timestamp() - interval '60 seconds' THEN
+    ANALYZE public.graph_nodes;
+    v_analyzed := v_analyzed + 1;
+  END IF;
+  SELECT greatest(last_analyze, last_autoanalyze) INTO v_recent
+    FROM pg_stat_user_tables WHERE relid = 'public.graph_edges'::regclass;
+  IF v_recent IS NULL OR v_recent < clock_timestamp() - interval '60 seconds' THEN
+    ANALYZE public.graph_edges;
+    v_analyzed := v_analyzed + 1;
+  END IF;
+  RETURN v_analyzed;
+END
+$analyze$;
+
+REVOKE ALL ON FUNCTION public.abom_analyze_graph_tables() FROM PUBLIC;
+
+DO $analyze_roles$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+    GRANT EXECUTE ON FUNCTION public.abom_analyze_graph_tables() TO agent_bom_app;
+  END IF;
+END
+$analyze_roles$;
+
 -- ══════════════════════════════════════════════════════════════════════════════
 -- TENANT ISOLATION: strip RLS-bypassing attributes from the app/admin role (#3665)
 -- ══════════════════════════════════════════════════════════════════════════════
@@ -1677,7 +2066,9 @@ $$;
 --   graph_nodes        — per-scan graph entities with severity/risk ordering
 --   graph_edges        — per-scan traversable relationships
 --   graph_snapshots    — graph snapshot summary + recency cursor
+--   graph_correlation_runs — immutable multi-snapshot correlation requests and state
 --   attack_paths       — persisted fix-first attack-path projections
+--   graph_attack_paths — complete ranked path set materialized per graph snapshot
 --   interaction_risks  — agent interaction / toxic-combo risk overlays
 --   graph_filter_presets — tenant-scoped saved graph filters
 --   graph_scenarios      — tenant-scoped proposed graph changes pinned to snapshots

@@ -75,8 +75,9 @@ class TestClickHouseClient:
         """Policy: the client must not accept a password — only an access token."""
         from agent_bom.cloud.clickhouse import ClickHouseClient
 
+        unsupported = {"password": "pw"}
         with pytest.raises(TypeError):
-            ClickHouseClient(url="http://localhost:8123", password="pw")  # type: ignore[call-arg]
+            ClickHouseClient(url="http://localhost:8123", **unsupported)
 
     def test_access_token_falls_back_to_empty(self):
         from agent_bom.cloud.clickhouse import ClickHouseClient
@@ -219,6 +220,40 @@ class TestClickHouseClient:
             # 1 CREATE DATABASE + N CREATE TABLE + M ALTER migrations + schema-version marker
             expected = 1 + len(_TABLE_DDL) + len(_TABLE_MIGRATIONS) + 1
             assert mock_req.call_count == expected
+
+    def test_ensure_tables_bootstraps_an_absent_database(self):
+        from agent_bom.cloud.clickhouse import ClickHouseClient
+
+        client = ClickHouseClient(url="http://localhost:8123", user="provisioner", access_token="test-token")
+        created = False
+
+        def server(_client, method, url, *, headers, content):
+            nonlocal created
+            assert headers["X-ClickHouse-User"] == "provisioner"
+            assert headers["X-ClickHouse-Key"] == "test-token"
+            if not created and headers.get("X-ClickHouse-Database") == "agent_bom":
+                return _mock_response("UNKNOWN_DATABASE", status_code=404)
+            if content.decode() == "CREATE DATABASE IF NOT EXISTS agent_bom":
+                created = True
+            else:
+                assert headers["X-ClickHouse-Database"] == "agent_bom"
+            return _mock_response("")
+
+        with patch("agent_bom.http_client.sync_request_with_retry", side_effect=server):
+            client.ensure_tables()
+            client.ensure_tables()
+            client.execute("SELECT count() FROM vulnerability_scans")
+        assert created
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_database_bootstrap_preserves_authorization_failure(self, status):
+        from agent_bom.cloud.clickhouse import ClickHouseClient, ClickHouseError
+
+        client = ClickHouseClient(url="http://localhost:8123")
+        with patch("agent_bom.http_client.sync_request_with_retry", return_value=_mock_response("denied", status_code=status)) as request:
+            with pytest.raises(ClickHouseError, match=f"HTTP {status}"):
+                client.ensure_tables()
+        assert request.call_count == 1
 
     def test_supabase_init_schema_matches_runtime_tables(self):
         """Supabase ClickHouse bootstrap must not lag runtime table DDL."""
@@ -734,7 +769,9 @@ def test_build_scan_analytics_payload_splits_findings_by_agent():
 
     assert payload.scan_id == "scan-xyz"
     assert payload.scan_metadata["source"] == "api"
-    assert payload.scan_metadata["vuln_count"] == 2
+    # One correlated package/CVE finding, with an occurrence attributed to each agent.
+    assert payload.scan_metadata["vuln_count"] == 1
+    assert sum(len(rows) for rows in payload.agent_findings.values()) == 2
     assert payload.agent_findings["alpha"][0]["source"] == "osv"
     assert payload.agent_findings["beta"][0]["cve_id"] == "CVE-2026-9999"
     assert payload.posture_snapshots["alpha"]["critical"] == 1

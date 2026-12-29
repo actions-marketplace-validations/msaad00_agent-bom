@@ -12,9 +12,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from tests._clock_helpers import approvable_expiry
+
+
+@pytest.fixture
+def scan_result_store(tmp_path):
+    """Keep local-pipeline assertions independent of prior tests' session scans."""
+    from agent_bom.mcp_tools.result_store import DurableScanResultStore
+
+    return DurableScanResultStore(path=tmp_path / "results.db", tenant_id="default", max_entries=5, ttl_seconds=60)
 
 
 def _trunc(s: str) -> str:
@@ -236,7 +242,7 @@ async def test_blast_radius_invalid_cve():
 
 
 @pytest.mark.asyncio
-async def test_blast_radius_cve_not_found():
+async def test_blast_radius_cve_not_found(scan_result_store):
     from agent_bom.mcp_tools.analysis import blast_radius_impl
 
     async def _pipeline():
@@ -244,6 +250,7 @@ async def test_blast_radius_cve_not_found():
 
     result = await blast_radius_impl(
         cve_id="CVE-2024-9999",
+        _result_store=scan_result_store,
         _validate_cve_id=lambda x: x.upper(),
         _run_scan_pipeline=_pipeline,
         _truncate_response=_trunc,
@@ -256,7 +263,7 @@ async def test_blast_radius_cve_not_found():
 
 
 @pytest.mark.asyncio
-async def test_blast_radius_found():
+async def test_blast_radius_found(scan_result_store):
     from agent_bom.mcp_tools.analysis import blast_radius_impl
 
     br = MagicMock()
@@ -279,6 +286,7 @@ async def test_blast_radius_found():
 
     result = await blast_radius_impl(
         cve_id="CVE-2024-9999",
+        _result_store=scan_result_store,
         _validate_cve_id=lambda x: x.upper(),
         _run_scan_pipeline=_pipeline,
         _truncate_response=_trunc,
@@ -289,7 +297,7 @@ async def test_blast_radius_found():
 
 
 @pytest.mark.asyncio
-async def test_blast_radius_pipeline_exception():
+async def test_blast_radius_pipeline_exception(scan_result_store):
     from agent_bom.mcp_tools.analysis import blast_radius_impl
 
     async def _fail():
@@ -297,6 +305,7 @@ async def test_blast_radius_pipeline_exception():
 
     result = await blast_radius_impl(
         cve_id="CVE-2024-1",
+        _result_store=scan_result_store,
         _validate_cve_id=lambda x: x.upper(),
         _run_scan_pipeline=_fail,
         _truncate_response=_trunc,
@@ -379,6 +388,7 @@ async def test_context_graph_no_agents():
     result = await context_graph_impl(
         config_path=None,
         source_agent=None,
+        live=True,
         _run_scan_pipeline=_pipeline,
         _truncate_response=_trunc,
     )
@@ -396,6 +406,7 @@ async def test_context_graph_pipeline_exception():
     result = await context_graph_impl(
         config_path=None,
         source_agent=None,
+        live=True,
         _run_scan_pipeline=_fail,
         _truncate_response=_trunc,
     )
@@ -523,7 +534,7 @@ def _nist_blast_radius():
         Vulnerability,
     )
 
-    vuln = Vulnerability(id="CVE-2025-9000", summary="x", severity=Severity.HIGH, fixed_version=None)
+    vuln = Vulnerability(id="CVE-2025-9000", summary="x", severity=Severity.HIGH, fixed_version=None, cwe_ids=["CWE-20"])
     pkg = Package(name="flask", version="1.0.0", ecosystem="pypi", vulnerabilities=[vuln])
     agent = Agent(name="claude", agent_type=AgentType.CUSTOM, config_path="/tmp")
     br = BlastRadius(
@@ -996,13 +1007,10 @@ def test_inventory_impl_exception():
 def test_tool_risk_assessment_impl_success():
     from agent_bom.mcp_introspect import IntrospectionReport, ServerIntrospection
     from agent_bom.mcp_tools.runtime import tool_risk_assessment_impl
+    from agent_bom.models import Agent, AgentType, MCPServer
 
-    server = MagicMock()
-    server.name = "filesystem"
-    server.command = "npx"
-    server.transport.value = "stdio"
-    agent = MagicMock()
-    agent.mcp_servers = [server]
+    server = MCPServer(name="filesystem", command="npx")
+    agent = Agent(name="desktop", agent_type=AgentType.CLAUDE_DESKTOP, config_path="fixture.json", mcp_servers=[server])
 
     intro = ServerIntrospection(
         server_name="filesystem",
@@ -1017,15 +1025,70 @@ def test_tool_risk_assessment_impl_success():
         patch("agent_bom.discovery.discover_all", return_value=[agent]),
         patch("agent_bom.mcp_introspect.introspect_servers_sync", return_value=report),
     ):
-        result = tool_risk_assessment_impl(config_path=None, timeout=5.0, _truncate_response=_trunc)
+        result = tool_risk_assessment_impl(
+            config_path=None,
+            timeout=5.0,
+            live=True,
+            allow_command_execution=True,
+            _safe_path=lambda value: value,
+            _truncate_response=_trunc,
+        )
     data = json.loads(result)
     assert data["summary"]["total_servers"] == 1
     assert data["servers"][0]["capability_risk_level"] == "high"
 
 
+def test_tool_risk_assessment_requires_opt_in_before_stdio_execution():
+    from agent_bom.mcp_introspect import IntrospectionReport
+    from agent_bom.mcp_tools.runtime import tool_risk_assessment_impl
+    from agent_bom.models import Agent, AgentType, MCPServer
+
+    server = MCPServer(name="local-stdio", command="must-not-run")
+    agent = Agent(name="desktop", agent_type=AgentType.CLAUDE_DESKTOP, config_path="fixture.json", mcp_servers=[server])
+
+    with (
+        patch("agent_bom.discovery.discover_all", return_value=[agent]),
+        patch("agent_bom.mcp_introspect.introspect_servers_sync", return_value=IntrospectionReport()) as introspect,
+    ):
+        result = tool_risk_assessment_impl(
+            config_path=None,
+            timeout=5.0,
+            live=True,
+            allow_command_execution=False,
+            _safe_path=lambda value: value,
+            _truncate_response=_trunc,
+        )
+
+    data = json.loads(result)
+    assert data["summary"]["command_execution_allowed"] is False
+    introspect.assert_called_once_with([server], timeout=5.0, allow_stdio=False)
+
+
+def test_tool_risk_assessment_validates_requested_config_path_before_discovery():
+    from agent_bom.mcp_tools.runtime import tool_risk_assessment_impl
+
+    with (
+        patch("agent_bom.discovery.discover_all") as discover,
+        patch("agent_bom.mcp_introspect.introspect_servers_sync") as introspect,
+    ):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        with pytest.raises(ToolError, match="AGENTBOM_MCP_VALIDATION_INVALID_PATH.*argument: config_path"):
+            tool_risk_assessment_impl(
+                config_path="/outside/allowed/root",
+                timeout=5.0,
+                allow_command_execution=False,
+                _safe_path=MagicMock(side_effect=ValueError("path is outside allowed roots")),
+                _truncate_response=_trunc,
+            )
+
+    discover.assert_not_called()
+    introspect.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_runtime_production_index_impl_empty_state():
-    import agent_bom.api.routes.proxy as proxy_mod
+    from agent_bom.api.routes import proxy as proxy_mod
     from agent_bom.mcp_tools.runtime import runtime_production_index_impl
 
     proxy_mod._proxy_alerts.clear()
@@ -1057,7 +1120,7 @@ async def test_runtime_blueprints_impl_lists_and_filters():
 
 @pytest.mark.asyncio
 async def test_runtime_blueprint_drift_impl_reports_drift(monkeypatch):
-    import agent_bom.api.routes.proxy as proxy_mod
+    from agent_bom.api.routes import proxy as proxy_mod
     from agent_bom.api.server import push_proxy_metrics
     from agent_bom.mcp_tools.runtime import runtime_blueprint_drift_impl
 
@@ -1109,7 +1172,7 @@ async def test_gateway_status_can_include_cursor_activity_and_self_posture(monke
 
     monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-runtime")
 
-    async def fake_gateway_stats(request):
+    def fake_gateway_stats(request):
         return {"tenant_id": request.state.tenant_id, "policy_runtime": {}, "firewall_runtime": {}}
 
     async def fake_gateway_feed(request, *, limit, cursor):
@@ -1165,7 +1228,7 @@ async def test_exception_tools_share_tenant_bound_lifecycle(monkeypatch):
     monkeypatch.setattr(stores, "_exception_store", store)
     monkeypatch.setattr("agent_bom.api.audit_log.log_action", lambda *args, **kwargs: None)
     monkeypatch.setenv("AGENT_BOM_MCP_TENANT_ID", "tenant-exceptions")
-    store.put(VulnException(vuln_id="CVE-OTHER", package_name="other", tenant_id="other-tenant"))
+    store.put(VulnException(vuln_id="CVE-OTHER", package_name="other", tenant_id="other-tenant"), tenant_id="other-tenant")
 
     requested = json.loads(
         await request_exception_impl(
@@ -1186,6 +1249,7 @@ async def test_exception_tools_share_tenant_bound_lifecycle(monkeypatch):
             exception_id=requested["exception_id"],
             tenant_id="other-tenant",
             _authenticated_actor="security-admin",
+            expires_at=approvable_expiry(),
             _truncate_response=_trunc,
         )
     )
@@ -1210,7 +1274,7 @@ async def test_mcp_runtime_tools_use_server_bound_tenant(monkeypatch):
 
     captured: dict[str, str] = {}
 
-    async def _fake_proxy_status(request):
+    def _fake_proxy_status(request):
         captured["tenant_id"] = request.state.tenant_id
         return {"tenant_id": request.state.tenant_id, "status": "ok"}
 
@@ -1233,12 +1297,12 @@ async def test_shield_routes_isolate_same_session_id_by_tenant():
     request_b = SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-b"))
 
     try:
-        started = await proxy_routes.shield_start(request_a, session_id="shared-session", correlation_window=1.0)
+        started = proxy_routes.shield_start(request_a, session_id="shared-session", correlation_window=1.0)
         assert started["status"] == "started"
         assert started["tenant_id"] == "tenant-a"
 
-        status_a = await proxy_routes.shield_status(request_a, session_id="shared-session")
-        status_b = await proxy_routes.shield_status(request_b, session_id="shared-session")
+        status_a = proxy_routes.shield_status(request_a, session_id="shared-session")
+        status_b = proxy_routes.shield_status(request_b, session_id="shared-session")
 
         assert status_a["active"] is True
         assert status_a["tenant_id"] == "tenant-a"
@@ -1399,7 +1463,7 @@ async def test_shield_break_glass_tool_uses_admin_role_context():
 
 @pytest.mark.asyncio
 async def test_proxy_alerts_impl_filters_metadata_only_alerts():
-    import agent_bom.api.routes.proxy as proxy_mod
+    from agent_bom.api.routes import proxy as proxy_mod
     from agent_bom.api.routes.proxy import push_proxy_alert
     from agent_bom.mcp_tools.runtime import proxy_alerts_impl
 
@@ -1526,6 +1590,7 @@ async def test_runtime_correlate_with_audit_log(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_experimental_traces")
 async def test_runtime_correlate_with_otel_trace(tmp_path):
     from agent_bom.mcp_tools.runtime import runtime_correlate_impl
 
@@ -1609,6 +1674,30 @@ async def test_cis_benchmark_gcp_exception():
         )
     data = json.loads(result)
     assert "error" in data
+
+
+@pytest.mark.asyncio
+async def test_cis_benchmark_recursively_sanitizes_provider_failure_artifact(monkeypatch):
+    from agent_bom.mcp_tools.compliance import cis_benchmark_impl
+
+    monkeypatch.setenv("AGENT_BOM_CLOUD_CIS_BENCHMARK", "1")
+    leaked = "postgresql://operator:secret-token@db.example/app?token=also-secret"
+    report = MagicMock()
+    report.to_dict.return_value = {"checks": [{"status": "error", "evidence": leaked}]}
+
+    with patch("agent_bom.cloud.aws_cis_benchmark.run_benchmark", return_value=report):
+        result = await cis_benchmark_impl(
+            provider="aws",
+            region="us-east-1",
+            profile=None,
+            subscription_id=None,
+            project_id=None,
+            checks=None,
+            _truncate_response=_trunc,
+        )
+
+    assert "secret-token" not in result
+    assert "also-secret" not in result
 
 
 @pytest.mark.asyncio
@@ -1715,13 +1804,14 @@ def test_skill_trust_impl_safe_path_error():
     def _reject_path(p):
         raise ValueError("path outside home")
 
-    result = skill_trust_impl(
-        skill_path="/etc/passwd",
-        _safe_path=_reject_path,
-        _truncate_response=_trunc,
-    )
-    data = json.loads(result)
-    assert "error" in data
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match="AGENTBOM_MCP_VALIDATION_INVALID_PATH.*argument: skill_path"):
+        skill_trust_impl(
+            skill_path="/etc/passwd",
+            _safe_path=_reject_path,
+            _truncate_response=_trunc,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1848,6 +1938,13 @@ def test_inventory_impl_exposes_cli_canonical_entity_snapshot():
         result = inventory_impl(config_path=None, _truncate_response=_trunc)
 
     data = json.loads(result)
+    # inventory never looks up vulnerabilities: identical identities, honest unknown counts.
+    for pkg in data["ai_bom_entities"]["packages"]:
+        vulnerability_count = pkg.pop("vulnerability_count")
+        vulnerability_status = pkg.pop("vulnerability_status")
+        assert (vulnerability_count, vulnerability_status) == (None, "not_scanned")
+    for pkg in cli_entities["packages"]:
+        pkg.pop("vulnerability_count"), pkg.pop("vulnerability_status")
     assert data["ai_bom_entities"] == cli_entities
     assert data["ai_bom_entities"]["agents"][0]["canonical_id"] == agent.canonical_id
     assert data["ai_bom_entities"]["servers"][0]["canonical_id"] == server.canonical_id

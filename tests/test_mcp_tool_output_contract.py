@@ -25,52 +25,93 @@ import asyncio
 import json
 import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_bom.mcp_server import create_mcp_server
+from agent_bom.mcp_server_metadata import _SERVER_CARD_TOOLS
 
 _TRACEBACK_MARKERS = ("Traceback (most recent call last)", 'File "', '  File "')
+_REAL_HOME = Path.home().resolve()
 
 
 @pytest.fixture(scope="module")
-def mcp_server() -> Any:
-    return create_mcp_server()
+def isolated_mcp_environment(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Path]]:
+    """Redirect every MCP fixture write away from the executing user's home."""
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
+    real_fixture_path = _REAL_HOME / f".agent_bom_test_mcp_contract_{worker_id}"
+    before = real_fixture_path.stat() if real_fixture_path.exists() else None
+
+    root = tmp_path_factory.mktemp(f"mcp-output-contract-{worker_id}")
+    home = root / "home"
+    state = root / "state"
+    config = root / "config"
+    cache = root / "cache"
+    data = root / "data"
+    for path in (home, state, config, cache, data):
+        path.mkdir(parents=True, exist_ok=True)
+
+    patcher = pytest.MonkeyPatch()
+
+    # This contract checks result shapes, not external package-registry availability.
+    async def pinned_package(pkg, client):
+        pkg.version = "2.31.0"
+        return pkg
+
+    patcher.setattr("agent_bom.resolver.resolve_package_version", pinned_package)
+    patcher.setattr("agent_bom.mcp_tools.scanning._version_published", AsyncMock(return_value=True))
+    patcher.setenv("HOME", str(home))
+    patcher.setenv("USERPROFILE", str(home))
+    patcher.setenv("XDG_CONFIG_HOME", str(config))
+    patcher.setenv("XDG_CACHE_HOME", str(cache))
+    patcher.setenv("XDG_DATA_HOME", str(data))
+    patcher.setenv("AGENT_BOM_STATE_DIR", str(state))
+    patcher.setenv("AGENT_BOM_CONFIG", str(config / "config.toml"))
+    patcher.setenv("AGENT_BOM_DB", str(state / "agent-bom.db"))
+    patcher.setenv("AGENT_BOM_GRAPH_DB", str(state / "graph.db"))
+    patcher.setenv("AGENT_BOM_DB_PATH", str(state / "vulns.db"))
+    try:
+        yield {
+            "root": root,
+            "home": home,
+            "state": state,
+            "config": config,
+            "cache": cache,
+        }
+    finally:
+        patcher.undo()
+        after = real_fixture_path.stat() if real_fixture_path.exists() else None
+        assert after == before, "MCP output-contract fixtures modified the real home directory"
 
 
 @pytest.fixture(scope="module")
-def workdir() -> Any:
-    """A populated work directory UNDER ``$HOME``.
+def mcp_server(isolated_mcp_environment: dict[str, Path]) -> Any:
+    from agent_bom.mcp_server import create_mcp_server
+
+    assert Path.home().resolve() == isolated_mcp_environment["home"].resolve()
+    return create_mcp_server(profile="full")
+
+
+@pytest.fixture(scope="module")
+def workdir(isolated_mcp_environment: dict[str, Path]) -> Any:
+    """A populated work directory under an isolated temporary ``$HOME``.
 
     Several scanning tools confine path arguments to the operator's home
-    directory via ``_safe_path`` (anti directory-traversal). A pytest tmp dir
-    lives outside ``$HOME``, so we materialize the fixture under home and clean
-    it up afterwards. The contents give path-driven tools real targets.
+    directory via ``_safe_path`` (anti directory-traversal). The contents give
+    path-driven tools real targets without reading or mutating the real home.
     """
-    # Worker-unique path: this is a module-scoped fixture, but under an xdist
-    # work-stealing distribution the module's tests are split across workers, so
-    # each worker instantiates its own copy of the fixture. A fixed shared path
-    # under $HOME then races between workers (one worker's rmtree/mkdir runs while
-    # another is mid-setup) and raises FileNotFoundError. Suffixing the path with
-    # the xdist worker id isolates each worker. It must stay under $HOME because
-    # the scanned tools confine path args to the home directory via _safe_path.
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    base = Path.home() / f".agent_bom_test_mcp_contract_{worker_id}"
-    if base.exists():
-        shutil.rmtree(base, ignore_errors=True)
-    base.mkdir(parents=True)
+    base = isolated_mcp_environment["home"] / "workspace"
+    base.mkdir(parents=True, exist_ok=True)
     (base / "requirements.txt").write_text("requests==2.31.0\n")
     (base / "pyproject.toml").write_text("[project]\nname='x'\nversion='0'\n")
     (base / "Dockerfile").write_text("FROM python:3.12\n")
     (base / "skill.md").write_text("# Example skill\nDo a thing.\n")
     (base / "app.py").write_text("import os\nprint(os.getcwd())\n")
     (base / "empty_config.json").write_text("{}\n")
-    try:
-        yield base
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+    yield base
 
 
 def _minimal_args(name: str, workdir: Path) -> dict[str, Any]:
@@ -81,6 +122,11 @@ def _minimal_args(name: str, workdir: Path) -> dict[str, Any]:
     p = str(workdir)
     file_target = str(workdir / "skill.md")
     per_tool: dict[str, dict[str, Any]] = {
+        "consequence_assessment": {
+            "request": {"root_node_id": "node-missing", "mode": "assumed_compromise", "assume_control": True},
+            "scan_id": "snapshot-missing",
+        },
+        "compromise_assessment": {"root_node_id": "node-missing", "scan_id": "snapshot-missing", "assume_control": True},
         # Point scan at the throwaway workdir so it inspects the fixture, not
         # the host's real MCP configs (which would error in offline mode).
         "scan": {"config_path": p, "offline": True},
@@ -91,8 +137,17 @@ def _minimal_args(name: str, workdir: Path) -> dict[str, Any]:
         "cis_benchmark": {"provider": "aws"},
         "code_scan": {"path": p},
         "dataset_card_scan": {"directory": p},
+        "endpoint_sync": {"connection_id": "connection-does-not-exist"},
         "firewall_check": {"source_agent": "a", "target_agent": "b"},
         "fleet_scan": {"servers": "[]"},
+        "graph_correlate": {
+            "name": "output-contract",
+            "scan_ids": ["scan-a", "scan-b"],
+            "max_age_hours": 168,
+            "idempotency_key": "output-contract-graph-correlation",
+            "reason": "exercise structured output contract",
+        },
+        "graph_correlation_status": {"correlation_id": "correlation-does-not-exist"},
         "identity_grant_jit": {"identity_id": "id-x", "tool_name": "search"},
         "identity_issue": {"agent_id": "agent-x"},
         "identity_revoke": {"identity_id": "id-x"},
@@ -101,14 +156,17 @@ def _minimal_args(name: str, workdir: Path) -> dict[str, Any]:
         "ingest_external_scan": {"scan_json": "{}", "parse_only": True},
         "runtime_evidence_ingest": {
             "source_id": "edr-missing",
-            "secret": "x",
             "signals_json": "[]",
         },
         "intel_lookup": {"advisory_id": "GHSA-xxxx-xxxx-xxxx"},
+        "affected_assets": {"advisory_id": "GHSA-xxxx-xxxx-xxxx"},
         # No YDC_API_KEY in CI, so this returns the structured missing-key
         # error without touching the network — which is the contract.
         "youcom_search": {"query": "agent-bom"},
         "inventory_asset": {"asset_id": "asset-does-not-exist"},
+        "graph_reach": {"node_id": "node-does-not-exist"},
+        "finding_detail": {"finding_id": "finding-does-not-exist"},
+        "am_i_affected": {"q": "CVE-2024-3094"},
         "license_compliance_scan": {"scan_json": "{}"},
         "marketplace_check": {"package": "requests"},
         "model_file_scan": {"directory": p},
@@ -134,8 +192,19 @@ _REQUIRES_BINARY = {"code_scan": "semgrep"}
 
 
 def _tool_names() -> list[str]:
-    server = create_mcp_server()
-    return sorted(server._tool_manager._tools.keys())
+    return sorted(str(tool["name"]) for tool in _SERVER_CARD_TOOLS)
+
+
+def test_output_contract_fixture_isolated_from_real_home(workdir: Path) -> None:
+    assert not workdir.resolve().is_relative_to(_REAL_HOME)
+
+
+@pytest.mark.parametrize("tool_name", _tool_names())
+def test_output_contract_arguments_match_tool_schema(tool_name: str, mcp_server: Any, workdir: Path) -> None:
+    """Check fixture validity independently of tool execution or installed binaries."""
+    tool = mcp_server._tool_manager.get_tool(tool_name)
+    assert tool is not None, f"{tool_name} is advertised but not registered"
+    tool.fn_metadata.arg_model.model_validate(_minimal_args(tool_name, workdir))
 
 
 @pytest.mark.parametrize("tool_name", _tool_names())
@@ -147,7 +216,7 @@ def test_tool_output_contract(tool_name: str, mcp_server: Any, workdir: Path) ->
     args = _minimal_args(tool_name, workdir)
 
     async def call() -> Any:
-        return await mcp_server._tool_manager.call_tool(tool_name, args)
+        return await mcp_server._tool_manager.call_tool(tool_name, args, context=None)
 
     try:
         raw = asyncio.run(call())
@@ -172,8 +241,13 @@ def test_tool_output_contract(tool_name: str, mcp_server: Any, workdir: Path) ->
 
 
 def _extract_text(raw: Any) -> str:
+    from mcp_types import CallToolResult
+
     if isinstance(raw, str):
         return raw
+    # Tools that set isError themselves return a CallToolResult.
+    if isinstance(raw, CallToolResult):
+        return _extract_text(raw.content)
     # FastMCP content-list shape: [TextContent(type="text", text=...), ...]
     if isinstance(raw, list | tuple) and raw:
         first = raw[0]

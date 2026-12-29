@@ -9,24 +9,25 @@ analysis status and never converted into reachability.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
-from agent_bom.cloud.authorization_evaluator import evaluate_authorization
 from agent_bom.cloud.authorization_evidence import (
     AuthorizationBinding,
     AuthorizationDecision,
     AuthorizationEvidenceBundle,
-    AuthorizationPlane,
     AuthorizationProvider,
-    AuthorizationRequest,
 )
 from agent_bom.cloud.azure_rbac_evidence import normalize_azure_rbac_inventory
 from agent_bom.cloud.gcp_iam_evidence import normalize_gcp_iam_inventory
 from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
+from agent_bom.graph.authorization_boundaries import AuthorizationBoundaries, decision_receipt, evaluate_request
 from agent_bom.graph.container import UnifiedGraph
-from agent_bom.graph.edge import UnifiedEdge
+from agent_bom.graph.edge import UnifiedEdge, merge_edge_evidence
+from agent_bom.graph.identity_nodes import PrincipalIndex, unresolved_principal_node_id
 from agent_bom.graph.node import NodeDimensions, UnifiedNode
+from agent_bom.graph.role_bindings import project_bindings
 from agent_bom.graph.types import EntityType, RelationshipType
 
 _SOURCE = "authorization-evidence"
@@ -42,15 +43,6 @@ _PRINCIPAL_TYPES: dict[str, EntityType] = {
     "serviceprincipal": EntityType.SERVICE_PRINCIPAL,
     "service-principal": EntityType.SERVICE_PRINCIPAL,
     "user": EntityType.USER,
-}
-
-_PRINCIPAL_PREFIX: dict[EntityType, str] = {
-    EntityType.GROUP: "group",
-    EntityType.MANAGED_IDENTITY: "managed_identity",
-    EntityType.FEDERATED_IDENTITY: "federated_identity",
-    EntityType.SERVICE_ACCOUNT: "service_account",
-    EntityType.SERVICE_PRINCIPAL: "service_principal",
-    EntityType.USER: "user",
 }
 
 
@@ -83,21 +75,15 @@ def _principal_type(binding: AuthorizationBinding) -> EntityType:
     return _PRINCIPAL_TYPES.get(key, EntityType.SERVICE_ACCOUNT)
 
 
-def _principal_node(graph: UnifiedGraph, binding: AuthorizationBinding, provider: str) -> str:
+def _principal_node(graph: UnifiedGraph, binding: AuthorizationBinding, provider: str, index: PrincipalIndex | None = None) -> str:
     principal_id = binding.principal_id.strip()
-    normalized = _principal_aliases(principal_id)
-    for node in graph.nodes.values():
-        if str(node.attributes.get("cloud_provider") or "").casefold() != provider:
-            continue
-        candidates: set[str] = set()
-        for key in ("principal_id", "principal_name", "directory_principal_id", "principal_email"):
-            candidates.update(_principal_aliases(str(node.attributes.get(key) or "")))
-        if normalized & candidates:
-            return node.id
-
     entity_type = _principal_type(binding)
-    prefix = _PRINCIPAL_PREFIX.get(entity_type, "identity")
-    node_id = f"{prefix}:{provider}:{principal_id}"
+    index = index or PrincipalIndex(graph, provider)
+    matched = index.find(entity_type, principal_id)
+    if matched is not None:
+        return matched
+
+    node_id = unresolved_principal_node_id(graph, provider, entity_type, principal_id)
     graph.add_node(
         UnifiedNode(
             id=node_id,
@@ -113,18 +99,8 @@ def _principal_node(graph: UnifiedGraph, binding: AuthorizationBinding, provider
             dimensions=NodeDimensions(cloud_provider=provider, surface="identity"),
         )
     )
+    index.add(graph.nodes[node_id])
     return node_id
-
-
-def _principal_aliases(value: str) -> set[str]:
-    normalized = value.strip().casefold()
-    if not normalized:
-        return set()
-    aliases = {normalized}
-    prefix, separator, suffix = normalized.partition(":")
-    if separator and prefix in {"group", "serviceaccount", "user"} and suffix:
-        aliases.add(suffix)
-    return aliases
 
 
 def _canonical_resource(node: UnifiedNode, bundle: AuthorizationEvidenceBundle) -> str:
@@ -251,13 +227,13 @@ _RESOURCE_PROBES: dict[AuthorizationProvider, tuple[str, ...]] = {
     ),
 }
 
-_ASSUME_PROBES: dict[AuthorizationProvider, tuple[str, ...]] = {
+_IDENTITY_ATTACHMENT_PROBES: dict[AuthorizationProvider, tuple[str, ...]] = {
     AuthorizationProvider.AZURE: ("Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",),
     AuthorizationProvider.GCP: ("iam.serviceAccounts.actAs",),
 }
 
 
-def _assumable_principals(
+def _attachable_principals(
     graph: UnifiedGraph,
     bundle: AuthorizationEvidenceBundle,
 ) -> list[tuple[UnifiedNode, str]]:
@@ -279,13 +255,26 @@ def _assumable_principals(
     return sorted(candidates, key=lambda item: item[0].id)
 
 
-def _assume_actions(bundle: AuthorizationEvidenceBundle, binding: AuthorizationBinding) -> tuple[str, ...]:
+def _identity_attachment_actions(bundle: AuthorizationEvidenceBundle, binding: AuthorizationBinding) -> tuple[str, ...]:
     permissions = _permission_values(bundle, binding)
     actions: set[str] = set()
-    for probe in _ASSUME_PROBES[bundle.provider]:
+    for probe in _IDENTITY_ATTACHMENT_PROBES[bundle.provider]:
         if probe in permissions or any(_pattern_allows(bundle.provider, probe, pattern) for pattern in permissions if "*" in pattern):
             actions.add(probe)
     return tuple(sorted(actions))
+
+
+def _principal_resolver(graph: UnifiedGraph, provider: str) -> Callable[[AuthorizationBinding], str]:
+    index = PrincipalIndex(graph, provider)
+    resolved: dict[tuple[str, str], str] = {}
+
+    def principal(binding: AuthorizationBinding) -> str:
+        key = (binding.principal_type, binding.principal_id)
+        if key not in resolved:
+            resolved[key] = _principal_node(graph, binding, provider, index)
+        return resolved[key]
+
+    return principal
 
 
 def apply_authorization_evidence(graph: UnifiedGraph, inventory: Any) -> dict[str, int]:
@@ -298,167 +287,165 @@ def apply_authorization_evidence(graph: UnifiedGraph, inventory: Any) -> dict[st
     if bundle is None:
         return {}
 
-    evaluated = 0
-    allow_edges = 0
-    denied = 0
-    indeterminate = 0
-    unmapped = 0
-    capped = False
-    seen_requests: set[tuple[str, str, str]] = set()
     resources = _resource_nodes(graph, bundle)
-    assumable_principals = _assumable_principals(graph, bundle)
+    attachable_principals = _attachable_principals(graph, bundle)
     provider = bundle.provider.value
 
+    principal = _principal_resolver(graph, provider)
+    project_bindings(graph, inventory, bundle, resources, principal)
+    return _evaluate_bundle(graph, bundle, resources, attachable_principals, principal)
+
+
+@dataclass
+class _Evaluation:
+    bundle: AuthorizationEvidenceBundle
+    boundaries: AuthorizationBoundaries = field(default_factory=AuthorizationBoundaries)
+    seen: set[tuple[str, str, str]] = field(default_factory=set)
+    denied: int = 0
+    indeterminate: int = 0
+    capped: bool = False
+    allow_edges: int = 0
+    attachment_edges: int = 0
+    unmapped: int = 0
+
+    def receipt(self, principal_id: str, action: str, resource: str, source: str, target: str) -> dict[str, Any] | None:
+        key = (principal_id.casefold(), action.casefold(), resource.casefold())
+        if key in self.seen:
+            return None
+        if len(self.seen) >= _MAX_EVALUATIONS:
+            self.capped = True
+            return None
+        self.seen.add(key)
+        result = evaluate_request(self.bundle, principal_id, action, resource, source, target, self.boundaries)
+        if result.decision is AuthorizationDecision.ALLOW:
+            return decision_receipt(self.bundle, principal_id, action, resource, result)
+        if result.decision in {AuthorizationDecision.EXPLICIT_DENY, AuthorizationDecision.IMPLICIT_DENY}:
+            self.denied += 1
+        else:
+            self.indeterminate += 1
+        return None
+
+    def persist_status(self, graph: UnifiedGraph) -> dict[str, int]:
+        reason_codes = self.boundaries.persist(graph)
+        limitations = {
+            "incomplete_required_sources": bool(self.bundle.incomplete_required_sources()),
+            "indeterminate_evaluations": bool(self.indeterminate),
+            "unmapped_resources": bool(self.unmapped),
+            "evaluation_cap_exceeded": self.capped,
+            "identity_attachment_requires_workload_context": bool(self.attachment_edges),
+        }
+        reason_codes.extend(reason for reason, applies in limitations.items() if applies)
+        observed = {
+            "allow_edges": self.allow_edges,
+            "denied_evaluations": self.denied,
+            "evaluated_requests": len(self.seen),
+            "indeterminate_evaluations": self.indeterminate,
+            "unmapped_resources": self.unmapped,
+        }
+        graph.analysis_status[f"authorization_evidence:{self.bundle.provider.value}"] = GraphAnalysisStatus(
+            status=GraphAnalysisState.LIMITED if reason_codes else GraphAnalysisState.COMPLETE,
+            reason_codes=tuple(sorted(reason_codes)),
+            limits={"max_evaluations": _MAX_EVALUATIONS},
+            observed=observed,
+        )
+        return observed
+
+    def attachments(
+        self,
+        graph: UnifiedGraph,
+        principal_id: str,
+        source: str,
+        actions: tuple[str, ...],
+        targets: list[tuple[UnifiedNode, str]],
+    ) -> None:
+        # Attachment authority cannot establish a usable identity session.
+        for action in actions:
+            for target, resource in targets:
+                if target.id == source:
+                    continue
+                receipt = self.receipt(principal_id, action, resource, source, target.id)
+                if self.capped:
+                    return
+                if receipt is None:
+                    continue
+                before = len(graph.edges)
+                graph.add_edge(
+                    UnifiedEdge(
+                        source=source,
+                        target=target.id,
+                        relationship=RelationshipType.CAN_ACCESS,
+                        traversable=False,
+                        weight=6.0,
+                        confidence=1.0,
+                        provenance={"source": _SOURCE},
+                        evidence={
+                            **receipt,
+                            "authorization_decisions": [receipt],
+                            "authority_effect": "identity_attachment",
+                            "required_context": ["workload_control", "identity_attachment", "credential_access"],
+                        },
+                    )
+                )
+                if len(graph.edges) > before:
+                    self.allow_edges += 1
+                    self.attachment_edges += 1
+
+
+def _evaluate_bundle(
+    graph: UnifiedGraph,
+    bundle: AuthorizationEvidenceBundle,
+    resources: list[tuple[UnifiedNode, str]],
+    attachable_principals: list[tuple[UnifiedNode, str]],
+    principal: Callable[[AuthorizationBinding], str],
+) -> dict[str, int]:
+    evaluation = _Evaluation(bundle)
     for binding in bundle.bindings:
         if binding.effect.value != "allow":
             continue
-        principal_node_id = _principal_node(graph, binding, provider)
+        principal_node_id = principal(binding)
         matched_resource = False
-        assume_actions = _assume_actions(bundle, binding)
+        attachment_actions = _identity_attachment_actions(bundle, binding)
         for resource_node, resource in resources:
             actions = _concrete_actions(bundle, binding, resource_node)
             if not actions:
                 continue
             matched_resource = True
+            receipts: list[dict[str, Any]] = []
             for action in actions:
-                key = (binding.principal_id.casefold(), action.casefold(), resource.casefold())
-                if key in seen_requests:
-                    continue
-                if evaluated >= _MAX_EVALUATIONS:
-                    capped = True
+                receipt = evaluation.receipt(binding.principal_id, action, resource, principal_node_id, resource_node.id)
+                if evaluation.capped:
                     break
-                seen_requests.add(key)
-                evaluated += 1
-                result = evaluate_authorization(
-                    bundle,
-                    AuthorizationRequest(
-                        provider=bundle.provider,
-                        principal_id=binding.principal_id,
-                        action=action,
-                        resource=resource,
-                        # ANY evaluates both control- and data-plane grants. The
-                        # provider normalizers already preserve those planes;
-                        # classifying a GCP permission name by string would lose
-                        # valid storage data access because GCP roles expose one
-                        # unified permission list.
-                        plane=AuthorizationPlane.ANY,
-                    ),
-                )
-                if result.decision is AuthorizationDecision.ALLOW:
-                    before = len(graph.edges)
-                    graph.add_edge(
-                        UnifiedEdge(
-                            source=principal_node_id,
-                            target=resource_node.id,
-                            relationship=RelationshipType.CAN_ACCESS,
-                            weight=4.0,
-                            confidence=1.0,
-                            provenance={"source": _SOURCE},
-                            evidence={
-                                "source": _SOURCE,
-                                "provider": provider,
-                                "decision": result.decision.value,
-                                "action": action,
-                                "resource": resource,
-                                "binding_ids": list(result.matched_allow_bindings),
-                                "observed_at": bundle.observed_at.isoformat() if bundle.observed_at else None,
-                            },
-                        )
+                if receipt is not None:
+                    receipts.append({**receipt, "principal_node_id": principal_node_id, "target_node_id": resource_node.id})
+            if receipts:
+                # Persist the bounded evaluation batch once per resource. Rewriting
+                # an ever-growing JSON receipt array for every action is quadratic.
+                evidence = {**receipts[0], "authorization_decisions": receipts}
+                merge_edge_evidence(evidence, {})
+                before = len(graph.edges)
+                graph.add_edge(
+                    UnifiedEdge(
+                        source=principal_node_id,
+                        target=resource_node.id,
+                        relationship=RelationshipType.CAN_ACCESS,
+                        weight=4.0,
+                        confidence=1.0,
+                        valid_from=bundle.observed_at.isoformat() if bundle.observed_at else "",
+                        provenance={"source": _SOURCE},
+                        evidence=evidence,
                     )
-                    if len(graph.edges) > before:
-                        allow_edges += 1
-                elif result.decision in {AuthorizationDecision.EXPLICIT_DENY, AuthorizationDecision.IMPLICIT_DENY}:
-                    denied += 1
-                else:
-                    indeterminate += 1
-            if capped:
-                break
-        if not matched_resource and not assume_actions:
-            unmapped += 1
-        if capped:
-            break
-
-        # A provider-native impersonation primitive is the only authorization
-        # evidence that becomes ASSUMES. Role names, owner labels, and broad
-        # admin classifications never create this escalation hop.
-        for action in assume_actions:
-            for target_node, resource in assumable_principals:
-                if target_node.id == principal_node_id:
-                    continue
-                key = (binding.principal_id.casefold(), action.casefold(), resource.casefold())
-                if key in seen_requests:
-                    continue
-                if evaluated >= _MAX_EVALUATIONS:
-                    capped = True
-                    break
-                seen_requests.add(key)
-                evaluated += 1
-                result = evaluate_authorization(
-                    bundle,
-                    AuthorizationRequest(
-                        provider=bundle.provider,
-                        principal_id=binding.principal_id,
-                        action=action,
-                        resource=resource,
-                        plane=AuthorizationPlane.ANY,
-                    ),
                 )
-                if result.decision is AuthorizationDecision.ALLOW:
-                    before = len(graph.edges)
-                    graph.add_edge(
-                        UnifiedEdge(
-                            source=principal_node_id,
-                            target=target_node.id,
-                            relationship=RelationshipType.ASSUMES,
-                            weight=6.0,
-                            confidence=1.0,
-                            provenance={"source": _SOURCE},
-                            evidence={
-                                "source": _SOURCE,
-                                "provider": provider,
-                                "decision": result.decision.value,
-                                "action": action,
-                                "resource": resource,
-                                "binding_ids": list(result.matched_allow_bindings),
-                                "observed_at": bundle.observed_at.isoformat() if bundle.observed_at else None,
-                            },
-                        )
-                    )
-                    if len(graph.edges) > before:
-                        allow_edges += 1
-                elif result.decision in {AuthorizationDecision.EXPLICIT_DENY, AuthorizationDecision.IMPLICIT_DENY}:
-                    denied += 1
-                else:
-                    indeterminate += 1
-            if capped:
+                if len(graph.edges) > before:
+                    evaluation.allow_edges += 1
+            if evaluation.capped:
                 break
-        if capped:
+        if not matched_resource and not attachment_actions:
+            evaluation.unmapped += 1
+        if not evaluation.capped:
+            evaluation.attachments(graph, binding.principal_id, principal_node_id, attachment_actions, attachable_principals)
+        if evaluation.capped:
             break
-
-    reason_codes: list[str] = []
-    if bundle.incomplete_required_sources():
-        reason_codes.append("incomplete_required_sources")
-    if indeterminate:
-        reason_codes.append("indeterminate_evaluations")
-    if unmapped:
-        reason_codes.append("unmapped_resources")
-    if capped:
-        reason_codes.append("evaluation_cap_exceeded")
-    state = GraphAnalysisState.LIMITED if reason_codes else GraphAnalysisState.COMPLETE
-    observed = {
-        "allow_edges": allow_edges,
-        "denied_evaluations": denied,
-        "evaluated_requests": evaluated,
-        "indeterminate_evaluations": indeterminate,
-        "unmapped_resources": unmapped,
-    }
-    graph.analysis_status[f"authorization_evidence:{provider}"] = GraphAnalysisStatus(
-        status=state,
-        reason_codes=tuple(sorted(reason_codes)),
-        limits={"max_evaluations": _MAX_EVALUATIONS},
-        observed=observed,
-    )
-    return observed
+    return evaluation.persist_status(graph)
 
 
 __all__ = ["apply_authorization_evidence", "has_authoritative_authorization_evidence"]

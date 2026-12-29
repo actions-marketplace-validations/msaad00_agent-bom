@@ -12,14 +12,19 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping
 
 import toml  # type: ignore[import-untyped]
 import yaml  # type: ignore[import-untyped]
 from rich.console import Console
 from rich.markup import escape
 
-from agent_bom.models import CredentialIdentityBinding, MCPServer, MCPTool, TransportType
+from agent_bom.discovery.continue_config import continue_legacy_servers
+from agent_bom.discovery.coverage import report_blocked_server
+from agent_bom.discovery.mcp_metadata import connection_metadata
+from agent_bom.discovery.server_definition import args_field, blocked_mcp_server, string_field
+from agent_bom.models import CredentialIdentityBinding, MCPServer, MCPTool, ServerSurface, TransportType
+from agent_bom.scanners.mcp_launch_risk import plaintext_env_secrets
 from agent_bom.security import (
     SecurityError,
     sanitize_env_vars,
@@ -35,18 +40,6 @@ def _display_label(value: object, max_len: int = 500) -> str:
     return escape(sanitize_log_label(value, max_len=max_len))
 
 
-def _string_field(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _args_field(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [item for item in value if isinstance(item, str)]
-    return []
-
-
 def _auto_approved_tool_names(value: object) -> list[str]:
     """Return a bounded, deterministic list of explicitly auto-approved tools."""
     if not isinstance(value, list):
@@ -58,9 +51,8 @@ def _auto_approved_tool_names(value: object) -> list[str]:
 def _explicit_identity_bindings(value: object, *, credential_refs: set[str]) -> list[CredentialIdentityBinding]:
     """Parse bounded, explicit credential-to-identity evidence.
 
-    The credential slot must exist in the same server definition.  Provider and
-    identity are declarative non-secret metadata; provenance is derived from the
-    parser contract rather than trusting an arbitrary caller label.
+    Credential slots must exist in this definition; identity declarations are
+    non-secret metadata, with parser-derived provenance.
     """
     if not isinstance(value, list):
         return []
@@ -106,18 +98,15 @@ def parse_mcp_config(config_data: dict, config_path: str) -> list[MCPServer]:
     Supports multiple config formats:
     - Standard (Claude Desktop, Cursor, Windsurf, Cortex Code):
         {"mcpServers": {"name": {"command": ..., "args": [...]}}}
-    - VS Code native MCP (mcp.json):
-        {"servers": {"name": {"type": "stdio", "command": ..., "args": [...]}}}
-        {"servers": {"name": {"type": "http", "uri": "http://..."}}}
+    - VS Code native MCP (mcp.json): {"servers": {"name": {"type": "stdio"|"http", "command"|"uri": ...}}}
     - OpenClaw (openclaw.json — agent config + optional mcpServers):
         {"agent": {...}, "mcpServers": {"name": {"command": ..., "args": [...]}}}
-    - Continue.dev (array format):
-        {"mcpServers": [{"name": "...", "command": ..., "args": [...]}]}
+    - Continue.dev: {"mcpServers": [{"name": ..., "command": ...}]} or legacy experimental.modelContextProtocolServers
     - Zed editor:
         {"context_servers": {"name": {"command": {"path": ..., "args": [...]}}}}
     """
     servers = []
-    raw = config_data.get("mcpServers", config_data.get("servers", {}))
+    raw = config_data.get("mcpServers", config_data.get("servers")) or continue_legacy_servers(config_data)
 
     # Normalize: Continue.dev uses an array instead of an object
     if isinstance(raw, list):
@@ -141,22 +130,12 @@ def parse_mcp_config(config_data: dict, config_path: str) -> list[MCPServer]:
         if not isinstance(server_def, dict):
             continue
 
-        # ✅ Security: Validate MCP server configuration
         try:
             validate_mcp_server_config(server_def)
         except SecurityError as e:
-            warning_msg = f"Blocked insecure server '{sanitize_log_label(name)}': {sanitize_log_label(e)}"
-            logger.warning(warning_msg)
-            console.print(f"[yellow]⚠️  {_display_label(warning_msg)}[/yellow]")
-            # Include blocked server in report for visibility — no silent skips
-            blocked_server = MCPServer(
-                name=name,
-                command=_string_field(server_def.get("command", "")),
-                config_path=config_path,
-                security_blocked=True,
-                security_warnings=[str(e)],
-            )
-            servers.append(blocked_server)
+            report_blocked_server(name, e)
+            # Include blocked server in report for visibility — no silent skips.
+            servers.append(blocked_mcp_server(name, server_def, config_path, e))
             continue
 
         # Determine transport type
@@ -166,23 +145,22 @@ def parse_mcp_config(config_data: dict, config_path: str) -> list[MCPServer]:
         vscode_type = server_def.get("type", "")
         if vscode_type == "sse":
             transport = TransportType.SSE
-            url = _string_field(server_def.get("uri") or server_def.get("url"))
+            url = string_field(server_def.get("uri") or server_def.get("url"))
         elif vscode_type == "http":
             transport = TransportType.STREAMABLE_HTTP
-            url = _string_field(server_def.get("uri") or server_def.get("url"))
+            url = string_field(server_def.get("uri") or server_def.get("url"))
         elif "url" in server_def or "uri" in server_def:
-            url = _string_field(server_def.get("url") or server_def.get("uri"))
+            url = string_field(server_def.get("url") or server_def.get("uri"))
             if url and "sse" in url.lower():
                 transport = TransportType.SSE
             else:
                 transport = TransportType.STREAMABLE_HTTP
 
-        command = _string_field(server_def.get("command", ""))
-        args = _args_field(server_def.get("args", []))
+        command = string_field(server_def.get("command", ""))
+        args = args_field(server_def.get("args", []))
         raw_env = server_def.get("env", {})
 
-        # ✅ Security: redact credential values before storing in MCPServer
-        # Only env var NAMES appear in reports — values are replaced with ***REDACTED***
+        # Retain environment names while redacting credential values.
         env = sanitize_env_vars(raw_env) if isinstance(raw_env, dict) else {}
         identity_bindings = _explicit_identity_bindings(
             server_def.get("identityBindings", server_def.get("identity_bindings")),
@@ -219,6 +197,8 @@ def parse_mcp_config(config_data: dict, config_path: str) -> list[MCPServer]:
             config_path=config_path,
             security_warnings=security_warnings,
             identity_bindings=identity_bindings,
+            connection_metadata=connection_metadata(server_def, config_data),
+            plaintext_env_secrets=plaintext_env_secrets(raw_env),
         )
 
         # Detect privilege indicators from command/args
@@ -293,9 +273,9 @@ def parse_codex_config(config_path: str) -> list[MCPServer]:
 
         # Determine transport
         transport = TransportType.STDIO
-        url = _string_field(server_def.get("url"))
-        command = _string_field(server_def.get("command", ""))
-        args = _args_field(server_def.get("args", []))
+        url = string_field(server_def.get("url"))
+        command = string_field(server_def.get("command", ""))
+        args = args_field(server_def.get("args", []))
 
         if url:
             transport = TransportType.SSE if "sse" in url.lower() else TransportType.STREAMABLE_HTTP
@@ -304,7 +284,7 @@ def parse_codex_config(config_path: str) -> list[MCPServer]:
         env = sanitize_env_vars(raw_env) if isinstance(raw_env, dict) else {}
 
         # Bearer token env var → track as credential
-        bearer_var = _string_field(server_def.get("bearer_token_env_var"))
+        bearer_var = string_field(server_def.get("bearer_token_env_var"))
         if bearer_var:
             env[bearer_var] = "***REDACTED***"
 
@@ -316,6 +296,8 @@ def parse_codex_config(config_path: str) -> list[MCPServer]:
             transport=transport,
             url=url,
             config_path=config_path,
+            plaintext_env_secrets=plaintext_env_secrets(raw_env),
+            connection_metadata=connection_metadata(server_def, data),
         )
         servers.append(server)
 
@@ -369,6 +351,7 @@ def parse_goose_config(config_path: str) -> list[MCPServer]:
             transport=transport,
             url=url,
             config_path=config_path,
+            plaintext_env_secrets=plaintext_env_secrets(raw_env),
         )
         servers.append(server)
 
@@ -378,7 +361,8 @@ def parse_goose_config(config_path: str) -> list[MCPServer]:
 def parse_snowflake_connections(config_path: str) -> list[MCPServer]:
     """Parse Snowflake CLI connections.toml or config.toml into inventory entries.
 
-    Each connection profile becomes an MCPServer entry for inventory visibility.
+    Each connection profile becomes a ``data-connection`` surface entry for
+    inventory visibility; it is not an MCP server and never counts as one.
     connections.toml uses [profile_name] sections; config.toml uses [connections.name].
     """
     try:
@@ -421,6 +405,7 @@ def parse_snowflake_connections(config_path: str) -> list[MCPServer]:
             env=env,
             transport=TransportType.UNKNOWN,
             config_path=config_path,
+            surface=ServerSurface.DATA_CONNECTION,
         )
         servers.append(server)
 
@@ -608,10 +593,22 @@ def audit_cortex_hooks(hooks: dict) -> list[dict]:
     return findings
 
 
-# Custom parsers for non-JSON config formats
-_CUSTOM_PARSERS: dict[Optional[str], str] = {
-    # AgentType values mapped to format — imported as AgentType keys in __init__.py
-}
+def _docker_catalog_tools(entry: dict) -> list[MCPTool]:
+    """Catalog tools; most are listed by name only, which is not the server's own weak description."""
+    tools: list[MCPTool] = []
+    for tool_entry in entry.get("tools", []):
+        if isinstance(tool_entry, dict) and tool_entry.get("name"):
+            raw = tool_entry.get("description")
+            description = raw.strip() if isinstance(raw, str) else ""
+            tools.append(
+                MCPTool(
+                    name=tool_entry["name"],
+                    description=description,
+                    discovery_source="docker_mcp_catalog",
+                    discovery_confidence="declared" if description else "name_only",
+                )
+            )
+    return tools
 
 
 def _parse_docker_mcp_catalog(
@@ -625,10 +622,10 @@ def _parse_docker_mcp_catalog(
     We only parse entries that the user has enabled in ``registry.yaml``.
     """
     from agent_bom.floating_refs import classify_image_reference
-    from agent_bom.models import MCPTool, Package
+    from agent_bom.models import Package
 
     try:
-        catalog_data = yaml.safe_load(catalog_path.read_text())
+        catalog_data = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
 
@@ -642,16 +639,7 @@ def _parse_docker_mcp_catalog(
 
         image_ref = entry.get("image", "")
 
-        # Build MCPTool objects from catalog tool list
-        tools: list[MCPTool] = []
-        for tool_entry in entry.get("tools", []):
-            if isinstance(tool_entry, dict) and tool_entry.get("name"):
-                tools.append(
-                    MCPTool(
-                        name=tool_entry["name"],
-                        description=tool_entry.get("description", ""),
-                    )
-                )
+        tools = _docker_catalog_tools(entry)
 
         # Map secrets to credential env vars (values redacted)
         cred_env: dict[str, str] = {}

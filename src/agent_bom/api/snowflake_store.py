@@ -20,19 +20,19 @@ from __future__ import annotations
 import json
 import os
 import warnings
-from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from agent_bom.api.storage.job_detail_reads import status_view_from_full_read
+from agent_bom.api.storage.snowflake_fleet import SnowflakeFleetOperations
 from agent_bom.cloud.snowflake_spcs_auth import apply_spcs_workload_identity, native_app_mode
+from agent_bom.config import API_JOB_TTL_SECONDS as _JOB_TTL_SECONDS
+from agent_bom.core.tenancy import require_explicit_tenant_id
 
-from .exception_store import ExceptionStatus, VulnException
-from .fleet_store import FleetAgent, FleetEndpoint, FleetLifecycleState
+from .exception_store import ExceptionStatus, VulnException, exception_record_for_tenant, exception_write_tenant
+from .models import ScanJob
 from .policy_store import GatewayPolicy, PolicyAuditEntry
-from .server import ScanJob
+from .schedule_store import ScanSchedule, schedule_record_for_tenant, schedule_write_tenant
 from .store import _literal_like_pattern, _require_tenant_scope
-
-if TYPE_CHECKING:
-    from .schedule_store import ScanSchedule
 
 
 def _sf_connect(**kwargs: Any) -> Any:
@@ -42,9 +42,8 @@ def _sf_connect(**kwargs: Any) -> Any:
     return snowflake.connector.connect(**kwargs)
 
 
-_JOB_TTL_SECONDS = 3600
-_SNOWFLAKE_TENANT_ACCESS_TABLE = "agent_bom_tenant_access"
 _SNOWFLAKE_TENANT_ROW_ACCESS_POLICY = "agent_bom_tenant_isolation"
+__all__ = ["_SNOWFLAKE_TENANT_TABLES"]  # fmt: skip
 _SNOWFLAKE_TENANT_TABLES = (
     "scan_jobs",
     "fleet_agents",
@@ -137,8 +136,14 @@ def build_connection_params() -> dict:
 
 
 class SnowflakeJobStore:
-    """Snowflake-backed scan job persistence."""
+    """Snowflake-backed scan job persistence.
 
+    Job reads/deletes require an explicit tenant, matching the JobStore contract.
+    Trusted background reconciliation can opt into ``all_tenants=True``; this
+    does not bypass Snowflake row-access policies or expand a supplied tenant.
+    """
+
+    get_status_view = status_view_from_full_read
     retains_job_objects_in_memory = False
 
     def __init__(self, connection_params: dict) -> None:
@@ -165,36 +170,91 @@ class SnowflakeJobStore:
             conn.cursor().execute("ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS schedule_id VARCHAR")
             _ensure_tenant_row_access_policy(conn.cursor(), ("scan_jobs",))
 
-    def put(self, job: ScanJob) -> None:
-        with self._connect() as conn:
-            conn.cursor().execute(
-                """MERGE INTO scan_jobs t USING (SELECT %s AS job_id) s
-                   ON t.job_id = s.job_id
-                   WHEN MATCHED THEN UPDATE SET
+    @staticmethod
+    def _put_on_cursor(cur, job: ScanJob, *, if_absent: bool = False) -> int:  # type: ignore[no-untyped-def]
+        matched_clause = (
+            ""
+            if if_absent
+            else """WHEN MATCHED THEN UPDATE SET
                      status = %s, created_at = %s, completed_at = %s, tenant_id = %s, schedule_id = %s,
-                     data = PARSE_JSON(%s)
+                     data = PARSE_JSON(%s)"""
+        )
+        update_params: tuple[object, ...] = ()
+        if not if_absent:
+            update_params = (
+                job.status.value,
+                job.created_at,
+                job.completed_at,
+                job.tenant_id,
+                job.schedule_id,
+                job.model_dump_json(),
+            )
+        cur.execute(
+            f"""MERGE INTO scan_jobs t USING (SELECT %s AS job_id) s
+                   ON t.job_id = s.job_id
+                   {matched_clause}
                    WHEN NOT MATCHED THEN INSERT
                      (job_id, status, created_at, completed_at, tenant_id, schedule_id, data)
-                     VALUES (%s, %s, %s, %s, %s, %s, PARSE_JSON(%s))""",
-                (
-                    job.job_id,
-                    job.status.value,
-                    job.created_at,
-                    job.completed_at,
-                    job.tenant_id,
-                    job.schedule_id,
-                    job.model_dump_json(),
-                    job.job_id,
-                    job.status.value,
-                    job.created_at,
-                    job.completed_at,
-                    job.tenant_id,
-                    job.schedule_id,
-                    job.model_dump_json(),
-                ),
-            )
+                     VALUES (%s, %s, %s, %s, %s, %s, PARSE_JSON(%s))""",  # nosec B608 - fixed internal clause
+            (
+                job.job_id,
+                *update_params,
+                job.job_id,
+                job.status.value,
+                job.created_at,
+                job.completed_at,
+                job.tenant_id,
+                job.schedule_id,
+                job.model_dump_json(),
+            ),
+        )
+        return int(cur.rowcount or 0)
 
-    def get(self, job_id: str, tenant_id: str | None = None) -> ScanJob | None:
+    def put(self, job: ScanJob) -> None:
+        with self._connect() as conn:
+            self._put_on_cursor(conn.cursor(), job)
+
+    def put_many_atomic(self, jobs: list[ScanJob]) -> None:
+        """Persist a same-tenant parent/child set in one Snowflake transaction."""
+
+        if not jobs:
+            return
+        if len({job.tenant_id for job in jobs}) != 1:
+            raise ValueError("atomic job batches must belong to one tenant")
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute("BEGIN")
+            try:
+                for job in jobs:
+                    self._put_on_cursor(cur, job)
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def put_many_if_absent_atomic(self, jobs: list[ScanJob]) -> list[str]:
+        """Insert missing same-tenant jobs without overwriting a prior writer."""
+
+        if not jobs:
+            return []
+        if len({job.tenant_id for job in jobs}) != 1:
+            raise ValueError("atomic job batches must belong to one tenant")
+        inserted: list[str] = []
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute("BEGIN")
+            try:
+                for job in jobs:
+                    if self._put_on_cursor(cur, job, if_absent=True) > 0:
+                        inserted.append(job.job_id)
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return inserted
+
+    def get(self, job_id: str, tenant_id: str | None = None, *, all_tenants: bool = False) -> ScanJob | None:
+        _require_tenant_scope(tenant_id, all_tenants, "SnowflakeJobStore.get()")
         with self._connect() as conn:
             cur = conn.cursor()
             if tenant_id is None:
@@ -206,7 +266,8 @@ class SnowflakeJobStore:
                 return None
             return ScanJob.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
 
-    def delete(self, job_id: str, tenant_id: str | None = None) -> bool:
+    def delete(self, job_id: str, tenant_id: str | None = None, *, all_tenants: bool = False) -> bool:
+        _require_tenant_scope(tenant_id, all_tenants, "SnowflakeJobStore.delete()")
         with self._connect() as conn:
             cur = conn.cursor()
             if tenant_id is None:
@@ -215,7 +276,8 @@ class SnowflakeJobStore:
                 cur.execute("DELETE FROM scan_jobs WHERE job_id = %s AND tenant_id = %s", (job_id, tenant_id))
             return (cur.rowcount or 0) > 0
 
-    def list_all(self, tenant_id: str | None = None) -> list[ScanJob]:
+    def list_all(self, tenant_id: str | None = None, *, all_tenants: bool = False) -> list[ScanJob]:
+        _require_tenant_scope(tenant_id, all_tenants, "SnowflakeJobStore.list_all()")
         with self._connect() as conn:
             cur = conn.cursor()
             if tenant_id is None:
@@ -234,6 +296,7 @@ class SnowflakeJobStore:
         query: str | None = None,
         status: object | None = None,
     ) -> list[dict]:
+        _require_tenant_scope(tenant_id, all_tenants, "SnowflakeJobStore.list_summary()")
         with self._connect() as conn:
             cur = conn.cursor()
             clauses: list[str] = []
@@ -397,7 +460,7 @@ class SnowflakeJobStore:
 # ─── Fleet Store ──────────────────────────────────────────────────────────────
 
 
-class SnowflakeFleetStore:
+class SnowflakeFleetStore(SnowflakeFleetOperations):
     """Snowflake-backed fleet agent persistence."""
 
     def __init__(self, connection_params: dict) -> None:
@@ -443,275 +506,6 @@ class SnowflakeFleetStore:
             """)
             _ensure_tenant_row_access_policy(cur, ("fleet_agents", "fleet_endpoints"))
 
-    def put(self, agent: FleetAgent) -> None:
-        with self._connect() as conn:
-            conn.cursor().execute(
-                # The MERGE key carries the tenant: matching on agent_id alone
-                # made one tenant's registration overwrite another's row.
-                """MERGE INTO fleet_agents t USING (SELECT %s AS agent_id, %s AS tenant_id) s
-                   ON t.agent_id = s.agent_id AND t.tenant_id = s.tenant_id
-                   WHEN MATCHED THEN UPDATE SET
-                     canonical_id = %s, name = %s, lifecycle_state = %s, trust_score = %s,
-                     updated_at = %s, data = PARSE_JSON(%s)
-                   WHEN NOT MATCHED THEN INSERT
-                     (agent_id, canonical_id, name, lifecycle_state, trust_score, updated_at, tenant_id, data)
-                     VALUES (%s, %s, %s, %s, %s, %s, %s, PARSE_JSON(%s))""",
-                (
-                    agent.agent_id,
-                    agent.tenant_id,
-                    agent.canonical_id,
-                    agent.name,
-                    agent.lifecycle_state.value,
-                    agent.trust_score,
-                    agent.updated_at,
-                    agent.model_dump_json(),
-                    agent.agent_id,
-                    agent.canonical_id,
-                    agent.name,
-                    agent.lifecycle_state.value,
-                    agent.trust_score,
-                    agent.updated_at,
-                    agent.tenant_id,
-                    agent.model_dump_json(),
-                ),
-            )
-
-    def get(self, agent_id: str, *, tenant_id: str) -> FleetAgent | None:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT data FROM fleet_agents WHERE agent_id = %s AND tenant_id = %s", (agent_id, tenant_id))
-            row = cur.fetchone()
-            if row is None:
-                return None
-            return FleetAgent.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
-
-    def get_by_canonical_id(self, canonical_id: str, tenant_id: str | None = None) -> FleetAgent | None:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT data FROM fleet_agents WHERE canonical_id = %s", (canonical_id,))
-            else:
-                cur.execute(
-                    "SELECT data FROM fleet_agents WHERE canonical_id = %s AND tenant_id = %s",
-                    (canonical_id, tenant_id),
-                )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            return FleetAgent.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
-
-    def get_by_name(self, name: str, tenant_id: str | None = None) -> FleetAgent | None:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            # Tenant scope at the app layer — the row access policy allows all
-            # rows while agent_bom_tenant_access is empty (its post-init state),
-            # so an explicit tenant_id filter is what actually isolates callers.
-            if tenant_id is None:
-                cur.execute("SELECT data FROM fleet_agents WHERE name = %s", (name,))
-            else:
-                cur.execute("SELECT data FROM fleet_agents WHERE name = %s AND tenant_id = %s", (name, tenant_id))
-            row = cur.fetchone()
-            if row is None:
-                return None
-            return FleetAgent.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
-
-    def delete(self, agent_id: str, *, tenant_id: str) -> bool:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM fleet_agents WHERE agent_id = %s AND tenant_id = %s", (agent_id, tenant_id))
-            return (cur.rowcount or 0) > 0
-
-    def list_all(self, tenant_id: str | None = None) -> list[FleetAgent]:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT data FROM fleet_agents ORDER BY name")
-            else:
-                cur.execute("SELECT data FROM fleet_agents WHERE tenant_id = %s ORDER BY name", (tenant_id,))
-            return [FleetAgent.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])) for r in cur.fetchall()]
-
-    def list_summary(self, tenant_id: str | None = None) -> list[dict]:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT agent_id, canonical_id, name, lifecycle_state, trust_score, updated_at FROM fleet_agents ORDER BY name")
-            else:
-                cur.execute(
-                    "SELECT agent_id, canonical_id, name, lifecycle_state, trust_score, updated_at "
-                    "FROM fleet_agents WHERE tenant_id = %s ORDER BY name",
-                    (tenant_id,),
-                )
-            return [
-                {
-                    "agent_id": r[0],
-                    "canonical_id": r[1],
-                    "name": r[2],
-                    "lifecycle_state": r[3],
-                    "trust_score": r[4],
-                    "updated_at": str(r[5]) if r[5] else None,
-                }
-                for r in cur.fetchall()
-            ]
-
-    def list_by_tenant(self, tenant_id: str) -> list[FleetAgent]:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT data FROM fleet_agents WHERE tenant_id = %s ORDER BY name", (tenant_id,))
-            return [FleetAgent.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])) for r in cur.fetchall()]
-
-    def list_tenants(self) -> list[dict]:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT tenant_id, COUNT(*)
-                   FROM fleet_agents
-                   GROUP BY tenant_id
-                   ORDER BY tenant_id"""
-            )
-            return [{"tenant_id": r[0], "agent_count": r[1]} for r in cur.fetchall()]
-
-    def update_state(self, agent_id: str, state: FleetLifecycleState, *, tenant_id: str) -> bool:
-        # agent_id is unique only WITHIN a tenant. The row access policy allows
-        # all rows while agent_bom_tenant_access is empty (its post-init state),
-        # so this explicit tenant filter is what actually isolates the write.
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT data FROM fleet_agents WHERE agent_id = %s AND tenant_id = %s", (agent_id, tenant_id))
-            row = cur.fetchone()
-        if row is None:
-            return False
-        agent = FleetAgent.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
-        agent.lifecycle_state = state
-        agent.updated_at = datetime.now(timezone.utc).isoformat()
-        self.put(agent)
-        return True
-
-    def batch_put(self, agents: list[FleetAgent], batch_size: int = 100) -> int:
-        """Upsert multiple agents in batched MERGE statements.
-
-        Uses multi-row source via UNION ALL for fewer round-trips to Snowflake.
-        """
-        if not agents:
-            return 0
-
-        total = 0
-        for i in range(0, len(agents), batch_size):
-            batch = agents[i : i + batch_size]
-            # Build parameterised multi-row source
-            source_parts: list[str] = []
-            params: list = []
-            for agent in batch:
-                source_parts.append(
-                    "SELECT %s AS agent_id, %s AS canonical_id, %s AS name, %s AS lifecycle_state, "
-                    "%s AS trust_score, %s AS updated_at, %s AS tenant_id, PARSE_JSON(%s) AS data"
-                )
-                params.extend(
-                    [
-                        agent.agent_id,
-                        agent.canonical_id,
-                        agent.name,
-                        agent.lifecycle_state.value,
-                        agent.trust_score,
-                        agent.updated_at,
-                        agent.tenant_id,
-                        agent.model_dump_json(),
-                    ]
-                )
-
-            source_sql = " UNION ALL ".join(source_parts)
-            merge_sql = (
-                f"MERGE INTO fleet_agents t USING ({source_sql}) s "  # nosec B608
-                "ON t.agent_id = s.agent_id AND t.tenant_id = s.tenant_id "
-                "WHEN MATCHED THEN UPDATE SET "
-                "  canonical_id = s.canonical_id, name = s.name, lifecycle_state = s.lifecycle_state, "
-                "  trust_score = s.trust_score, updated_at = s.updated_at, data = s.data "
-                "WHEN NOT MATCHED THEN INSERT "
-                "  (agent_id, canonical_id, name, lifecycle_state, trust_score, updated_at, tenant_id, data) "
-                "  VALUES (s.agent_id, s.canonical_id, s.name, s.lifecycle_state, s.trust_score, "
-                "          s.updated_at, s.tenant_id, s.data)"
-            )
-
-            with self._connect() as conn:
-                conn.cursor().execute(merge_sql, params)
-            total += len(batch)
-
-        return total
-
-    def put_endpoint(self, endpoint: FleetEndpoint) -> None:
-        with self._connect() as conn:
-            conn.cursor().execute(
-                """MERGE INTO fleet_endpoints t USING (SELECT %s AS tenant_id, %s AS endpoint_id) s
-                   ON t.tenant_id = s.tenant_id AND t.endpoint_id = s.endpoint_id
-                   WHEN MATCHED THEN UPDATE SET completeness = %s, updated_at = %s, data = PARSE_JSON(%s)
-                   WHEN NOT MATCHED THEN INSERT (tenant_id, endpoint_id, completeness, updated_at, data)
-                   VALUES (%s, %s, %s, %s, PARSE_JSON(%s))""",
-                (
-                    endpoint.tenant_id,
-                    endpoint.endpoint_id,
-                    endpoint.completeness,
-                    endpoint.updated_at,
-                    endpoint.model_dump_json(),
-                    endpoint.tenant_id,
-                    endpoint.endpoint_id,
-                    endpoint.completeness,
-                    endpoint.updated_at,
-                    endpoint.model_dump_json(),
-                ),
-            )
-
-    def get_endpoint(self, endpoint_id: str, *, tenant_id: str) -> FleetEndpoint | None:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT data FROM fleet_endpoints WHERE tenant_id = %s AND endpoint_id = %s",
-                (tenant_id, endpoint_id),
-            )
-            row = cur.fetchone()
-        if row is None:
-            return None
-        return FleetEndpoint.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
-
-    def delete_endpoint(self, endpoint_id: str, *, tenant_id: str) -> bool:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "DELETE FROM fleet_endpoints WHERE tenant_id = %s AND endpoint_id = %s",
-                (tenant_id, endpoint_id),
-            )
-            return (cur.rowcount or 0) > 0
-
-    def query_endpoints(
-        self,
-        tenant_id: str,
-        *,
-        search: str | None = None,
-        completeness: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[FleetEndpoint], int]:
-        clauses = ["tenant_id = %s"]
-        params: list[Any] = [tenant_id]
-        if completeness:
-            clauses.append("completeness = %s")
-            params.append(completeness)
-        if search:
-            clauses.append("(lower(endpoint_id) LIKE %s OR lower(TO_VARCHAR(data)) LIKE %s)")
-            needle = f"%{search.casefold()}%"
-            params.extend((needle, needle))
-        where = " AND ".join(clauses)
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute(f"SELECT COUNT(*) FROM fleet_endpoints WHERE {where}", params)  # nosec B608
-            total_row = cur.fetchone()
-            cur.execute(
-                f"SELECT data FROM fleet_endpoints WHERE {where} "  # nosec B608
-                "ORDER BY updated_at DESC, endpoint_id LIMIT %s OFFSET %s",
-                [*params, int(limit), int(offset)],
-            )
-            rows = cur.fetchall()
-        endpoints = [FleetEndpoint.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0])) for row in rows]
-        return endpoints, int(total_row[0] if total_row else 0)
-
 
 # ─── Schedule Store ───────────────────────────────────────────────────────────
 
@@ -742,76 +536,73 @@ class SnowflakeScheduleStore:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_sched_tenant_due ON scan_schedules(tenant_id, enabled, next_run)")
             _ensure_tenant_row_access_policy(cur, ("scan_schedules",))
 
-    def put(self, schedule: ScanSchedule) -> None:
+    def put(self, schedule: ScanSchedule, *, tenant_id: str) -> None:
+        tenant = schedule_write_tenant(schedule, tenant_id)
         with self._connect() as conn:
             conn.cursor().execute(
-                """MERGE INTO scan_schedules t USING (SELECT %s AS schedule_id) s
+                """MERGE INTO scan_schedules t USING (SELECT %s AS schedule_id, %s AS tenant_id) s
                    ON t.schedule_id = s.schedule_id
-                   WHEN MATCHED THEN UPDATE SET
-                     enabled = %s, next_run = %s, tenant_id = %s, data = PARSE_JSON(%s)
+                   WHEN MATCHED AND t.tenant_id = s.tenant_id THEN UPDATE SET
+                     enabled = %s, next_run = %s, data = PARSE_JSON(%s)
                    WHEN NOT MATCHED THEN INSERT
                      (schedule_id, enabled, next_run, tenant_id, data)
                      VALUES (%s, %s, %s, %s, PARSE_JSON(%s))""",
                 (
                     schedule.schedule_id,
+                    tenant,
                     schedule.enabled,
                     schedule.next_run,
-                    schedule.tenant_id,
                     schedule.model_dump_json(),
                     schedule.schedule_id,
                     schedule.enabled,
                     schedule.next_run,
-                    schedule.tenant_id,
+                    tenant,
                     schedule.model_dump_json(),
                 ),
             )
 
-    def get(self, schedule_id: str, tenant_id: str | None = None) -> ScanSchedule | None:
-        from .schedule_store import ScanSchedule
-
+    def get(self, schedule_id: str, tenant_id: str) -> ScanSchedule | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT data FROM scan_schedules WHERE schedule_id = %s", (schedule_id,))
-            else:
-                cur.execute("SELECT data FROM scan_schedules WHERE schedule_id = %s AND tenant_id = %s", (schedule_id, tenant_id))
+            cur.execute("SELECT data FROM scan_schedules WHERE schedule_id = %s AND tenant_id = %s", (schedule_id, tenant))
             row = cur.fetchone()
             if row is None:
                 return None
-            return ScanSchedule.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0]))
+            return schedule_record_for_tenant(
+                ScanSchedule.model_validate_json(row[0] if isinstance(row[0], str) else json.dumps(row[0])), tenant
+            )
 
-    def delete(self, schedule_id: str, tenant_id: str | None = None) -> bool:
+    def delete(self, schedule_id: str, tenant_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("DELETE FROM scan_schedules WHERE schedule_id = %s", (schedule_id,))
-            else:
-                cur.execute("DELETE FROM scan_schedules WHERE schedule_id = %s AND tenant_id = %s", (schedule_id, tenant_id))
+            cur.execute("DELETE FROM scan_schedules WHERE schedule_id = %s AND tenant_id = %s", (schedule_id, tenant))
             return (cur.rowcount or 0) > 0
 
-    def list_all(self, tenant_id: str | None = None) -> list:
-        from .schedule_store import ScanSchedule
-
+    def list_all(self, tenant_id: str) -> list:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT data FROM scan_schedules ORDER BY schedule_id")
-            else:
-                cur.execute("SELECT data FROM scan_schedules WHERE tenant_id = %s ORDER BY schedule_id", (tenant_id,))
-            return [ScanSchedule.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])) for r in cur.fetchall()]
+            cur.execute("SELECT data FROM scan_schedules WHERE tenant_id = %s ORDER BY schedule_id", (tenant,))
+            return [
+                schedule_record_for_tenant(ScanSchedule.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])), tenant)
+                for r in cur.fetchall()
+            ]
 
     def list_due(self, now_iso: str) -> list:
-        from .schedule_store import ScanSchedule
-
         with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
-                """SELECT data
+                """SELECT tenant_id, data
                    FROM scan_schedules
                    WHERE enabled = TRUE AND next_run IS NOT NULL AND next_run <= %s""",
                 (now_iso,),
             )
-            return [ScanSchedule.model_validate_json(r[0] if isinstance(r[0], str) else json.dumps(r[0])) for r in cur.fetchall()]
+            return [
+                schedule_record_for_tenant(ScanSchedule.model_validate_json(r[1] if isinstance(r[1], str) else json.dumps(r[1])), r[0])
+                for r in cur.fetchall()
+            ]
 
 
 # ─── Exception Store ─────────────────────────────────────────────────────────
@@ -846,27 +637,28 @@ class SnowflakeExceptionStore:
             cur.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS tenant_id VARCHAR NOT NULL DEFAULT 'default'")
             _ensure_tenant_row_access_policy(cur, ("exceptions",))
 
-    def put(self, exc: VulnException) -> None:
+    def put(self, exc: VulnException, *, tenant_id: str) -> None:
+        tenant = exception_write_tenant(exc, tenant_id)
         with self._connect() as conn:
             conn.cursor().execute(
-                """MERGE INTO exceptions t USING (SELECT %s AS exception_id) s
+                """MERGE INTO exceptions t USING (SELECT %s AS exception_id, %s AS tenant_id) s
                    ON t.exception_id = s.exception_id
-                   WHEN MATCHED THEN UPDATE SET
+                   WHEN MATCHED AND t.tenant_id = s.tenant_id THEN UPDATE SET
                      vuln_id = %s, package_name = %s, server_name = %s,
-                     status = %s, created_at = %s, expires_at = %s, tenant_id = %s,
+                     status = %s, created_at = %s, expires_at = %s,
                      data = PARSE_JSON(%s)
                    WHEN NOT MATCHED THEN INSERT
                      (exception_id, vuln_id, package_name, server_name, status, created_at, expires_at, tenant_id, data)
                      VALUES (%s, %s, %s, %s, %s, %s, %s, %s, PARSE_JSON(%s))""",
                 (
                     exc.exception_id,
+                    tenant,
                     exc.vuln_id,
                     exc.package_name,
                     exc.server_name,
                     exc.status.value,
                     exc.created_at,
                     exc.expires_at,
-                    exc.tenant_id,
                     json.dumps(exc.to_dict(), sort_keys=True),
                     exc.exception_id,
                     exc.vuln_id,
@@ -875,40 +667,37 @@ class SnowflakeExceptionStore:
                     exc.status.value,
                     exc.created_at,
                     exc.expires_at,
-                    exc.tenant_id,
+                    tenant,
                     json.dumps(exc.to_dict(), sort_keys=True),
                 ),
             )
 
-    def get(self, exception_id: str, tenant_id: str | None = None) -> VulnException | None:
+    def get(self, exception_id: str, *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("SELECT data FROM exceptions WHERE exception_id = %s", (exception_id,))
-            else:
-                cur.execute("SELECT data FROM exceptions WHERE exception_id = %s AND tenant_id = %s", (exception_id, tenant_id))
+            cur.execute("SELECT tenant_id, data FROM exceptions WHERE exception_id = %s AND tenant_id = %s", (exception_id, tenant))
             row = cur.fetchone()
             if row is None:
                 return None
-            payload = row[0] if isinstance(row[0], str) else json.dumps(row[0])
+            payload = row[1] if isinstance(row[1], str) else json.dumps(row[1])
             data = json.loads(payload)
             data["status"] = ExceptionStatus(data.get("status", ExceptionStatus.PENDING.value))
-            return VulnException(**data)
+            return exception_record_for_tenant(VulnException(**data), row[0])
 
-    def delete(self, exception_id: str, tenant_id: str | None = None) -> bool:
+    def delete(self, exception_id: str, *, tenant_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            if tenant_id is None:
-                cur.execute("DELETE FROM exceptions WHERE exception_id = %s", (exception_id,))
-            else:
-                cur.execute("DELETE FROM exceptions WHERE exception_id = %s AND tenant_id = %s", (exception_id, tenant_id))
+            cur.execute("DELETE FROM exceptions WHERE exception_id = %s AND tenant_id = %s", (exception_id, tenant))
             return (cur.rowcount or 0) > 0
 
-    def list_all(self, status: str | None = None, tenant_id: str = "default") -> list[VulnException]:
+    def list_all(self, status: str | None = None, *, tenant_id: str) -> list[VulnException]:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            sql = "SELECT data FROM exceptions WHERE tenant_id = %s"
-            params: list[object] = [tenant_id]
+            sql = "SELECT tenant_id, data FROM exceptions WHERE tenant_id = %s"
+            params: list[object] = [tenant]
             if status:
                 sql += " AND status = %s"
                 params.append(status)
@@ -916,15 +705,16 @@ class SnowflakeExceptionStore:
             cur.execute(sql, tuple(params))
             results: list[VulnException] = []
             for row in cur.fetchall():
-                payload = row[0] if isinstance(row[0], str) else json.dumps(row[0])
+                payload = row[1] if isinstance(row[1], str) else json.dumps(row[1])
                 data = json.loads(payload)
                 data["status"] = ExceptionStatus(data.get("status", ExceptionStatus.PENDING.value))
-                results.append(VulnException(**data))
+                results.append(exception_record_for_tenant(VulnException(**data), row[0]))
             return results
 
-    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", tenant_id: str = "default") -> VulnException | None:
-        exceptions = self.list_all(status=ExceptionStatus.ACTIVE.value, tenant_id=tenant_id)
-        exceptions += self.list_all(status=ExceptionStatus.APPROVED.value, tenant_id=tenant_id)
+    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
+        exceptions = self.list_all(status=ExceptionStatus.ACTIVE.value, tenant_id=tenant)
+        exceptions += self.list_all(status=ExceptionStatus.APPROVED.value, tenant_id=tenant)
         for exc in exceptions:
             if exc.matches(vuln_id, package_name, server_name):
                 return exc

@@ -5,6 +5,10 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
+from agent_bom.ast.flow_scoring import flow_cwe_ids, flow_severity
+from agent_bom.ast.flow_serialize import flow_finding_rows
+from agent_bom.ast.report_rows import relationship_rows
+
 
 @dataclass
 class ExtractedPrompt:
@@ -72,7 +76,7 @@ class ControlFlowEdge:
 
 @dataclass
 class FlowFinding:
-    """A lightweight control-flow or inter-procedural finding."""
+    """A lightweight control-flow or inter-procedural finding; severity/CWE default from the category."""
 
     category: str
     title: str
@@ -83,6 +87,13 @@ class FlowFinding:
     sink: str
     call_path: list[str] = field(default_factory=list)
     source: str = ""
+    severity: str = ""
+    cwe_ids: list[str] = field(default_factory=list)
+    suppression: str = ""  # reviewer marker text (``nosec B608 - why``) when an inline marker waives it
+
+    def __post_init__(self) -> None:
+        self.severity = self.severity or flow_severity(self.category)
+        self.cwe_ids = self.cwe_ids or flow_cwe_ids(self.category, self.sink)
 
 
 @dataclass
@@ -102,6 +113,14 @@ class DependencySymbolReach:
     entrypoint_kind: str = "mcp_tool"
     entrypoint_framework: str = ""
     entrypoint_provenance: str = ""
+    # One-hop taint evidence: True when an argument passed at this call site
+    # traces to a parameter of the function making the call, or to a direct
+    # call to a known untrusted-source primitive (e.g. ``input()``). This is
+    # deliberately scoped to a single hop — it does not prove the calling
+    # function's own parameter is itself externally controlled beyond this
+    # one function boundary. Python-only today; other language parsers leave
+    # this at None (not assessed). False is reserved for an assessed call.
+    tainted_argument: bool | None = None
 
 
 @dataclass
@@ -118,6 +137,40 @@ class ApplicationEntrypoint:
     provenance: str
 
 
+@dataclass(frozen=True)
+class ASTCoverageGap:
+    """One source file without complete structured AST evidence."""
+
+    file_path: str
+    language: str
+    reason: str
+
+    def to_dict(self) -> dict:
+        return {
+            "file": self.file_path,
+            "language": self.language,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class ASTAnalysisCoverage:
+    """Structured completeness receipt for native source analysis."""
+
+    status: str = "complete"
+    eligible_files: int = 0
+    analyzed_files: int = 0
+    partial_files: list[ASTCoverageGap] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "eligible_files": self.eligible_files,
+            "analyzed_files": self.analyzed_files,
+            "partial_files": [item.to_dict() for item in self.partial_files],
+        }
+
+
 @dataclass
 class ASTAnalysisResult:
     """Complete AST analysis result for a project."""
@@ -128,15 +181,22 @@ class ASTAnalysisResult:
     call_edges: list[CallEdge] = field(default_factory=list)
     cfg_edges: list[ControlFlowEdge] = field(default_factory=list)
     flow_findings: list[FlowFinding] = field(default_factory=list)
+    suppressed_flow_findings: list[FlowFinding] = field(default_factory=list)
     application_entrypoints: list[ApplicationEntrypoint] = field(default_factory=list)
     dependency_symbol_reach: list[DependencySymbolReach] = field(default_factory=list)
     frameworks_detected: list[str] = field(default_factory=list)
     files_analyzed: int = 0
     warnings: list[str] = field(default_factory=list)
+    analysis_coverage: ASTAnalysisCoverage = field(default_factory=ASTAnalysisCoverage)
 
-    def to_dict(self) -> dict:
-        """Serialize for JSON output / AIBOMReport."""
-        return {
+    def to_dict(self, *, include_relationships: bool = True) -> dict:
+        """Serialize for JSON output / AIBOMReport.
+
+        ``include_relationships=False`` leaves out the call-graph, control-flow
+        and dependency-symbol rows; ``stats`` still counts them and
+        ``relationships_included`` says they were left out, not absent.
+        """
+        return relationship_rows(self, include=include_relationships) | {
             "prompts": [
                 {
                     "text": p.text[:500],
@@ -183,39 +243,8 @@ class ASTAnalysisResult:
                 }
                 for t in self.tools
             ],
-            "call_graph": [
-                {
-                    "caller": edge.caller,
-                    "callee": edge.callee,
-                    "file": edge.file_path,
-                    "line": edge.line_number,
-                }
-                for edge in self.call_edges
-            ],
-            "cfg_edges": [
-                {
-                    "source": edge.source,
-                    "target": edge.target,
-                    "type": edge.edge_type,
-                    "file": edge.file_path,
-                    "function": edge.function_name,
-                }
-                for edge in self.cfg_edges
-            ],
-            "flow_findings": [
-                {
-                    "category": finding.category,
-                    "title": finding.title,
-                    "detail": finding.detail,
-                    "file": finding.file_path,
-                    "line": finding.line_number,
-                    "entrypoint": finding.entrypoint,
-                    "sink": finding.sink,
-                    "call_path": finding.call_path,
-                    "source": finding.source,
-                }
-                for finding in self.flow_findings
-            ],
+            "flow_findings": flow_finding_rows(self.flow_findings),
+            "suppressed_flow_findings": flow_finding_rows(self.suppressed_flow_findings),
             "application_entrypoints": [
                 {
                     "name": entry.name,
@@ -229,33 +258,10 @@ class ASTAnalysisResult:
                 }
                 for entry in self.application_entrypoints
             ],
-            "dependency_symbol_reach": [
-                {
-                    "entrypoint": reach.entrypoint,
-                    "package": reach.package,
-                    "module": reach.module,
-                    "symbol": reach.symbol,
-                    "file": reach.file_path,
-                    "line": reach.line_number,
-                    "call_path": reach.call_path,
-                    "depth": reach.depth,
-                    "confidence": reach.confidence,
-                    "ecosystem": reach.ecosystem,
-                    **(
-                        {
-                            "entrypoint_kind": reach.entrypoint_kind,
-                            "entrypoint_framework": reach.entrypoint_framework,
-                            "entrypoint_provenance": reach.entrypoint_provenance,
-                        }
-                        if reach.entrypoint_kind != "mcp_tool"
-                        else {}
-                    ),
-                }
-                for reach in self.dependency_symbol_reach
-            ],
             "frameworks": self.frameworks_detected,
             "files_analyzed": self.files_analyzed,
             "warnings": self.warnings,
+            "analysis_coverage": self.analysis_coverage.to_dict(),
             "stats": {
                 "total_prompts": len(self.prompts),
                 "total_guardrails": len(self.guardrails),
@@ -263,6 +269,7 @@ class ASTAnalysisResult:
                 "total_call_edges": len(self.call_edges),
                 "total_cfg_edges": len(self.cfg_edges),
                 "total_flow_findings": len(self.flow_findings),
+                "total_suppressed_flow_findings": len(self.suppressed_flow_findings),
                 "total_application_entrypoints": len(self.application_entrypoints),
                 "total_dependency_symbol_reach": len(self.dependency_symbol_reach),
                 "prompts_with_risks": sum(1 for p in self.prompts if p.risk_flags),

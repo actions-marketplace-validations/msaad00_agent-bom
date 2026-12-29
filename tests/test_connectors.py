@@ -33,7 +33,7 @@ def test_discover_unknown_connector():
 
 
 def test_discover_from_connector_sanitizes_returned_warnings(monkeypatch):
-    import agent_bom.connectors as connector_registry
+    from agent_bom import connectors as connector_registry
 
     module_name = "agent_bom.tests.fake_connector"
     fake_module = types.ModuleType(module_name)
@@ -60,6 +60,46 @@ def test_check_health_unknown_connector():
 
     with pytest.raises(ValueError, match="Unknown connector"):
         check_connector_health("nonexistent")
+
+
+@pytest.mark.parametrize(
+    ("module_name", "kwargs"),
+    [
+        (
+            "agent_bom.connectors.jira_connector",
+            {
+                "jira_url": "https://example.atlassian.net",
+                "email": "scanner@example.com",
+                "api_token": "jira-test-token",
+            },
+        ),
+        (
+            "agent_bom.connectors.servicenow_connector",
+            {
+                "instance_url": "https://example.service-now.com",
+                "token": "servicenow-test-token",
+            },
+        ),
+        (
+            "agent_bom.connectors.slack_connector",
+            {"bot_token": "xoxb-test-token-value"},
+        ),
+    ],
+)
+def test_connector_health_sanitizes_transport_exceptions(monkeypatch, module_name, kwargs):
+    module = __import__(module_name, fromlist=["health_check"])
+    leaked = "postgresql://agent:super-secret@example.com/agent_bom"
+
+    def failing_client(**_kwargs):
+        raise RuntimeError(leaked)
+
+    monkeypatch.setattr(module, "create_client", failing_client)
+
+    status = module.health_check(**kwargs)
+
+    assert status.state is ConnectorHealthState.UNREACHABLE
+    assert leaked not in status.message
+    assert "super-secret" not in status.message
 
 
 # ─── ConnectorStatus ─────────────────────────────────────────────────────────

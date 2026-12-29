@@ -48,6 +48,8 @@ secrets, CronJobs, Jobs, and PVCs before the Terraform baseline is destroyed.
 When you set `controlPlane.enabled=true`, the Helm chart can package:
 
 - API Deployment + Service
+- optional scan/ingest worker Deployment (no Service), see
+  [Separate scan and ingest workers](#separate-scan-and-ingest-workers)
 - UI Deployment + Service
 - same-origin Ingress that routes API paths to the API service and `/` to the UI
 - scanner CronJob
@@ -78,6 +80,181 @@ This page stays focused on the Helm-packaged control-plane shape itself:
 - how same-origin ingress is wired
 - what defaults are secure by design
 - how to install and operate the packaged API + UI control plane
+
+## Choose the deployment model before scaling
+
+| Model | State and configuration | Availability boundary |
+|---|---|---|
+| Single-instance VM or Kubernetes pilot | One API instance; persistent local state; configured authentication. The shipped SQLite pilot is a demo profile that signs in with a seeded API key. | Restart recovery depends on its volume; this is not an HA configuration. |
+| On-premises Kubernetes | Customer PostgreSQL, shared session/audit keys, ingress TLS, identity, and artifact storage. Use the BYO PostgreSQL secret layout and operator-owned values. | API/UI replicas require node placement, database failover, and storage recovery to be exercised together. |
+| Customer-cloud Kubernetes | The same shared-state requirements; managed PostgreSQL, object storage, and cloud identity can supply those services. EKS examples include AWS-specific annotations and secret providers. | A provider-compatible connection string is not evidence of tested provider failover or restoration. |
+| Air-gapped deployment | Apply offline images, packages, and vulnerability-data procedures to the selected single-instance or HA model. | Disconnected operation does not supply database HA or shared storage; maintain an explicit data-refresh and upgrade process. |
+
+Render the selected operator values before installing:
+
+```bash
+helm template agent-bom deploy/helm/agent-bom \
+  --namespace agent-bom --values ./my-prod-overrides.yaml > rendered.yaml
+```
+
+Review the rendered API environment, Secrets, migration Job, probes, ingress,
+volumes, and disruption budgets. Then exercise authentication, a scan, report
+download from another replica, and a controlled pod restart in the target
+cluster. Rendering validates configuration; it does not prove live failover.
+Use [the shipped profile matrix](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/helm/agent-bom/examples/README.md)
+and [BYO PostgreSQL](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/helm/agent-bom/examples/byo-postgres-values.yaml)
+as configuration references. Preserve the separation between tenant-bound app,
+scoped maintenance, and migration/admin credentials.
+
+### Replica safety and disruption budgets
+
+The chart derives `AGENT_BOM_CONTROL_PLANE_REPLICAS` from the largest configured
+API replica count: initial replicas, an enabled autoscaler's minimum/maximum,
+and its KEDA fallback. With `controlPlane.worker.enabled`, the worker's
+capacity is added, and API and worker pods receive the same total. A deployment that starts at one but can grow to six
+therefore enables the application's shared-state safeguards from its first
+pod. This is a configuration safety signal, not a live pod-count metric.
+Set `replicas` and `autoscaling` through chart values; overriding this variable
+in `controlPlane.api.env` is rejected.
+
+When `pdb.enabled=true`, the API/UI budget also accounts for autoscaling above
+one replica. A minimum of one replica can still block voluntary eviction of
+that sole healthy pod. Choose an HA floor of at least two and review placement
+across the failure domains available in the customer cluster. Disruption
+budgets constrain supported voluntary evictions; they do not prevent node
+failures or govern Deployment rolling updates. See
+[Kubernetes disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/).
+
+### Separate scan and ingest workers
+
+By default every API pod serves HTTP and also runs the distributed claim loop
+that drains the shared PostgreSQL `scan_dispatch_queue` (scan jobs and queued
+pushed-result ingest). Set `controlPlane.worker.enabled=true` to split them:
+
+| Pod | `AGENT_BOM_API_ROLE` | Serves HTTP | Runs claim loop |
+|---|---|---|---|
+| `agent-bom-api` | `api` | yes (Service, Ingress) | no |
+| `agent-bom-worker` | `worker` | probes only; no Service or Ingress | yes |
+
+Both receive `AGENT_BOM_DISTRIBUTED_SCANS=1`. The worker requires
+`controlPlane.postgresSecrets.enabled=true`; the chart refuses to render it
+otherwise, and it rejects `AGENT_BOM_API_ROLE` or `AGENT_BOM_DISTRIBUTED_SCANS`
+set by hand in `controlPlane.api.env` or `controlPlane.worker.extraEnv`. The
+worker reuses the API image, arguments, env, Secrets, service account, security
+context, volumes, and probes; it sets its own `replicas`, `resources`,
+`nodeSelector`, `tolerations`, `affinity`, and `extraEnv`. Its NetworkPolicy
+admits no peer ingress (node-originated probe traffic is always allowed); add
+rules with `controlPlane.networkPolicy.workerAdditionalIngress`. With
+`pdb.enabled=true`, a worker PodDisruptionBudget renders above one replica.
+
+Scale workers with `controlPlane.worker.autoscaling` (CPU/memory HPA) or its
+`keda` block, which counts claimable queue rows (pending, or running with an
+expired lease) through a KEDA `postgresql` trigger. That trigger needs a
+`TriggerAuthentication` whose connection uses the maintenance role with
+`app.bypass_rls=1`; the queue is under forced row-level security, so the app
+role counts zero rows. Workers parse queued pushes, so size their memory like
+the API from the measured table in
+[Performance and sizing](performance-and-sizing.md): the `2Gi` default fits
+pushes of about 1,000 agents; about 5,000 agents per push needs at least `3Gi`
+on SQLite or `5Gi` on PostgreSQL.
+
+### PostgreSQL connection budget
+
+Set pool sizes with `controlPlane.postgres.pool.minSize` (default 2) and
+`.maxSize` (default 20); the chart renders them as
+`AGENT_BOM_POSTGRES_POOL_MIN_SIZE` / `_MAX_SIZE` and rejects either variable
+set by hand in `controlPlane.api.env`. Each API or worker process can open, as
+`agent_bom_app`:
+
+- Application pool: `minSize` kept open, growing to `maxSize`.
+- Admission pool (authentication and rate-limit state): `min(4, maxSize)`.
+- Idempotency fencing pool: `min(4, maxSize)`.
+- Graph builds: up to 4 direct connections, one per concurrent build.
+
+and, as `agent_bom_maintenance`, a pool of `min(4, maxSize)`. With the defaults
+that is **32 application and 4 maintenance connections per process**, of which
+about 4 stay open while idle.
+
+The migration Job sets both roles' `CONNECTION LIMIT` from this budget after
+every upgrade: every API and worker process at its largest configured count
+(replicas, HPA maximum, KEDA fallback) plus the 25% rolling-update surge, plus
+5 application and 4 maintenance connections for the post-install verification
+Job and operator sessions. Three API replicas give 4 processes and a limit of
+133; an HPA maximum of 6 gives 8 processes and 261. The Job only raises a
+limit, never lowers it, keeps a limit of 0 (a locked role) with a warning, and fails the upgrade with the `ALTER ROLE` statement
+to run when the migration role cannot administer the runtime role. Set
+`controlPlane.postgres.connectionLimits.app` / `.maintenance` to pin a larger
+value; one below the budget fails rendering. With
+`controlPlane.migrations.enabled=false`, apply the same limits yourself.
+Earlier migrations pinned `agent_bom_app` at 20, below what two idle
+replicas hold during a rolling update; revision `20261112_01` raises a bounded
+limit (1 to 99) to 100 on every install path and leaves a locked role (0) alone.
+
+Postgres `max_connections` must cover both limits plus its reserved
+connections; the migration Job prints a warning when it does not. Add
+gateway/other clients and backups separately. See
+[Kubernetes Deployment updates](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/).
+
+For a connection pooler, budget client slots and database connections
+separately and verify its pooling mode with tenant/RLS and transaction tests.
+Keep consistency-sensitive traffic on the writable PostgreSQL service endpoint.
+The customer database service owns primary election and failover; asynchronous
+standbys can lag and have different durability tradeoffs from synchronous
+replication. See [PostgreSQL standby replication](https://www.postgresql.org/docs/current/warm-standby.html).
+Backup restoration and point-in-time recovery require a separate rehearsal.
+
+All replicas serving report downloads need the same artifacts: configure
+`AGENT_BOM_REPORT_S3_BUCKET`, or a shared mounted directory with
+`AGENT_BOM_REPORT_ARTIFACT_DIR` and `AGENT_BOM_REPORT_ARTIFACT_SHARED=1`.
+A pod-local directory cannot supply cross-pod durability. Configure PVCs and
+storage classes for the customer's storage system; RAID belongs to that layer.
+
+### Gateway writers, partitions, and shards
+
+The gateway remains **one PVC-backed writer**. Its delivery claims and local
+audit state are process-owned; the chart rejects multiple replicas and gateway
+autoscaling. Shared delivery leases, stale-worker fencing, idempotent retry,
+and audit-order recovery must be implemented and tested before that guard can
+be lifted.
+
+PostgreSQL audit-table partitioning divides tables inside one database; it does
+not spread writes across independent database primaries. Automatic database
+sharding is not implemented. Measure concurrent tenants, ingest, graph growth,
+and recovery on a correctly sized primary first. If that becomes the measured
+limit, tenant placement across database clusters needs explicit migration,
+schema-upgrade, and cross-tenant query contracts.
+
+### Optional ClickHouse analytics
+
+Keep transactional control-plane state in PostgreSQL for shared-state API
+deployments, or SQLite for a single instance. The existing ClickHouse backend
+stores analytics such as vulnerability trends, runtime events, and posture
+history. Self-hosted ClickHouse can provide that destination; it does not
+replace the PostgreSQL jobs, authorization, and graph stores.
+
+With the control-plane database already configured, inject
+`AGENT_BOM_CLICKHOUSE_USER` and `AGENT_BOM_CLICKHOUSE_ACCESS_TOKEN` through the
+deployment's secret mechanism, then start the API with its ClickHouse HTTP
+endpoint:
+
+```bash
+agent-bom serve --analytics-backend clickhouse \
+  --clickhouse-url https://clickhouse.example.com:8443 --no-ui
+```
+
+In Helm, set `AGENT_BOM_ANALYTICS_BACKEND=clickhouse` and
+`AGENT_BOM_CLICKHOUSE_URL` in `controlPlane.api.env`, and inject credentials
+from the existing Secret. After recording scan analytics, query the tenant's
+history with `agent-bom report analytics trends --tenant your-tenant` using
+the same ClickHouse connection settings. Check the analytics tables and API
+logs before enabling higher ingest volume.
+
+Buffered analytics uses a bounded queue and can drop evidence when that queue
+overflows; it is not the authoritative audit ledger. ClickHouse replication
+and shards require separate database configuration and qualification. A
+provider's managed PostgreSQL service is a separate PostgreSQL endpoint and
+must pass the same migrations, permissions, and tenant-isolation checks as
+other PostgreSQL deployments.
 
 ## Before the first production scan
 
@@ -142,8 +319,40 @@ runtime model.
 - multi-replica API deployments now require a PostgreSQL-backed shared rate-limit
   store; the chart exports the replica floor and the API fails closed instead of
   silently falling back to process-local limits
+- a clustered or production API (more than one replica, an autoscaler,
+  `AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT=1` or `AGENT_BOM_DEPLOYMENT_ENV=production`)
+  on a non-loopback listener refuses to start without request attestation:
+  trusted-proxy auth (`AGENT_BOM_TRUST_PROXY_AUTH=1` with
+  `AGENT_BOM_TRUST_PROXY_AUTH_SECRET` of at least 32 bytes and
+  `AGENT_BOM_TRUST_PROXY_AUTH_ISSUER`) or app-native mTLS
+  (`AGENT_BOM_TLS_CERT_FILE`, `_KEY_FILE`, `_CLIENT_CA_FILE`,
+  `_REQUIRE_CLIENT_CERT=1`). The chart fails rendering when
+  `controlPlane.api.env` shows neither, unless
+  `controlPlane.api.listenerAttestation.fromSecret=true` records that a Secret
+  in `controlPlane.api.envFrom` supplies them
+  (see `examples/control-plane-auth-secret.example.yaml`)
 - same-origin ingress avoids default CORS sprawl
-- network policy stays enabled, with configurable ingress restrictions
+- network policy stays enabled: API and UI pods admit their own namespace and
+  `controlPlane.networkPolicy.ingressNamespaces` (default `ingress-nginx`).
+  A `NodePort` or `LoadBalancer` Service receives traffic from outside the
+  cluster, so set `controlPlane.networkPolicy.ingressCIDRs` to the client, load
+  balancer or node ranges (node CIDRs when `externalTrafficPolicy` is
+  `Cluster`, since traffic then arrives from the node); each CIDR is admitted to
+  the component's port only. Without it, or a rule in `additionalIngress`, the
+  chart fails rendering instead of installing a Service the policy blocks
+
+### Graceful termination
+
+A terminating API pod first sleeps `controlPlane.api.shutdown.preStopSleepSeconds`
+(default 10) while still serving, so Kubernetes can remove it from Service
+endpoints and kube-proxy or the load balancer stop routing to it. SIGTERM then
+turns `/readyz` to 503 at once, closes the listener, gives in-flight requests up
+to `gracefulShutdownSeconds` (default 10) and background work (scans, report
+jobs) up to `drainSeconds` (default 25). Their sum plus 5 s must fit
+`controlPlane.api.terminationGracePeriodSeconds` (default 60), or rendering
+fails. Workers serve no Service, skip the sleep and need
+`gracefulShutdownSeconds + drainSeconds + 5` within
+`controlPlane.worker.terminationGracePeriodSeconds` (default 45).
 
 ## Minimal values example
 
@@ -172,9 +381,19 @@ controlPlane:
     adminSecretRef:
       name: agent-bom-control-plane-admin
   api:
+    # Replace with the subnets your ingress connects to the API from. Without
+    # this, every client behind it shares one authentication failure budget.
+    trustedProxy:
+      hops: 1
+      cidrs:
+        - 10.0.0.0/16
     envFrom:
       - secretRef:
           name: agent-bom-control-plane-auth
+    # Two replicas: the API refuses to start without request attestation. The
+    # auth Secret supplies AGENT_BOM_TRUST_PROXY_AUTH, _SECRET and _ISSUER.
+    listenerAttestation:
+      fromSecret: true
   ingress:
     enabled: true
     className: nginx
@@ -198,8 +417,8 @@ The chart supports component-specific service-account overrides for scanner, gat
 Install:
 
 ```bash
-helm install agent-bom oci://ghcr.io/msaad00/charts/agent-bom \
-  --version 0.102.0 \
+helm install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom \
+  --version 0.116.0 \
   -n agent-bom --create-namespace \
   -f values.agent-bom.yaml
 ```
@@ -245,7 +464,7 @@ helm -n agent-bom rollback agent-bom <known-good-revision> --wait --timeout 5m
 For a fast in-cluster pilot without external Postgres, use the shipped
 single-node preset:
 
-- [eks-control-plane-sqlite-pilot-values.yaml](https://github.com/msaad00/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-control-plane-sqlite-pilot-values.yaml)
+- [eks-control-plane-sqlite-pilot-values.yaml](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-control-plane-sqlite-pilot-values.yaml)
 
 Create the auth secret and a small PVC first:
 
@@ -270,8 +489,8 @@ EOF
 Then install:
 
 ```bash
-helm install agent-bom oci://ghcr.io/msaad00/charts/agent-bom \
-  --version 0.102.0 \
+helm install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom \
+  --version 0.116.0 \
   -n agent-bom --create-namespace \
   -f deploy/helm/agent-bom/examples/eks-control-plane-sqlite-pilot-values.yaml
 ```
@@ -283,7 +502,7 @@ SQLite state, no HPA, no PDB, and no multi-replica availability claims.
 
 For the stronger self-hosted operator path, start from:
 
-- [eks-production-values.yaml](https://github.com/msaad00/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-production-values.yaml)
+- [eks-production-values.yaml](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-production-values.yaml)
 - [Performance, Sizing, and Benchmarks](performance-and-sizing.md)
 
 That example adds:
@@ -308,7 +527,7 @@ That example adds:
 For clusters that already standardize on a service mesh and policy controller,
 start from:
 
-- [eks-istio-kyverno-values.yaml](https://github.com/msaad00/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-istio-kyverno-values.yaml)
+- [eks-istio-kyverno-values.yaml](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/helm/agent-bom/examples/eks-istio-kyverno-values.yaml)
 
 That example adds:
 
@@ -349,6 +568,15 @@ You still own:
 - use anti-affinity and a control-plane `PriorityClass` when you expect node pressure
 - enable topology spread when you run multi-AZ EKS
 - keep same-origin ingress unless you have a strong reason not to
+- set `controlPlane.logging.json=true` when a log pipeline parses the pods'
+  output. It sets `AGENT_BOM_LOG_JSON=1` on the API and worker pods, so every
+  line is one JSON object: the startup summary becomes a single event and each
+  request is logged once, by the API, with `http.method`, `http.path` (query
+  removed), `http.status`, `http.duration_ms` and `http.client`, plus
+  `context.request_id`, `context.trace_id` and `context.tenant_id`. The compose files read the same variable
+  (`AGENT_BOM_LOG_JSON=1 docker compose ...`), and `agent-bom api` /
+  `agent-bom serve` accept `--log-json`. It is off by default. Under JSON
+  logging a loopback dev API key is not printed; run without it to see the key.
 - use distinct `envFrom` / Secrets for app, maintenance, and migration/admin
   Postgres credentials; use the auth Secret for API keys, OIDC issuer,
   audience, optional required nonce, SAML IdP/SP metadata values, and audit
@@ -366,8 +594,8 @@ You still own:
 - set `AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT=1` for multi-replica production
   control planes so the API refuses to start if the shared limiter backend is unavailable
 - tune Postgres-backed control planes explicitly with
-  `AGENT_BOM_POSTGRES_POOL_MIN_SIZE`, `AGENT_BOM_POSTGRES_POOL_MAX_SIZE`,
-  `AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS`, and
+  `controlPlane.postgres.pool.minSize` / `.maxSize` (which also size the role
+  connection limits), `AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS`, and
   `AGENT_BOM_POSTGRES_STATEMENT_TIMEOUT_MS`
 - enable `controlPlane.observability.prometheusRule.enabled=true` when the cluster already runs Prometheus Operator
 - keep `monitor.enabled=true` and `monitor.serviceMonitor.enabled=true` in the production preset unless your platform team has a different scrape contract
@@ -382,13 +610,23 @@ You still own:
 - set `controlPlane.backup.destination.bucketRegion` to the actual region of your backup bucket; the production example intentionally uses `REPLACE_ME_BUCKET_REGION`
 - `controlPlane.backup.destination.region` remains as a backward-compatible fallback for older values files
 - keep `controlPlane.backup.destination.encryption.enabled=true`; the default is `AES256`, and production should set `mode=aws:kms` with a dedicated `kmsKeyId`
-- restore drills should use [`deploy/ops/restore-postgres-backup.sh`](https://github.com/msaad00/agent-bom/blob/main/deploy/ops/restore-postgres-backup.sh):
+- restore drills should use [`deploy/ops/restore-postgres-backup.sh`](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/ops/restore-postgres-backup.sh):
   `./deploy/ops/restore-postgres-backup.sh s3://bucket/key.dump "$RESTORE_POSTGRES_URL" REPLACE_ME_BUCKET_REGION`
 - `RESTORE_POSTGRES_URL` must use the migration/admin principal because the
   restore path performs destructive DDL; never expose it to API or backup pods
+- recover the schema-owner-only tenant-binding keys through a separate operator
+  secret channel; maintenance dumps exclude that authority table, and restore
+  requires a migrated target with private keys already provisioned
 - use [Backup and Restore Runbook](backup-restore.md) for the full operator checklist
 - expose `GET /v1/auth/saml/metadata` to your IdP admins and keep
-  `POST /v1/auth/saml/login` behind the same ingress hostname as the API
+  `POST /v1/auth/saml/login` (the SAML HTTP-POST ACS URL) on the same ingress
+  hostname as the dashboard, which is where it redirects after sign-in
+- start browser sign-in at `GET /v1/auth/saml/start`, and point any IdP app tile
+  or bookmark there. As a deliberate limit, the form-post ACS accepts only a
+  response to a login that started in the same browser, so unsolicited and
+  IdP-initiated posts are refused; the IdP must allow unsigned AuthnRequests and
+  return `InResponseTo`. Serve the ACS over https. Plain http works only for
+  non-production local development, with the IdP on the same site
 - enable PDBs when you are running multi-replica workloads
 
 ## Current boundary

@@ -37,6 +37,13 @@ BOOTSTRAP = ALEMBIC_DIR / "bootstrap.py"
 RUNTIME_SCHEMA_SQL = POSTGRES_DIR / "runtime-schema.sql"
 HUB_LEDGER_SCAN_ID = VERSIONS_DIR / "20260818_01_hub_ledger_scan_id.py"
 TENANT_BINDING_AUTHORITY = VERSIONS_DIR / "20260819_01_tenant_binding_authority.py"
+HUB_OVERVIEW_REVISION = VERSIONS_DIR / "20260827_01_hub_overview_revision.py"
+GRAPH_CORRELATIONS = VERSIONS_DIR / "20260830_01_graph_correlations.py"
+ATTACK_PATH_EVIDENCE = VERSIONS_DIR / "20260830_02_graph_correlation_mechanical.py"
+CLOUD_CONNECTION_CAPABILITY_EVIDENCE = VERSIONS_DIR / "20260830_03_cloud_connection_capability_evidence.py"
+OBSERVATION_PARTITION_RETENTION_WINDOW = VERSIONS_DIR / "20260901_01_observation_partition_retention_window.py"
+EXECUTION_LEASES = VERSIONS_DIR / "20260903_01_execution_leases.py"
+FINDINGS_COLLATED_SORT_INDEXES = VERSIONS_DIR / "20260929_03_findings_current_collated_sort_indexes.py"
 
 # The fork-guard UNIQUE index is spelled differently in its two schema sources:
 # the dedicated migration concatenates two quoted Python string literals, while
@@ -48,7 +55,7 @@ _FORK_GUARD_INDEX_CANON = "createuniqueindexifnotexistsaudit_log_team_prevsig_un
 
 # The newest migration. One place to update when a revision lands, so the
 # single-head property and the head's identity do not drift apart.
-ALEMBIC_HEAD = "20260825_01"
+ALEMBIC_HEAD = "20261212_01"
 
 
 def _canonical_sql(text: str) -> str:
@@ -70,6 +77,53 @@ def test_alembic_scaffolding_exists():
     assert (ALEMBIC_DIR / "script.py.mako").exists()
     assert BASELINE.exists()
     assert GRAPH_HOT_PATH_INDEXES.exists()
+
+
+def test_hub_overview_revision_is_durable_chained_and_tenant_isolated() -> None:
+    sql = HUB_OVERVIEW_REVISION.read_text()
+    assert re.search(r'revision\s*=\s*"20260827_01"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260825_01"', sql)
+    assert "CREATE TABLE IF NOT EXISTS hub_overview_revisions" in sql
+    assert "tenant_id TEXT PRIMARY KEY" in sql
+    assert "revision BIGINT NOT NULL DEFAULT 0" in sql
+    assert "ALTER TABLE hub_overview_revisions ENABLE ROW LEVEL SECURITY" in sql
+    assert "ALTER TABLE hub_overview_revisions FORCE ROW LEVEL SECURITY" in sql
+    assert "hub_overview_revisions_tenant_isolation" in sql
+    assert "tenant_id = public.abom_current_tenant()" in sql
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE ON hub_overview_revisions TO agent_bom_app" in sql
+    assert "VALUES ('compliance_hub', 2, now())" in sql
+
+
+def test_graph_correlation_migration_is_additive_chained_and_tenant_isolated() -> None:
+    sql = GRAPH_CORRELATIONS.read_text()
+    assert re.search(r'revision\s*=\s*"20260830_01"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260827_01"', sql)
+    assert "CREATE TABLE IF NOT EXISTS graph_correlation_runs" in sql
+    assert "UNIQUE (tenant_id, idempotency_key)" in sql
+    assert "ADD COLUMN IF NOT EXISTS snapshot_kind" in sql
+    assert "ADD COLUMN IF NOT EXISTS correlation_id" in sql
+    assert "ADD COLUMN IF NOT EXISTS evidence_manifest_sha256" in sql
+    assert "ENABLE ROW LEVEL SECURITY" in sql
+    assert "FORCE ROW LEVEL SECURITY" in sql
+    assert "graph_correlation_runs_tenant_isolation" in sql
+    assert "VALUES ('graph', 2, now())" in sql
+
+
+def test_graph_correlation_migration_tolerates_legacy_schema_without_graph_snapshots() -> None:
+    """Legacy checkpoints may predate the optional graph persistence tables."""
+
+    sql = GRAPH_CORRELATIONS.read_text()
+    assert "to_regclass('public.graph_snapshots') IS NOT NULL" in sql
+
+
+def test_attack_path_evidence_migration_is_additive_and_legacy_safe() -> None:
+    sql = ATTACK_PATH_EVIDENCE.read_text()
+    assert re.search(r'revision\s*=\s*"20260830_02"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260830_01"', sql)
+    assert "to_regclass('public.attack_paths') IS NOT NULL" in sql
+    assert "ADD COLUMN IF NOT EXISTS hop_evidence" in sql
+    assert "ADD COLUMN IF NOT EXISTS analysis" in sql
+    assert "VALUES ('graph', 3, now())" in sql
 
 
 def test_managed_trial_invitation_migration_is_chained_and_secret_minimal() -> None:
@@ -368,6 +422,21 @@ def test_cloud_connections_scope_columns_migration_is_idempotent_and_chained() -
     assert "ON CONFLICT(component) DO UPDATE SET" in sql
 
 
+def test_cloud_connection_capability_evidence_is_idempotent_and_chained() -> None:
+    sql = CLOUD_CONNECTION_CAPABILITY_EVIDENCE.read_text()
+    normalized_sql = re.sub(r'"\s*\n\s*"', "", sql)
+    normalized_sql = re.sub(r"\s+", " ", normalized_sql)
+    assert re.search(r'revision\s*=\s*"20260830_03"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260830_02"', sql)
+    for column_ddl in (
+        "ADD COLUMN IF NOT EXISTS capability_probe_status TEXT NOT NULL DEFAULT 'not_run'",
+        "ADD COLUMN IF NOT EXISTS verified_capabilities TEXT NOT NULL DEFAULT '[]'",
+    ):
+        assert f"ALTER TABLE IF EXISTS cloud_connections {column_ddl}" in normalized_sql
+    assert "VALUES ('cloud_connections', 1, now())" in sql
+    assert "ON CONFLICT(component) DO UPDATE SET" in sql
+
+
 def test_gateway_activity_ledger_migration_is_chained_durable_and_tenant_isolated() -> None:
     sql = GATEWAY_ACTIVITY_LEDGER.read_text()
     assert re.search(r'revision\s*=\s*"20260728_02"', sql)
@@ -520,6 +589,43 @@ def test_observation_partition_runway_migration_uses_the_psycopg_driver_connecti
     module.upgrade()
 
     assert seen == [driver_connection]
+
+
+def test_observation_partition_retention_window_is_migration_owned_and_forward_only() -> None:
+    sql = OBSERVATION_PARTITION_RETENTION_WINDOW.read_text()
+    assert re.search(r'revision\s*=\s*"20260901_01"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260830_03"', sql)
+    assert "provision_observation_partition_runway" in sql
+    assert "driver_connection" in sql
+    assert "DROP TABLE" not in sql
+    assert "CREATE TABLE" not in sql
+
+
+def test_execution_leases_are_idempotent_chained_and_monotonic() -> None:
+    sql = EXECUTION_LEASES.read_text()
+    assert re.search(r'revision\s*=\s*"20260903_01"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260901_01"', sql)
+    for column_ddl in (
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS reservation_owner TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS lease_expires_at TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE graph_correlation_runs ADD COLUMN IF NOT EXISTS execution_owner TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE graph_correlation_runs ADD COLUMN IF NOT EXISTS execution_lease_expires_at TEXT NOT NULL DEFAULT ''",
+    ):
+        assert column_ddl in sql
+    assert "('idempotency', 2, NOW())" in sql
+    assert "('graph', 4, NOW())" in sql
+    assert "GREATEST(control_plane_schema_versions.version, EXCLUDED.version)" in sql
+    assert "CREATE TABLE IF NOT EXISTS idempotency_keys" in sql
+    assert "PRIMARY KEY (endpoint, tenant_id, source_id, idempotency_key)" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_idempotency_created_at" in sql
+    assert "ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY" in sql
+    assert "ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY" in sql
+    assert "CREATE POLICY idempotency_keys_tenant_isolation" in sql
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO agent_bom_app" in sql
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO agent_bom_rls_maintenance" in sql
+    assert "GRANT SELECT ON idempotency_keys TO agent_bom_readonly" in sql
+    assert sql.index("CREATE TABLE IF NOT EXISTS idempotency_keys") < sql.index("('idempotency', 2, NOW())")
+    assert "DROP COLUMN" not in sql
 
 
 def test_graph_edge_snapshot_key_index_is_chained_and_matches_bootstrap() -> None:
@@ -731,3 +837,421 @@ def test_hub_partition_migration_uses_the_psycopg_driver_connection(monkeypatch)
     module.upgrade()
 
     assert seen == [driver_connection, driver_connection]
+
+
+def test_identity_lookup_migration_skips_absent_legacy_component(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace()))
+    migration = _load_module(VERSIONS_DIR / "20260908_01_agent_identity_agent_lookup.py", "identity_lookup_absent")
+    statements = []
+    migration.op = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(exec_driver_sql=lambda _sql: SimpleNamespace(scalar=lambda: None)),
+        execute=statements.append,
+    )
+    migration.upgrade()
+    # An absent optional component must neither fail the legacy upgrade nor
+    # receive a readiness marker for a table that was never provisioned.
+    assert statements == []
+
+
+def test_identity_lookup_migration_marks_ready_after_backfill(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace()))
+    migration = _load_module(VERSIONS_DIR / "20260908_01_agent_identity_agent_lookup.py", "identity_lookup_existing")
+    statements = []
+    migration.op = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(exec_driver_sql=lambda _sql: SimpleNamespace(scalar=lambda: "agent_identities")),
+        execute=statements.append,
+    )
+    migration.upgrade()
+    assert statements[0].startswith("ALTER TABLE agent_identities")
+    assert statements[1].startswith("UPDATE agent_identities")
+    assert statements[2].startswith("CREATE INDEX IF NOT EXISTS idx_agent_identities_agent")
+    assert "('agent_identities', 2, NOW())" in statements[-1]
+
+
+def _findings_collated_migration(monkeypatch, name: str):
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace()))
+    return _load_module(FINDINGS_COLLATED_SORT_INDEXES, name)
+
+
+def test_findings_collated_sort_indexes_are_chained_concurrent_and_additive(monkeypatch) -> None:
+    sql = FINDINGS_COLLATED_SORT_INDEXES.read_text()
+    assert re.search(r'revision\s*=\s*"20260929_03"', sql)
+    assert re.search(r'down_revision\s*=\s*"20260929_02"', sql)
+    assert "SELECT to_regclass('public.hub_findings_current')" in sql
+    assert "autocommit_block" in sql and "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in sql
+    assert "DROP TABLE" not in sql
+    migration = _findings_collated_migration(monkeypatch, "findings_collated_sort_indexes_shape")
+    statements = migration.COLLATED_SORT_INDEXES
+    assert len(statements) == 8
+    for statement in statements:
+        name = migration._index_name(statement)
+        assert name.startswith("idx_hub_findings_current_tenant_") and name.endswith("_c"), name
+        assert statement.count('COLLATE "C"') == 2, statement
+
+
+def test_findings_collated_sort_indexes_match_runtime_schema_and_runtime_ddl(monkeypatch) -> None:
+    from agent_bom.api.finding_lifecycle import _CURRENT_LIFECYCLE_COLLATED_SORT_INDEXES_POSTGRES
+
+    migration = _findings_collated_migration(monkeypatch, "findings_collated_sort_indexes_parity")
+    expected = {_canonical_sql(statement) for statement in migration.COLLATED_SORT_INDEXES}
+    assert {_canonical_sql(statement) for statement in _CURRENT_LIFECYCLE_COLLATED_SORT_INDEXES_POSTGRES} == expected
+    runtime_lines = [line for line in RUNTIME_SCHEMA_SQL.read_text().splitlines() if "_c ON hub_findings_current" in line]
+    assert {_canonical_sql(line).rstrip(";") for line in runtime_lines} == expected
+
+
+def test_findings_collated_sort_indexes_skip_a_schema_without_the_current_table(monkeypatch) -> None:
+    migration = _findings_collated_migration(monkeypatch, "findings_collated_sort_indexes_legacy")
+    statements: list[str] = []
+
+    class _Missing:
+        @staticmethod
+        def scalar():
+            return None
+
+    class _Bind:
+        @staticmethod
+        def exec_driver_sql(statement: str):
+            statements.append(statement)
+            return _Missing()
+
+    def _unexpected(*_args):
+        raise AssertionError("no index DDL is valid without the current-state table")
+
+    migration.op = SimpleNamespace(get_bind=lambda: _Bind(), get_context=_unexpected, execute=_unexpected)
+    migration.upgrade()
+    assert statements == ["SELECT to_regclass('public.hub_findings_current')"]
+
+
+def test_live_suppression_upgrade_preserves_optional_store_and_unapproved_history(monkeypatch):
+    """The migration may encounter a partial legacy schema with no exceptions."""
+    import os
+    from uuid import uuid4
+
+    import pytest
+
+    admin_url = os.environ.get("AGENT_BOM_POSTGRES_ADMIN_URL")
+    if not admin_url:
+        pytest.skip("AGENT_BOM_POSTGRES_ADMIN_URL required for real migration execution")
+    import psycopg
+    from psycopg import sql
+
+    migration = _load_module(VERSIONS_DIR / "20261005_01_suppression_approval.py", "suppression_upgrade_live")
+    with psycopg.connect(admin_url) as conn:
+        for has_exceptions in (False, True):
+            schema = "approval_migration_" + uuid4().hex
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+            conn.execute("CREATE TABLE control_plane_schema_versions (component TEXT PRIMARY KEY,version INTEGER,updated_at TIMESTAMPTZ)")
+            conn.execute("INSERT INTO control_plane_schema_versions VALUES ('exceptions',1,now())")
+            if has_exceptions:
+                conn.execute("CREATE TABLE exceptions (id TEXT PRIMARY KEY,status TEXT)")
+                conn.execute("INSERT INTO exceptions VALUES ('legacy','active')")
+            monkeypatch.setattr(migration, "op", SimpleNamespace(execute=conn.execute))
+            migration.upgrade()
+            migration.upgrade()
+            assert conn.execute("SELECT version FROM control_plane_schema_versions").fetchone()[0] == (2 if has_exceptions else 1)
+            if has_exceptions:
+                assert conn.execute("SELECT id,status,approval_version FROM exceptions").fetchall() == [("legacy", "active", 0)]
+            else:
+                assert conn.execute("SELECT to_regclass('exceptions')").fetchone()[0] is None
+        conn.rollback()  # fixture-only schemas and rows never persist
+
+
+def test_live_decision_author_upgrade_keeps_legacy_rows_unattributed(monkeypatch):
+    """Existing exceptions gain an empty decision author; schemas without the store stay untouched."""
+    import os
+    from uuid import uuid4
+
+    import pytest
+
+    admin_url = os.environ.get("AGENT_BOM_POSTGRES_ADMIN_URL")
+    if not admin_url:
+        pytest.skip("AGENT_BOM_POSTGRES_ADMIN_URL required for real migration execution")
+    import psycopg
+    from psycopg import sql
+
+    migration = _load_module(VERSIONS_DIR / "20261007_03_suppression_decision_author.py", "decision_author_upgrade_live")
+    assert (migration.revision, migration.down_revision) == ("20261007_03", "20261007_02")
+    with psycopg.connect(admin_url) as conn:
+        for has_exceptions in (False, True):
+            schema = "decision_author_migration_" + uuid4().hex
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+            conn.execute("CREATE TABLE control_plane_schema_versions (component TEXT PRIMARY KEY,version INTEGER,updated_at TIMESTAMPTZ)")
+            conn.execute("INSERT INTO control_plane_schema_versions VALUES ('exceptions',2,now())")
+            if has_exceptions:
+                conn.execute("CREATE TABLE exceptions (id TEXT PRIMARY KEY,requested_by TEXT,status TEXT)")
+                conn.execute("INSERT INTO exceptions VALUES ('legacy','bob','pending')")
+            monkeypatch.setattr(migration, "op", SimpleNamespace(execute=conn.execute))
+            migration.upgrade()
+            migration.upgrade()
+            assert conn.execute("SELECT version FROM control_plane_schema_versions").fetchone()[0] == (3 if has_exceptions else 2)
+            if has_exceptions:
+                assert conn.execute("SELECT id,requested_by,decided_by FROM exceptions").fetchall() == [("legacy", "bob", "")]
+            else:
+                assert conn.execute("SELECT to_regclass('exceptions')").fetchone()[0] is None
+        conn.rollback()  # fixture-only schemas and rows never persist
+
+
+def test_preprovisioned_maintenance_roles_are_validated_without_privileged_alter() -> None:
+    """RDS cannot reapply SUPERUSER attributes even to already safe roles."""
+    sql = (POSTGRES_DIR / "init.sql").read_text()
+    block = sql.split("-- TENANT RLS HELPERS + POLICIES", 1)[1].split("CREATE OR REPLACE FUNCTION", 1)[0]
+    for role, login, invalid_login in (
+        ("agent_bom_rls_maintenance", "NOLOGIN", "rolcanlogin"),
+        ("agent_bom_maintenance", "LOGIN", "NOT rolcanlogin"),
+    ):
+        assert f"ALTER ROLE {role}" not in block
+        assert f"CREATE ROLE {role} {login} NOSUPERUSER NOBYPASSRLS" in block
+        assert f"{invalid_login} OR rolsuper OR rolbypassrls" in block
+        assert f"RAISE EXCEPTION '{role} must be {login} NOSUPERUSER NOBYPASSRLS'" in block
+
+
+def test_scan_snapshot_migration_is_chained_tenant_isolated_and_matches_runtime_schema(monkeypatch) -> None:
+    import pytest
+
+    from agent_bom.api.postgres_scan_snapshot import POSTGRES_SCAN_SNAPSHOTS_V1
+
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace()))
+    migration = _load_module(VERSIONS_DIR / "20261010_01_scan_snapshots.py", "scan_snapshots_upgrade")
+    assert (migration.revision, migration.down_revision) == ("20261010_01", "20261007_03")
+    assert migration.POSTGRES_SCAN_SNAPSHOTS_V1 is POSTGRES_SCAN_SNAPSHOTS_V1
+    assert POSTGRES_SCAN_SNAPSHOTS_V1 in RUNTIME_SCHEMA_SQL.read_text()
+    for table in ("scan_snapshot_jobs", "scan_snapshot_rows"):
+        assert f"CREATE TABLE IF NOT EXISTS {table} (" in POSTGRES_SCAN_SNAPSHOTS_V1
+        assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in POSTGRES_SCAN_SNAPSHOTS_V1
+        assert f"CREATE POLICY {table}_tenant_isolation ON {table}" in POSTGRES_SCAN_SNAPSHOTS_V1
+    assert "VALUES ('scan_snapshots',1,now())" in POSTGRES_SCAN_SNAPSHOTS_V1
+    assert "WHERE canonical_id <> ''" in POSTGRES_SCAN_SNAPSHOTS_V1
+    # op.execute wraps the DDL in SQLAlchemy text(); a colon would become a bind parameter.
+    assert ":" not in POSTGRES_SCAN_SNAPSHOTS_V1
+    with pytest.raises(NotImplementedError):
+        migration.downgrade()
+
+
+def test_finding_history_migration_matches_bootstrap_and_invalidates_every_job_mutation(monkeypatch) -> None:
+    from agent_bom.api.storage.finding_history_schema import POSTGRES_FINDING_HISTORY_V1
+
+    statements = []
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace(execute=statements.append)))
+    migration = _load_module(VERSIONS_DIR / "20261010_02_finding_history.py", "finding_history_upgrade")
+    assert (migration.revision, migration.down_revision) == ("20261010_02", "20261010_01")
+    migration.upgrade()
+    assert statements == [POSTGRES_FINDING_HISTORY_V1]
+    assert POSTGRES_FINDING_HISTORY_V1 in RUNTIME_SCHEMA_SQL.read_text()
+    assert "AFTER INSERT OR UPDATE OR DELETE ON public.scan_jobs" in POSTGRES_FINDING_HISTORY_V1
+    for table in ("finding_history_jobs", "finding_history_rows"):
+        assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in POSTGRES_FINDING_HISTORY_V1
+        assert f"CREATE POLICY {table}_tenant_isolation ON {table}" in POSTGRES_FINDING_HISTORY_V1
+    assert "VALUES ('scan_jobs',4,now())" in POSTGRES_FINDING_HISTORY_V1
+    assert ":" not in POSTGRES_FINDING_HISTORY_V1
+
+
+def test_finding_lifecycle_migration_matches_bootstrap_with_rls_and_a_tenant_key(monkeypatch) -> None:
+    from agent_bom.api.storage.finding_lifecycle_schema import POSTGRES_FINDING_LIFECYCLE_V1
+
+    statements = []
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace(execute=statements.append)))
+    migration = _load_module(VERSIONS_DIR / "20261105_03_finding_lifecycle.py", "finding_lifecycle_upgrade")
+    assert (migration.revision, migration.down_revision) == ("20261105_03", "20261105_02")
+    migration.upgrade()
+    assert statements == [POSTGRES_FINDING_LIFECYCLE_V1]
+    assert POSTGRES_FINDING_LIFECYCLE_V1 in RUNTIME_SCHEMA_SQL.read_text()
+    assert "PRIMARY KEY (tenant_id, scope_hash, finding_key)" in POSTGRES_FINDING_LIFECYCLE_V1
+    for table in ("finding_lifecycle", "finding_lifecycle_scans", "finding_lifecycle_backfill"):
+        assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in POSTGRES_FINDING_LIFECYCLE_V1
+        assert f"CREATE POLICY {table}_tenant_isolation ON {table}" in POSTGRES_FINDING_LIFECYCLE_V1
+    assert "VALUES ('scan_jobs',5,now())" in POSTGRES_FINDING_LIFECYCLE_V1
+    # Every index leads with the tenant, so RLS and reads stay sargable.
+    for line in POSTGRES_FINDING_LIFECYCLE_V1.splitlines():
+        if line.strip().startswith("ON finding_lifecycle"):
+            assert "(tenant_id," in line, line
+
+
+def test_finding_digest_migration_matches_bootstrap_is_tenant_isolated_and_reversible(monkeypatch) -> None:
+    from agent_bom.api.storage.finding_digest_schema import POSTGRES_FINDING_DIGESTS_V1, POSTGRES_FINDING_DIGESTS_V1_DOWNGRADE
+
+    statements = []
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace(execute=statements.append)))
+    migration = _load_module(VERSIONS_DIR / "20261205_01_scan_finding_digests.py", "finding_digest_upgrade")
+    assert (migration.revision, migration.down_revision) == ("20261205_01", "20261129_04")
+    migration.upgrade()
+    migration.downgrade()
+    assert statements == [POSTGRES_FINDING_DIGESTS_V1, POSTGRES_FINDING_DIGESTS_V1_DOWNGRADE]
+    assert POSTGRES_FINDING_DIGESTS_V1 in RUNTIME_SCHEMA_SQL.read_text()
+    assert "PRIMARY KEY (tenant_id, job_id)" in POSTGRES_FINDING_DIGESTS_V1
+    assert "ALTER TABLE scan_finding_digests FORCE ROW LEVEL SECURITY" in POSTGRES_FINDING_DIGESTS_V1
+    assert "CREATE POLICY scan_finding_digests_tenant_isolation ON scan_finding_digests" in POSTGRES_FINDING_DIGESTS_V1
+    assert "AFTER INSERT OR UPDATE OR DELETE ON public.scan_jobs" in POSTGRES_FINDING_DIGESTS_V1
+    assert "VALUES ('scan_jobs',6,now())" in POSTGRES_FINDING_DIGESTS_V1
+    for dropped in (
+        "DROP TRIGGER IF EXISTS scan_jobs_finding_digest",
+        "DROP FUNCTION IF EXISTS public.abom_forget_finding_digest",
+        "DROP TABLE IF EXISTS scan_finding_digests",
+    ):
+        assert dropped in POSTGRES_FINDING_DIGESTS_V1_DOWNGRADE
+
+
+def test_runtime_trace_import_policy_guard_finds_policy_on_resolved_table() -> None:
+    migration = VERSIONS_DIR / "20261012_02_runtime_trace_imports.py"
+    source = migration.read_text(encoding="utf-8")
+
+    assert "FROM pg_policy" in source
+    assert "p.polrelid = to_regclass('runtime_trace_imports')" in source
+    assert "current_schema()" not in source
+
+
+def test_live_attack_path_identity_upgrade_keys_legacy_rows_and_keeps_distinct_routes(monkeypatch):
+    """Legacy endpoint-keyed rows get their route key; afterwards two routes share endpoints."""
+    import json
+    import os
+    from uuid import uuid4
+
+    import pytest
+
+    admin_url = os.environ.get("AGENT_BOM_POSTGRES_ADMIN_URL")
+    if not admin_url:
+        pytest.skip("AGENT_BOM_POSTGRES_ADMIN_URL required for real migration execution")
+    import psycopg
+    from psycopg import sql
+
+    from agent_bom.graph import AttackPath
+    from agent_bom.graph.snapshot_paths import path_identity
+
+    migration = _load_module(VERSIONS_DIR / "20261013_02_attack_path_identity.py", "attack_path_identity_live")
+    assert (migration.revision, migration.down_revision) == ("20261013_02", "20261013_01")
+    hops, edges = ["agent:a", "server:s", "vuln:CVE-1"], ["uses", "vulnerable_to"]
+    insert = (
+        "INSERT INTO attack_paths (source_node, target_node, composite_risk, path_nodes, path_edges, scan_id, tenant_id, computed_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, 'now')"
+    )
+    with psycopg.connect(admin_url) as conn:
+        schema = "attack_path_identity_" + uuid4().hex
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+        conn.execute("CREATE TABLE control_plane_schema_versions (component TEXT PRIMARY KEY,version INTEGER,updated_at TIMESTAMPTZ)")
+        conn.execute("INSERT INTO control_plane_schema_versions VALUES ('graph',7,now())")
+        conn.execute(
+            "CREATE TABLE attack_paths (source_node TEXT NOT NULL, target_node TEXT NOT NULL, composite_risk DOUBLE PRECISION,"
+            " path_nodes JSONB DEFAULT '[]'::jsonb, path_edges JSONB DEFAULT '[]'::jsonb, scan_id TEXT NOT NULL,"
+            " tenant_id TEXT NOT NULL, computed_at TEXT NOT NULL, PRIMARY KEY (source_node, target_node, scan_id, tenant_id))"
+        )
+        for tenant in ("ta", "tb"):
+            conn.execute(insert, ("agent:a", "vuln:CVE-1", 70.0, json.dumps(hops), json.dumps(edges), "s0", tenant))
+        bind = SimpleNamespace(connection=SimpleNamespace(driver_connection=conn))
+        monkeypatch.setattr(migration, "op", SimpleNamespace(execute=conn.execute, get_bind=lambda: bind))
+        migration.upgrade()
+        migration.upgrade()
+
+        expected = path_identity(AttackPath(source="agent:a", target="vuln:CVE-1", hops=hops, edges=edges))
+        assert conn.execute("SELECT tenant_id, path_key, finding_ids FROM attack_paths ORDER BY tenant_id").fetchall() == [
+            ("ta", expected, "[]"),
+            ("tb", expected, "[]"),
+        ]
+        pk = conn.execute(
+            "SELECT array_agg(a.attname ORDER BY k.ord) FROM pg_constraint c, unnest(c.conkey) WITH ORDINALITY k(attnum, ord)"
+            " JOIN pg_attribute a ON a.attnum = k.attnum WHERE c.conrelid = to_regclass('attack_paths') AND c.contype = 'p'"
+            " AND a.attrelid = c.conrelid"
+        ).fetchone()[0]
+        assert pk == ["tenant_id", "scan_id", "path_key"]
+        assert conn.execute("SELECT version FROM control_plane_schema_versions").fetchone()[0] == 8
+        conn.execute(
+            insert.replace("computed_at)", "computed_at, path_key)").replace("'now')", "'now', 'second-route')"),
+            ("agent:a", "vuln:CVE-1", 90.0, json.dumps(["agent:a", "vuln:CVE-1"]), json.dumps(["vulnerable_to"]), "s0", "ta"),
+        )
+
+        migration.downgrade()
+        assert conn.execute("SELECT tenant_id, composite_risk FROM attack_paths ORDER BY tenant_id").fetchall() == [
+            ("ta", 90.0),
+            ("tb", 70.0),
+        ]
+        conn.rollback()  # fixture-only schema and rows never persist
+
+
+def test_rate_limit_prune_index_migration_is_chained_concurrent_and_in_bootstrap() -> None:
+    """The limiter's table-wide prune filters on ``hit_at`` alone; it needs its own index."""
+    migration = VERSIONS_DIR / "20261025_01_rate_limit_hit_at_index.py"
+    source = migration.read_text()
+    assert re.search(r'revision\s*=\s*"20261025_01"', source)
+    assert re.search(r'down_revision\s*=\s*"20261024_02"', source)
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_rate_limit_hits_hit_at ON public.api_rate_limit_hits (hit_at)" in source
+    assert "DROP INDEX CONCURRENTLY IF EXISTS public.idx_api_rate_limit_hits_hit_at" in source
+    assert "to_regclass('public.api_rate_limit_hits')" in source
+    bootstrap = (ALEMBIC_DIR.parent / "init.sql").read_text()
+    assert "idx_api_rate_limit_hits_hit_at" in bootstrap
+
+
+def test_trend_kev_count_lands_in_migration_and_bootstrap() -> None:
+    """``20261022_01`` adds ``kev_count``; a fresh init.sql bootstrap must ship it too."""
+    column = "kev_count INTEGER CHECK (kev_count >= 0)"
+    migration = (VERSIONS_DIR / "20261022_01_trend_kev_count.py").read_text()
+    assert column in migration
+    bootstrap = (POSTGRES_DIR / "init.sql").read_text()
+    table = bootstrap.split("CREATE TABLE IF NOT EXISTS trend_history (", 1)[1].split(");", 1)[0]
+    assert column in " ".join(table.split())
+
+
+def test_agent_identity_tenant_key_matches_bootstrap() -> None:
+    """``20261024_02`` re-keys ``agent_identities``; the replayable bootstrap must agree."""
+    migration = (VERSIONS_DIR / "20261024_02_agent_identity_tenant_key.py").read_text()
+    assert "PRIMARY KEY (tenant_id, identity_id)" in migration
+    assert "to_regclass('public.agent_identities')" in migration
+    bootstrap = RUNTIME_SCHEMA_SQL.read_text()
+    table = bootstrap.split("CREATE TABLE IF NOT EXISTS agent_identities (", 1)[1].split(");", 1)[0]
+    assert "primarykey(tenant_id,identity_id)" in _canonical_sql(table)
+    assert "primarykey(identity_id)" not in _canonical_sql(table)
+
+
+def test_drift_blueprint_seek_migration_is_guarded_concurrent_and_chained() -> None:
+    """The stored column rewrites the table; the index must not also hold the table locked."""
+    source = (VERSIONS_DIR / "20261027_03_drift_blueprint_seek.py").read_text()
+    assert re.search(r'revision\s*=\s*"20261027_03"', source)
+    assert re.search(r'down_revision\s*=\s*"20261027_02"', source)
+    assert "to_regclass('public.drift_incidents')" in source
+    upgrade = source.split("def upgrade()", 1)[1].split("def downgrade()", 1)[0]
+    assert "autocommit_block()" in upgrade
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_drift_incidents_tenant_blueprint_key_open" in upgrade
+    assert "DROP INDEX CONCURRENTLY IF EXISTS public.idx_drift_incidents_tenant_blueprint_open" in upgrade
+    assert "ADD COLUMN IF NOT EXISTS blueprint_key TEXT" in upgrade
+    assert "GENERATED ALWAYS AS" in upgrade and "STORED" in upgrade
+    docstring = source.split('"""', 2)[1]
+    assert "lock" in docstring.lower()
+    downgrade = source.split("def downgrade()", 1)[1]
+    assert "DROP INDEX CONCURRENTLY IF EXISTS public.idx_drift_incidents_tenant_blueprint_key_open" in downgrade
+    assert "DROP COLUMN IF EXISTS blueprint_key" in downgrade
+    # A cancelled CONCURRENTLY build leaves an INVALID index; the rerun must rebuild it.
+    assert "indisvalid" in source
+    assert source.index("_index_is_invalid(") < source.index(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_drift_incidents_tenant_blueprint_key_open"
+    )
+
+
+def test_gateway_delivery_leases_grant_readonly_select_in_every_schema_path() -> None:
+    """Evidence reviewers read the audit outbox; the migration role's defaults do not reach them."""
+    migration = (VERSIONS_DIR / "20261027_02_gateway_delivery_leases.py").read_text()
+    grant = "GRANT SELECT ON gateway_audit_outbox TO agent_bom_readonly"
+    for source in (migration, RUNTIME_SCHEMA_SQL.read_text()):
+        assert grant in source
+        guard = source.index("rolname='agent_bom_readonly'")
+        assert guard < source.index(grant)
+    # The outbox is drained only by app-role writers; the cross-tenant maintenance
+    # role has no consumer and gets no new DML on audit evidence.
+    assert "gateway_audit_outbox TO agent_bom_rls_maintenance" not in migration
+
+
+def test_iac_exception_scope_is_additive_chained_and_in_runtime_schema() -> None:
+    migration = (VERSIONS_DIR / "20261102_01_iac_exception_scope.py").read_text()
+    assert re.search(r'down_revision\s*=\s*"20261027_03"', migration)
+    runtime = (POSTGRES_DIR / "runtime-schema.sql").read_text()
+    for column in ("iac_rule_id", "iac_path", "iac_resource"):
+        ddl = f"ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS {column} TEXT NOT NULL DEFAULT ''"
+        assert ddl in migration
+        assert ddl in runtime
+    assert "version=4" in migration and "version=4" in runtime
+    assert "DROP" not in migration.upper().replace("DROPPING", "")
+
+
+def test_fleet_upgrade_continues_from_the_published_iac_revision() -> None:
+    """An existing IaC deployment must have a linear upgrade to the ingest schema."""
+    migration = (VERSIONS_DIR / "20261102_10_fleet_endpoints_trend_scan_identity.py").read_text()
+    assert re.search(r'down_revision\s*=\s*"20261102_01"', migration)

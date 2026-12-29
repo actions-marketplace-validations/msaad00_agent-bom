@@ -5,6 +5,7 @@ import {
   buildUnifiedRows,
   categoryCounts,
   filterUnifiedRows,
+  sourceSupportsDirectRun,
   sourceKindCategory,
   statusOptions,
 } from "@/lib/connections-sources";
@@ -17,6 +18,7 @@ function cloud(overrides: Partial<CloudConnectionRecord> = {}): CloudConnectionR
     display_name: "Production account",
     role_ref: "arn:aws:iam::123456789012:role/agent-bom-readonly",
     has_external_id: true,
+    credential_present: true,
     regions: ["us-east-1"],
     status: "active",
     status_detail: "",
@@ -26,6 +28,8 @@ function cloud(overrides: Partial<CloudConnectionRecord> = {}): CloudConnectionR
     last_event_at: null,
     last_scan_id: "scan-1",
     scan_interval_minutes: 60,
+    capability_probe_status: "verified",
+    verified_capabilities: ["bedrock:list-agents"],
     ...overrides,
   };
 }
@@ -57,6 +61,14 @@ function source(overrides: Partial<SourceRecord> = {}): SourceRecord {
 }
 
 describe("connections-sources merge model", () => {
+  it("keeps passive push/runtime sources outside the direct-run contract", () => {
+    expect(sourceSupportsDirectRun("scan.repo")).toBe(true);
+    expect(sourceSupportsDirectRun("connector.cloud_read_only")).toBe(true);
+    expect(sourceSupportsDirectRun("ingest.artifact_import")).toBe(true);
+    expect(sourceSupportsDirectRun("ingest.trace_push")).toBe(false);
+    expect(sourceSupportsDirectRun("runtime.gateway")).toBe(false);
+  });
+
   it("maps a cloud connection to a cloud-origin row with schedule + provider", () => {
     const rows = buildUnifiedRows([cloud()], []);
     expect(rows).toHaveLength(1);
@@ -88,7 +100,7 @@ describe("connections-sources merge model", () => {
     expect(rows[0]).toMatchObject({ origin: "source", sourceId: "a", kindLabel: "Repo / package scan" });
   });
 
-  it("dedupes a cloud account registered in both surfaces (cloud row wins)", () => {
+  it("keeps same-name cloud records without an authoritative stable binding", () => {
     const rows = buildUnifiedRows(
       [cloud({ display_name: "Production Account" })],
       [
@@ -96,9 +108,9 @@ describe("connections-sources merge model", () => {
         source({ source_id: "keep", display_name: "Repo mono", kind: "scan.repo" }),
       ],
     );
-    // The cloud-kind source that mirrors the connection name is dropped.
-    expect(rows).toHaveLength(2);
-    expect(rows.find((r) => r.sourceId === "dup")).toBeUndefined();
+    // A display name cannot establish account identity.
+    expect(rows).toHaveLength(3);
+    expect(rows.find((r) => r.sourceId === "dup")).toBeDefined();
     expect(rows.find((r) => r.connectionId === "conn-1")).toBeDefined();
     expect(rows.find((r) => r.sourceId === "keep")).toBeDefined();
   });

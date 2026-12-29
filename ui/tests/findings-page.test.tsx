@@ -66,6 +66,7 @@ const canonicalFinding = {
 
 describe("FindingsPage", () => {
   beforeEach(() => {
+    localStorage.clear();
     authState.canManageExceptions = true;
     navigationState.query = "";
     apiMock.listFindings.mockReset();
@@ -100,6 +101,79 @@ describe("FindingsPage", () => {
       kev: 0,
       compound_issues: 0,
     });
+  });
+
+  it("applies the Overview KEV chip's kev=1 link on the server, keeps it in the URL and says so", async () => {
+    navigationState.query = "scope=all&kev=1";
+    render(<FindingsPage />);
+    await waitFor(() => expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ kev: true })));
+    expect(routerReplace).toHaveBeenCalledWith(expect.stringContaining("kev=1"), { scroll: false });
+    const notice = screen.getByTestId("findings-kev-filter");
+    expect(notice).toHaveTextContent("Known-exploited (CISA KEV) findings only");
+    fireEvent.click(within(notice).getByRole("button", { name: "Show all findings" }));
+    await waitFor(() => expect(apiMock.listFindings.mock.lastCall?.[0].kev).toBeUndefined());
+    expect(routerReplace.mock.lastCall?.[0]).not.toContain("kev=");
+  });
+
+  it("applies fix=none on the server, keeps it in the URL, explains it and clears it", async () => {
+    navigationState.query = "scope=all&fix=none";
+    render(<FindingsPage />);
+    await waitFor(() => expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ fix: "none" })));
+    expect(routerReplace).toHaveBeenCalledWith(expect.stringContaining("fix=none"), { scroll: false });
+    const notice = screen.getByTestId("findings-fix-filter");
+    expect(notice).toHaveTextContent("Findings without a recorded fix only");
+    fireEvent.click(within(notice).getByRole("button", { name: "Show all findings" }));
+    await waitFor(() => expect(apiMock.listFindings.mock.lastCall?.[0].fix).toBeUndefined());
+    expect(routerReplace.mock.lastCall?.[0]).not.toContain("fix=");
+  });
+
+  it("applies a context deep link on the server and preserves it in the URL", async () => {
+    navigationState.query = "lane=all&path_context=test";
+    render(<FindingsPage />);
+    await waitFor(() => expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ pathContext: "test" })));
+    expect(screen.getByLabelText("Path context")).toHaveValue("test");
+    expect(routerReplace).toHaveBeenCalledWith(expect.stringContaining("path_context=test"), { scroll: false });
+    fireEvent.change(screen.getByLabelText("Path context"), { target: { value: "" } });
+    await waitFor(() => expect(apiMock.listFindings.mock.lastCall?.[0].pathContext).toBeUndefined());
+  });
+
+  it("says when graph reachability waits on a graph update, with the previous graph's time", async () => {
+    const asOf = "2026-11-14T09:30:00+00:00";
+    apiMock.listFindings.mockResolvedValue({ findings: [canonicalFinding], total: 1, has_more: false,
+      graph_freshness: { freshness: "previous_generation", refresh_status: "building", as_of: asOf } });
+    render(<FindingsPage />);
+    await screen.findAllByText("CVE-2026-1234");
+    const note = screen.getAllByRole("status").find((node) => node.textContent?.includes("Updating graph"));
+    expect(note?.textContent).toContain(new Date(asOf).toLocaleString());
+  });
+
+  it("shows no graph update note when the graph is current", async () => {
+    apiMock.listFindings.mockResolvedValue({ findings: [canonicalFinding], total: 1, has_more: false });
+    render(<FindingsPage />);
+    await screen.findAllByText("CVE-2026-1234");
+    expect(screen.queryAllByRole("status").some((node) => node.textContent?.includes("Updating graph"))).toBe(false);
+  });
+
+  it("preserves verified repository-relative IaC evidence into the drawer", async () => {
+    apiMock.listFindings.mockResolvedValue({ findings: [{ ...canonicalFinding, finding_class: "misconfiguration", evidence: { repository_relative_path: "infra/main.tf", file_path: "/private/host/main.tf" } }], total: 1, has_more: false });
+    render(<FindingsPage />);
+    await screen.findAllByText("CVE-2026-1234");
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open details for / })[0]!);
+    fireEvent.click(screen.getByRole("tab", { name: "Evidence" }));
+    expect(screen.getByText("infra/main.tf")).toBeVisible();
+    expect(screen.queryByText("/private/host/main.tf")).not.toBeInTheDocument();
+  });
+
+  it("shows an unreconfirmed collection qualifier through the API-to-drawer path", async () => {
+    apiMock.listFindings.mockResolvedValue({ findings: [{ ...canonicalFinding,
+      observation_status: "unreconfirmed",
+      reconfirmation: { scan_id: "denied-attempt", attempted_at: "2026-09-01T00:00:00Z", reason_codes: ["scope_permission_denied"] },
+    }], total: 1, has_more: false });
+    render(<FindingsPage />);
+    expect(await screen.findAllByText("Unreconfirmed")).not.toHaveLength(0);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open details for / })[0]!);
+    expect(await screen.findByRole("note", { name: "Unreconfirmed collection evidence" })).toHaveTextContent("denied-attempt");
+    expect(screen.getByText("Collection permission denied")).toBeVisible();
   });
 
   it("does not assert zero findings while the authoritative total is loading", async () => {
@@ -169,8 +243,8 @@ describe("FindingsPage", () => {
         expect.objectContaining({ groupOccurrences: true }),
       ),
     );
-    expect(await screen.findByText(/1 issues · current state/)).toBeInTheDocument();
-    const expander = await screen.findByRole("button", { name: "Show 2 affected asset occurrences" });
+    expect(await screen.findByText(/1 finding.*Last 90 days/)).toBeInTheDocument();
+    const expander = await screen.findByRole("button", { name: "Show 2 assets" });
     expect(screen.queryByText("api-image")).not.toBeInTheDocument();
 
     fireEvent.click(expander);
@@ -182,24 +256,31 @@ describe("FindingsPage", () => {
   it("keeps findings as a compact queue and opens evidence in a drawer", async () => {
     render(<FindingsPage />);
 
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
-    expect(screen.getByText("25 per page")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Findings altitude" })).not.toBeInTheDocument();
     expect(await screen.findByText("CVE-2026-1234")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Open details for CVE-2026-1234" }));
 
     const drawer = await screen.findByRole("dialog", { name: "Finding details for CVE-2026-1234" });
-    expect(within(drawer).getByText("Evidence drawer")).toBeInTheDocument();
+    expect(within(drawer).queryByText("Evidence drawer")).not.toBeInTheDocument();
+    expect(within(drawer).getByRole("heading", { level: 2 })).toHaveTextContent(/^Vulnerable package: /);
+    expect(within(drawer).getByRole("toolbar", { name: "Finding actions" })).toBeInTheDocument();
+    expect(within(drawer).getByRole("list", { name: "Finding facts" })).toBeInTheDocument();
     expect(within(drawer).getByText("Agent reaches vulnerable MCP package.")).toBeInTheDocument();
     expect(within(drawer).getByRole("link", { name: /Open in investigation/ })).toHaveAttribute(
       "href",
       expect.stringContaining("/security-graph"),
     );
     expect(within(drawer).queryByRole("tab", { name: "Exposure path" })).not.toBeInTheDocument();
-    expect(drawer.querySelector("aside")).toHaveClass("max-w-2xl");
+    expect(drawer.querySelector("aside")).toHaveClass("lg:w-[60vw]", "lg:min-w-[640px]");
     expect(within(drawer).queryByText("Unavailable")).not.toBeInTheDocument();
     expect(within(drawer).queryByText("Last scanned")).not.toBeInTheDocument();
-    expect(within(drawer).getByText(/Source did not provide/i)).toBeInTheDocument();
+    expect(within(drawer).queryByText(/Source did not provide/i)).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Remediation" }));
+    expect(within(drawer).getByText("Next action")).toBeInTheDocument();
+    expect(within(drawer).getByRole("link", { name: "Review remediation" })).toHaveAttribute("href", "/remediation?q=CVE-2026-1234");
+    expect(within(drawer).queryByText("finding-1")).not.toBeInTheDocument();
 
     const closeButtons = within(drawer).getAllByRole("button", { name: "Close" });
     fireEvent.click(closeButtons.at(-1)!);
@@ -232,34 +313,60 @@ describe("FindingsPage", () => {
     const drawer = await screen.findByRole("dialog", {
       name: "Finding details for CVE-2026-1234",
     });
-    expect(within(drawer).getByText("second-package")).toBeInTheDocument();
+    expect(within(within(drawer).getByRole("table", { name: "Affected asset" })).getByText("second-package")).toBeInTheDocument();
 
     const closeButtons = within(drawer).getAllByRole("button", { name: "Close" });
     fireEvent.click(closeButtons.at(-1)!);
     await waitFor(() => {
-      expect(routerReplace).toHaveBeenLastCalledWith("/findings", { scroll: false });
+      expect(routerReplace).toHaveBeenLastCalledWith("/findings?lane=all", { scroll: false });
     });
 
     fireEvent.click(screen.getAllByRole("button", { name: "Open details for CVE-2026-1234" })[0]!);
     await waitFor(() => {
       expect(routerReplace).toHaveBeenLastCalledWith(
-        "/findings?finding=finding-1",
+        "/findings?lane=all&finding=finding-1",
         { scroll: false },
       );
     });
   });
 
-  it("links package and agent identities back into the findings investigation", async () => {
+  it("keeps the grouped row when a selection writes the finding into the URL", async () => {
+    routerReplace.mockImplementation((url: string) => { navigationState.query = url.split("?")[1] ?? ""; });
+    const { rerender } = render(<FindingsPage />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Open details for CVE-2026-1234" }))[0]!);
+    await waitFor(() => expect(navigationState.query).toContain("finding=finding-1"));
+    rerender(<FindingsPage />);
+    await act(async () => {});
+    expect(apiMock.listFindings).not.toHaveBeenCalledWith(expect.objectContaining({ query: "finding-1" }));
+    expect(within(screen.getByRole("dialog", { name: "Finding details for CVE-2026-1234" })).getByText("developer-copilot")).toBeInTheDocument();
+  });
+
+  it("still narrows to a deep-linked finding that is not on the loaded page", async () => {
+    navigationState.query = "finding=finding-elsewhere";
+    render(<FindingsPage />);
+    await waitFor(() => expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ query: "finding-elsewhere" })));
+  });
+
+  it("links the package back into the findings investigation and names agents in the +N chip", async () => {
     render(<FindingsPage />);
 
     expect(await screen.findByRole("link", { name: "better-sqlite3" })).toHaveAttribute(
       "href",
       "/findings?q=better-sqlite3",
     );
-    expect(screen.getByRole("link", { name: "developer-copilot" })).toHaveAttribute(
-      "href",
-      "/findings?q=developer-copilot",
-    );
+    expect(screen.getAllByRole("button", { name: /more affected: .*developer-copilot/ }).length).toBeGreaterThan(0);
+  });
+
+  it("keeps findings visible while a false-positive request awaits approval", async () => {
+    apiMock.createException.mockResolvedValue({ exception_id: "exc-pending", status: "pending" });
+    render(<FindingsPage />);
+    await screen.findByText("CVE-2026-1234");
+    fireEvent.click(screen.getByRole("button", { name: "Actions for CVE-2026-1234" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Request exception" }));
+    expect(await screen.findByText("Approval pending")).toBeInTheDocument();
+    expect(screen.getByText("CVE-2026-1234")).toBeInTheDocument();
+    expect(apiMock.createException).toHaveBeenCalledWith(expect.objectContaining({ vuln_id: "CVE-2026-1234" }));
+    expect(screen.queryByText("Suppressed")).not.toBeInTheDocument();
   });
 
   it("renders exception and triage writes disabled for a viewer", async () => {
@@ -267,13 +374,36 @@ describe("FindingsPage", () => {
     render(<FindingsPage />);
 
     expect(await screen.findByText("CVE-2026-1234")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Mark false positive" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Actions for CVE-2026-1234" }));
+    expect(screen.getByRole("menuitem", { name: "Request exception" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Open details for CVE-2026-1234" }));
     const drawer = await screen.findByRole("dialog", { name: "Finding details for CVE-2026-1234" });
-    fireEvent.click(within(drawer).getByRole("tab", { name: "Triage" }));
     expect(within(drawer).getByRole("button", { name: "Investigate" })).toBeDisabled();
     expect(within(drawer).getByRole("button", { name: "Affected" })).toBeDisabled();
     expect(within(drawer).getByRole("button", { name: "Not affected" })).toBeDisabled();
+  });
+
+  it("keeps package identity and version distinct from the owning MCP server", async () => {
+    apiMock.listFindings.mockResolvedValue({ total: 1, findings: [{
+      ...canonicalFinding,
+      asset: { name: "shell-runner-server", asset_type: "server" },
+      affected_servers: [],
+      package_version: "5.3",
+      fixed_version: "5.4",
+      remediation_guidance: "Upgrade the affected dependency.",
+      evidence: { package_name: "pyyaml", package_version: "5.2" },
+    }] });
+    render(<FindingsPage />);
+    await screen.findByText("CVE-2026-1234");
+    fireEvent.click(screen.getByRole("button", { name: "Open details for CVE-2026-1234" }));
+    const drawer = await screen.findByRole("dialog");
+    expect(within(drawer).getByRole("heading", { level: 2 })).toHaveTextContent("Vulnerable package: pyyaml 5.3");
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Remediation" }));
+    expect(within(drawer).getByText("5.3 → 5.4")).toBeInTheDocument();
+    expect(within(drawer).getByText("Upgrade the affected dependency.")).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Evidence" }));
+    expect(within(drawer).getByText("shell-runner-server")).toBeInTheDocument();
   });
 
   it("uses the persisted package identity when an older finding has no asset object", async () => {
@@ -310,9 +440,12 @@ describe("FindingsPage", () => {
           cvss_severity: "high",
           cve_id: "CVE-2026-4242",
           title: "PyYAML unsafe deserialization",
+          cwe_ids: ["CWE-502"],
           asset: { name: "pyyaml", asset_type: "package" },
           source: "osv",
           scan_id: "scan-intel-1",
+          owner: "package-owner",
+          sla_due_at: "2026-09-13T12:00:00Z",
           cvss_score: 8.8,
           cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
           epss_score: 0.42,
@@ -366,15 +499,27 @@ describe("FindingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open details for CVE-2026-4242" }));
 
     const drawer = await screen.findByRole("dialog", { name: "Finding details for CVE-2026-4242" });
-    expect(within(drawer).getByText("v3.1 · high")).toBeInTheDocument();
-    expect(within(drawer).getByText("97.5th percentile")).toBeInTheDocument();
-    expect(within(drawer).getByText("Known exploited")).toBeInTheDocument();
-    expect(within(drawer).getByText(/First seen/i)).toBeInTheDocument();
-    expect(within(drawer).getByText(/Last observed/i)).toBeInTheDocument();
-    expect(within(drawer).queryByText(/Last scanned/i)).not.toBeInTheDocument();
+    const facts = within(drawer).getByRole("list", { name: "Finding facts" });
+    expect(within(facts).getAllByRole("term").map((node) => node.textContent)).toEqual(["ID", "Source", "Severity", "Status", "First seen", "Last seen", "Affected asset", "KEV"]);
+    expect(within(facts).getByText("high · CVSS 8.8 · EPSS 42.0%")).toBeInTheDocument();
+    expect(within(drawer).queryByText("security-platform")).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Remediation" }));
     expect(within(drawer).getByText("5.3 → 6.0.2")).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("tab", { name: /History/ }));
     expect(within(drawer).getByText("security-platform")).toBeInTheDocument();
+    expect(within(drawer).getByText("package-owner")).toBeInTheDocument();
+    expect(within(drawer).getByLabelText(/^SLA:/)).toBeInTheDocument();
+    expect(within(drawer).getByLabelText(/^First seen:/)).toBeInTheDocument();
+    expect(within(drawer).getByLabelText(/^Last observed:/)).toBeInTheDocument();
     expect(within(drawer).queryByLabelText(/SLA: unavailable/i)).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Evidence" }));
+    expect(within(drawer).getByText("CWE-502")).toBeInTheDocument();
+    expect(within(drawer).getByText("v3.1 · high")).toBeInTheDocument();
+    expect(within(drawer).getByLabelText("EPSS percentile: 97.5")).toBeInTheDocument();
+    expect(within(drawer).queryByText(/\dth percentile/)).toBeNull();
+    expect(within(drawer).getByText("Known exploited")).toBeInTheDocument();
+    expect(within(drawer).queryByText(/Last scanned/i)).not.toBeInTheDocument();
+    expect(within(drawer).queryByText("security-platform")).not.toBeInTheDocument();
 
     fireEvent.click(within(drawer).getByRole("tab", { name: "Evidence" }));
     expect(within(drawer).getByRole("link", { name: /OSV/i })).toHaveAttribute(
@@ -410,7 +555,7 @@ describe("FindingsPage", () => {
 
     render(<FindingsPage />);
 
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
     await waitFor(() => {
       expect(
         screen.getAllByRole("button", { name: "Open details for CVE-2020-14343" }).length,
@@ -458,7 +603,7 @@ describe("FindingsPage", () => {
   it("honours the compliance drill-through framework/control URL and surfaces removable chips", async () => {
     navigationState.query = "framework=soc2&control=CC6.1";
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
     // The drill-through params are forwarded to the findings API.
     await waitFor(() =>
@@ -490,7 +635,7 @@ describe("FindingsPage", () => {
   it("owns owner and SLA workflow filters in the URL and canonical API", async () => {
     navigationState.query = "owner=payments-security&sla=overdue";
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
     await waitFor(() =>
       expect(apiMock.listFindings).toHaveBeenLastCalledWith(
@@ -504,7 +649,7 @@ describe("FindingsPage", () => {
   it("owns reachability and triage filters in the URL and canonical API", async () => {
     navigationState.query = "reachability=reachable&triage=under_investigation";
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
     await waitFor(() =>
       expect(apiMock.listFindings).toHaveBeenLastCalledWith(
@@ -515,24 +660,24 @@ describe("FindingsPage", () => {
     expect(screen.getByTestId("findings-chip-triage")).toHaveTextContent("Triage: under investigation");
   });
 
-  it("sends the selected issue class to the paginated findings API", async () => {
+  it("sends the selected lane to the paginated findings API", async () => {
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Misconfigurations" }));
+    fireEvent.click(screen.getByRole("tab", { name: /Cloud config/ }));
 
     await waitFor(() =>
       expect(apiMock.listFindings).toHaveBeenLastCalledWith(
-        expect.objectContaining({ findingClass: "misconfiguration" }),
+        expect.objectContaining({ lane: "cloud" }),
       ),
     );
   });
 
   it("sends free-text search to the canonical findings API", async () => {
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByPlaceholderText("Search CVE, package, agent…"), {
+    fireEvent.change(screen.getByPlaceholderText("Search findings, assets, or controls…"), {
       target: { value: "pyyaml" },
     });
 
@@ -543,7 +688,7 @@ describe("FindingsPage", () => {
     );
   });
 
-  it("uses server facets for whole-query facts while keeping Engineering page metrics explicit", async () => {
+  it("keeps whole-query facets for filters without repeating a summary strip", async () => {
     apiMock.listFindings.mockResolvedValue({
       schema_version: "v1",
       findings: [
@@ -583,13 +728,15 @@ describe("FindingsPage", () => {
 
     expect(await screen.findByText("CVE-2026-2222")).toBeInTheDocument();
     expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ includeFacets: true }));
-    const summary = screen.getByTestId("findings-workspace-summary");
-    expect(within(summary).getByText("5 observed ≤7d")).toBeInTheDocument();
-    expect(within(summary).getAllByText("Whole query")).toHaveLength(4);
-    expect(within(summary).queryByText("Current page")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("findings-workspace-summary")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Findings altitude" })).not.toBeInTheDocument();
+    expect(screen.getByText("Findings and supporting evidence")).toHaveClass("sr-only");
+    expect(screen.queryByRole("button", { name: "Finding" })).not.toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Priority" })).toHaveAttribute("aria-sort", "descending");
+    fireEvent.click(screen.getByText("Columns", { exact: true }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Owner / SLA" }));
     expect(screen.getByRole("columnheader", { name: "Reach / exploit" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Owner / SLA" })).toBeInTheDocument();
-    expect(screen.queryByRole("columnheader", { name: "Control mapping" })).not.toBeInTheDocument();
   });
 
   it("keeps unrated findings reachable from the severity controls", async () => {
@@ -616,7 +763,7 @@ describe("FindingsPage", () => {
 
     render(<FindingsPage />);
 
-    const unrated = await screen.findByRole("button", { name: "Unrated (3)" });
+    const unrated = await screen.findByRole("button", { name: "Unscored 3" });
     fireEvent.click(unrated);
 
     await waitFor(() =>
@@ -700,14 +847,29 @@ describe("FindingsPage", () => {
     render(<FindingsPage />);
 
     expect(await screen.findByText("CVE-2026-1234")).toBeInTheDocument();
-    const summary = screen.getByTestId("findings-workspace-summary");
-    expect(within(summary).getByText("1 reachable")).toBeInTheDocument();
-    expect(within(summary).getByText("1 assessed · 1 unassessed")).toBeInTheDocument();
-    expect(screen.getByText("Reachable · 2 hops")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Columns", { exact: true }));
+    expect(screen.getByText("Reachable · 2 hops")).toHaveAttribute("title", expect.stringContaining("(via developer-copilot)"));
   });
 
-  it("gives Compliance distinct columns, actions, and an evidence-first drawer", async () => {
-    navigationState.query = "lens=trust";
+  it("preserves workload-only reach sources in the vulnerabilities lane", async () => {
+    navigationState.query = "lane=vulnerabilities";
+    apiMock.listFindings.mockResolvedValue({ findings: [{ ...canonicalFinding,
+      affected_agents: [],
+      graph_reachable: true,
+      graph_min_hop_distance: 3,
+      graph_reachable_from_agents: [],
+      graph_reachable_from: ["kubernetes:workload:payments/checkout"],
+      graph_reachable_from_count: 1,
+    }], total: 1 });
+    render(<FindingsPage />);
+    expect(await screen.findByText("CVE-2026-1234")).toBeVisible();
+    expect(screen.getByText("Reachable · 3 hops")).toBeVisible();
+    expect(screen.getByText("Reachable · 3 hops")).toHaveAttribute("title", expect.stringContaining("(via checkout)"));
+    expect(apiMock.listFindings).toHaveBeenLastCalledWith(expect.objectContaining({ lane: "vulnerabilities" }));
+  });
+
+  it("retains compliance evidence as optional columns in the same queue", async () => {
+    navigationState.query = "lane=all&lens=trust";
     apiMock.listFindings.mockResolvedValue({
       schema_version: "v1",
       findings: [
@@ -756,14 +918,19 @@ describe("FindingsPage", () => {
 
     render(<FindingsPage />);
 
-    expect(await screen.findByText("Disposition queue")).toBeInTheDocument();
+    expect(await screen.findByText("Public storage policy")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Columns", { exact: true }));
+    for (const name of ["Control mapping", "Disposition / attestation", "Affected scope"]) fireEvent.click(screen.getByRole("checkbox", { name }));
     expect(screen.getByRole("columnheader", { name: "Control mapping" })).toBeInTheDocument();
-    expect(screen.getByRole("columnheader", { name: "Evidence freshness" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Observed" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Disposition / attestation" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Affected scope" })).toBeInTheDocument();
+    expect(screen.getByText("Findings and supporting evidence")).toHaveClass("sr-only");
+    expect(screen.getByRole("columnheader", { name: "Finding" })).toHaveAttribute("scope", "col");
     expect(screen.queryByRole("columnheader", { name: "Reach / exploit" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Review evidence" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Open details for / }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Evidence" }));
     const drawer = await screen.findByRole("dialog", { name: "Finding details for Public storage policy" });
     expect(within(drawer).getByRole("tab", { name: "Evidence" })).toHaveAttribute("aria-selected", "true");
     expect(within(drawer).getByText("Compliance controls")).toBeInTheDocument();
@@ -836,9 +1003,26 @@ describe("FindingsPage", () => {
 
     render(<FindingsPage />);
 
-    expect(await screen.findByText("No findings found")).toBeInTheDocument();
+    expect(await screen.findByText("No findings match the selected filters.")).toBeInTheDocument();
     expect(screen.queryByText("CVE-2026-1234")).not.toBeInTheDocument();
     expect(apiMock.listFindings).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps active filters available when the query returns no matches", async () => {
+    navigationState.query = "q=no-match&severity=high&owner=team";
+    apiMock.listFindings.mockResolvedValue({ findings: [], total: 0 });
+    render(<FindingsPage />);
+    expect(await screen.findByText("No findings match the selected filters.")).toBeInTheDocument();
+    expect(screen.queryByText("No findings found")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Search findings" })).toHaveValue("no-match");
+    expect(screen.getByText("Columns", { exact: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      const query = apiMock.listFindings.mock.calls.at(-1)?.[0];
+      expect(query).not.toHaveProperty("query");
+      expect(query).not.toHaveProperty("owner");
+      expect(query).not.toHaveProperty("severity");
+    });
   });
 
   it("defaults the time window to 90 days and can widen to all history (#4009)", async () => {
@@ -849,16 +1033,16 @@ describe("FindingsPage", () => {
     });
 
     render(<FindingsPage />);
-    expect(await screen.findByText("Findings queue")).toBeInTheDocument();
+    expect(await screen.findByText("Findings and supporting evidence")).toBeInTheDocument();
 
     // The default window is visible (not silently applied).
-    expect(screen.getByTestId("findings-window-chip")).toHaveTextContent("Last 90 days");
+    expect(screen.getByText(/1 finding · Last 90 days/)).toHaveTextContent("Last 90 days");
     await waitFor(() =>
       expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ windowDays: 90 })),
     );
 
     // Widening to "All time" re-queries with windowDays: 0.
-    fireEvent.click(screen.getByTestId("findings-window-chip"));
+    fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
     fireEvent.change(screen.getByTestId("findings-window-select"), { target: { value: "0" } });
     await waitFor(() =>
       expect(apiMock.listFindings).toHaveBeenCalledWith(expect.objectContaining({ windowDays: 0 })),
@@ -909,7 +1093,7 @@ describe("FindingsPage", () => {
     render(<FindingsPage />);
 
     expect(await screen.findByText("Page 1 · total unavailable")).toBeInTheDocument();
-    expect(screen.getByText("Current state · Last 90 days")).toBeInTheDocument();
+    expect(screen.getByText(/Total unavailable · Last 90 days/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Next/i }));
 
     await waitFor(() =>
@@ -951,5 +1135,88 @@ describe("FindingsPage", () => {
     expect(within(drawer).getByText("IOC observed")).toBeInTheDocument();
     expect(within(drawer).getByText(/not a clean-workload assertion/i)).toBeInTheDocument();
     expect(within(drawer).getByText(/Distinct from proxy\/gateway runtime evidence/i)).toBeInTheDocument();
+  });
+});
+
+describe("Findings lane navigation", () => {
+  it("explains an empty default lane and opens the other issues without losing scope", async () => {
+    navigationState.query = "";
+    apiMock.listFindingTriage.mockResolvedValue({ triage: [] });
+    apiMock.listFindings.mockResolvedValue({
+      findings: [], total: 0, facets: { lane: { vulnerabilities: 0, other: 3 } },
+    });
+    render(<FindingsPage />);
+    expect(await screen.findByText(/Vulnerabilities · 0 findings · Last 90 days/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Show all 3 issues" }));
+    await waitFor(() => expect(apiMock.listFindings.mock.calls.at(-1)?.[0]).not.toHaveProperty("lane"));
+    expect(apiMock.listFindings.mock.calls.at(-1)?.[0]).toMatchObject({ offset: 0, windowDays: 90 });
+    expect(screen.queryByRole("button", { name: "Show all 3 issues" })).not.toBeInTheDocument();
+  });
+
+  it("defaults to vulnerabilities and shows authoritative group counts", async () => {
+    navigationState.query = "";
+    apiMock.listFindingTriage.mockResolvedValue({ triage: [] });
+    apiMock.listFindings.mockResolvedValue({ findings: [canonicalFinding], total: 1, facets: { severity: { critical: 0, high: 1, medium: 0, low: 0, info: 0, unknown: 0 }, lane: { vulnerabilities: 1, cloud: 12, iac: 4, secrets: 2, identity: 3, data: 5, other: 1 } } });
+    render(<FindingsPage />);
+    expect(await screen.findByRole("tab", { name: "Cloud config 12" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Vulnerabilities 1" })).toHaveAttribute("aria-selected", "true");
+    expect(apiMock.listFindings).toHaveBeenLastCalledWith(expect.objectContaining({ lane: "vulnerabilities", groupOccurrences: true }));
+    fireEvent.click(screen.getByRole("tab", { name: "IaC 4" }));
+    await waitFor(() => expect(apiMock.listFindings).toHaveBeenLastCalledWith(expect.objectContaining({ lane: "iac", offset: 0 })));
+    expect(screen.queryByText("Agent unavailable")).not.toBeInTheDocument();
+    expect(routerReplace).toHaveBeenLastCalledWith("/findings?lane=iac", { scroll: false });
+  });
+
+  it("qualifies partial counts and preserves an empty lane's navigation", async () => {
+    navigationState.query = "lane=data";
+    apiMock.listFindingTriage.mockResolvedValue({ triage: [] });
+    apiMock.listFindings.mockResolvedValue({ findings: [], total: 0, lane_counts_approximate: true, facets: { severity: { critical: 0, high: 1, medium: 0, low: 0, info: 0, unknown: 0 }, lane: { vulnerabilities: 8, cloud: 4, iac: 0, secrets: 0, identity: 0, data: 0, other: 0 } } });
+    render(<FindingsPage />);
+    expect(await screen.findByRole("tab", { name: "Cloud config ≥4" })).toBeVisible();
+    expect(screen.getByText(/partial; lower bounds/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Show all 12 issues/ })).not.toBeInTheDocument();
+    expect(screen.getByText("No findings match this lane and its filters.")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "All findings ≥12" }));
+    await waitFor(() => expect(apiMock.listFindings.mock.calls.at(-1)?.[0]).not.toHaveProperty("lane"));
+  });
+});
+
+describe("Cloud check results", () => {
+  it("keeps the controlled tab panel mounted when the API fails", async () => {
+    apiMock.listFindings.mockRejectedValue(new Error("Fixture API unavailable"));
+    render(<FindingsPage />);
+    expect(await screen.findByText("Fixture API unavailable")).toBeVisible();
+    const tab = screen.getByRole("tab", { selected: true });
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("id", tab.getAttribute("aria-controls"));
+  });
+  it("offers a soft inline retry for a dropped connection instead of the API-offline page", async () => {
+    const { ApiNetworkError } = await import("@/lib/api-errors");
+    apiMock.listFindings
+      .mockRejectedValueOnce(new ApiNetworkError("Network request failed: read ECONNRESET", { url: "/v1/findings", method: "GET", cause: new TypeError("fetch failed") }))
+      .mockResolvedValue({ findings: [canonicalFinding], total: 1 });
+    render(<FindingsPage />);
+    const notice = await screen.findByTestId("findings-read-retry");
+    expect(notice).toHaveTextContent("interrupted");
+    expect(screen.queryByText("Findings need the agent-bom API")).toBeNull();
+    expect(screen.queryByText("No findings found")).toBeNull();
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByTestId("findings-read-retry")).toBeNull());
+    expect(apiMock.listFindings).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/1 finding/)).toBeInTheDocument();
+    expect(screen.queryByText("Findings need the agent-bom API")).toBeNull();
+  });
+  it.each([
+    ["CIS_FAIL", "Failed"],
+    ["CIS_ERROR", "Not evaluated"],
+    ["CLOUD_BEST_PRACTICE_FAIL", "Failed"],
+    ["CLOUD_BEST_PRACTICE_ERROR", "Not evaluated"],
+  ])("renders %s independently of severity and title", async (findingType, result) => {
+    navigationState.query = "lane=cloud";
+    apiMock.listFindings.mockResolvedValue({ findings: [{ ...canonicalFinding, finding_type: findingType, title: "Administrative access check", severity: "high" }], total: 1 });
+    render(<FindingsPage />);
+    expect(await screen.findByLabelText(`Check result: ${result}`)).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("id", "finding-lane-results");
+    expect(screen.getByText(/1 control group ·/)).toBeVisible();
+    expect(screen.queryByLabelText("Check result: Passed")).not.toBeInTheDocument();
   });
 });

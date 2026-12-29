@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
 from typing import Any
+
+from rich.text import Text
 
 from agent_bom.cli._common import SEVERITY_ORDER
 from agent_bom.cli.agents._context import ScanContext
+from agent_bom.cli.agents._gate_reasons import finding_kind, malicious_finding_reason, malicious_package_reason
+from agent_bom.cli.agents._stderr import log_record, stderr_notice
+from agent_bom.evidence.cloud_posture import cloud_posture
+from agent_bom.evidence.scan_run import NOTHING_TO_SCAN, ScanOutcome, effective_scan_run
+from agent_bom.finding import FindingType
+from agent_bom.logging_config import json_logging_active
 from agent_bom.output import to_json
+from agent_bom.output.report_packing import pack_report
 
 
 def run_integrations(
@@ -40,7 +51,7 @@ def run_integrations(
     blast_radii = ctx.blast_radii
 
     # Step 7b: Policy evaluation
-    if policy and blast_radii:
+    if policy and (blast_radii or getattr(ctx.report, "iac_findings_data", None)):
         from agent_bom.policy import evaluate_policy, load_policy
 
         try:
@@ -49,7 +60,7 @@ def run_integrations(
 
             policy_result = evaluate_policy(policy_data, blast_radii, report=ctx.report)
             print_policy_results(policy_result)
-            ctx.policy_passed = policy_result["passed"]
+            ctx.policy_passed = ctx.policy_passed and bool(policy_result["passed"])
 
             jira_viol = policy_result.get("jira_violations", [])
             if jira_viol and jira_url and jira_token and jira_project:
@@ -250,7 +261,7 @@ def run_integrations(
 _FAIL_CLOSED_SEVERITIES = frozenset({"unknown", "none"})
 
 # Published home of the full CLI exit-code / HTTP-status contract.
-EXIT_CODE_CONTRACT_URL = "https://msaad00.github.io/agent-bom/reference/exit-codes/"
+EXIT_CODE_CONTRACT_URL = "https://koda-ai-studio.github.io/agent-bom/reference/exit-codes/"
 
 
 def _fail_gate_meets(sev: str, threshold: int) -> bool:
@@ -261,6 +272,162 @@ def _fail_gate_meets(sev: str, threshold: int) -> bool:
     if sev in _FAIL_CLOSED_SEVERITIES:
         return True
     return SEVERITY_ORDER.get(sev, 0) >= threshold
+
+
+def _local_db_kev_is_fresh(report: Any) -> bool:
+    """Whether the scan's local vulnerability DB carried current KEV rows.
+
+    Matching against the local DB already joins ``kev_entries``; when that DB
+    is within its freshness SLO it is KEV evidence even though no catalog was
+    fetched in this process.
+    """
+    freshness = getattr(report, "vuln_data_freshness", None) if report is not None else None
+    if not isinstance(freshness, dict) or freshness.get("stale") is not False:
+        return False
+    return "KEV" in {str(source).upper() for source in freshness.get("sources") or []}
+
+
+def _gate_findings(report: Any) -> list:
+    """Non-CVE findings the severity gates read.
+
+    An errored control is missing evidence, not a finding: it reaches the exit
+    code through the incomplete-scan gate, and real failures lead the reason.
+    A safety-eval coverage gap is a governance signal and never fails the scan.
+    Of the quantum-readiness findings only ``weak-now`` gates; vulnerable-to-quantum
+    is an informational readiness class.
+    """
+    excluded = {
+        FindingType.CVE,
+        FindingType.CIS_ERROR,
+        FindingType.CLOUD_BEST_PRACTICE_ERROR,
+        FindingType.EVAL_COVERAGE_GAP,
+    }
+    return [
+        finding
+        for finding in report.to_findings()
+        if finding.finding_type not in excluded
+        and not (finding.finding_type is FindingType.QUANTUM_READINESS and finding.evidence.get("quantum_readiness") != "weak-now")
+    ]
+
+
+def _execution_outcome(report: Any) -> Any:
+    """Canonical outcome, partial as well when cloud controls went unevaluated."""
+    outcome = effective_scan_run(report).outcome
+    return ScanOutcome.PARTIAL if outcome is ScanOutcome.COMPLETE and cloud_posture(report).partial else outcome
+
+
+def _push_report(ctx: ScanContext, report: Any, push_url: str, push_api_key: str | None, *, quiet: bool) -> bool:
+    """Send the report to the control plane; automation must see an undelivered push."""
+    from agent_bom.push import PushAuthError, PushTooLargeError, negotiate_push_report_format, normalize_scan_push_url, push_results
+    from agent_bom.security import sanitize_error, sanitize_url
+
+    con = ctx.con
+    endpoint = sanitize_url(push_url)
+    reason = ""
+    try:
+        resolved_push_url = normalize_scan_push_url(push_url)
+        endpoint = sanitize_url(resolved_push_url)
+        report_data = {**to_json(report), **({"target_scope": ctx.target_scope} if ctx.target_scope else {})}
+        if negotiate_push_report_format(resolved_push_url, push_api_key) == "v2":
+            report_data = pack_report(report_data)
+        if push_results(resolved_push_url, report_data, api_key=push_api_key):
+            if not quiet:
+                con.print(f"\n  [green]Results pushed to {endpoint}[/green]")
+            return True
+    except (PushTooLargeError, PushAuthError) as exc:
+        # Authored numbers and advice only; the generic 200-character error cap would cut the split advice.
+        reason = f": {exc}"
+    except Exception as exc:  # noqa: BLE001
+        reason = f": {sanitize_error(exc)}"
+    message = f"results were not delivered to {endpoint}{reason}; the local report is unaffected"
+    _record_exit_reason(
+        ctx, f"results were not delivered to {endpoint}; the push error is printed above and the local report is unaffected"
+    )
+    if quiet:
+        stderr_notice(message)
+    else:
+        _print_exit_line(con, message, style="red bold", level=logging.ERROR)
+    return False
+
+
+def _print_exit_line(con: Any, message: str, *, style: str, level: int = logging.WARNING) -> None:
+    """One console line, or one JSON record under ``--log-json``, naming why the scan exits 1."""
+    if json_logging_active():
+        log_record(f"Exiting with code 1: {message}", level=level, context={"exit_code": 1, "reason": message})
+        return
+    con.print()
+    con.print(Text.assemble(("  Exiting with code 1: ", style), (message, "red")), highlight=False)
+
+
+def _record_exit_reason(ctx: Any, message: str) -> None:
+    # Callers may pass a partial stand-in context; recording a reason must never break the exit verdict.
+    reasons = getattr(ctx, "exit_reasons", None)
+    if not isinstance(reasons, list):
+        reasons = []
+        ctx.exit_reasons = reasons
+    reasons.append(message)
+
+
+def _exit_reason(ctx: ScanContext, quiet: bool, message: str) -> None:
+    """Record why the scan exits non-zero; print it now unless -q, whose summary prints it instead."""
+    _record_exit_reason(ctx, message)
+    if not quiet:
+        _print_exit_line(ctx.con, message, style="red")
+
+
+def _gate_blast_radii(ctx: ScanContext) -> list:
+    """Unsuppressed, non-VEX blast radii; only new ones in delta mode."""
+    from agent_bom.vex import is_vex_suppressed as _is_vex_suppressed
+
+    active = [br for br in ctx.blast_radii if not br.suppressed and not _is_vex_suppressed(br.vulnerability)]
+    if ctx.delta_result is not None:
+        new_keys = {(d.get("vulnerability_id", "").upper(), d.get("package", "")) for d in ctx.delta_result.new_items}
+        active = [br for br in active if (br.vulnerability.id.upper(), f"{br.package.name}@{br.package.version}") in new_keys]
+    return active
+
+
+def _gate_reason_candidates(ctx: ScanContext, threshold: int) -> Iterator[tuple[str, str]]:
+    """(severity, reason) for every item that trips the gate, in gate order."""
+    report = ctx.report
+    for br in _gate_blast_radii(ctx):
+        sev = br.vulnerability.severity.value.lower()
+        if _fail_gate_meets(sev, threshold):
+            yield sev, f"found {sev} vulnerability ({br.vulnerability.id})"
+
+    if report and report.iac_findings_data:
+        for f in report.iac_findings_data.get("findings", []):
+            sev = (f.get("severity") or "medium").lower()
+            if _fail_gate_meets(sev, threshold):
+                yield sev, f"IaC {sev} misconfiguration ({f.get('rule_id', '?')} in {f.get('file_path', '?')})"
+
+    # CVEs are handled above through blast_radii so VEX and delta filtering keep their semantics.
+    # Riskiest first, so a severity tie names the finding the top-risks block leads with.
+    findings = sorted(_gate_findings(report) if report else [], key=lambda f: -(getattr(f, "risk_score", None) or 0.0))
+    for finding in findings:
+        sev = str(finding.severity or "low").lower()
+        if _fail_gate_meets(sev, threshold):
+            if getattr(finding, "is_malicious", False):
+                yield sev, malicious_finding_reason(finding)
+            else:
+                yield sev, f"found {sev} finding ({finding_kind(finding)})"
+
+
+def severity_gate_reason(ctx: ScanContext, fail_on_severity: Any) -> str | None:
+    """The highest-severity finding at or above ``fail_on_severity``, phrased as an exit reason; no side effects.
+
+    Ties keep gate order: unsuppressed, non-VEX vulnerabilities (new-only in
+    delta mode), then IaC misconfigurations, then unified non-CVE findings.
+    Unresolved severities trip the gate (fail-closed) but rank below every real one.
+    """
+    if not fail_on_severity:
+        return None
+    threshold = SEVERITY_ORDER.get(str(fail_on_severity).lower(), 0)
+    best: tuple[int, str] | None = None
+    for sev, reason in _gate_reason_candidates(ctx, threshold):
+        rank = -1 if sev in _FAIL_CLOSED_SEVERITIES else SEVERITY_ORDER.get(sev, 0)
+        if best is None or rank > best[0]:
+            best = (rank, reason)
+    return best[1] if best else None
 
 
 def compute_exit_code(
@@ -278,81 +445,23 @@ def compute_exit_code(
 ) -> int:
     """Step 9: compute final exit code based on policy flags."""
     con = ctx.con
-    blast_radii = ctx.blast_radii
     report = ctx.report
 
     exit_code = 0
+    _active_blast_radii = _gate_blast_radii(ctx)
+    unified_findings = _gate_findings(report) if report else []
 
-    # Filter blast radii to exclude VEX-suppressed vulnerabilities
-    from agent_bom.vex import is_vex_suppressed as _is_vex_suppressed
-
-    _active_blast_radii = [br for br in blast_radii if not br.suppressed and not _is_vex_suppressed(br.vulnerability)]
-
-    # Delta mode: further restrict active findings to new-only
-    if ctx.delta_result is not None:
-        _new_keys = {(d.get("vulnerability_id", "").upper(), d.get("package", "")) for d in ctx.delta_result.new_items}
-        _active_blast_radii = [
-            br for br in _active_blast_radii if (br.vulnerability.id.upper(), f"{br.package.name}@{br.package.version}") in _new_keys
-        ]
-
-    if fail_on_severity and _active_blast_radii:
-        fail_threshold = str(fail_on_severity).lower()
-        threshold = SEVERITY_ORDER.get(fail_threshold, 0)
-        for br in _active_blast_radii:
-            sev = br.vulnerability.severity.value.lower()
-            if _fail_gate_meets(sev, threshold):
-                if not quiet:
-                    con.print(f"\n  [red]Exiting with code 1: found {sev} vulnerability ({br.vulnerability.id})[/red]")
-                exit_code = 1
-                break
-
-    # IaC findings also respect --fail-on-severity
-    if fail_on_severity and exit_code == 0 and report and report.iac_findings_data:
-        fail_threshold = str(fail_on_severity).lower()
-        threshold = SEVERITY_ORDER.get(fail_threshold, 0)
-        for f in report.iac_findings_data.get("findings", []):
-            sev = (f.get("severity") or "medium").lower()
-            if _fail_gate_meets(sev, threshold):
-                if not quiet:
-                    con.print(
-                        f"\n  [red]Exiting with code 1: IaC {sev} misconfiguration"
-                        f" ({f.get('rule_id', '?')} in {f.get('file_path', '?')})[/red]"
-                    )
-                exit_code = 1
-                break
-
-    # Unified non-CVE findings (for example MCP_BLOCKLIST) also respect
-    # --fail-on-severity. CVEs are handled above through blast_radii so VEX and
-    # delta filtering keep their existing semantics.
-    unified_findings = []
-    if report:
-        from agent_bom.finding import FindingType
-
-        unified_findings = [finding for finding in report.to_findings() if finding.finding_type != FindingType.CVE]
-
-    if fail_on_severity and exit_code == 0 and unified_findings:
-        fail_threshold = str(fail_on_severity).lower()
-        threshold = SEVERITY_ORDER.get(fail_threshold, 0)
-        for finding in unified_findings:
-            sev = str(finding.severity or "low").lower()
-            if _fail_gate_meets(sev, threshold):
-                if not quiet:
-                    if getattr(finding, "is_malicious", False):
-                        asset_kind = "package" if finding.asset.asset_type == "package" else finding.asset.asset_type.replace("_", " ")
-                        reason = finding.malicious_reason or f"known malicious {asset_kind}"
-                        con.print(f"\n  [red]Exiting with code 1: malicious {asset_kind} {finding.asset.name} ({reason})[/red]")
-                    else:
-                        con.print(f"\n  [red]Exiting with code 1: found {sev} finding ({finding.finding_type.value})[/red]")
-                exit_code = 1
-                break
+    severity_reason = severity_gate_reason(ctx, fail_on_severity)
+    if severity_reason:
+        _exit_reason(ctx, quiet, severity_reason)
+        exit_code = 1
 
     # AI skill findings participate in CI only after the operator explicitly
     # selects deterministic execution and --ai-gate-findings. The immutable
     # deterministic_passed value remains in the artifact for audit/replay.
     skill_audit = ctx.skill_audit_data if isinstance(ctx.skill_audit_data, dict) else {}
     if skill_audit.get("ai_gate_enabled") is True and skill_audit.get("passed") is False:
-        if not quiet:
-            con.print("\n  [red]Exiting with code 1: deterministic-mode AI skill finding gate failed[/red]")
+        _exit_reason(ctx, quiet, "deterministic-mode AI skill finding gate failed")
         exit_code = 1
 
     # Two-tier: warn-on threshold (exit 0 with banner)
@@ -379,25 +488,21 @@ def compute_exit_code(
                 f"Upgrade to --fail-on-severity to enforce."
             )
 
-    # A known-malicious package is a fail-closed BLOCK regardless of the opt-in
+    # A flagged package is a fail-closed BLOCK regardless of the opt-in
     # --fail-on-malicious flag, mirroring `check`, which always exits 1 on a
-    # malicious verdict. A default scan silently exiting 0 on a typosquat /
-    # dependency-confusion / known-malicious advisory would let it install.
+    # malicious or suspected-malicious verdict. A default scan silently exiting 0
+    # on a typosquat / dependency-confusion / known-malicious advisory would let
+    # it install.
     if exit_code == 0:
         for br in _active_blast_radii:
             if getattr(br.package, "is_malicious", False):
-                if not quiet:
-                    reason = getattr(br.package, "malicious_reason", None) or "known malicious package"
-                    con.print(f"\n  [red]Exiting with code 1: malicious package {br.package.name} ({reason})[/red]")
+                _exit_reason(ctx, quiet, malicious_package_reason(br.package))
                 exit_code = 1
                 break
         if exit_code == 0 and report:
             for finding in report.to_findings():
                 if getattr(finding, "is_malicious", False):
-                    if not quiet:
-                        asset_kind = "package" if finding.asset.asset_type == "package" else finding.asset.asset_type.replace("_", " ")
-                        reason = finding.malicious_reason or f"known malicious {asset_kind}"
-                        con.print(f"\n  [red]Exiting with code 1: malicious {asset_kind} {finding.asset.name} ({reason})[/red]")
+                    _exit_reason(ctx, quiet, malicious_finding_reason(finding))
                     exit_code = 1
                     break
             if exit_code == 0:
@@ -405,9 +510,7 @@ def compute_exit_code(
                     for server in agent.mcp_servers:
                         for pkg in server.packages:
                             if getattr(pkg, "is_malicious", False):
-                                if not quiet:
-                                    reason = getattr(pkg, "malicious_reason", None) or "known malicious package"
-                                    con.print(f"\n  [red]Exiting with code 1: malicious package {pkg.name} ({reason})[/red]")
+                                _exit_reason(ctx, quiet, malicious_package_reason(pkg))
                                 exit_code = 1
                                 break
                         if exit_code:
@@ -418,11 +521,7 @@ def compute_exit_code(
     if fail_on_kev and _active_blast_radii:
         kev_findings = [br for br in _active_blast_radii if br.vulnerability.is_kev]
         if kev_findings:
-            if not quiet:
-                con.print(
-                    f"\n  [red bold]Exiting with code 1: {len(kev_findings)} CISA KEV "
-                    f"finding(s) found (use --enrich if not already)[/red bold]"
-                )
+            _exit_reason(ctx, quiet, f"{len(kev_findings)} CISA KEV finding(s) found (use --enrich if not already)")
             exit_code = 1
         else:
             sources = ctx.enrichment_posture.get("sources", []) if isinstance(ctx.enrichment_posture, dict) else []
@@ -431,25 +530,23 @@ def compute_exit_code(
                 None,
             )
             kev_status = str(kev_source.get("status") if kev_source else "unknown")
-            if kev_status != "ok":
-                if not quiet:
-                    con.print(
-                        "\n  [red bold]Exiting with code 1: CISA KEV evidence is unavailable or stale; "
-                        "--fail-on-kev cannot prove a clean result[/red bold]"
-                    )
+            if kev_status != "ok" and not _local_db_kev_is_fresh(report):
+                message = (
+                    f"CISA KEV evidence is unavailable or stale (catalog status: {kev_status}); "
+                    "--fail-on-kev cannot prove a clean result. Run online (the KEV catalog is fetched "
+                    "automatically), or refresh local data with `agent-bom db update`, or pass --enrich."
+                )
+                _exit_reason(ctx, quiet, message)
                 exit_code = 1
 
     if fail_if_ai_risk and _active_blast_radii:
         ai_findings = [br for br in _active_blast_radii if br.ai_risk_context and br.exposed_credentials]
         if ai_findings:
-            if not quiet:
-                con.print(
-                    f"\n  [red bold]Exiting with code 1: {len(ai_findings)} AI framework "
-                    f"package(s) with vulnerabilities and exposed credentials[/red bold]"
-                )
+            _exit_reason(ctx, quiet, f"{len(ai_findings)} AI framework package(s) with vulnerabilities and exposed credentials")
             exit_code = 1
 
     if not ctx.policy_passed:
+        _record_exit_reason(ctx, "policy check failed (the policy results list the failing rules)")
         exit_code = 1
 
     # A requested cloud provider that hard-failed discovery or benchmarking
@@ -457,54 +554,36 @@ def compute_exit_code(
     # exit so a silent pass in CI is impossible. A genuinely empty-but-successful
     # scan records no failure and still exits 0.
     if ctx.cloud_provider_failures:
-        if not quiet:
-            providers = ", ".join(sorted({str(f.get("provider", "?")) for f in ctx.cloud_provider_failures}))
-            con.print(f"\n  [red]Exiting with code 1: cloud provider discovery failed for {providers} (missing SDK or credentials)[/red]")
+        providers = ", ".join(sorted({str(f.get("provider", "?")) for f in ctx.cloud_provider_failures}))
+        _exit_reason(ctx, quiet, f"cloud provider discovery failed for {providers} (collector unavailable or incomplete)")
         exit_code = 1
 
     # Evidence quality is an automation boundary, independent of finding gates.
     # A requested collector that degraded or failed must never produce a clean
     # process exit even when the partial artifact contains zero findings.
     if report is not None:
-        from agent_bom.evidence.scan_run import ScanOutcome, effective_scan_run
-
-        scan_outcome = effective_scan_run(report).outcome
-        if scan_outcome is not ScanOutcome.COMPLETE:
-            if not quiet and not ctx.cloud_provider_failures:
-                con.print(
-                    f"\n  [red]Exiting with code 1: scan execution was {scan_outcome.value}; "
-                    "inspect scan_run.scopes and scan_run.issues[/red]"
-                )
+        scan_outcome = _execution_outcome(report)
+        nothing_scanned = next((issue for issue in effective_scan_run(report).issues if issue.code == NOTHING_TO_SCAN), None)
+        if nothing_scanned is not None:
+            # A repository without dependencies is normal in CI. The report withholds the grade instead of failing the job.
+            stderr_notice(nothing_scanned.message, level=logging.WARNING)
+        elif scan_outcome is not ScanOutcome.COMPLETE:
+            if not ctx.cloud_provider_failures:
+                _exit_reason(ctx, quiet, f"scan execution was {scan_outcome.value}; inspect scan_run.scopes and scan_run.issues")
             exit_code = 1
 
     # Every branch above prints the specific reason it tripped. What none of
     # them say is that a non-zero exit is the scanner working as designed — to a
     # first-time reader a red "Exiting with code 1" is indistinguishable from a
     # crash. State the contract once, plainly, without changing the code itself.
-    if exit_code != 0 and not quiet:
+    if exit_code == 1 and not quiet:
         con.print(
             "\n  [dim]Exit code 1 is a scan verdict, not a scanner error — the reason is above and the "
-            f"report above is complete.\n  Exit-code contract: {EXIT_CODE_CONTRACT_URL}[/dim]"
+            f"report records findings and coverage limits.\n  Exit-code contract: {EXIT_CODE_CONTRACT_URL}[/dim]"
         )
 
-    # Push results to central dashboard
-    if push_url and report:
-        try:
-            from agent_bom.push import normalize_scan_push_url
-            from agent_bom.push import push_results as _push
-            from agent_bom.security import sanitize_url
-
-            resolved_push_url = normalize_scan_push_url(push_url)
-            report_data = to_json(report)
-            ok = _push(resolved_push_url, report_data, api_key=push_api_key)
-            endpoint = sanitize_url(resolved_push_url)
-            if ok and not quiet:
-                con.print(f"\n  [green]Results pushed to {endpoint}[/green]")
-            elif not ok and not quiet:
-                con.print(f"\n  [yellow]Push to {endpoint} failed[/yellow]")
-        except Exception as push_err:
-            if not quiet:
-                con.print(f"\n  [yellow]Push failed: {push_err}[/yellow]")
+    if push_url and report and not _push_report(ctx, report, push_url, push_api_key, quiet=quiet):
+        exit_code = exit_code or 1
 
     ctx.exit_code = exit_code
     return exit_code

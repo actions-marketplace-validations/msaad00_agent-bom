@@ -37,7 +37,7 @@ def build_connection_create_body(
     provider: str,
     display_name: str,
     role_ref: str,
-    external_id: str,
+    external_id: str = "",
     regions: Sequence[str] | None = None,
     auth_params: Mapping[str, str] | None = None,
     scan_interval_minutes: int | None = None,
@@ -107,9 +107,10 @@ def ephemeral_connection_record(
         os.environ.pop(cc.CONNECTIONS_KEY_PROVIDER_ENV, None)
         cc.reset_key_cache()
     try:
-        external_id_encrypted = cc.encrypt_secret(external_id)
+        record_id = f"cli-local-{uuid.uuid4()}"
+        external_id_encrypted = cc.encrypt_secret(external_id, tenant_id="cli-local", record_id=record_id)
         record = CloudConnectionRecord(
-            id=f"cli-local-{uuid.uuid4()}",
+            id=record_id,
             tenant_id="cli-local",
             provider=provider,
             display_name=display_name,

@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-from agent_bom.asset_provenance import (
-    agent_discovery_provenance,
-    sanitize_discovery_provenance,
-)
+from agent_bom.asset_provenance import agent_discovery_provenance, sanitize_discovery_provenance
 from agent_bom.compliance_coverage import COMPLIANCE_TAG_FIELDS
+from agent_bom.core.suppression_score import risk_rank_key
 from agent_bom.evidence import EvidenceTier, redact_for_persistence
+from agent_bom.evidence.malicious_basis import package_basis_fields
+from agent_bom.evidence.scan_run import ScanRun, effective_scan_run
 from agent_bom.exploitability import exploitability_tags, parse_cvss_vector_signals
 from agent_bom.finding import Finding, FindingType
 from agent_bom.models import AIBOMReport, BlastRadius, Severity
@@ -24,83 +22,59 @@ from agent_bom.output.exposure_path import (
     exposure_path_for_report_finding,
 )
 from agent_bom.output.finding_views import (
+    apply_workload_runtime_evidence_for_export,
     cve_findings,
     evidence,
     exploit_likelihood_value,
+    export_workflow_fields,
     finding_severity,
-    package_ecosystem,
     package_name,
     package_version,
 )
-from agent_bom.security import sanitize_sensitive_payload, sanitize_text, sanitize_url
+from agent_bom.output.json_writer import write_json_file
+from agent_bom.output.possibly_affected import add_sarif_results as add_possibly_affected_sarif
+from agent_bom.output.sarif_common import (
+    _SARIF_SEVERITY_MAP,
+    _SECURITY_SEVERITY_SCORE,
+    _sanitize_sarif_property,
+    _sarif_fingerprint_fields,
+    _sarif_invocation,
+    _sarif_location,
+    _sarif_run_properties,
+    _sarif_severity,
+    _SarifCatalog,
+    enforce_physical_locations,
+    identity_uri,
+    severity_provenance_properties,
+)
+from agent_bom.output.sarif_finding_identity import finding_file_uri, number_repeated_identities, unified_identity
+from agent_bom.output.sarif_scanners import (
+    _DEDICATED_CIS_PROVIDERS,
+    _add_ai_inventory_results,
+    _add_cis_benchmark_results,
+    _add_iac_results,
+)
+from agent_bom.output.sarif_taxonomy import (
+    _FRAMEWORK_TAXONOMY_META,  # noqa: F401
+    _attach_cwe_taxonomy,
+    _build_run_taxonomies,
+    _compact_taxa_references,
+    _framework_taxa_references,
+    _merge_rule_cwe_tags,
+    _taxonomies_as_tool_extensions,
+    _unified_rule_properties,
+)
+from agent_bom.output.source_locations import (
+    SourceIndex,
+    finding_image_reference,
+    finding_package_location,
+    package_source_index,
+)
+from agent_bom.security import sanitize_sensitive_payload, sanitize_text
 
-_SARIF_SEVERITY_MAP = {
-    Severity.CRITICAL: "error",
-    Severity.HIGH: "error",
-    Severity.MEDIUM: "warning",
-    Severity.LOW: "note",
-    Severity.NONE: "none",
-    Severity.UNKNOWN: "note",
-}
-
-
-def _sarif_fingerprint_fields(
-    *,
-    stable_input: str,
-    artifact_uri: str,
-    start_line: int = 1,
-) -> dict[str, dict[str, str]]:
-    """Return SARIF fingerprints and GitHub partialFingerprints for dedup."""
-    return {
-        "fingerprints": {
-            "agent-bom/v1": hashlib.sha256(stable_input.encode()).hexdigest(),
-        },
-        "partialFingerprints": {
-            "primaryLocationLineHash": hashlib.sha256(f"{artifact_uri}:{start_line}".encode()).hexdigest(),
-        },
-    }
-
-
-# GitHub Security tab uses security-severity (0.0–10.0) for granular sorting.
-# Ranges per docs.github.com: >9.0=critical, 7.0–8.9=high, 4.0–6.9=medium, 0.1–3.9=low
-_SECURITY_SEVERITY_SCORE = {
-    Severity.CRITICAL: "9.5",
-    Severity.HIGH: "7.5",
-    Severity.MEDIUM: "5.5",
-    Severity.LOW: "2.5",
-    Severity.NONE: "0.0",
-    Severity.UNKNOWN: "0.0",
-}
-
-# ``info`` is the unified findings stream's spelling for "reported, not a
-# problem" — the same thing SARIF calls level ``none``. Every other label is
-# read the way ``graph.severity.normalize_severity`` reads it, which is what
-# ``Finding.__post_init__`` has already applied to anything in that stream.
-_SARIF_INFO_LABELS = frozenset({"info", "informational"})
-_UNIFIED_RULE_HELP_URI = "https://github.com/msaad00/agent-bom#readme"
+_UNIFIED_RULE_HELP_URI = "https://github.com/koda-ai-studio/agent-bom#readme"
+__all__ = ["_FRAMEWORK_TAXONOMY_META"]  # fmt: skip
 _SARIF_RULE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def _sarif_severity(label: object) -> tuple[str, str]:
-    """Return ``(level, security-severity)`` for a finding severity label.
-
-    Every result stream in a document resolves severity here. The unified
-    finding, IaC, AI and CIS streams each used to carry an inline copy of these
-    tables keyed by severity string; none of the copies had a ``none`` or
-    ``unknown`` key and they fell back to ``warning`` / ``4.0``, so a finding
-    rated ``none`` — or one the scanner could not rate — reached GitHub code
-    scanning as Medium while the CVE stream in the same document reported it as
-    ``note`` / ``0.0``. An unrecognised label resolves to ``unknown``: unrated
-    is never silently promoted to a rating.
-    """
-    name = str(label or "").strip().lower()
-    if name in _SARIF_INFO_LABELS:
-        return _SARIF_SEVERITY_MAP[Severity.NONE], _SECURITY_SEVERITY_SCORE[Severity.NONE]
-    try:
-        severity = Severity(name)
-    except ValueError:
-        severity = Severity.UNKNOWN
-    return _SARIF_SEVERITY_MAP[severity], _SECURITY_SEVERITY_SCORE[severity]
 
 
 def _unified_finding_rule_id(finding: Finding) -> str:
@@ -134,105 +108,6 @@ def _unified_finding_rule_id(finding: Finding) -> str:
     return f"{family_rule_id}/{token}"
 
 
-_FRAMEWORK_TAXONOMY_META: dict[str, tuple[str, str, str]] = {
-    "owasp_tags": (
-        "owasp-llm-top10",
-        "OWASP Top 10 for Large Language Model Applications",
-        "https://owasp.org/www-project-top-10-for-large-language-model-applications/",
-    ),
-    "atlas_tags": ("mitre-atlas", "MITRE ATLAS", "https://atlas.mitre.org/"),
-    "attack_tags": ("mitre-attack", "MITRE ATT&CK", "https://attack.mitre.org/"),
-    "nist_ai_rmf_tags": ("nist-ai-rmf", "NIST AI Risk Management Framework", "https://www.nist.gov/itl/ai-risk-management-framework"),
-    "owasp_mcp_tags": ("owasp-mcp", "OWASP MCP Security", "https://owasp.org/"),
-    "owasp_agentic_tags": ("owasp-agentic", "OWASP Agentic AI Security", "https://owasp.org/"),
-    "eu_ai_act_tags": ("eu-ai-act", "EU AI Act", "https://artificialintelligenceact.eu/"),
-    "nist_csf_tags": ("nist-csf", "NIST Cybersecurity Framework", "https://www.nist.gov/cyberframework"),
-    "iso_27001_tags": ("iso-27001", "ISO/IEC 27001", "https://www.iso.org/standard/27001"),
-    "soc2_tags": (
-        "soc2",
-        "SOC 2 Trust Services Criteria",
-        "https://www.aicpa-cima.com/resources/landing/system-and-organization-controls-soc-suite-of-services",
-    ),
-    "cis_tags": ("cis-controls", "CIS Controls", "https://www.cisecurity.org/controls"),
-    "cmmc_tags": ("cmmc", "Cybersecurity Maturity Model Certification", "https://dodcio.defense.gov/CMMC/"),
-    "nist_800_53_tags": ("nist-800-53", "NIST SP 800-53", "https://csrc.nist.gov/publications/detail/sp/800-53/rev-5/final"),
-    "fedramp_tags": ("fedramp", "FedRAMP", "https://www.fedramp.gov/"),
-    "pci_dss_tags": ("pci-dss", "PCI DSS", "https://www.pcisecuritystandards.org/"),
-}
-
-
-# Per-ecosystem manifest candidates, checked in order. Lets a SARIF result for
-# a maven/go/cargo finding point at pom.xml/go.mod/Cargo.toml instead of all
-# findings collapsing onto the first manifest in the directory.
-_ECOSYSTEM_MANIFESTS: dict[str, tuple[str, ...]] = {
-    "pypi": ("requirements.txt", "pyproject.toml", "setup.py", "Pipfile"),
-    "npm": ("package.json",),
-    "maven": ("pom.xml", "build.gradle", "build.gradle.kts"),
-    "gradle": ("build.gradle", "build.gradle.kts", "pom.xml"),
-    "go": ("go.mod",),
-    "cargo": ("Cargo.toml", "Cargo.lock"),
-    "rubygems": ("Gemfile", "Gemfile.lock"),
-    "composer": ("composer.json",),
-    "nuget": ("packages.config",),
-    "hex": ("mix.exs",),
-    "pub": ("pubspec.yaml",),
-    "conda": ("environment.yml", "environment.yaml"),
-}
-
-
-def _ecosystem_from_purl(identifier: Optional[str]) -> Optional[str]:
-    """Extract the ecosystem from a purl identifier (``pkg:pypi/...`` → ``pypi``)."""
-    if identifier and identifier.startswith("pkg:"):
-        rest = identifier[4:]
-        return rest.split("/", 1)[0].split("@", 1)[0].lower() or None
-    return None
-
-
-def _to_relative_path(path: str, ecosystem: Optional[str] = None) -> str:
-    """Convert an absolute path to a relative path suitable for SARIF.
-
-    GitHub Code Scanning requires relative paths from the repo root.
-    Absolute paths cause "No summary of scanned files" in the Security tab.
-    For dependency findings on a directory, points to the manifest of the
-    finding's own ecosystem (so maven/go/cargo findings don't all collapse onto
-    the first manifest), falling back to any present manifest.
-    """
-
-    p = Path(path)
-    # If it's a directory (e.g., project root from --self-scan), point to manifest
-    if p.is_dir():
-        if ecosystem:
-            for manifest in _ECOSYSTEM_MANIFESTS.get(ecosystem.lower(), ()):
-                if (p / manifest).exists():
-                    return manifest
-        for manifest in ("pyproject.toml", "package.json", "go.mod", "Cargo.toml", "requirements.txt", "pom.xml"):
-            if (p / manifest).exists():
-                return manifest
-        return "pyproject.toml"  # default fallback for Python projects
-
-    # If it's an absolute path, try to make it relative to cwd
-    if p.is_absolute():
-        try:
-            return str(p.relative_to(Path.cwd()))
-        except ValueError:
-            # Can't make relative — extract just the filename
-            return p.name
-
-    return path
-
-
-def _sanitize_sarif_property(value: Any) -> Any:
-    """Apply final defensive redaction before data leaves via SARIF.
-
-    Property bags carry arbitrary nested evidence — scanner payloads, runtime
-    capture, provenance — so they keep the conservative tier-A allowlist.
-    """
-    sanitized = sanitize_sensitive_payload(value, max_str_len=1000)
-    if isinstance(sanitized, str):
-        return None
-    return redact_for_persistence({"details": sanitized}, EvidenceTier.SAFE_TO_STORE).get("details")
-
-
 def _sanitize_scanner_text(field_name: str, value: Any, *, fallback: str = "") -> str:
     """Redact scanner free text that may quote the scanned workspace.
 
@@ -250,36 +125,25 @@ def _sanitize_scanner_text(field_name: str, value: Any, *, fallback: str = "") -
     return str(redacted)
 
 
-def _cis_remediation_text(remediation: Any) -> str:
-    """Flatten a CIS remediation dict into one sanitized guidance line."""
-    if not isinstance(remediation, dict):
-        return ""
-    parts = [sanitize_advisory_text("recommendation", remediation.get(key)) for key in ("fix_cli", "fix_console")]
-    return " ".join(part for part in parts if part)
-
-
 def _exposure_related_locations(exposure_path: dict[str, Any]) -> list[dict]:
-    """Project an ExposurePath spine into SARIF relatedLocations.
-
-    Each hop becomes a logicalLocation so SARIF viewers can render the
-    agent → server → package → CVE → tool trust chain alongside the result.
-    """
+    """Project an ExposurePath spine plus its tool/credential side nodes into SARIF relatedLocations."""
 
     hops = [hop for hop in (exposure_path.get("hops") or []) if isinstance(hop, str) and hop]
-    # Side nodes (tools and credential references) remain outside the primary
-    # topology spine, but SARIF logical locations must retain the full bounded
-    # exposure context for viewers and downstream automation.
     nodes = [node for node in (exposure_path.get("nodeIds") or []) if isinstance(node, str) and node]
     locations = list(dict.fromkeys([*hops, *nodes]))
+    raw_labels = exposure_path.get("nodeLabels")
+    labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     related: list[dict] = []
     for index, hop in enumerate(locations):
         kind, _, name = hop.partition(":")
+        kind = {"vuln": "finding", "cred": "credential"}.get(kind, kind)  # kinds SARIF consumers already read
+        name = str(labels.get(hop) or name.rsplit(":", 1)[-1])
         related.append(
             {
                 "id": index,
                 "logicalLocations": [
                     {
-                        "fullyQualifiedName": sanitize_advisory_text("title", hop, fallback=hop),
+                        "fullyQualifiedName": sanitize_advisory_text("node_id", hop, fallback=hop),
                         "kind": sanitize_advisory_text("title", kind or "node", fallback="node"),
                     }
                 ],
@@ -302,62 +166,6 @@ def _trust_assessment_sarif_property(data: dict[str, Any]) -> dict[str, str]:
     return {field: str(data[field]) for field in allowed_fields if data.get(field) is not None}
 
 
-def _build_run_taxonomies(results: list[dict]) -> list[dict]:
-    """Build SARIF run-level taxonomies from per-result framework tags."""
-    tags_by_property: dict[str, set[str]] = {key: set() for key in _FRAMEWORK_TAXONOMY_META}
-    for result in results:
-        properties = result.get("properties") or {}
-        if not isinstance(properties, dict):
-            continue
-        for property_name in tags_by_property:
-            raw_tags = properties.get(property_name) or []
-            if isinstance(raw_tags, str):
-                raw_tags = [raw_tags]
-            if isinstance(raw_tags, list):
-                tags_by_property[property_name].update(str(tag) for tag in raw_tags if str(tag).strip())
-
-    taxonomies: list[dict] = []
-    for property_name, tags in tags_by_property.items():
-        if not tags:
-            continue
-        name, full_name, uri = _FRAMEWORK_TAXONOMY_META[property_name]
-        taxonomies.append(
-            {
-                "name": name,
-                "fullName": full_name,
-                "informationUri": uri,
-                # Honesty: agent-bom's finding→control mappings are its own
-                # asserted judgment of which control a finding evidences, not an
-                # authority-published crosswalk. Label the provenance so SARIF
-                # consumers never read these as official. taxa carry control IDs
-                # only (name == id) — no copyrighted control-title text.
-                "properties": {
-                    "agent-bom:mappingProvenance": "vendor-asserted",
-                    "agent-bom:mappingProvenanceNote": (
-                        "Finding-to-control mappings are agent-bom's own asserted judgment of which "
-                        "control a finding evidences, not an authority-published crosswalk."
-                    ),
-                },
-                "taxa": [{"id": tag, "name": tag} for tag in sorted(tags)],
-            }
-        )
-    return taxonomies
-
-
-def _taxonomies_as_tool_extensions(taxonomies: list[dict]) -> list[dict]:
-    """Expose framework catalogs as SARIF tool extensions for catalog readers."""
-    extensions: list[dict] = []
-    for taxonomy in taxonomies:
-        extension = {
-            "name": taxonomy["name"],
-            "fullName": taxonomy.get("fullName", taxonomy["name"]),
-            "informationUri": taxonomy.get("informationUri", ""),
-            "taxa": taxonomy.get("taxa", []),
-        }
-        extensions.append(extension)
-    return extensions
-
-
 _GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 
 # Map agent-bom suppression states onto the SARIF 2.1.0 suppression.status enum.
@@ -366,6 +174,7 @@ _SARIF_SUPPRESSION_STATUS = {
     "acknowledged": "accepted",
     "resolved": "accepted",
     "approved": "accepted",
+    "vex": "accepted",
     "risk_accepted": "accepted",
     "under_review": "underReview",
     "pending": "underReview",
@@ -415,82 +224,6 @@ def _suppression_entries(source: object) -> list[dict]:
     if properties:
         entry["properties"] = properties
     return [entry]
-
-
-def _framework_taxa_references(properties: dict[str, Any]) -> list[dict]:
-    """Build result-level SARIF taxa references for declared framework taxonomies."""
-    refs: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-    for property_name, (taxonomy_name, _full_name, _uri) in _FRAMEWORK_TAXONOMY_META.items():
-        raw_tags = properties.get(property_name) or []
-        if isinstance(raw_tags, str):
-            raw_tags = [raw_tags]
-        if not isinstance(raw_tags, list):
-            continue
-        for raw_tag in raw_tags:
-            tag = str(raw_tag).strip()
-            if not tag:
-                continue
-            key = (taxonomy_name, tag)
-            if key in seen:
-                continue
-            seen.add(key)
-            refs.append({"id": tag, "toolComponent": {"name": taxonomy_name}})
-    return refs
-
-
-# Cloud providers whose CIS benchmark failures are emitted by the dedicated CIS
-# loop in to_sarif() with per-check rule IDs + structured remediation. The
-# unified non-CVE loop skips these so each failed check yields exactly one SARIF
-# result (no duplicate ruleId+location) in the GitHub Security tab. databricks
-# CIS and snowflake governance findings have no dedicated loop, so they keep
-# flowing through the unified path.
-_DEDICATED_CIS_BENCHMARKS: tuple[tuple[str, str], ...] = (
-    ("aws", "cis_benchmark_data"),
-    ("azure", "azure_cis_benchmark_data"),
-    ("gcp", "gcp_cis_benchmark_data"),
-    ("snowflake", "snowflake_cis_benchmark_data"),
-)
-_DEDICATED_CIS_PROVIDERS = frozenset(provider for provider, _ in _DEDICATED_CIS_BENCHMARKS)
-
-
-def _finding_artifact_uri(report: AIBOMReport, finding: Finding) -> str:
-    """Resolve a SARIF artifact URI from unified finding + report agent inventory."""
-    ecosystem = package_ecosystem(finding) or None
-    if finding.affected_agents:
-        agents_by_name = {agent.name: agent for agent in report.agents}
-        first_agent = finding.affected_agents[0]
-        agent = agents_by_name.get(str(first_agent))
-        config_path = getattr(agent, "config_path", None) if agent else None
-        if config_path:
-            return _to_relative_path(str(config_path), ecosystem=ecosystem)
-    if finding.asset.location:
-        return _to_relative_path(str(finding.asset.location), ecosystem=ecosystem)
-    return _to_relative_path("unknown", ecosystem=ecosystem)
-
-
-def _package_manifest_location(finding: Finding) -> tuple[str, int] | None:
-    """Return the canonical package declaration location carried by a finding."""
-    provenance = evidence(finding, "package_version_provenance", {})
-    if not isinstance(provenance, dict):
-        return None
-    entries = provenance.get("evidence")
-    if not isinstance(entries, list):
-        return None
-    ecosystem = package_ecosystem(finding) or None
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        path = entry.get("source_file") or entry.get("path")
-        line = entry.get("line")
-        if isinstance(path, str) and path and isinstance(line, int) and line > 0:
-            # Persisted version evidence intentionally reduces absolute paths to
-            # ``<path:basename>``. SARIF needs the safe basename as its artifact
-            # URI, never the original host path.
-            if path.startswith("<path:") and path.endswith(">"):
-                path = path[6:-1]
-            return _to_relative_path(path, ecosystem=ecosystem), line
-    return None
 
 
 def _agent_discovery_provenance_from_report(report: AIBOMReport, agent_names: list[str]) -> list[Any]:
@@ -550,7 +283,7 @@ def _kev_date_properties(finding: Finding) -> dict[str, str]:
     so SARIF emitting only the boolean was a per-format enrichment drop.
     """
     props: dict[str, str] = {}
-    for key in ("kev_date_added", "kev_due_date"):
+    for key in ("kev_date_added", "kev_due_date", "epss_cve_id", "kev_cve_id"):
         value = evidence(finding, key, "")
         if isinstance(value, str) and value.strip():
             props[key] = value.strip()
@@ -628,15 +361,43 @@ def _ai_assessment_result_properties(assessment: Any) -> dict[str, Any]:
     JSON side-block.
     """
     props: dict[str, Any] = {
+        "agent-bom:ai_advisory": True,
+        "agent-bom:ai_verdict": assessment.verdict,
         "agent-bom:ai_classification": assessment.classification,
         "agent-bom:ai_confidence": assessment.confidence,
         "agent-bom:ai_false_positive_likelihood": assessment.false_positive_likelihood,
+        "agent-bom:ai_guard_applied": assessment.guard_applied,
+        "agent-bom:ai_model": assessment.provenance.model,
+        "agent-bom:ai_model_digest": assessment.provenance.model_digest,
+        "agent-bom:ai_generated_at": assessment.provenance.generated_at.isoformat(),
     }
     rationale = (assessment.rationale or "").strip()
     if rationale:
         props["agent-bom:ai_rationale"] = _sanitize_scanner_text("description", rationale, fallback="")
     if assessment.suggested_controls:
         props["agent-bom:ai_suggested_controls"] = list(assessment.suggested_controls)
+    return props
+
+
+def _package_provenance_properties(finding: Finding) -> dict[str, Any]:
+    props: dict[str, Any] = {}
+    package_provenance = evidence(finding, "package_discovery_provenance")
+    if package_provenance:
+        props["package_discovery_provenance"] = _sanitize_sarif_property(package_provenance)
+    version_provenance = evidence(finding, "package_version_provenance")
+    if version_provenance is not None:
+        props["package_version_provenance"] = _sanitize_sarif_property(version_provenance)
+    for verdict_key in (
+        "package_integrity_verified",
+        "package_provenance_attested",
+        "package_provenance_source",
+        "package_provenance_status",
+    ):
+        # --verify-integrity verdict. Omitted when the check never ran, so a
+        # missing key never reads as "verification failed".
+        verdict_value = evidence(finding, verdict_key, None)
+        if verdict_value is not None:
+            props[verdict_key] = verdict_value
     return props
 
 
@@ -650,6 +411,7 @@ def _cve_sarif_result(
     pkg_name: str,
     pkg_version: str,
     ai_assessment: Any = None,
+    source_index: SourceIndex | None = None,
 ) -> dict:
     exposure_path = exposure_path_for_report_finding(finding, rank=rank)
     affected = ", ".join(str(name) for name in finding.affected_agents)
@@ -661,49 +423,33 @@ def _cve_sarif_result(
     if exposure_chain:
         message_text += f" Exposure path: {exposure_chain}. Blast radius: {exposure_path_blast_summary(exposure_path)}."
 
-    manifest_location = _package_manifest_location(finding)
-    config_path, start_line = manifest_location or (_finding_artifact_uri(report, finding), 1)
-    fp_input = f"{rule_id}:{pkg_name}:{pkg_version}:{config_path}"
+    config_path, start_line = finding_package_location(finding, source_index or {})
+    scanned_artifact = finding_image_reference(finding, report)
+    fp_input = f"{rule_id}:{pkg_name}:{pkg_version}:{identity_uri(config_path, report)}"
     kind = "informational" if sev == Severity.NONE else "fail"
     result: dict = {
         "ruleId": rule_id,
         "level": level,
         "kind": kind,
         "message": {"text": sanitize_advisory_text("title", message_text, fallback=f"{rule_id} package vulnerability")},
-        **_sarif_fingerprint_fields(stable_input=fp_input, artifact_uri=config_path, start_line=start_line),
-        "locations": [
-            {
-                "physicalLocation": {
-                    "artifactLocation": {"uri": config_path, "uriBaseId": "%SRCROOT%"},
-                    "region": {"startLine": start_line, "startColumn": 1},
-                },
-            }
-        ],
+        **_sarif_fingerprint_fields(stable_input=fp_input),
+        "locations": [_sarif_location(config_path, start_line, scanned_artifact=scanned_artifact)],
     }
     related_locations = _exposure_related_locations(exposure_path)
     if related_locations:
         result["relatedLocations"] = related_locations
-    # Ownership + remediation SLA (single source of truth in agent_bom.graph.sla). The
-    # scan-completion time anchors the deadline when the finding carries no
-    # first-seen history, matching the JSON report spine.
-    from agent_bom.graph.sla import finding_owner
-    from agent_bom.graph.sla import sla_due_at as _compute_sla_due_at
-
-    finding_sla_due_at = finding.sla_due_at or _compute_sla_due_at(
-        finding.effective_severity(),
-        finding.first_seen or report.generated_at.isoformat(),
-        kev_due_date=evidence(finding, "kev_due_date"),
-    )
     result_properties: dict[str, Any] = {
         "advisory_id": rule_id,
         "asset_canonical_id": finding.asset.stable_id,
         "occurrence_id": finding.id,
         "canonical_id": finding.id,
-        "owner": finding_owner(finding.owner),
-        "sla_due_at": finding_sla_due_at,
-        "blast_score": finding.risk_score,
+        **export_workflow_fields(finding, report.generated_at),
+        **({"blast_score": finding.risk_score} if finding.risk_score is not None else {"risk_score_status": "not_assessed"}),
         "match_confidence_tier": evidence(finding, "match_confidence_tier"),
+        **severity_provenance_properties(finding),
+        **({"atlas_mapping_evidence": evidence(finding, "atlas_mapping_evidence")} if evidence(finding, "atlas_mapping_evidence") else {}),
         "cve_ids": _cve_ids_for_finding(finding),
+        "cwe_ids": list(finding.cwe_ids),
         "exposure_path": exposure_path,
         "exposure_chain": exposure_chain or None,
         "epss_score": finding.epss_score,
@@ -717,7 +463,7 @@ def _cve_sarif_result(
         "network_exploitable": bool(finding.network_exploitable),
         "exploit_likelihood": exploit_likelihood_value(finding),
         "exposed_credentials": list(finding.exposed_credentials),
-        "impact_category": finding.impact_category or "code-execution",
+        "impact_category": finding.impact_category,
         "attack_vector_summary": finding.attack_vector_summary,
         "reachability": finding.reachability,
         "symbol_reachability": evidence(finding, "symbol_reachability"),
@@ -732,32 +478,14 @@ def _cve_sarif_result(
         "suppressed": bool(finding.suppressed),
         "is_malicious": finding.is_malicious,
         "malicious_reason": (sanitize_advisory_text("title", finding.malicious_reason) or None) if finding.malicious_reason else None,
+        **package_basis_fields(finding.malicious_reason, finding.is_malicious),
     }
     if finding.fixed_version:
         result_properties["fixed_version"] = finding.fixed_version
-    vex_status = evidence(finding, "vex_status")
-    if vex_status:
-        result_properties["vex_status"] = vex_status
-    vex_justification = evidence(finding, "vex_justification")
-    if vex_justification:
-        result_properties["vex_justification"] = vex_justification
-    package_provenance = evidence(finding, "package_discovery_provenance")
-    if package_provenance:
-        result_properties["package_discovery_provenance"] = _sanitize_sarif_property(package_provenance)
-    version_provenance = evidence(finding, "package_version_provenance")
-    if version_provenance is not None:
-        result_properties["package_version_provenance"] = _sanitize_sarif_property(version_provenance)
-    for verdict_key in (
-        "package_integrity_verified",
-        "package_provenance_attested",
-        "package_provenance_source",
-        "package_provenance_status",
-    ):
-        # --verify-integrity verdict. Omitted when the check never ran, so a
-        # missing key never reads as "verification failed".
-        verdict_value = evidence(finding, verdict_key, None)
-        if verdict_value is not None:
-            result_properties[verdict_key] = verdict_value
+    if scanned_artifact:
+        result_properties["scanned_artifact"] = scanned_artifact
+    result_properties.update({key: value for key in ("vex_status", "vex_justification", "vex_source") if (value := evidence(finding, key))})
+    result_properties.update(_package_provenance_properties(finding))
     agent_provenance = _agent_discovery_provenance_from_report(report, list(finding.affected_agents))
     if agent_provenance:
         result_properties["agent_discovery_provenance"] = _sanitize_sarif_property(agent_provenance)
@@ -782,39 +510,25 @@ def _cve_sarif_result(
     return result
 
 
-def to_sarif(
+def _add_cve_results(
+    catalog: _SarifCatalog,
     report: AIBOMReport,
-    *,
-    exclude_unfixable: bool = False,
-    blast_radii: list[BlastRadius] | None = None,
-) -> dict:
-    """Convert report to SARIF 2.1.0 dict for GitHub Security tab.
-
-    Args:
-        exclude_unfixable: If True, skip findings where no fix is available
-            (fixed_version is None/empty). Reduces noise in GitHub Security tab
-            from CVEs that can't be acted on.
-    """
-    from agent_bom.evidence.scan_run import ScanOutcome, effective_scan_run
-    from agent_bom.output.finding_views import apply_workload_runtime_evidence_for_export
-
-    scan_run = effective_scan_run(report)
-    rules: list[dict[str, Any]] = []
-    results: list[dict[str, Any]] = []
-    seen_rule_ids: set[str] = set()
+    blast_radii: list[BlastRadius] | None,
+    exclude_unfixable: bool,
+) -> None:
     # Advisory AI-triage assessments keyed by the finding_id they describe, so
     # each is joined onto its finding's result instead of only the JSON block.
     ai_assessments_by_finding: dict[str, Any] = {
         assessment.finding_id: assessment for assessment in getattr(report, "ai_finding_assessments", []) or []
     }
 
-    # Stable-sort the CVE stream so exposure_path.rank never flips on score ties:
-    # primary key is descending unified risk, tie-broken by finding id. This keeps
-    # rank (and therefore SARIF/JSON bytes) deterministic across identical runs.
+    # Stable-sort so exposure_path.rank never flips on ties: open findings by descending risk, then
+    # suppressed ones, tie-broken by finding id, keeping SARIF/JSON bytes deterministic across runs.
     ordered_cve_findings = sorted(
         apply_workload_runtime_evidence_for_export(cve_findings(report, blast_radii)),
-        key=lambda finding: (-float(finding.risk_score or 0.0), finding.cve_id or finding.id or ""),
+        key=lambda finding: (risk_rank_key(finding), finding.cve_id or finding.id or ""),
     )
+    source_index = package_source_index(report)
     for rank, finding in enumerate(ordered_cve_findings, 1):
         rule_id = finding.cve_id or finding.id
         if not rule_id:
@@ -834,14 +548,15 @@ def to_sarif(
             level=level,
             pkg_name=pkg_name,
             pkg_version=pkg_version,
-            seen_rule_ids=seen_rule_ids,
-            rules=rules,
+            seen_rule_ids=catalog.seen_rule_ids,
+            rules=catalog.rules,
         )
-        results.append(
+        catalog.results.append(
             _cve_sarif_result(
                 report,
                 finding,
                 rank=rank,
+                source_index=source_index,
                 rule_id=rule_id,
                 level=level,
                 pkg_name=pkg_name,
@@ -850,432 +565,172 @@ def to_sarif(
             )
         )
 
-    # Unified non-CVE findings, including MCP intelligence/blocklist matches.
+
+def _emitted_by_dedicated_loop(finding: Finding, evidence: dict[str, Any]) -> bool:
+    """True when a unified finding is emitted by a richer family-specific loop instead."""
+    # Package CVEs are emitted by the blast-radius loop above; an imported
+    # advisory with no resolvable package has no blast radius, so it flows here.
+    if finding.finding_type == FindingType.CVE and evidence.get("package_resolution") != "unresolved":
+        return True
+    # Cloud CIS benchmark failures for the dedicated-loop providers are
+    # emitted once below with richer per-check rule IDs + structured
+    # remediation. Skip them here so a failed check is not double-counted in
+    # the GitHub Security tab. databricks CIS + snowflake governance have no
+    # dedicated loop, so they still flow through this unified path.
+    if (
+        finding.finding_type == FindingType.CIS_FAIL
+        and evidence.get("benchmark") == "CIS"
+        and evidence.get("provider") in _DEDICATED_CIS_PROVIDERS
+    ):
+        return True
+    # IaC misconfigurations are emitted once below by the dedicated IaC loop
+    # with richer per-rule rule IDs + line numbers. They now also flow through
+    # report.to_findings() (for exec totals + the severity gate), carrying an
+    # ``iac`` evidence marker; skip them here to keep each IaC finding to
+    # exactly one SARIF result.
+    return bool(finding.finding_type in {FindingType.CIS_FAIL, FindingType.IAC_MISCONFIGURATION} and evidence.get("iac"))
+
+
+def _unified_finding_rule(finding: Finding, rule_id: str, level: str, security_severity: str) -> dict[str, Any]:
+    description = _sanitize_scanner_text(
+        "description",
+        finding.description,
+        fallback=sanitize_advisory_text("title", finding.title or finding.finding_type.value),
+    )
+    finding_rule: dict[str, Any] = {
+        "id": rule_id,
+        "shortDescription": {
+            "text": sanitize_advisory_text(
+                "title",
+                finding.title,
+                fallback=finding.finding_type.value.replace("_", " ").title(),
+            )
+        },
+        "fullDescription": {"text": description},
+        "helpUri": _UNIFIED_RULE_HELP_URI,
+        "defaultConfiguration": {"level": level},
+        "properties": _unified_rule_properties(finding, security_severity),
+    }
+    help_body = advisory_help(
+        description,
+        remediation=_sanitize_scanner_text("recommendation", finding.remediation_guidance),
+    )
+    if help_body:
+        finding_rule["help"] = help_body
+    return finding_rule
+
+
+def _sast_result_properties(finding: Finding, evidence: dict[str, Any]) -> dict[str, Any]:
+    if finding.finding_type != FindingType.SAST:
+        return {}
+    return {
+        **{key: sanitize_text(value, max_len=500) for key in ("category", "entrypoint", "sink", "source") if (value := evidence.get(key))},
+        **{
+            key: [sanitize_text(item, max_len=500) for item in value]
+            for key in ("call_path", "detector_categories")
+            if isinstance((value := evidence.get(key)), list)
+        },
+    }
+
+
+def _unified_finding_properties(finding: Finding, rule_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "advisory_id": rule_id,
+        **severity_provenance_properties(finding),
+        "cwe_ids": list(finding.cwe_ids),
+        "asset_canonical_id": finding.asset.stable_id,
+        "occurrence_id": finding.id,
+        "canonical_id": finding.id,
+        **({"risk_score": finding.risk_score} if finding.risk_score is not None else {"risk_score_status": "not_assessed"}),
+        "asset_type": finding.asset.asset_type,
+        "asset_name": sanitize_advisory_text("title", finding.asset.name, fallback=finding.asset.asset_type),
+        "evidence": _sanitize_sarif_property(finding.evidence),
+        "remediation_guidance": _sanitize_sarif_property(finding.remediation_guidance),
+        "is_malicious": finding.is_malicious,
+        "malicious_reason": (sanitize_advisory_text("title", finding.malicious_reason) or None) if finding.malicious_reason else None,
+        **package_basis_fields(finding.malicious_reason, finding.is_malicious),
+        # Structured reach lists + AI-native context (unified Finding parity).
+        "affected_servers": list(finding.affected_servers),
+        "affected_agents": list(finding.affected_agents),
+        "exposed_credentials": list(finding.exposed_credentials),
+        "exposed_tools": list(finding.exposed_tools),
+        "ai_risk_context": finding.ai_risk_context,
+        "ai_summary": finding.ai_summary,
+        "attack_vector_summary": finding.attack_vector_summary,
+        "suppressed": finding.suppressed,
+        **_sast_result_properties(finding, evidence),
+        **(
+            {
+                "workload_runtime_evidence": _sanitize_sarif_property(finding.workload_runtime_evidence),
+            }
+            if isinstance(getattr(finding, "workload_runtime_evidence", None), dict) and finding.workload_runtime_evidence
+            else {}
+        ),
+    }
+
+
+def _unified_finding_result(finding: Finding, rule_id: str, level: str, evidence: dict[str, Any], report: AIBOMReport) -> dict[str, Any]:
+    file_path = finding_file_uri(finding, report)
+    raw_start_line = finding.evidence.get("line_number") or finding.evidence.get("line") or finding.evidence.get("source_line")
+    start_line = raw_start_line if isinstance(raw_start_line, int) and raw_start_line > 0 else 1
+    fp_input = unified_identity(finding, rule_id, file_path, report)
+    finding_result: dict = {
+        "ruleId": rule_id,
+        "level": level,
+        "kind": "fail" if level in {"error", "warning"} else "informational",
+        "message": {
+            "text": sanitize_advisory_text(
+                "title",
+                finding.title,
+                fallback=_sanitize_scanner_text("description", finding.description, fallback=finding.finding_type.value),
+            )
+        },
+        **_sarif_fingerprint_fields(stable_input=fp_input),
+        "properties": {**_unified_finding_properties(finding, rule_id, evidence), **export_workflow_fields(finding, report.generated_at)},
+    }
+    if file_path is not None:
+        finding_result["locations"] = [_sarif_location(file_path, start_line)]
+    else:
+        asset_name = sanitize_advisory_text("title", finding.asset.name, fallback=finding.asset.asset_type)
+        finding_result["locations"] = [{"logicalLocations": [{"name": asset_name, "kind": finding.asset.asset_type}]}]
+    suppressions = _suppression_entries(finding)
+    if suppressions:
+        finding_result["suppressions"] = suppressions
+    return finding_result
+
+
+def _add_unified_finding_results(catalog: _SarifCatalog, report: AIBOMReport) -> None:
+    """Unified non-CVE findings, including MCP intelligence/blocklist matches."""
     for finding in apply_workload_runtime_evidence_for_export(list(report.to_findings())):
-        if finding.finding_type == FindingType.CVE:
-            continue
-        # Cloud CIS benchmark failures for the dedicated-loop providers are
-        # emitted once below with richer per-check rule IDs + structured
-        # remediation. Skip them here so a failed check is not double-counted in
-        # the GitHub Security tab. databricks CIS + snowflake governance have no
-        # dedicated loop, so they still flow through this unified path.
         evidence = finding.evidence if isinstance(finding.evidence, dict) else {}
-        if (
-            finding.finding_type == FindingType.CIS_FAIL
-            and evidence.get("benchmark") == "CIS"
-            and evidence.get("provider") in _DEDICATED_CIS_PROVIDERS
-        ):
-            continue
-        # IaC misconfigurations are emitted once below by the dedicated IaC loop
-        # with richer per-rule rule IDs + line numbers. They now also flow through
-        # report.to_findings() (for exec totals + the severity gate), carrying an
-        # ``iac`` evidence marker; skip them here to keep each IaC finding to
-        # exactly one SARIF result.
-        if finding.finding_type == FindingType.CIS_FAIL and evidence.get("iac"):
+        if _emitted_by_dedicated_loop(finding, evidence):
             continue
         rule_id = _unified_finding_rule_id(finding)
         level, security_severity = _sarif_severity(finding.severity or "medium")
-        if rule_id not in seen_rule_ids:
-            seen_rule_ids.add(rule_id)
-            description = _sanitize_scanner_text(
-                "description",
-                finding.description,
-                fallback=sanitize_advisory_text("title", finding.title or finding.finding_type.value),
-            )
-            finding_rule: dict[str, Any] = {
-                "id": rule_id,
-                "shortDescription": {
-                    "text": sanitize_advisory_text(
-                        "title",
-                        finding.title,
-                        fallback=finding.finding_type.value.replace("_", " ").title(),
-                    )
-                },
-                "fullDescription": {"text": description},
-                "helpUri": _UNIFIED_RULE_HELP_URI,
-                "defaultConfiguration": {"level": level},
-                "properties": {
-                    "security-severity": security_severity,
-                    "source": finding.source.value,
-                    "finding_type": finding.finding_type.value,
-                },
-            }
-            help_body = advisory_help(
-                description,
-                remediation=_sanitize_scanner_text("recommendation", finding.remediation_guidance),
-            )
-            if help_body:
-                finding_rule["help"] = help_body
-            rules.append(finding_rule)
+        if catalog.claim_rule(rule_id):
+            catalog.rules.append(_unified_finding_rule(finding, rule_id, level, security_severity))
+        elif finding.cwe_ids:
+            _merge_rule_cwe_tags(catalog.rules, rule_id, finding.cwe_ids)
+        catalog.results.append(_unified_finding_result(finding, rule_id, level, evidence, report))
+    number_repeated_identities(catalog.results)
 
-        file_path = (
-            _to_relative_path(
-                finding.asset.location,
-                _ecosystem_from_purl(finding.asset.identifier),
-            )
-            if finding.asset.location
-            else None
-        )
-        raw_start_line = finding.evidence.get("line_number") or finding.evidence.get("line")
-        start_line = raw_start_line if isinstance(raw_start_line, int) and raw_start_line > 0 else 1
-        fingerprint_uri = file_path or f"{finding.asset.asset_type}:{finding.asset.stable_id}"
-        fp_input = f"{finding.id}:{fingerprint_uri}:{finding.asset.stable_id}"
-        fingerprint_fields = _sarif_fingerprint_fields(
-            stable_input=fp_input,
-            artifact_uri=fingerprint_uri,
-            start_line=start_line,
-        )
-        if file_path is None:
-            fingerprint_fields.pop("partialFingerprints", None)
-        finding_result: dict = {
-            "ruleId": rule_id,
-            "level": level,
-            "kind": "fail" if level in {"error", "warning"} else "informational",
-            "message": {
-                "text": sanitize_advisory_text(
-                    "title",
-                    finding.title,
-                    fallback=_sanitize_scanner_text("description", finding.description, fallback=finding.finding_type.value),
-                )
-            },
-            **fingerprint_fields,
-            "properties": {
-                "advisory_id": rule_id,
-                "asset_canonical_id": finding.asset.stable_id,
-                "occurrence_id": finding.id,
-                "canonical_id": finding.id,
-                "risk_score": finding.risk_score,
-                "asset_type": finding.asset.asset_type,
-                "asset_name": sanitize_advisory_text("title", finding.asset.name, fallback=finding.asset.asset_type),
-                "evidence": _sanitize_sarif_property(finding.evidence),
-                "remediation_guidance": _sanitize_sarif_property(finding.remediation_guidance),
-                "is_malicious": finding.is_malicious,
-                "malicious_reason": (sanitize_advisory_text("title", finding.malicious_reason) or None)
-                if finding.malicious_reason
-                else None,
-                # Structured reach lists + AI-native context (unified Finding parity).
-                "affected_servers": list(finding.affected_servers),
-                "affected_agents": list(finding.affected_agents),
-                "exposed_credentials": list(finding.exposed_credentials),
-                "exposed_tools": list(finding.exposed_tools),
-                "ai_risk_context": finding.ai_risk_context,
-                "ai_summary": finding.ai_summary,
-                "attack_vector_summary": finding.attack_vector_summary,
-                "suppressed": finding.suppressed,
-                **(
-                    {
-                        key: sanitize_text(value, max_len=500)
-                        for key in ("category", "entrypoint", "sink", "source")
-                        if (value := evidence.get(key))
-                    }
-                    if finding.finding_type == FindingType.SAST
-                    else {}
-                ),
-                **(
-                    {
-                        key: [sanitize_text(item, max_len=500) for item in value]
-                        for key in ("call_path", "detector_categories")
-                        if isinstance((value := evidence.get(key)), list)
-                    }
-                    if finding.finding_type == FindingType.SAST
-                    else {}
-                ),
-                **(
-                    {
-                        "workload_runtime_evidence": _sanitize_sarif_property(finding.workload_runtime_evidence),
-                    }
-                    if isinstance(getattr(finding, "workload_runtime_evidence", None), dict) and finding.workload_runtime_evidence
-                    else {}
-                ),
-            },
-        }
-        if file_path is not None:
-            finding_result["locations"] = [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": file_path, "uriBaseId": "%SRCROOT%"},
-                        "region": {"startLine": start_line, "startColumn": 1},
-                    },
-                }
-            ]
-        else:
-            finding_result["locations"] = [
-                {
-                    "logicalLocations": [
-                        {
-                            "name": sanitize_advisory_text(
-                                "title",
-                                finding.asset.name,
-                                fallback=finding.asset.asset_type,
-                            ),
-                            "kind": finding.asset.asset_type,
-                        }
-                    ]
-                }
-            ]
-        suppressions = _suppression_entries(finding)
-        if suppressions:
-            finding_result["suppressions"] = suppressions
-        results.append(finding_result)
 
-    # IaC misconfiguration findings (Dockerfile, K8s, Terraform, CloudFormation)
-    iac_data = getattr(report, "iac_findings_data", None)
-    if iac_data:
-        for iac_finding in iac_data.get("findings", []):
-            sev = iac_finding.get("severity", "medium").lower()
-            rule_id = f"iac/{iac_finding.get('rule_id', 'unknown')}"
-            level, security_severity = _sarif_severity(sev)
-            file_path = _to_relative_path(iac_finding.get("file_path", "unknown") or "unknown")
-            line_num = iac_finding.get("line_number") or 1
-
-            if rule_id not in seen_rule_ids:
-                seen_rule_ids.add(rule_id)
-                description = sanitize_advisory_text(
-                    "description",
-                    iac_finding.get("message"),
-                    fallback=sanitize_advisory_text("title", iac_finding.get("title", rule_id), fallback=rule_id),
-                )
-                iac_rule: dict[str, Any] = {
-                    "id": rule_id,
-                    "shortDescription": {"text": sanitize_advisory_text("title", iac_finding.get("title", rule_id), fallback=rule_id)},
-                    "fullDescription": {"text": description},
-                    "defaultConfiguration": {"level": level},
-                    "properties": {
-                        "security-severity": security_severity,
-                        "category": iac_finding.get("category", "iac"),
-                        "compliance": iac_finding.get("compliance", []),
-                    },
-                }
-                help_body = advisory_help(
-                    description,
-                    remediation=sanitize_advisory_text("recommendation", iac_finding.get("remediation")),
-                )
-                if help_body:
-                    iac_rule["help"] = help_body
-                rules.append(iac_rule)
-
-            fp_input = f"{rule_id}:{file_path}:{line_num}"
-            results.append(
-                {
-                    "ruleId": rule_id,
-                    "level": level,
-                    "kind": "fail",
-                    "message": {
-                        "text": sanitize_advisory_text(
-                            "description",
-                            iac_finding.get("message"),
-                            fallback=sanitize_advisory_text("title", iac_finding.get("title", "IaC misconfiguration")),
-                        )
-                    },
-                    **_sarif_fingerprint_fields(stable_input=fp_input, artifact_uri=file_path, start_line=line_num),
-                    "locations": [
-                        {
-                            "physicalLocation": {
-                                "artifactLocation": {"uri": file_path, "uriBaseId": "%SRCROOT%"},
-                                "region": {"startLine": line_num, "startColumn": 1},
-                            },
-                        }
-                    ],
-                }
-            )
-
-    # AI inventory findings (shadow AI, deprecated models, API keys, invisible Unicode)
-    ai_inv = getattr(report, "ai_inventory_data", None)
-    if ai_inv:
-        for comp in ai_inv.get("components", []):
-            sev = comp.get("severity", "info")
-            if sev not in ("critical", "high", "medium"):
-                continue  # only actionable findings in SARIF
-            comp_type = comp.get("type", "unknown")
-            # Redact credential fragments — never embed key material in SARIF
-            raw_name = comp.get("name", "")
-            name = "[REDACTED]" if comp_type == "api_key" else raw_name
-            rule_id = f"ai-inventory/{comp_type}/{name}"
-            level, security_severity = _sarif_severity(sev)
-
-            if rule_id not in seen_rule_ids:
-                seen_rule_ids.add(rule_id)
-                description = sanitize_advisory_text(
-                    "description",
-                    comp.get("description", ""),
-                    fallback=f"AI component finding: {name}",
-                )
-                ai_rule: dict[str, Any] = {
-                    "id": rule_id,
-                    "shortDescription": {"text": sanitize_advisory_text("title", f"{sev.upper()}: {comp_type.replace('_', ' ')} - {name}")},
-                    "fullDescription": {"text": description},
-                    "defaultConfiguration": {"level": level},
-                    "properties": {"security-severity": security_severity},
-                }
-                help_body = advisory_help(
-                    description,
-                    remediation=sanitize_advisory_text("recommendation", comp.get("recommendation")),
-                )
-                if help_body:
-                    ai_rule["help"] = help_body
-                rules.append(ai_rule)
-
-            file_path = _to_relative_path(comp.get("file", "unknown") or "unknown")
-            line_num = int(comp.get("line", 1) or 1)
-            fp_input = f"{rule_id}:{file_path}:{line_num}"
-            desc = sanitize_advisory_text("description", comp.get("description", ""), fallback=f"{comp_type.replace('_', ' ')}: {name}")
-            results.append(
-                {
-                    "ruleId": rule_id,
-                    "level": level,
-                    "kind": "fail",
-                    "message": {"text": desc},
-                    **_sarif_fingerprint_fields(stable_input=fp_input, artifact_uri=file_path, start_line=line_num),
-                    "locations": [
-                        {
-                            "physicalLocation": {
-                                "artifactLocation": {"uri": file_path, "uriBaseId": "%SRCROOT%"},
-                                "region": {"startLine": comp.get("line", 1), "startColumn": 1},
-                            },
-                        }
-                    ],
-                }
-            )
-
-    # CIS benchmark findings (AWS / Azure / GCP / Snowflake). Each failed
-    # check emits a SARIF result with the structured remediation dict
-    # (issue #665) in ``properties.remediation`` so GitHub Code Scanning
-    # and downstream SARIF consumers can surface fix guidance per finding.
-    from agent_bom.cloud.cis_remediation import fail_closed_cis_bundle
-
-    for cloud_key, data_attr in _DEDICATED_CIS_BENCHMARKS:
-        bundle = getattr(report, data_attr, None)
-        if not bundle:
-            continue
-        bundle = fail_closed_cis_bundle(bundle, cloud=cloud_key)
-        for check in bundle.get("checks", []):
-            if check.get("status") != "fail":
-                continue
-            # Matches `cis_check_to_finding`: a control that reports no severity
-            # is unrated, not medium. Defaulting to a rated band here published
-            # the check to GitHub as Medium while every summary built from the
-            # unified stream called the same check unrated.
-            cis_severity = str(check.get("severity") or "unknown").lower()
-            check_id = check.get("check_id") or "unknown"
-            rule_id = f"cis/{cloud_key}/{check_id}"
-            level, security_severity = _sarif_severity(cis_severity)
-            remediation = check.get("remediation") or {}
-            title = check.get("title") or rule_id
-            help_uri = sanitize_url(str(remediation.get("docs") or "")) or ""
-
-            if rule_id not in seen_rule_ids:
-                seen_rule_ids.add(rule_id)
-                recommendation = sanitize_advisory_text(
-                    "recommendation",
-                    check.get("recommendation"),
-                    fallback=sanitize_advisory_text("title", title, fallback=rule_id),
-                )
-                cis_rule: dict = {
-                    "id": rule_id,
-                    "shortDescription": {
-                        "text": sanitize_advisory_text(
-                            "title",
-                            f"{cis_severity.upper()}: CIS {cloud_key.upper()} {check_id} - {title}",
-                            fallback=rule_id,
-                        )
-                    },
-                    "fullDescription": {"text": recommendation},
-                    "defaultConfiguration": {"level": level},
-                    "properties": {
-                        "security-severity": security_severity,
-                        "tags": ["cis", cloud_key, "compliance"],
-                        "cis_section": check.get("cis_section") or "",
-                    },
-                }
-                if help_uri:
-                    cis_rule["helpUri"] = help_uri
-                help_body = advisory_help(
-                    recommendation,
-                    remediation=_cis_remediation_text(remediation),
-                    reference_uri=help_uri,
-                )
-                if help_body:
-                    cis_rule["help"] = help_body
-                rules.append(cis_rule)
-
-            # Synthetic fingerprint so repeat runs produce stable IDs.
-            fp_input = f"{rule_id}:{','.join(check.get('resource_ids') or [])}"
-            artifact_uri = f"cis-{cloud_key}-benchmark"
-
-            # CIS findings are cloud-control-level, not file-level. Point
-            # at a conventional manifest so GitHub renders the result;
-            # the rich context lives in ``properties``.
-            result_props: dict = {
-                "remediation": remediation,
-                "cis_section": check.get("cis_section") or "",
-                "evidence": _sanitize_sarif_property(check.get("evidence") or ""),
-                "resource_ids": _sanitize_sarif_property(check.get("resource_ids") or []),
-            }
-            # Surface the remediation knobs flat for consumers that
-            # can't (or don't want to) read nested dicts.
-            if remediation:
-                result_props["fix_cli"] = remediation.get("fix_cli")
-                result_props["fix_console"] = remediation.get("fix_console") or ""
-                result_props["effort"] = remediation.get("effort") or "manual"
-                result_props["priority"] = remediation.get("priority") or 3
-                result_props["guardrails"] = remediation.get("guardrails") or []
-                result_props["requires_human_review"] = bool(remediation.get("requires_human_review"))
-
-            results.append(
-                {
-                    "ruleId": rule_id,
-                    "level": level,
-                    "kind": "fail",
-                    "message": {
-                        "text": sanitize_advisory_text(
-                            "title",
-                            f"CIS {cloud_key.upper()} {check_id} failed: {title}",
-                            fallback=rule_id,
-                        )
-                    },
-                    **_sarif_fingerprint_fields(stable_input=fp_input, artifact_uri=artifact_uri, start_line=1),
-                    "locations": [
-                        {
-                            "physicalLocation": {
-                                "artifactLocation": {"uri": artifact_uri, "uriBaseId": "%SRCROOT%"},
-                                "region": {"startLine": 1, "startColumn": 1},
-                            },
-                        }
-                    ],
-                    "properties": result_props,
-                }
-            )
-
-    taxonomies = _build_run_taxonomies(results)
+def _build_sarif_run(report: AIBOMReport, catalog: _SarifCatalog, scan_run: ScanRun) -> dict[str, Any]:
+    taxonomies = _build_run_taxonomies(catalog.results)
+    _compact_taxa_references(catalog.results, taxonomies)
+    cwe_taxonomy = _attach_cwe_taxonomy(catalog.results, catalog.rules)
     run: dict = {
         "tool": {
             "driver": {
                 "name": "agent-bom",
                 "version": report.tool_version,
-                "informationUri": "https://github.com/msaad00/agent-bom",
-                "rules": rules,
+                "informationUri": "https://github.com/koda-ai-studio/agent-bom",
+                "rules": catalog.rules,
             }
         },
-        "results": results,
-        "properties": {"scan_outcome": scan_run.outcome.value},
-        "invocations": [
-            {
-                "executionSuccessful": scan_run.outcome is not ScanOutcome.FAILED,
-                "toolExecutionNotifications": [
-                    {
-                        "descriptor": {"id": issue.code},
-                        "level": issue.severity,
-                        "message": {"text": sanitize_text(issue.message) or "Scan execution issue"},
-                        "properties": {
-                            "stage": issue.stage,
-                            "source": issue.source,
-                            "affectsCoverage": issue.affects_coverage,
-                        },
-                    }
-                    for issue in scan_run.issues
-                ],
-            }
-        ],
+        "results": catalog.results,
+        "properties": _sarif_run_properties(report, scan_run),
+        "invocations": [_sarif_invocation(scan_run)],
         **({"automationDetails": {"id": f"agent-bom/{report.scan_id}"}} if report.scan_id else {}),
     }
     trust_assessment = getattr(report, "trust_assessment_data", None)
@@ -1285,22 +740,45 @@ def to_sarif(
         run["taxonomies"] = taxonomies
         run["tool"]["extensions"] = _taxonomies_as_tool_extensions(taxonomies)
 
-    document = {
+    if cwe_taxonomy:
+        run.setdefault("taxonomies", []).append(cwe_taxonomy)
+        run["tool"]["driver"]["supportedTaxonomies"] = [{"name": "CWE", "guid": cwe_taxonomy["guid"]}]
+    return run
+
+
+def to_sarif(
+    report: AIBOMReport,
+    *,
+    exclude_unfixable: bool = False,
+    blast_radii: list[BlastRadius] | None = None,
+) -> dict:
+    """Convert report to SARIF 2.1.0 dict for GitHub Security tab.
+
+    ``exclude_unfixable`` omits CVEs without a known fixed version.
+    """
+    scan_run = effective_scan_run(report)
+    catalog = _SarifCatalog()
+    _add_cve_results(catalog, report, blast_radii, exclude_unfixable)
+    _add_unified_finding_results(catalog, report)
+    _add_iac_results(catalog, report)
+    _add_ai_inventory_results(catalog, report)
+    _add_cis_benchmark_results(catalog, report)
+    add_possibly_affected_sarif(catalog.rules, catalog.results, report)
+    enforce_physical_locations(catalog.results)
+    document: dict[str, Any] = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
         "version": "2.1.0",
-        "runs": [run],
+        "runs": [_build_sarif_run(report, catalog, scan_run)],
     }
+    document["runs"][0].setdefault("properties", {})["total_possibly_affected"] = report.total_possibly_affected
+    if report.enforcement_data and report.enforcement_data.get("coverage"):
+        document["runs"][0].setdefault("properties", {})["mcp_audit_coverage"] = report.enforcement_data["coverage"]
     from agent_bom.output.interop_security import sanitize_linked_document
 
     return sanitize_linked_document(document)
 
 
-def export_sarif(
-    report: AIBOMReport,
-    output_path: str,
-    *,
-    exclude_unfixable: bool = False,
-) -> None:
+def export_sarif(report: AIBOMReport, output_path: str, *, exclude_unfixable: bool = False) -> None:
     """Export report as SARIF 2.1.0 JSON file."""
     data = to_sarif(report, exclude_unfixable=exclude_unfixable)
-    Path(output_path).write_text(json.dumps(data, indent=2))
+    write_json_file(data, output_path)

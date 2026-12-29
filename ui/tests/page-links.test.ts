@@ -20,6 +20,14 @@ describe("typed page links", () => {
     expect(remediationHref({ q: "AC-2" })).toBe("/remediation?q=AC-2");
   });
 
+  it("preserves canonical compliance and snapshot filters without using text search", () => {
+    expect(findingsHref({ framework: "nist-ai-rmf", control: "GOVERN-6.1", scan: "source/1" })).toBe(
+      "/findings?scan=source%2F1&framework=nist-ai-rmf&control=GOVERN-6.1",
+    );
+    expect(remediationHref({ scan: "source/1" })).toBe("/remediation?scan=source%2F1");
+    expect(findingsHref({ control: "GOVERN-6.1" })).toBe("/findings");
+  });
+
   it("maps observed lineage entity kinds to supported graph layers", () => {
     expect(graphLayerHref("server")).toBe("/graph?layers=server");
     expect(graphLayerHref("service_account")).toBe("/graph?layers=serviceAccount");
@@ -31,5 +39,19 @@ describe("typed page links", () => {
     expect(securityGraphHref({ packageName: "requests", agent: undefined })).toBe(
       "/security-graph?lens=attack-path&package=requests",
     );
+  });
+});
+
+describe("graphLayerHref", () => {
+  it("links every layer the graph URL accepts, in either spelling", async () => {
+    const { GRAPH_URL_LAYERS, GRAPH_URL_LAYER_ALIASES } = await import("@/lib/graph-url-layers");
+    const { graphLayerHref } = await import("@/lib/page-links");
+    for (const layer of GRAPH_URL_LAYERS) {
+      expect(graphLayerHref(layer)).toBe(`/graph?layers=${layer}`);
+    }
+    for (const [alias, layer] of Object.entries(GRAPH_URL_LAYER_ALIASES)) {
+      expect(graphLayerHref(alias)).toBe(`/graph?layers=${layer}`);
+    }
+    expect(graphLayerHref("source_file")).toBe("/graph?layers=sourceFile");
   });
 });

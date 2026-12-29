@@ -8,9 +8,14 @@ from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from agent_bom.api.ai_assessment_store import get_ai_assessment_store
 from agent_bom.api.audit_log import get_audit_log, log_action
 from agent_bom.api.auth import get_key_store
 from agent_bom.api.connection_store import get_connection_store
+from agent_bom.api.finding_lifecycle_read import purge_tenant_lifecycle
+from agent_bom.api.read_models import admin as m
+from agent_bom.api.read_models import documented
+from agent_bom.api.scan_snapshot_store import purge_tenant_snapshots
 from agent_bom.api.stores import (
     _get_credential_ref_store,
     _get_exception_store,
@@ -216,6 +221,9 @@ def _delete_records(tenant_id: str) -> dict[str, int]:
     credentials = _get_credential_ref_store().list_all(tenant_id=tenant_id)
 
     deleted = {
+        "scan_snapshots": purge_tenant_snapshots(tenant_id),
+        "finding_lifecycle": purge_tenant_lifecycle(_get_store(), tenant_id),
+        "ai_assessments": get_ai_assessment_store().purge_tenant(tenant_id),
         "jobs": sum(1 for record in jobs if _get_store().delete(str(record["job_id"]), tenant_id=tenant_id)),
         "fleet_agents": sum(1 for record in fleet if _get_fleet_store().delete(record.agent_id, tenant_id=tenant_id)),
         "fleet_endpoints": sum(
@@ -223,7 +231,7 @@ def _delete_records(tenant_id: str) -> dict[str, int]:
         ),
         "gateway_policies": sum(1 for record in policies if _get_policy_store().delete_policy(record.policy_id, tenant_id=tenant_id)),
         "scan_schedules": sum(1 for record in schedules if _get_schedule_store().delete(record.schedule_id, tenant_id=tenant_id)),
-        "sources": sum(1 for record in sources if _get_source_store().delete(record.source_id)),
+        "sources": sum(1 for record in sources if _get_source_store().delete(record.source_id, tenant_id=tenant_id)),
         "exceptions": sum(1 for record in exceptions if _get_exception_store().delete(record.exception_id, tenant_id=tenant_id)),
         "cloud_connections": sum(1 for record in connections if get_connection_store().delete(tenant_id, record.id)),
         "credential_refs": sum(
@@ -237,7 +245,7 @@ def _delete_records(tenant_id: str) -> dict[str, int]:
     return deleted
 
 
-@router.get("/tenant/{tenant_id}/data", dependencies=[_dep("config")])
+@router.get("/tenant/{tenant_id}/data", **documented(m.TenantDataExportResponse), dependencies=[_dep("config")])
 def export_tenant_data(
     tenant_id: str,
     request: Request,

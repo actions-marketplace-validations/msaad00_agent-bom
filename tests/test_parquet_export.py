@@ -230,6 +230,8 @@ def test_parquet_schema_is_additive_and_versioned() -> None:
         "lifecycle_status",
         "symbol_reachability_reason",
         "runtime_dependency_chain",
+        "sla_due_at_source",
+        "malicious_basis",
     ]
     for name in (
         "finding_type",
@@ -248,9 +250,9 @@ def test_parquet_schema_is_additive_and_versioned() -> None:
     for name in _V1_COLUMNS:
         assert name in table.schema.names
     # Additive change is signalled via a schema-version bump in file metadata.
-    assert PARQUET_SCHEMA_VERSION == "4"
+    assert PARQUET_SCHEMA_VERSION == "6"
     meta = table.schema.metadata or {}
-    assert meta.get(b"agent_bom.parquet_schema_version") == b"4"
+    assert meta.get(b"agent_bom.parquet_schema_version") == b"6"
 
 
 def test_parquet_preserves_scan_provenance_and_workflow_context() -> None:
@@ -272,7 +274,7 @@ def test_parquet_preserves_scan_provenance_and_workflow_context() -> None:
 
 
 def test_parquet_requires_pyarrow(monkeypatch) -> None:
-    import agent_bom.output.parquet_fmt as parquet_fmt
+    from agent_bom.output import parquet_fmt as parquet_fmt
 
     def _boom():
         raise RuntimeError("Parquet export requires pyarrow. Install with: pip install 'agent-bom[lake]'")

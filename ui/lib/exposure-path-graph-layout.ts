@@ -5,14 +5,14 @@ import { GRAPH_ROLE_STYLE } from "@/lib/exposure-path-graph-style";
 // 2-node path must not balloon into two canvas-filling boxes). As the path
 // grows the boxes shrink toward a readable floor so the whole board stays
 // compact and no single node dominates the viewport.
-export const MAX_NODE_WIDTH = 188;
-export const MIN_NODE_WIDTH = 148;
+export const MAX_NODE_WIDTH = 176;
+export const MIN_NODE_WIDTH = 100;
 export const MAX_NODE_HEIGHT = 92;
 export const MIN_NODE_HEIGHT = 82;
 
 const MARGIN_X = 28;
-const MARGIN_Y = 30;
-const COLUMN_GAP = 132;
+const MARGIN_Y = 42;
+const COLUMN_GAP = 48;
 // Path view is always a single horizontal kill-chain. Multi-row wrap made long
 // paths look like a broken DAG (vertical connector + orphan stubs on narrow
 // boards). Long chains collapse their middle instead — see `shouldCollapsePath`.
@@ -35,8 +35,8 @@ export const MIN_READABLE_SCALE = 0.9;
 
 /**
  * Widest natural board that still fits `FIT_REFERENCE_WIDTH` without pushing
- * text under `MIN_READABLE_SCALE`. Naively shrink-to-fitting an 11-hop board
- * (3004px) into the reference width is a 0.42 scale — ~5px hop labels — so
+ * text under `MIN_READABLE_SCALE`. Shrinking a dense 11-hop board into the
+ * reference width would push relationship labels below the text floor, so
  * anything wider collapses its middle instead of scaling into illegibility.
  *
  * The budget is keyed to the reference width, not to the live container: the
@@ -116,8 +116,9 @@ export function naturalBoardWidth(hopCount: number): number {
  * boards pin the entry and end hops and summarise the middle, so the security
  * payoff is named in the first frame instead of scrolling off it.
  */
-export function shouldCollapsePath(hopCount: number): boolean {
-  return hopCount > COLLAPSED_NODE_COUNT && naturalBoardWidth(hopCount) > MAX_READABLE_BOARD_WIDTH;
+export function shouldCollapsePath(hopCount: number, availableWidth = FIT_REFERENCE_WIDTH): boolean {
+  const readableBoardWidth = Math.min(MAX_READABLE_BOARD_WIDTH, Math.floor(availableWidth / MIN_READABLE_SCALE));
+  return hopCount > COLLAPSED_NODE_COUNT && naturalBoardWidth(hopCount) > readableBoardWidth;
 }
 
 /**
@@ -152,6 +153,8 @@ export interface PathGraphEdge {
   label: string;
   labelX: number;
   labelY: number;
+  direction?: "directed" | "bidirectional" | undefined;
+  traversable?: boolean | undefined;
 }
 
 export interface PathGraphLayout {
@@ -185,6 +188,8 @@ export interface BuildPathGraphLayoutOptions {
    * (`false`) collapses chains wider than `MAX_READABLE_BOARD_WIDTH`.
    */
   expanded?: boolean | undefined;
+  /** Measured board width. Narrow master-detail panels collapse before text scales below the readable floor. */
+  availableWidth?: number | undefined;
 }
 
 export function buildPathGraphLayout(
@@ -192,7 +197,7 @@ export function buildPathGraphLayout(
   options: BuildPathGraphLayoutOptions = {},
 ): PathGraphLayout {
   const totalHopCount = path.hops.length;
-  const collapsed = options.expanded !== true && shouldCollapsePath(totalHopCount);
+  const collapsed = totalHopCount > 100 || (options.expanded !== true && shouldCollapsePath(totalHopCount, options.availableWidth));
   const hiddenHops = collapsed ? path.hops.slice(1, -1) : [];
   const hiddenHopSummary = summarizeHiddenHops(hiddenHops);
   const visibleHops: ExposureEntityRef[] = collapsed
@@ -232,7 +237,12 @@ export function buildPathGraphLayout(
 
   const edges: PathGraphEdge[] = nodes.slice(0, -1).map((source, index) => {
     const target = nodes[index + 1]!;
-    const relationship = relationshipForPathStep(path, source.id, target.id, index);
+    const recorded = path.relationships.find((relationship) =>
+      (relationship.source === source.id && relationship.target === target.id) ||
+      (relationship.direction === "bidirectional" && relationship.source === target.id && relationship.target === source.id),
+    );
+    const relationship = source.id === COLLAPSED_HOPS_NODE_ID || target.id === COLLAPSED_HOPS_NODE_ID
+      ? "…" : recorded ? humanizeRelationship(recorded.relationship) : "Not recorded";
     const control = Math.max(40, Math.abs(target.x - source.x) / 2);
     const startX = source.x + nodeWidth;
     const endX = target.x;
@@ -245,7 +255,9 @@ export function buildPathGraphLayout(
       stroke: style.stroke,
       label: truncateGraphText(relationship, 16),
       labelX: (startX + endX) / 2,
-      labelY: midY,
+      labelY: source.y - 18,
+      direction: recorded?.direction,
+      traversable: recorded?.traversable,
     };
   });
 
@@ -272,16 +284,6 @@ export function buildPathGraphLayout(
     hiddenHopCount: hiddenHops.length,
     hiddenHopSummary,
   };
-}
-
-function relationshipForPathStep(path: ExposurePath, source: string, target: string, index: number): string {
-  // An elided span asserts nothing about the relationships it hides.
-  if (source === COLLAPSED_HOPS_NODE_ID || target === COLLAPSED_HOPS_NODE_ID) return "…";
-  const byEndpoints = path.relationships.find(
-    (relationship) => relationship.source === source && relationship.target === target,
-  );
-  const raw = byEndpoints?.relationship ?? path.relationships[index]?.relationship ?? "reaches";
-  return humanizeRelationship(raw);
 }
 
 export function humanizeRelationship(value: string): string {
@@ -313,14 +315,16 @@ export function wrapGraphText(value: string, maxLineLength: number, maxLines: nu
     }
 
     const window = remaining.slice(0, maxLineLength + 1);
-    const breakpoints = [" ", "-", "_", "/", ":", "@", "."].map((character) => window.lastIndexOf(character));
-    const breakpoint = Math.max(...breakpoints);
+    // A package version keeps its "@": break before it, so the name reads whole.
+    const version = window.lastIndexOf("@");
+    const breakpoints = [" ", "-", "_", "/", ":", "."].map((character) => window.lastIndexOf(character) + 1);
+    const breakpoint = version > 4 ? version : Math.max(...breakpoints);
     // Prefer a short whole-word line to splitting an entity name. Graph nodes
     // are labels, not prose; preserving identifiers is more important than
     // making both rows the same visual width.
     // Reject separators near the start (`a/very-long`): a one-character first
     // line is harder to scan than a clean split.
-    const cut = breakpoint > 3 ? breakpoint + 1 : maxLineLength;
+    const cut = breakpoint > 4 ? breakpoint : maxLineLength;
     lines.push(remaining.slice(0, cut).trim());
     remaining = remaining.slice(cut).trim();
   }

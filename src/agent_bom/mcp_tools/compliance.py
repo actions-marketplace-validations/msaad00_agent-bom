@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any
 
-from agent_bom.security import sanitize_error
+from agent_bom.mcp_tools.host_local import HostLocalForbiddenError
+from agent_bom.output.report_packing import UNTRUSTED_MAX_EXPANDED_BYTES, load_report_document
+from agent_bom.security import sanitize_error, sanitize_sensitive_payload
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +31,30 @@ async def policy_check_impl(
         return _truncate_response(json.dumps(result, indent=2, default=str))
     except json.JSONDecodeError as exc:
         return json.dumps({"error": f"Invalid JSON: {exc}"})
+    except HostLocalForbiddenError:
+        raise
     except ValueError as exc:
         logger.exception("MCP tool error")
         return json.dumps({"error": sanitize_error(exc)})
     except Exception as exc:
         logger.exception("MCP tool error")
         return json.dumps({"error": sanitize_error(exc)})
+
+
+def _blast_radius_row(br: Any) -> dict[str, Any]:
+    """Project one BlastRadius onto the dict shape the compliance tool aggregates."""
+    return {
+        "severity": br.vulnerability.severity.value,
+        "cwe_ids": list(br.vulnerability.cwe_ids or []),
+        "package": f"{br.package.name}@{br.package.version}",
+        "affected_agents": [a.name for a in br.affected_agents],
+        "owasp_tags": list(br.owasp_tags),
+        "atlas_tags": list(br.atlas_tags),
+        "nist_ai_rmf_tags": list(br.nist_ai_rmf_tags),
+        "owasp_mcp_tags": list(br.owasp_mcp_tags),
+        "owasp_agentic_tags": list(getattr(br, "owasp_agentic_tags", [])),
+        "nist_800_53_tags": list(getattr(br, "nist_800_53_tags", [])),
+    }
 
 
 async def compliance_impl(
@@ -55,21 +76,7 @@ async def compliance_impl(
         has_evidence = bool(agents or blast_radii or scan_sources)
 
         # Convert BlastRadius objects to dicts for aggregation
-        br_dicts = []
-        for br in blast_radii:
-            br_dicts.append(
-                {
-                    "severity": br.vulnerability.severity.value,
-                    "package": f"{br.package.name}@{br.package.version}",
-                    "affected_agents": [a.name for a in br.affected_agents],
-                    "owasp_tags": list(br.owasp_tags),
-                    "atlas_tags": list(br.atlas_tags),
-                    "nist_ai_rmf_tags": list(br.nist_ai_rmf_tags),
-                    "owasp_mcp_tags": list(br.owasp_mcp_tags),
-                    "owasp_agentic_tags": list(getattr(br, "owasp_agentic_tags", [])),
-                    "nist_800_53_tags": list(getattr(br, "nist_800_53_tags", [])),
-                }
-            )
+        br_dicts = [_blast_radius_row(br) for br in blast_radii]
 
         def _build_controls(catalog, tag_field, id_key, *, scored: bool):
             controls = []
@@ -115,12 +122,7 @@ async def compliance_impl(
         atlas = _build_controls(ATLAS_TECHNIQUES, "atlas_tags", "code", scored=False)
         nist = _build_controls(NIST_AI_RMF, "nist_ai_rmf_tags", "code", scored=True)
         owasp_mcp = _build_controls(OWASP_MCP_TOP10, "owasp_mcp_tags", "code", scored=False)
-        owasp_agentic = _build_controls(
-            OWASP_AGENTIC_TOP10,
-            "owasp_agentic_tags",
-            "code",
-            scored=False,
-        )
+        owasp_agentic = _build_controls(OWASP_AGENTIC_TOP10, "owasp_agentic_tags", "code", scored=False)
 
         all_catalog_entries = owasp + atlas + nist + owasp_mcp + owasp_agentic
         scored_controls = [control for control in all_catalog_entries if control["scored"]]
@@ -175,6 +177,8 @@ async def compliance_impl(
                 default=str,
             )
         )
+    except HostLocalForbiddenError:
+        raise
     except Exception as exc:
         logger.exception("MCP tool error")
         return json.dumps({"error": sanitize_error(exc)})
@@ -200,6 +204,10 @@ async def cis_benchmark_impl(
         if region and not _re.fullmatch(r"[a-z]{2}(-gov)?-[a-z]+-\d{1,2}", region):
             return json.dumps({"error": f"Invalid AWS region format: {region}"})
 
+        supported = {"aws", "snowflake", "azure", "gcp"}
+        if provider not in supported:
+            return json.dumps({"error": f"Unsupported provider: {provider}. Use 'aws', 'snowflake', 'azure', or 'gcp'."})
+
         # This benchmark spends the control plane's own cloud identity, so it
         # carries the same operator opt-in as the REST surface. Gating one and
         # not the other would leave this tool as a way around it.
@@ -216,32 +224,49 @@ async def cis_benchmark_impl(
         if not ambient_cis_enabled():
             return json.dumps(disabled_payload(provider))
 
-        cis_report: object
-        if provider == "aws":
-            if region:
-                from agent_bom.cloud.aws_cis_benchmark import run_benchmark
+        def _run() -> dict:
+            report: Any
+            if provider == "aws":
+                if region:
+                    from agent_bom.cloud.aws_cis_benchmark import run_benchmark
 
-                cis_report = run_benchmark(region=region, profile=profile, checks=check_list)
+                    report = run_benchmark(region=region, profile=profile, checks=check_list)
+                else:
+                    from agent_bom.cloud.aws_cis_benchmark import run_benchmark_all_regions
+
+                    report = run_benchmark_all_regions(region=region, profile=profile, checks=check_list)
+            elif provider == "snowflake":
+                from agent_bom.cloud.snowflake_cis_benchmark import run_benchmark as run_sf_cis
+
+                report = run_sf_cis(checks=check_list)
+            elif provider == "azure":
+                from agent_bom.cloud.azure_cis_benchmark import run_benchmark as run_azure_cis
+
+                report = run_azure_cis(subscription_id=subscription_id, checks=check_list)
             else:
-                from agent_bom.cloud.aws_cis_benchmark import run_benchmark_all_regions
+                from agent_bom.cloud.gcp_cis_benchmark import run_benchmark as run_gcp_cis
 
-                cis_report = run_benchmark_all_regions(region=region, profile=profile, checks=check_list)
-        elif provider == "snowflake":
-            from agent_bom.cloud.snowflake_cis_benchmark import run_benchmark as run_sf_cis
+                report = run_gcp_cis(project_id=project_id, checks=check_list)
+            return report.to_dict()
 
-            cis_report = run_sf_cis(checks=check_list)
-        elif provider == "azure":
-            from agent_bom.cloud.azure_cis_benchmark import run_benchmark as run_azure_cis
+        from agent_bom.backpressure import (
+            ProviderExecutionCapacityError,
+            ProviderExecutionTimeoutError,
+            run_provider_call,
+        )
+        from agent_bom.config import CLOUD_CIS_TIMEOUT_SECONDS, MCP_TOOL_TIMEOUT_SECONDS
 
-            cis_report = run_azure_cis(subscription_id=subscription_id, checks=check_list)
-        elif provider == "gcp":
-            from agent_bom.cloud.gcp_cis_benchmark import run_benchmark as run_gcp_cis
+        try:
+            result = await run_provider_call(
+                _run,
+                timeout_seconds=min(float(CLOUD_CIS_TIMEOUT_SECONDS), float(MCP_TOOL_TIMEOUT_SECONDS)),
+            )
+        except ProviderExecutionTimeoutError:
+            return json.dumps({"error": "Cloud CIS benchmark timed out before completing.", "status": "unavailable"})
+        except ProviderExecutionCapacityError:
+            return json.dumps({"error": "Cloud provider execution capacity is exhausted; retry later.", "status": "unavailable"})
 
-            cis_report = run_gcp_cis(project_id=project_id, checks=check_list)
-        else:
-            return json.dumps({"error": f"Unsupported provider: {provider}. Use 'aws', 'snowflake', 'azure', or 'gcp'."})
-
-        return _truncate_response(json.dumps(cis_report.to_dict(), indent=2, default=str))  # type: ignore[attr-defined]
+        return _truncate_response(json.dumps(sanitize_sensitive_payload(result), indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP tool error")
         return json.dumps({"error": sanitize_error(exc)})
@@ -276,7 +301,7 @@ async def license_compliance_scan_impl(
         from agent_bom.license_policy import evaluate_license_policy, to_serializable
         from agent_bom.models import Agent, AgentType, MCPServer, Package
 
-        data = json.loads(scan_json)
+        data = load_report_document(json.loads(scan_json), max_expanded_bytes=UNTRUSTED_MAX_EXPANDED_BYTES)
         policy = json.loads(policy_json) if policy_json else None
 
         # Accept either a full scan result (with agents) or a flat package list
@@ -320,7 +345,7 @@ async def license_compliance_scan_impl(
             ]
 
         report = evaluate_license_policy(agents, policy=policy)
-        result = to_serializable(report)
+        result: dict[str, Any] = dict(to_serializable(report))
 
         # Optional: scan a local directory for LICENSE files and SPDX headers
         if scan_dir:

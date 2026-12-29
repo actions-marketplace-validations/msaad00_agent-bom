@@ -20,7 +20,7 @@ from agent_bom.api.browser_session import (
     create_browser_session_token,
     revoke_browser_session_token,
 )
-from agent_bom.api.middleware import InMemoryRateLimitStore
+from agent_bom.api.middleware import InMemoryRateLimitStore, get_auth_posture
 from agent_bom.api.oidc import OIDCConfig
 from agent_bom.api.server import (
     DEFAULT_RATE_LIMIT_RPM,
@@ -45,6 +45,58 @@ def test_health_no_auth():
     client = TestClient(app)
     resp = client.get("/health")
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("origins", [["*"], ["https://trusted.example", "*"]])
+def test_configure_api_rejects_explicit_wildcard_origin_on_public_listener(origins):
+    with pytest.raises(ValueError, match="loopback"):
+        configure_api(cors_origins=origins, listener_host="0.0.0.0")
+
+
+def test_configure_api_cannot_carry_wildcard_to_a_public_listener():
+    configure_api(cors_allow_all=True, listener_host="127.0.0.1")
+    try:
+        with pytest.raises(ValueError, match="loopback"):
+            configure_api(listener_host="0.0.0.0")
+    finally:
+        configure_api(cors_origins=["http://127.0.0.1:3000"], listener_host="127.0.0.1")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+def test_env_wildcard_cors_accepts_explicit_loopback_host(monkeypatch, host):
+    monkeypatch.setenv("AGENT_BOM_CORS_ORIGINS", "*")
+    monkeypatch.setenv("AGENT_BOM_API_HOST", host)
+    try:
+        configure_api_from_env()
+        assert get_auth_posture().listener_host == host
+        response = TestClient(app, base_url="http://127.0.0.1:8422").options(
+            "/v1/jobs", headers={"Origin": "https://local-ui.example", "Access-Control-Request-Method": "GET"}
+        )
+        assert response.headers["access-control-allow-origin"] == "*"
+    finally:
+        configure_api(cors_origins=["http://127.0.0.1:3000"], listener_host="127.0.0.1")
+
+
+@pytest.mark.parametrize("host", [None, "0.0.0.0", "::"])
+def test_env_wildcard_cors_rejects_unknown_or_public_host(monkeypatch, host):
+    monkeypatch.setenv("AGENT_BOM_CORS_ORIGINS", "*")
+    if host is None:
+        monkeypatch.delenv("AGENT_BOM_API_HOST", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_BOM_API_HOST", host)
+    with pytest.raises(ValueError, match="loopback"):
+        configure_api_from_env()
+
+
+def test_configure_api_persists_effective_listener_host():
+    """Runtime posture must describe the address the API actually listens on."""
+    configure_api(api_key=None, allow_unauthenticated=True, listener_host="0.0.0.0")
+    try:
+        posture = get_auth_posture()
+        assert posture.listener_host == "0.0.0.0"
+        assert posture.listener_loopback is False
+    finally:
+        configure_api(api_key=None, allow_unauthenticated=True, listener_host="127.0.0.1")
 
 
 def test_kubernetes_probe_aliases_no_auth():
@@ -387,7 +439,7 @@ class TestAnonymousViewerAlongsideCredentials:
     def test_flag_on_demo_estate_clamps_anonymous_to_viewer(self, monkeypatch):
         """DEMO_ESTATE clamps the anonymous NO_AUTH_ROLE to viewer, winning over
         an operator-set AGENT_BOM_NO_AUTH_ROLE=admin."""
-        import agent_bom.config as config
+        from agent_bom import config as config
 
         monkeypatch.setenv("AGENT_BOM_DEMO_ESTATE", "1")
         monkeypatch.setattr(config, "DEMO_ESTATE", True)
@@ -462,7 +514,7 @@ async def test_browser_session_exchange_has_targeted_rate_limit(monkeypatch):
     reset_auth_state_for_tests()
     monkeypatch.setenv("AGENT_BOM_AUTH_SESSION_ATTEMPTS_PER_MINUTE", "2")
     monkeypatch.setenv("AGENT_BOM_API_KEY", "valid-key")
-    request = SimpleNamespace(headers={}, client=SimpleNamespace(host="203.0.113.10"))
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, client=SimpleNamespace(host="203.0.113.10"))
 
     with pytest.raises(HTTPException) as first:
         await enterprise.create_browser_session(request, Response(), enterprise.BrowserSessionRequest(api_key="bad-1"))
@@ -480,6 +532,7 @@ def test_browser_session_cookies_use_strict_samesite(monkeypatch):
     from agent_bom.api.routes import enterprise
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
     request = SimpleNamespace(headers={}, url=SimpleNamespace(scheme="https"))
     response = Response()
 
@@ -490,10 +543,12 @@ def test_browser_session_cookies_use_strict_samesite(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
     )
 
     set_cookie_values = [value.decode("latin-1") for key, value in response.raw_headers if key.lower() == b"set-cookie"]
-    assert len(set_cookie_values) == 2
+    assert len(set_cookie_values) == 3
+    assert any(value.startswith("agent_bom_signed_out=") and "Max-Age=0" in value for value in set_cookie_values)
     assert all("SameSite=strict" in value for value in set_cookie_values)
     assert any("HttpOnly" in value and SESSION_COOKIE_NAME in value for value in set_cookie_values)
     assert any(CSRF_COOKIE_NAME in value for value in set_cookie_values)
@@ -503,6 +558,7 @@ def test_browser_session_cookie_secure_defaults_on_in_production(monkeypatch):
     from agent_bom.api.routes import enterprise
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
     monkeypatch.setenv("AGENT_BOM_ENV", "production")
     monkeypatch.delenv("AGENT_BOM_SESSION_COOKIE_SECURE", raising=False)
     request = SimpleNamespace(headers={}, url=SimpleNamespace(scheme="http"))
@@ -515,6 +571,7 @@ def test_browser_session_cookie_secure_defaults_on_in_production(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
     )
 
     set_cookie_values = [value.decode("latin-1") for key, value in response.raw_headers if key.lower() == b"set-cookie"]
@@ -525,6 +582,7 @@ def test_browser_session_cookie_secure_off_on_local_http(monkeypatch):
     from agent_bom.api.routes import enterprise
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
     monkeypatch.delenv("AGENT_BOM_ENV", raising=False)
     monkeypatch.delenv("AGENT_BOM_DEPLOYMENT_ENV", raising=False)
     monkeypatch.delenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", raising=False)
@@ -539,6 +597,7 @@ def test_browser_session_cookie_secure_off_on_local_http(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
     )
 
     set_cookie_values = [value.decode("latin-1") for key, value in response.raw_headers if key.lower() == b"set-cookie"]
@@ -570,7 +629,7 @@ async def test_static_browser_session_exchange_fails_closed_when_clustered(monke
     monkeypatch.setenv("AGENT_BOM_API_KEY", "valid-key")
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "stable-browser-session-key")
     monkeypatch.setenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", "2")
-    request = SimpleNamespace(headers={}, client=SimpleNamespace(host="203.0.113.20"))
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, client=SimpleNamespace(host="203.0.113.20"))
 
     with pytest.raises(HTTPException) as error:
         await enterprise.create_browser_session(request, Response(), enterprise.BrowserSessionRequest(api_key="valid-key"))
@@ -589,8 +648,8 @@ def test_trust_headers_present():
 
 def test_configure_api_refreshes_cors_policy():
     """configure_api() should update the live CORS middleware, not just a module variable."""
-    configure_api(cors_allow_all=True)
-    client = TestClient(app)
+    configure_api(cors_allow_all=True, listener_host="127.0.0.1")
+    client = TestClient(app, base_url="http://127.0.0.1:8422")
     resp = client.get("/health", headers={"Origin": "http://127.0.0.1:3001"})
     assert resp.status_code == 200
     assert resp.headers.get("access-control-allow-origin") == "*"
@@ -600,6 +659,12 @@ def test_configure_api_refreshes_cors_policy():
     resp = client.get("/health", headers={"Origin": "http://127.0.0.1:3001"})
     assert resp.status_code == 200
     assert resp.headers.get("access-control-allow-origin") is None
+
+
+@pytest.mark.parametrize("listener_host", [None, "0.0.0.0", "::", "api.example.com"])
+def test_configure_api_rejects_wildcard_cors_without_loopback_listener(listener_host: str | None):
+    with pytest.raises(ValueError, match="loopback listener_host"):
+        configure_api(cors_allow_all=True, listener_host=listener_host)
 
 
 def test_configure_api_defaults_to_release_safe_rate_limit():
@@ -636,11 +701,11 @@ def test_api_key_middleware_blocks_without_key():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy), Route("/health", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy), Route("/health", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test")
+    resp = client.get("/v1/auth/me")
     assert resp.status_code == 401
 
 
@@ -686,14 +751,14 @@ def test_api_key_middleware_exempts_cors_preflight():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy, methods=["GET", "OPTIONS"])])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy, methods=["GET", "OPTIONS"])])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-cors")
 
     client = TestClient(test_app)
     # Preflight without bearer — must NOT 401; CORSMiddleware (in real
     # app stack) will then add Access-Control-Allow-* headers.
     resp = client.options(
-        "/v1/test",
+        "/v1/auth/me",
         headers={
             "Origin": "http://localhost:3000",
             "Access-Control-Request-Method": "GET",
@@ -702,9 +767,9 @@ def test_api_key_middleware_exempts_cors_preflight():
     )
     assert resp.status_code != 401, "OPTIONS preflight must bypass APIKeyMiddleware"
     # Real request (GET) without bearer still 401 — auth boundary intact.
-    assert client.get("/v1/test").status_code == 401
+    assert client.get("/v1/auth/me").status_code == 401
     # Real request with bearer succeeds.
-    assert client.get("/v1/test", headers={"X-API-Key": "test-key-cors"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-API-Key": "test-key-cors"}).status_code == 200
 
 
 def test_configured_app_cors_preflight_survives_auth_and_rate_limit(monkeypatch):
@@ -812,12 +877,37 @@ def test_api_key_middleware_bearer():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test", headers={"Authorization": "Bearer test-key-123"})
+    resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer test-key-123"})
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("outcome", [401, 403, 404, 429])
+def test_configure_api_keeps_security_headers_on_admission_denials(monkeypatch, outcome):
+    from agent_bom.api.server import app, configure_api
+
+    original = list(app.user_middleware)
+    monkeypatch.setenv("AGENT_BOM_GLOBAL_IP_RATE_LIMIT_RPM", "1" if outcome == 429 else "100")
+    monkeypatch.setattr(APIKeyMiddleware, "_DOCS_DISABLED", outcome == 404)
+    try:
+        configure_api(api_key="denial-header-key", allow_unauthenticated=False)
+        client = TestClient(app)
+        path = "/docs" if outcome == 404 else ("/v1/unclassified-header-test" if outcome == 403 else "/v1/auth/me")
+        headers = {"X-API-Key": "denial-header-key" if outcome == 403 else "invalid-key"}
+        response = client.get(path, headers=headers)
+        if outcome == 429:
+            response = client.get(path, headers=headers)
+        assert response.status_code == outcome
+        assert response.headers["content-security-policy"] == "default-src 'self'"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-request-id"]
+    finally:
+        app.user_middleware = original
+        app.middleware_stack = app.build_middleware_stack()
 
 
 def test_configure_api_orders_auth_before_rate_limit_for_tenant_scoping(monkeypatch):
@@ -829,7 +919,7 @@ def test_configure_api_orders_auth_before_rate_limit_for_tenant_scoping(monkeypa
         monkeypatch.delenv("AGENT_BOM_OIDC_ISSUER", raising=False)
         configure_api(api_key="test-key-123", rate_limit_rpm=10)
         order = [middleware.cls for middleware in app.user_middleware]
-        assert order.index(MaxBodySizeMiddleware) < order.index(APIKeyMiddleware) < order.index(RateLimitMiddleware)
+        assert order.index(APIKeyMiddleware) < order.index(MaxBodySizeMiddleware) < order.index(RateLimitMiddleware)
     finally:
         app.user_middleware = original
         if app.middleware_stack is not None:
@@ -845,11 +935,11 @@ def test_api_key_middleware_x_api_key():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test", headers={"X-API-Key": "test-key-123"})
+    resp = client.get("/v1/auth/me", headers={"X-API-Key": "test-key-123"})
     assert resp.status_code == 200
 
 
@@ -862,11 +952,11 @@ def test_api_key_middleware_wrong_key():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="correct-key")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test", headers={"Authorization": "Bearer wrong-key"})
+    resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer wrong-key"})
     assert resp.status_code == 401
 
 
@@ -877,6 +967,7 @@ def test_api_key_middleware_accepts_signed_browser_session(monkeypatch):
     from starlette.routing import Route
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
 
     async def dummy(request):
         return StarletteJSONResponse(
@@ -893,6 +984,7 @@ def test_api_key_middleware_accepts_signed_browser_session(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
         max_age_seconds=300,
     )
     test_app = Starlette(routes=[Route("/v1/scan", dummy, methods=["POST"])])
@@ -903,7 +995,7 @@ def test_api_key_middleware_accepts_signed_browser_session(monkeypatch):
     client.cookies.set(CSRF_COOKIE_NAME, csrf)
     resp = client.post(
         "/v1/scan",
-        headers={CSRF_HEADER_NAME: csrf},
+        headers={CSRF_HEADER_NAME: csrf, "Origin": "http://testserver"},
     )
     assert resp.status_code == 200
     assert resp.json() == {
@@ -924,12 +1016,12 @@ def test_static_api_key_middleware_fails_closed_when_clustered(monkeypatch):
         return StarletteJSONResponse({"ok": True})
 
     monkeypatch.setenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", "2")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="static-key")
     client = TestClient(test_app)
 
     with pytest.raises(RuntimeError, match="static-key auth is disabled"):
-        client.get("/v1/test", headers={"Authorization": "Bearer static-key"})
+        client.get("/v1/auth/me", headers={"Authorization": "Bearer static-key"})
 
 
 def test_api_key_middleware_rejects_browser_session_without_csrf(monkeypatch):
@@ -939,6 +1031,7 @@ def test_api_key_middleware_rejects_browser_session_without_csrf(monkeypatch):
     from starlette.routing import Route
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
 
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
@@ -948,6 +1041,7 @@ def test_api_key_middleware_rejects_browser_session_without_csrf(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
         max_age_seconds=300,
     )
     test_app = Starlette(routes=[Route("/v1/scan", dummy, methods=["POST"])])
@@ -956,7 +1050,7 @@ def test_api_key_middleware_rejects_browser_session_without_csrf(monkeypatch):
     client = TestClient(test_app)
     client.cookies.set(SESSION_COOKIE_NAME, token)
     client.cookies.set(CSRF_COOKIE_NAME, csrf)
-    resp = client.post("/v1/scan")
+    resp = client.post("/v1/scan", headers={"Origin": "http://testserver"})
     assert resp.status_code == 403
     assert resp.json()["detail"] == "Forbidden — missing or invalid CSRF token"
 
@@ -968,6 +1062,7 @@ def test_api_key_middleware_rejects_csrf_from_another_session(monkeypatch):
     from starlette.routing import Route
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
 
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
@@ -977,6 +1072,7 @@ def test_api_key_middleware_rejects_csrf_from_another_session(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
         max_age_seconds=300,
     )
     _token_b, csrf_b = create_browser_session_token(
@@ -984,6 +1080,7 @@ def test_api_key_middleware_rejects_csrf_from_another_session(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
         max_age_seconds=300,
     )
     test_app = Starlette(routes=[Route("/v1/scan", dummy, methods=["POST"])])
@@ -994,9 +1091,10 @@ def test_api_key_middleware_rejects_csrf_from_another_session(monkeypatch):
     client.cookies.set(CSRF_COOKIE_NAME, csrf_b)
     resp = client.post(
         "/v1/scan",
-        headers={CSRF_HEADER_NAME: csrf_b},
+        headers={CSRF_HEADER_NAME: csrf_b, "Origin": "http://testserver"},
     )
     assert resp.status_code == 403
+    assert resp.json()["detail"] == "Forbidden — missing or invalid CSRF token"
 
 
 def test_api_key_middleware_rejects_revoked_browser_session(monkeypatch):
@@ -1006,6 +1104,7 @@ def test_api_key_middleware_rejects_revoked_browser_session(monkeypatch):
     from starlette.routing import Route
 
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "test-browser-session-signing-key")
+    monkeypatch.setenv("AGENT_BOM_API_KEY", "static-key")
 
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
@@ -1015,6 +1114,7 @@ def test_api_key_middleware_rejects_revoked_browser_session(monkeypatch):
         role="admin",
         tenant_id="tenant-alpha",
         auth_method="browser_session_static_api_key",
+        static_api_key="static-key",
         max_age_seconds=300,
     )
     assert revoke_browser_session_token(token) is True
@@ -1076,7 +1176,7 @@ def test_browser_logout_returns_503_when_shared_revocation_is_unavailable(monkey
     backend = PostgresAuthState()
     monkeypatch.setattr(backend, "_ensure_schema", lambda: False)
     set_auth_state_for_tests(backend)
-    monkeypatch.setattr(enterprise, "_session_cookie_secure", lambda _request: False)
+    monkeypatch.setattr("agent_bom.api.routes.enterprise_routes._session_helpers._session_cookie_secure", lambda _request: False)
     request = SimpleNamespace(cookies={SESSION_COOKIE_NAME: token})
     try:
         with pytest.raises(HTTPException) as error:
@@ -1143,12 +1243,12 @@ def test_api_key_middleware_proxy_headers_authenticate_when_enabled(monkeypatch)
 
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH", "1")
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH_SECRET", "test-proxy-secret-with-32-plus-bytes")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="")
 
     client = TestClient(test_app)
     resp = client.get(
-        "/v1/test",
+        "/v1/auth/me",
         headers={
             "X-Agent-Bom-Role": "analyst",
             "X-Agent-Bom-Tenant-ID": "tenant-alpha",
@@ -1171,12 +1271,12 @@ def test_api_key_middleware_proxy_headers_require_tenant(monkeypatch):
 
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH", "1")
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH_SECRET", "test-proxy-secret-with-32-plus-bytes")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="")
 
     client = TestClient(test_app)
     resp = client.get(
-        "/v1/test",
+        "/v1/auth/me",
         headers={"X-Agent-Bom-Role": "viewer", "X-Agent-Bom-Proxy-Secret": "test-proxy-secret-with-32-plus-bytes"},
     )
     assert resp.status_code == 401
@@ -1194,12 +1294,12 @@ def test_api_key_middleware_proxy_headers_reject_weak_secret(monkeypatch):
 
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH", "1")
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH_SECRET", "short")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="")
 
     client = TestClient(test_app)
     resp = client.get(
-        "/v1/test",
+        "/v1/auth/me",
         headers={
             "X-Agent-Bom-Role": "viewer",
             "X-Agent-Bom-Tenant-ID": "tenant-alpha",
@@ -1222,12 +1322,12 @@ def test_api_key_middleware_proxy_headers_require_pinned_issuer(monkeypatch):
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH", "1")
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH_SECRET", secret)
     monkeypatch.setenv("AGENT_BOM_TRUST_PROXY_AUTH_ISSUER", "corp-oidc-proxy")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="")
 
     client = TestClient(test_app)
     resp = client.get(
-        "/v1/test",
+        "/v1/auth/me",
         headers={
             "X-Agent-Bom-Role": "viewer",
             "X-Agent-Bom-Tenant-ID": "tenant-alpha",
@@ -1469,7 +1569,7 @@ def test_api_key_middleware_oidc_sets_tenant_from_custom_claim():
     async def dummy(request):
         return StarletteJSONResponse({"tenant_id": request.state.tenant_id, "role": request.state.api_key_role})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     cfg = OIDCConfig(issuer="https://corp.okta.com", audience="agent-bom", tenant_claim="org_slug")
@@ -1481,7 +1581,7 @@ def test_api_key_middleware_oidc_sets_tenant_from_custom_claim():
         ),
     ):
         client = TestClient(test_app)
-        resp = client.get("/v1/test", headers={"Authorization": "Bearer oidc.jwt"})
+        resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer oidc.jwt"})
 
     assert resp.status_code == 200
     assert resp.json() == {"tenant_id": "tenant-zeta", "role": "analyst"}
@@ -1496,7 +1596,7 @@ def test_api_key_middleware_oidc_routes_token_to_tenant_bound_issuer():
     async def dummy(request):
         return StarletteJSONResponse({"tenant_id": request.state.tenant_id, "role": request.state.api_key_role})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     cfg = OIDCConfig(
@@ -1518,7 +1618,7 @@ def test_api_key_middleware_oidc_routes_token_to_tenant_bound_issuer():
         ),
     ):
         client = TestClient(test_app)
-        resp = client.get("/v1/test", headers={"Authorization": f"Bearer {token}"})
+        resp = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
 
     assert resp.status_code == 200
     assert resp.json() == {"tenant_id": "tenant-alpha", "role": "analyst"}
@@ -1573,7 +1673,7 @@ def test_api_key_middleware_oidc_requires_explicit_role_claim_when_enabled():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(APIKeyMiddleware, api_key="test-key-123")
 
     cfg = OIDCConfig(
@@ -1589,7 +1689,7 @@ def test_api_key_middleware_oidc_requires_explicit_role_claim_when_enabled():
         ),
     ):
         client = TestClient(test_app)
-        resp = client.get("/v1/test", headers={"Authorization": "Bearer oidc.jwt"})
+        resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer oidc.jwt"})
 
     assert resp.status_code == 401
     assert "invalid API key" in resp.json()["detail"]
@@ -1688,11 +1788,11 @@ def test_rate_limit_middleware_uses_postgres_store_when_available(monkeypatch):
     fake_store.hit.return_value = (1, 1_700_000_060)
 
     monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://example/test")
-    with patch("agent_bom.api.middleware.PostgresRateLimitStore", return_value=fake_store):
-        test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    with patch("agent_bom.api.middleware_limits.PostgresRateLimitStore", return_value=fake_store):
+        test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
         test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=10)
         client = TestClient(test_app)
-        resp = client.get("/v1/test")
+        resp = client.get("/v1/auth/me")
 
     assert resp.status_code == 200
     fake_store.hit.assert_called_once()
@@ -1708,12 +1808,12 @@ def test_rate_limit_middleware_fails_closed_when_postgres_store_unavailable(monk
         return StarletteJSONResponse({"ok": True})
 
     monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://example/test")
-    with patch("agent_bom.api.middleware.PostgresRateLimitStore", side_effect=RuntimeError("boom")):
-        test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    with patch("agent_bom.api.middleware_limits.PostgresRateLimitStore", side_effect=RuntimeError("boom")):
+        test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
         test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=10)
         client = TestClient(test_app)
         with pytest.raises(RuntimeError, match="Configured Postgres rate limiter could not initialize"):
-            client.get("/v1/test")
+            client.get("/v1/auth/me")
 
 
 def test_rate_limit_middleware_can_fail_closed_when_shared_store_required(monkeypatch):
@@ -1726,11 +1826,11 @@ def test_rate_limit_middleware_can_fail_closed_when_shared_store_required(monkey
         return StarletteJSONResponse({"ok": True})
 
     monkeypatch.setenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", "2")
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=10)
     client = TestClient(test_app)
     try:
-        client.get("/v1/test")
+        client.get("/v1/auth/me")
         raise AssertionError("expected shared rate-limit initialization to fail")
     except RuntimeError as exc:
         assert "Shared rate limiting is required" in str(exc)
@@ -1746,12 +1846,12 @@ def test_rate_limit_middleware_respects_explicit_shared_rate_limit_requirement(m
         return StarletteJSONResponse({"ok": True})
 
     monkeypatch.setenv("AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT", "1")
-    with patch("agent_bom.api.middleware.PostgresRateLimitStore", side_effect=RuntimeError("boom")):
-        test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    with patch("agent_bom.api.middleware_limits.PostgresRateLimitStore", side_effect=RuntimeError("boom")):
+        test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
         test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=10)
         client = TestClient(test_app)
         try:
-            client.get("/v1/test")
+            client.get("/v1/auth/me")
             raise AssertionError("expected shared rate-limit initialization to fail")
         except RuntimeError as exc:
             assert "Shared rate limiting is required" in str(exc)
@@ -1766,13 +1866,13 @@ def test_rate_limit_middleware_scopes_by_auth_credential():
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=2)
 
     client = TestClient(test_app)
-    assert client.get("/v1/test", headers={"X-API-Key": "alpha"}).status_code == 200
-    assert client.get("/v1/test", headers={"X-API-Key": "alpha"}).status_code == 200
-    assert client.get("/v1/test", headers={"X-API-Key": "beta"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-API-Key": "alpha"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-API-Key": "alpha"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-API-Key": "beta"}).status_code == 200
 
 
 def test_rate_limit_middleware_ignores_untrusted_tenant_state():
@@ -1785,13 +1885,13 @@ def test_rate_limit_middleware_ignores_untrusted_tenant_state():
         request.state.tenant_id = request.headers.get("X-Agent-Bom-Tenant-ID", "default")
         return StarletteJSONResponse({"ok": True})
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     limiter = RateLimitMiddleware(test_app, scan_rpm=3, read_rpm=2)
     client = TestClient(limiter)
 
-    assert client.get("/v1/test", headers={"X-Agent-Bom-Tenant-ID": "tenant-a"}).status_code == 200
-    assert client.get("/v1/test", headers={"X-Agent-Bom-Tenant-ID": "tenant-b"}).status_code == 200
-    assert client.get("/v1/test", headers={"X-Agent-Bom-Tenant-ID": "tenant-c"}).status_code == 429
+    assert client.get("/v1/auth/me", headers={"X-Agent-Bom-Tenant-ID": "tenant-a"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-Agent-Bom-Tenant-ID": "tenant-b"}).status_code == 200
+    assert client.get("/v1/auth/me", headers={"X-Agent-Bom-Tenant-ID": "tenant-c"}).status_code == 429
 
 
 def test_rate_limit_middleware_scopes_api_keys_by_tenant():
@@ -1811,16 +1911,16 @@ def test_rate_limit_middleware_scopes_api_keys_by_tenant():
     store.add(beta)
     set_key_store(store)
     try:
-        test_app = Starlette(routes=[Route("/v1/test", dummy)])
+        test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
         test_app.add_middleware(APIKeyMiddleware, api_key="unused-static-key")
         # These reads resolve to a tenant bucket, so the authenticated budget is
         # the one under test here; read_rpm covers anonymous callers only.
         test_app.add_middleware(RateLimitMiddleware, scan_rpm=3, read_rpm=2, authenticated_read_rpm=2)
 
         client = TestClient(test_app)
-        assert client.get("/v1/test", headers={"Authorization": f"Bearer {raw_alpha}"}).status_code == 200
-        assert client.get("/v1/test", headers={"Authorization": f"Bearer {raw_beta}"}).status_code == 200
-        assert client.get("/v1/test", headers={"Authorization": f"Bearer {raw_alpha}"}).status_code == 429
+        assert client.get("/v1/auth/me", headers={"Authorization": f"Bearer {raw_alpha}"}).status_code == 200
+        assert client.get("/v1/auth/me", headers={"Authorization": f"Bearer {raw_beta}"}).status_code == 200
+        assert client.get("/v1/auth/me", headers={"Authorization": f"Bearer {raw_alpha}"}).status_code == 429
     finally:
         set_key_store(original_store)
 
@@ -1927,16 +2027,16 @@ def test_api_key_middleware_rejects_request_when_tenant_rls_bypass_is_active(mon
     # Stub `is_tenant_rls_bypassed` so the test does not require a live
     # Postgres connection — the bypass flag itself is a process-local
     # contextvar, which makes it cheap and safe to monkeypatch.
-    import agent_bom.api.middleware as middleware_module
-    import agent_bom.api.postgres_store as postgres_store_module
+    import agent_bom.api.postgres_common as postgres_store_module
+    from agent_bom.api import middleware as middleware_module
 
     monkeypatch.setattr(postgres_store_module, "is_tenant_rls_bypassed", lambda: True)
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(middleware_module.APIKeyMiddleware, api_key="test-key-123")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test", headers={"Authorization": "Bearer test-key-123"})
+    resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer test-key-123"})
 
     assert resp.status_code == 500
     assert "Tenant isolation guard" in resp.json()["detail"]
@@ -1958,13 +2058,13 @@ def test_api_key_middleware_does_not_check_rls_bypass_when_postgres_disabled(mon
     async def dummy(request):
         return StarletteJSONResponse({"ok": True})
 
-    import agent_bom.api.middleware as middleware_module
+    from agent_bom.api import middleware as middleware_module
 
-    test_app = Starlette(routes=[Route("/v1/test", dummy)])
+    test_app = Starlette(routes=[Route("/v1/auth/me", dummy)])
     test_app.add_middleware(middleware_module.APIKeyMiddleware, api_key="test-key-123")
 
     client = TestClient(test_app)
-    resp = client.get("/v1/test", headers={"Authorization": "Bearer test-key-123"})
+    resp = client.get("/v1/auth/me", headers={"Authorization": "Bearer test-key-123"})
 
     assert resp.status_code == 200
 
@@ -2027,22 +2127,28 @@ def test_client_fingerprint_falls_back_when_forwarded_chain_is_too_short(monkeyp
 
 
 @pytest.mark.parametrize(
-    "forwarded",
-    ["not-an-ip", ",".join(f"192.0.2.{index % 255}" for index in range(33))],
+    ("forwarded", "expected"),
+    [
+        # Never the proxy's own address, which every client behind it shares.
+        ("not-an-ip", "unparseable-forwarded-address"),
+        # Only the trusted trailing hop is read, so padding changes nothing.
+        (",".join(f"192.0.2.{index % 255}" for index in range(33)), "192.0.2.32"),
+    ],
 )
-def test_client_fingerprint_rejects_malformed_or_oversized_forwarded_chain(monkeypatch, forwarded):
+def test_client_fingerprint_keeps_malformed_or_padded_chains_off_the_proxys_budget(monkeypatch, forwarded, expected):
     from agent_bom.api.routes import enterprise
 
     monkeypatch.setenv("AGENT_BOM_TRUSTED_PROXY_HOPS", "1")
     monkeypatch.setenv("AGENT_BOM_TRUSTED_PROXY_CIDRS", "10.0.0.0/24")
     request = SimpleNamespace(headers={"x-forwarded-for": forwarded}, client=SimpleNamespace(host="10.0.0.5"))
-    assert enterprise._client_fingerprint(request) == "10.0.0.5"
+    assert enterprise._client_fingerprint(request) == expected
 
 
 @pytest.mark.parametrize(
     ("peer", "cidrs", "forwarded", "expected"),
     [
-        ("2001:db8::10", "2001:db8::/64", "2001:4860:4860::8888", "2001:4860:4860::8888"),
+        # IPv6 is limited by /64, as the failed-authentication limit is.
+        ("2001:db8::10", "2001:db8::/64", "2001:4860:4860::8888", "2001:4860:4860::/64"),
         ("10.0.0.5", "10.0.0.0/24", ",".join(["192.0.2.1"] * 32), "192.0.2.1"),
     ],
 )
@@ -2076,6 +2182,7 @@ async def test_auth_session_xff_spoof_does_not_reset_bruteforce_window(monkeypat
 
     def make_request(spoofed_xff: str):
         return SimpleNamespace(
+            state=SimpleNamespace(),
             headers={"x-forwarded-for": spoofed_xff},
             client=SimpleNamespace(host="203.0.113.10"),
         )
@@ -2105,6 +2212,7 @@ async def test_auth_session_trusted_proxy_uses_proxy_appended_client_address(mon
 
     def make_request(attacker_hop: str):
         return SimpleNamespace(
+            state=SimpleNamespace(),
             headers={"x-forwarded-for": f"{attacker_hop}, 198.51.100.20"},
             client=SimpleNamespace(host="10.0.0.5"),
         )
@@ -2220,7 +2328,7 @@ def test_dev_session_cookie_authenticates_dashboard(monkeypatch):
     set_dev_api_key(dev_key)
 
     response = Response()
-    _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={}))
+    _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={}, headers={"host": "127.0.0.1:8422"}))
     set_cookies = [v.decode() for k, v in response.raw_headers if k == b"set-cookie"]
     session_cookie = next((c for c in set_cookies if c.startswith(f"{SESSION_COOKIE_NAME}=")), None)
     assert session_cookie is not None, "dev session cookie should be issued when a dev key is active"
@@ -2289,7 +2397,7 @@ def test_no_dev_session_cookie_without_active_dev_key(monkeypatch):
     set_dev_api_key(None)
 
     response = Response()
-    _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={}))
+    _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={}, headers={"host": "127.0.0.1:8422"}))
     set_cookies = [v.decode() for k, v in response.raw_headers if k == b"set-cookie"]
     assert set_cookies == []
 
@@ -2315,6 +2423,102 @@ def test_dev_session_cookie_not_reissued_when_session_present(monkeypatch):
         max_age_seconds=3600,
     )
     response = Response()
-    _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={SESSION_COOKIE_NAME: existing_token}))
+    _maybe_attach_dev_session_cookie(
+        response, SimpleNamespace(cookies={SESSION_COOKIE_NAME: existing_token}, headers={"host": "127.0.0.1:8422"})
+    )
     set_cookies = [v.decode() for k, v in response.raw_headers if k == b"set-cookie"]
     assert set_cookies == []
+
+
+@pytest.mark.parametrize("role", ["viewer", "analyst", "admin"])
+@pytest.mark.parametrize("transport", ["bearer", "header", "packaged_cookie", "dev_session"])
+def test_explicit_loopback_role_is_shared_across_credentials(monkeypatch, role, transport):
+    from agent_bom.api import server
+    from agent_bom.cli._server import _generate_dev_api_key
+
+    _clear_dev_key_auth_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BOM_NO_AUTH_ROLE", role)
+    key = _generate_dev_api_key()
+    server.set_dev_api_key(key)
+    server.configure_api(api_key=key)
+    client = TestClient(app)
+    headers = {}
+    if transport == "bearer":
+        headers = {"Authorization": f"Bearer {key}"}
+    elif transport == "header":
+        headers = {"X-API-Key": key}
+    elif transport == "dev_session":
+        assert client.post("/v1/auth/dev-session", headers={"Origin": "http://localhost:3000"}).status_code == 204
+    else:
+        response = Response()
+        server._maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies={}, headers={"host": "127.0.0.1:8422"}))
+        for name, value in response.raw_headers:
+            if name == b"set-cookie":
+                cookie = value.decode().split(";", 1)[0]
+                cookie_name, cookie_value = cookie.split("=", 1)
+                client.cookies.set(cookie_name, cookie_value)
+    try:
+        response = client.get("/v1/auth/me", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["role"] == role
+        assert client.get("/v1/auth/keys", headers=headers).status_code == (200 if role == "admin" else 403)
+    finally:
+        server.set_dev_api_key(None)
+
+
+def test_invalid_explicit_dev_role_rejects_bootstrap(monkeypatch):
+    from agent_bom.api.server import set_dev_api_key
+
+    monkeypatch.setenv("AGENT_BOM_NO_AUTH_ROLE", "owner")
+    with pytest.raises(ValueError, match="role"):
+        set_dev_api_key("ephemeral-test-key")
+
+
+def test_dev_session_cannot_retain_previous_bootstrap_role(monkeypatch):
+    from agent_bom.api import server
+
+    _clear_dev_key_auth_env(monkeypatch)
+    monkeypatch.delenv("AGENT_BOM_NO_AUTH_ROLE", raising=False)
+    server.set_dev_api_key("ephemeral-role-test")
+    server.configure_api(api_key="ephemeral-role-test")
+    client = TestClient(app)
+    assert client.post("/v1/auth/dev-session", headers={"Origin": "http://localhost:3000"}).status_code == 204
+    assert client.get("/v1/auth/me").json()["role"] == "admin"
+    monkeypatch.setenv("AGENT_BOM_NO_AUTH_ROLE", "analyst")
+    server.set_dev_api_key("ephemeral-role-test")
+    try:
+        assert client.get("/v1/auth/me").status_code == 401
+    finally:
+        server.set_dev_api_key(None)
+
+
+def test_explicit_logout_prevents_packaged_dashboard_auto_login(monkeypatch):
+    """Navigation cannot silently mint a replacement for a revoked dev session."""
+    from agent_bom.api.server import _maybe_attach_dev_session_cookie, set_dev_api_key
+
+    _clear_dev_key_auth_env(monkeypatch)
+    configure_api(api_key="abk_loopback_logout_test", allow_unauthenticated=False)
+    set_dev_api_key("abk_loopback_logout_test")
+    try:
+        client = TestClient(app)
+        origin = {"Origin": "http://127.0.0.1:3440"}
+        assert client.post("/v1/auth/dev-session", headers=origin).status_code == 204
+        original = client.cookies.get(SESSION_COOKIE_NAME)
+        csrf = client.cookies.get(CSRF_COOKIE_NAME)
+        logout = client.delete("/v1/auth/session", headers={**origin, CSRF_HEADER_NAME: csrf})
+        assert logout.status_code == 204
+        response = Response()
+        _maybe_attach_dev_session_cookie(response, SimpleNamespace(cookies=dict(client.cookies), headers={"host": "127.0.0.1:8422"}))
+        assert not any(value.startswith(f"{SESSION_COOKIE_NAME}=") for value in response.headers.getlist("set-cookie"))
+        assert client.get("/v1/overview").status_code == 401
+        replay = TestClient(app)
+        replay.cookies.set(SESSION_COOKIE_NAME, original)
+        assert replay.get("/v1/overview").status_code == 401
+        # The automatic exchange must also respect the server-side opt-out.
+        assert client.post("/v1/auth/dev-session", headers=origin).status_code == 409
+        # Resuming is an explicit browser action; successful login clears the opt-out.
+        assert client.post("/v1/auth/dev-session", headers={**origin, "X-Agent-Bom-Session-Resume": "true"}).status_code == 204
+        assert client.get("/v1/overview").status_code == 200
+        assert client.cookies.get("agent_bom_signed_out") is None
+    finally:
+        set_dev_api_key(None)

@@ -142,7 +142,7 @@ async def test_bare_pip_dep_not_resolved_from_scanner_host(tmp_path, monkeypatch
 @pytest.mark.asyncio
 async def test_uppercase_unknown_sbom_version_is_not_advisory_matched(tmp_path, monkeypatch):
     import agent_bom.resolvers.runtime_resolver as rr
-    import agent_bom.scanners as scanners
+    from agent_bom import scanners as scanners
     from agent_bom.sbom import parse_cyclonedx
     from agent_bom.scanners.package_scan import ScanOptions, consume_scan_warnings, scan_packages
 
@@ -197,11 +197,11 @@ def test_lookup_prefers_matched_range_fix_over_rollup():
     assert _resolve_fixed_version(row) == "4.0.4"
 
 
-def test_lookup_missing_range_fix_falls_back_to_rollup():
+def test_lookup_missing_range_fix_does_not_borrow_another_branch_rollup():
     from agent_bom.db.lookup import _resolve_fixed_version
 
     row = _Row(ecosystem="PyPI", fixed="", fixed_version="2.5.4")
-    assert _resolve_fixed_version(row) == "2.5.4"
+    assert _resolve_fixed_version(row) is None
 
 
 def test_lookup_does_not_present_invalid_sha_rollup_as_fix():

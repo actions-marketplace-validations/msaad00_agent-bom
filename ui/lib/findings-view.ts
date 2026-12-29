@@ -1,7 +1,18 @@
+import type { AIAssessment } from "@/components/ai-advice";
 import type { Vulnerability } from "@/lib/api";
-import type { FindingFacets, FindingOccurrenceSummary, WorkloadRuntimeEvidence } from "@/lib/api-types";
+import type { FindingFacets, FindingOccurrenceSummary, FindingReconfirmation, WorkloadRuntimeEvidence } from "@/lib/api-types";
+import type { GraphReachabilityNotAssessedReason } from "@/lib/api-contracts/findings";
+import { nowForRelativeTime } from "@/lib/relative-clock";
+import type { EvalCoverageEvidence } from "@/lib/eval-coverage";
 
 export interface EnrichedVuln extends Vulnerability {
+  /** Stored model advice; absent when none exists. Never feeds severity, counts or gates. */
+  ai_assessment?: AIAssessment | null | undefined;
+  /** Verified against the repository scan root by the scanner; absent is unknown. */
+  repository_relative_path?: string | undefined;
+  observation_status?: "observed" | "unreconfirmed" | undefined;
+  reconfirmation?: FindingReconfirmation | undefined;
+  unreconfirmed_occurrence_count?: number | undefined;
   /**
    * Unique per-finding identifier (UUID). Distinct from `id`, which carries the
    * vulnerability label (CVE/GHSA) shown to users. The same CVE can affect many
@@ -20,6 +31,8 @@ export interface EnrichedVuln extends Vulnerability {
   packages: string[];
   agents: string[];
   sources: string[];
+  /** Scanner/subsystem source, distinct from issue type and advisory providers. */
+  detection_source?: string | undefined;
   affected_servers: string[];
   exposed_credentials: string[];
   reachable_tools: string[];
@@ -27,16 +40,26 @@ export interface EnrichedVuln extends Vulnerability {
   advisory_sources: string[];
   attack_vector_summary?: string | undefined;
   impact_category?: string | undefined;
+  /** Undefined when not assessed; never coerced to 0. */
   risk_score?: number | undefined;
+  is_direct?: boolean | undefined;
+  dependency_depth?: number | undefined;
+  introduced_via?: string | undefined;
   remediation_items: RemediationSummary[];
   graph_reachable?: boolean | null | undefined;
   graph_min_hop_distance?: number | null | undefined;
   graph_reachable_from_agents?: string[] | undefined;
+  graph_reachable_from?: string[] | undefined;
+  graph_reachable_from_count?: number | null | undefined;
+  graph_reachability_not_assessed_reason?: GraphReachabilityNotAssessedReason | null | undefined;
   effective_reach_score?: number | undefined;
   effective_reach_band?: string | undefined;
   framework_tags?: string[] | undefined;
   controls?: Array<Record<string, unknown>> | undefined;
+  controls_count?: number | undefined;
   finding_type?: string | undefined;
+  /** Parsed evidence of a safety-eval coverage finding; absent for every other type. */
+  eval_coverage?: EvalCoverageEvidence | undefined;
   finding_class?: "vulnerability" | "misconfiguration" | "secret" | "pii" | "identity" | "unclassified" | undefined;
   phantom_tools?: string[] | undefined;
   runtime_evidence?: {
@@ -50,7 +73,15 @@ export interface EnrichedVuln extends Vulnerability {
   first_seen?: string | undefined;
   last_seen?: string | undefined;
   resolved_at?: string | undefined;
+  resolution_reason?: string | null | undefined;
+  /** The scan that proved the finding gone; set only while resolved. */
+  resolved_by_scan_id?: string | null | undefined;
+  stale?: boolean | undefined;
   reopened_at?: string | undefined;
+  last_resolved_at?: string | undefined;
+  status_updated_at?: string | undefined;
+  open_occurrence_count?: number | undefined;
+  resolved_occurrence_count?: number | undefined;
   scan_count?: number | undefined;
   /** Canonical timestamp of the most recent observation, when available. */
   last_observed?: string | undefined;
@@ -58,6 +89,9 @@ export interface EnrichedVuln extends Vulnerability {
   occurrences?: FindingOccurrenceSummary[] | undefined;
   occurrences_truncated?: boolean | undefined;
   remediation_versions?: string[] | undefined;
+  /** Distinct installed versions across the issue group's occurrences (sampled). */
+  package_versions?: string[] | undefined;
+  package_version_count?: number | undefined;
   provenance?: Record<string, unknown> | string | undefined;
   owner?: string | undefined;
   sla_due_at?: string | undefined;
@@ -113,7 +147,7 @@ const SEVERITY_FILTER_METADATA: Record<
   medium: { label: "Medium", color: "text-yellow-400", facetKey: "medium" },
   low: { label: "Low", color: "text-blue-400", facetKey: "low" },
   info: { label: "Info", color: "text-[var(--text-tertiary)]", facetKey: "info" },
-  unrated: { label: "Unrated", color: "text-[var(--text-muted)]", facetKey: "unknown" },
+  unrated: { label: "Unrated", color: "text-[var(--text-tertiary)]", facetKey: "unknown" },
 };
 
 /** Build the visible chips from the same canonical list the contract test checks. */
@@ -182,7 +216,7 @@ export interface SlaDue {
  * state. Returns null when no deadline is known (an explicit "SLA unavailable"),
  * never a fabricated date.
  */
-export function formatSlaDue(value: string | undefined | null, now: number = Date.now()): SlaDue | null {
+export function formatSlaDue(value: string | undefined | null, now: number = nowForRelativeTime()): SlaDue | null {
   if (!value || !value.trim()) return null;
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) return null;
@@ -211,13 +245,13 @@ export function findingStatusLabel(status: string | undefined): string {
 export function findingStatusClass(status: string | undefined): string {
   const normalized = (status ?? "").trim().toLowerCase();
   if (normalized === "open") {
-    return "bg-amber-950 border-amber-800 text-amber-300";
+    return "bg-[color:var(--severity-medium-bg)] border-[color:var(--severity-medium-border)] text-[color:var(--severity-medium)]";
   }
   if (normalized === "resolved") {
-    return "bg-emerald-950 border-emerald-800 text-emerald-300";
+    return "bg-[color:var(--status-success-bg)] border-[color:var(--status-success-border)] text-[color:var(--status-success)]";
   }
   if (normalized === "reopened") {
-    return "bg-orange-950 border-orange-800 text-orange-300";
+    return "bg-[color:var(--severity-high-bg)] border-[color:var(--severity-high-border)] text-[color:var(--severity-high)]";
   }
   return "bg-[var(--surface)] border-[var(--border-subtle)] text-[var(--text-tertiary)]";
 }
@@ -234,6 +268,20 @@ export function hasLifecycleMetadata(rows: EnrichedVuln[]): boolean {
 
 export function uniqueStrings(items: Array<string | null | undefined>) {
   return [...new Set(items.filter((item): item is string => Boolean(item && item.trim())).map((item) => item.trim()))];
+}
+
+/** The scanner's sbom: wrapper identifies an input artifact, not a workload. */
+export function sbomSourceName(value: string): string | null {
+  if (!value.startsWith("sbom:")) return null;
+  return value.slice(5).split(/[\\/]/).filter(Boolean).at(-1) || "Unnamed SBOM";
+}
+
+export function findingWorkloadScope(vuln: Pick<EnrichedVuln, "agents" | "affected_servers">) {
+  return {
+    agents: vuln.agents.filter((value) => sbomSourceName(value) === null),
+    servers: vuln.affected_servers.filter((value) => sbomSourceName(value) === null),
+    sbomSources: uniqueStrings([...vuln.agents, ...vuln.affected_servers].filter((value) => sbomSourceName(value) !== null)),
+  };
 }
 
 export interface OfficialAdvisoryLink {
@@ -366,4 +414,16 @@ export function computeFindingColumns(rows: EnrichedVuln[]): FindingColumnVisibi
     }
   }
   return columns;
+}
+
+
+export function verifiedRepositoryLocation(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim() || /^[\/\\]|^[a-zA-Z]:|[\x00-\x1f]/.test(value)) return undefined;
+  if (value.includes("\\") || value.split("/").some(part => part === ".." || part === "." || !part)) return undefined;
+  return value;
+}
+
+/** A retained advisory candidate is not verified package applicability. */
+export function advisoryMatchNeedsReview(vuln: Pick<EnrichedVuln, "match_confidence_tier">): boolean {
+  return ["unverified_range", "ambiguous_distro_release", "nvd_cpe_candidate"].includes(vuln.match_confidence_tier ?? "");
 }

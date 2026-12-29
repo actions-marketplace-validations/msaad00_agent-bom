@@ -1,13 +1,7 @@
-import {
-  Package,
-  Server,
-  Bot,
-  Cloud,
-  KeyRound,
-  Container,
-  FileCode,
-  type LucideIcon,
-} from "lucide-react";
+import { nodeRiskAssessment, type NodeRiskAssessment } from "@/lib/node-risk-assessment";
+import type { EntityIcon } from "@/lib/asset-icon-registry";
+import { ASSET_KINDS as ICON_KINDS } from "@/lib/asset-icon-registry";
+import { PACKAGE_COUNT_SCOPE } from "@/lib/count-scope";
 
 import type {
   GraphCompleteness,
@@ -40,7 +34,7 @@ export interface AssetKindConfig {
   id: AssetKindId;
   /** Plural display label, e.g. "Packages". */
   label: string;
-  /** Singular, e.g. "package". */
+  /** Singular of the headline unit, e.g. "MCP server". */
   singular: string;
   /** One-line description of what this page lists. */
   description: string;
@@ -48,14 +42,20 @@ export interface AssetKindConfig {
   entityTypes: string[];
   /** Page lane used for the header chrome / accent. */
   lane: PageLane;
-  /** Header for the primary (name) column. */
-  primaryColumn: string;
+  /**
+   * Entity types that make up the kind's headline unit. Other entity types in
+   * the kind are different units (scopes, capabilities, observations) and are
+   * counted separately, never added into the headline.
+   */
+  primaryTypes: string[];
+  /** Plural label for the headline unit, e.g. "MCP servers". */
+  unitLabel: string;
   /**
    * Honest, per-kind coverage note. Surfaced verbatim so users understand what
    * the platform can and cannot see for this asset type.
    */
   coverageNote: string;
-  icon: LucideIcon;
+  icon: EntityIcon;
 }
 
 /**
@@ -72,36 +72,39 @@ export const ASSET_KINDS: readonly AssetKindConfig[] = [
       "Open-source dependencies discovered across your agents, images, and repositories (SBOM / SCA).",
     entityTypes: ["package"],
     lane: "command",
-    primaryColumn: "Package",
+    primaryTypes: ["package"],
+    unitLabel: PACKAGE_COUNT_SCOPE.unique.label,
     coverageNote:
       "Sourced from SBOM/SCA discovery. Versions and ecosystems come from lockfiles, manifests, and image layers.",
-    icon: Package,
+    icon: ICON_KINDS.package.icon,
   },
   {
     id: "servers",
-    label: "MCP servers",
+    label: "Servers & tools",
     singular: "MCP server",
     description:
-      "Model Context Protocol servers your agents connect to, with transport, tools, and correlated findings.",
+      "Recorded servers, tool capabilities and tool-call observations, with their correlated findings.",
     entityTypes: ["server", "tool", "tool_call"],
     lane: "ai-estate",
-    primaryColumn: "Server",
+    primaryTypes: ["server"],
+    unitLabel: "MCP servers",
     coverageNote:
       "Sourced from local discovery, runtime observation, and gateway registration. Reference-only catalog servers live under MCP Catalog.",
-    icon: Server,
+    icon: ICON_KINDS.mcp_server.icon,
   },
   {
     id: "agents",
-    label: "AI agents",
-    singular: "agent",
+    label: "AI entities",
+    singular: "AI agent",
     description:
       "AI agents and clients discovered in the estate, correlated to the servers, credentials, and findings they touch.",
     entityTypes: ["agent", "model", "framework", "dataset"],
     lane: "ai-estate",
-    primaryColumn: "Agent",
+    primaryTypes: ["agent"],
+    unitLabel: "AI agents",
     coverageNote:
       "Sourced from local agent configs, the fleet control plane, and runtime traces. See Agent BOM for the full manifest view.",
-    icon: Bot,
+    icon: ICON_KINDS.agent.icon,
   },
   {
     id: "cloud",
@@ -122,14 +125,15 @@ export const ASSET_KINDS: readonly AssetKindConfig[] = [
       "fleet",
     ],
     lane: "cloud-data",
-    primaryColumn: "Resource",
+    primaryTypes: ["cloud_resource", "resource", "data_store", "api_gateway"],
+    unitLabel: "Cloud resources",
     coverageNote:
       "Read-only cloud inventory. Coverage depends on which accounts are connected and which inventory scopes are enabled per provider.",
-    icon: Cloud,
+    icon: ICON_KINDS.cloud_resource.icon,
   },
   {
     id: "identities",
-    label: "Identities & credentials",
+    label: "Identity & access",
     singular: "identity",
     description:
       "Human and non-human identities, credentials, roles, and access policies (NHI) linked to your estate.",
@@ -148,10 +152,11 @@ export const ASSET_KINDS: readonly AssetKindConfig[] = [
       "access_policy",
     ],
     lane: "cloud-data",
-    primaryColumn: "Identity",
+    primaryTypes: ["user", "service_account", "service_principal", "managed_identity", "federated_identity"],
+    unitLabel: "Identities",
     coverageNote:
       "Credential references never include secret values. NHI coverage depends on connected identity providers (Okta, Entra) and cloud accounts.",
-    icon: KeyRound,
+    icon: ICON_KINDS.credential.icon,
   },
   {
     id: "containers",
@@ -161,15 +166,16 @@ export const ASSET_KINDS: readonly AssetKindConfig[] = [
       "Container images scanned for vulnerable layers and packages, correlated to the agents that run them.",
     entityTypes: ["container"],
     lane: "command",
-    primaryColumn: "Image",
+    primaryTypes: ["container"],
+    unitLabel: "Container images",
     coverageNote:
       "Sourced from image scans. Coverage is limited to images that have been scanned or observed running.",
-    icon: Container,
+    icon: ICON_KINDS.image.icon,
   },
   {
     id: "code",
     label: "Code & repositories",
-    singular: "code asset",
+    singular: "application",
     description:
       "Applications, source modules, config files, and CI jobs from scanned repositories (SAST / IaC surface).",
     entityTypes: [
@@ -177,15 +183,17 @@ export const ASSET_KINDS: readonly AssetKindConfig[] = [
       "source_file",
       "code_module",
       "config_file",
+      "blueprint",
       "external_import",
       "directory",
       "ci_job",
     ],
     lane: "command",
-    primaryColumn: "Asset",
+    primaryTypes: ["application"],
+    unitLabel: "Applications",
     coverageNote:
       "Sourced from repository and project scans. Depth depends on which repos were scanned and whether SAST/IaC analysis ran.",
-    icon: FileCode,
+    icon: ICON_KINDS.source_file.icon,
   },
 ];
 
@@ -223,11 +231,14 @@ export interface AssetRow {
   id: string;
   kind: AssetKindId;
   entityType: string;
+  /** Agent and server rows: agent, framework_agent, mcp_server or other_server. */
+  role?: string | undefined;
   label: string;
   /** The asset node's own posture severity, lowercased. */
   severity: string;
   severityRank: number;
   riskScore: number;
+  riskAssessment?: NodeRiskAssessment | undefined;
   status: string;
   ecosystem: string | undefined;
   provider: string | undefined;
@@ -282,10 +293,12 @@ export function inventoryAssetToRow(asset: InventoryAsset): AssetRow | null {
     id: asset.id,
     kind,
     entityType,
+    role: asset.role ?? undefined,
     label: asset.name || asset.id,
     severity,
     severityRank: severityRank(severity),
     riskScore: typeof asset.risk === "number" ? asset.risk : 0,
+    riskAssessment: nodeRiskAssessment(asset.risk_assessment),
     status: asset.status || "unknown",
     ecosystem: asset.ecosystem || undefined,
     provider: asset.provider || undefined,
@@ -451,6 +464,7 @@ export function buildInventory(graph: UnifiedGraphResponse): InventoryModel {
       severity,
       severityRank: severityRank(severity),
       riskScore: typeof node.risk_score === "number" ? node.risk_score : 0,
+      riskAssessment: nodeRiskAssessment(node.risk_assessment),
       status: node.status ?? "unknown",
       ecosystem: nodeDimension(node, "ecosystem") ?? attrString(node, "ecosystem"),
       provider:

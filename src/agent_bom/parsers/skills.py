@@ -5,7 +5,7 @@ Supported files: CLAUDE.md, .cursorrules, skill.md, skills/*.md,
 file passed via --skill.
 
 Extracts:
-  1. Code blocks with npx/uvx/pip/npm commands → Package objects
+  1. Code blocks with npx/uvx launchers and pip/uv/pipx/npm/yarn/pnpm installs → Package objects
   2. MCP server config JSON blocks → MCPServer objects
   3. Env var references matching credential patterns → credential names
   4. YAML frontmatter metadata (SKILL.md format) → SkillMetadata
@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_bom.models import MCPServer, Package, TransportType
+from agent_bom.parsers.install_commands import parse_install_commands
+from agent_bom.parsers.npm_semver import npm_exact_version
+from agent_bom.parsers.skill_launchers import _parse_pkg_spec, collect_launcher_packages, collect_mcp_launcher_packages
 from agent_bom.traversal import iter_discovery_files
 
 logger = logging.getLogger(__name__)
@@ -43,20 +46,6 @@ SKILL_FILE_NAMES: list[str] = [
 
 # ─── Regex patterns ──────────────────────────────────────────────────────────
 
-_NPX_RE = re.compile(
-    r"(?:npx|bunx)\s+(?:-[yYp]\s+)*(@?[\w./-]+(?:@[\w.^~<>=+-]+)?)",
-)
-_UVX_RE = re.compile(
-    r"(?:uvx|uv\s+(?:run|tool\s+run))\s+([\w][\w.-]*(?:==[\w.+-]+)?)",
-)
-_PIP_INSTALL_RE = re.compile(
-    r"pip\s+install\s+(?:-[\w-]+\s+)*(.+?)(?:\s*$|\s*&&|\s*\\)",
-    re.MULTILINE,
-)
-_NPM_INSTALL_RE = re.compile(
-    r"npm\s+install\s+(?:-[\w-]+\s+)*(.+?)(?:\s*$|\s*&&|\s*\\)",
-    re.MULTILINE,
-)
 _ENV_VAR_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\b")
 _MCP_JSON_RE = re.compile(
     r"```(?:json|jsonc)?\s*\n(?P<body>\{[\s\S]*?\"mcpServers\"[\s\S]*?\})\s*\n```",
@@ -224,6 +213,8 @@ class SkillScanResult:
     source_files: list[str] = field(default_factory=list)
     raw_content: dict[str, str] = field(default_factory=dict)  # source_file -> raw text for audit analysis
     metadata: SkillMetadata | None = None  # Parsed frontmatter (SKILL.md format)
+    metadata_by_file: dict[str, SkillMetadata] = field(default_factory=dict)
+    manifest_references: list[str] = field(default_factory=list)  # requirement files named by ``-r``, not packages
 
 
 # ─── Parsing ─────────────────────────────────────────────────────────────────
@@ -252,62 +243,19 @@ def parse_skill_file(path: Path) -> SkillScanResult:
     code_blocks = _CODE_BLOCK_RE.findall(content)
     code_text = "\n".join(code_blocks) if code_blocks else content
 
-    # NPX packages
-    for match in _NPX_RE.finditer(code_text):
-        raw = match.group(1)
-        name, version = _parse_pkg_spec(raw, "@")
-        key = (name.lower(), "npm")
-        if key not in seen_packages:
-            seen_packages.add(key)
-            packages.append(Package(name=name, version=version or "latest", ecosystem="npm"))
+    collect_launcher_packages(code_text, packages, seen_packages)
 
-    # UVX packages
-    for match in _UVX_RE.finditer(code_text):
-        raw = match.group(1)
-        name, version = _parse_pkg_spec(raw, "==")
-        key = (name.lower(), "pypi")
-        if key not in seen_packages:
-            seen_packages.add(key)
-            packages.append(Package(name=name, version=version or "latest", ecosystem="pypi"))
-
-    # pip install packages
-    for match in _PIP_INSTALL_RE.finditer(code_text):
-        specs = match.group(1).strip()
-        # Strip inline comments before splitting into package specs
-        specs = specs.split("#")[0].strip()
-        if not specs:
-            continue
-        for spec in re.split(r"\s+", specs):
-            spec = spec.strip("'\"")
-            if not spec or spec.startswith("-"):
-                continue
-            name = re.split(r"[><=!~]", spec)[0].split("[")[0]
-            if not name or len(name) < 2 or not re.match(r"^[\w][\w.-]*$", name):
-                continue
-            key = (name.lower(), "pypi")
-            if key not in seen_packages:
-                seen_packages.add(key)
-                version = spec[len(name) :].lstrip("><=!~") if len(spec) > len(name) else "latest"
-                packages.append(Package(name=name, version=version or "latest", ecosystem="pypi"))
-
-    # npm install packages
-    for match in _NPM_INSTALL_RE.finditer(code_text):
-        specs = match.group(1).strip()
-        # Strip inline comments before splitting into package specs
-        specs = specs.split("#")[0].strip()
-        if not specs:
-            continue
-        for spec in re.split(r"\s+", specs):
-            spec = spec.strip("'\"")
-            if not spec or spec.startswith("-"):
-                continue
+    installs = parse_install_commands(code_text)
+    for ecosystem, spec in installs.packages:
+        if ecosystem == "npm":
             name, version = _parse_pkg_spec(spec, "@")
-            if not name:
-                continue
-            key = (name.lower(), "npm")
-            if key not in seen_packages:
-                seen_packages.add(key)
-                packages.append(Package(name=name, version=version or "latest", ecosystem="npm"))
+        else:
+            name = re.split(r"[><=!~;]", spec)[0].split("[")[0]
+        key = (name.lower(), ecosystem)
+        if key in seen_packages:
+            continue
+        seen_packages.add(key)
+        packages.append(_npm_install_package(name, version) if ecosystem == "npm" else _pip_install_package(name, spec[len(name) :]))
 
     # MCP server JSON blocks
     for match in _MCP_JSON_RE.finditer(content):
@@ -330,6 +278,7 @@ def parse_skill_file(path: Path) -> SkillScanResult:
                 transport = _server_transport(srv_config, url=url)
                 # Redact values — only keep keys for credential detection
                 redacted_env = {k: "***REDACTED***" for k in env}
+                collect_mcp_launcher_packages(command, args, packages, seen_packages)
                 servers.append(
                     MCPServer(
                         name=name,
@@ -358,6 +307,7 @@ def parse_skill_file(path: Path) -> SkillScanResult:
         source_files=[str(path)],
         raw_content={str(path): content},
         metadata=metadata,
+        manifest_references=installs.manifest_references,
     )
 
 
@@ -424,35 +374,38 @@ def _server_transport(config: dict, *, url: str | None) -> TransportType:
     return TransportType.STDIO
 
 
-def _parse_pkg_spec(spec: str, version_sep: str) -> tuple[str, str]:
-    """Parse a package spec like '@scope/pkg@1.0.0' or 'pkg==1.0.0'.
+def _unresolved_install_package(name: str, ecosystem: str, declared: str) -> Package:
+    return Package(
+        name=name,
+        version="unknown",
+        ecosystem=ecosystem,
+        declared_version=declared,
+        floating_reference=True,
+        floating_reference_reason=f"install command declared a version range ({declared}), not an exact pin",
+        version_confidence="low",
+    )
 
-    Returns (name, version). Version may be empty string.
-    """
-    spec = spec.strip("'\"")
+
+def _pip_install_package(name: str, raw_spec: str) -> Package:
+    """``pip install name<spec>``: only an exact ``==`` pin names a version."""
+    spec = re.sub(r"^\[[^\]]*\]", "", raw_spec).strip()
     if not spec:
-        return ("", "")
+        return Package(name=name, version="latest", ecosystem="pypi")
+    exact = re.fullmatch(r"===?\s*([A-Za-z0-9.+!_-]+)", spec)
+    if exact and "*" not in exact.group(1):
+        version = exact.group(1)
+        return Package(name=name, version=version, ecosystem="pypi", purl=f"pkg:pypi/{name}@{version}")
+    return _unresolved_install_package(name, "pypi", spec)
 
-    if version_sep == "@":
-        # Handle scoped npm packages: @scope/name@version
-        if spec.startswith("@"):
-            # Find the second @ (version separator)
-            rest = spec[1:]
-            if "@" in rest:
-                idx = rest.index("@")
-                return (spec[: idx + 1], rest[idx + 1 :])
-            return (spec, "")
-        # Non-scoped: name@version
-        if "@" in spec:
-            parts = spec.split("@", 1)
-            return (parts[0], parts[1])
-        return (spec, "")
-    else:
-        # pip-style: name==version or name>=version
-        if version_sep in spec:
-            parts = spec.split(version_sep, 1)
-            return (parts[0], parts[1])
-        return (spec, "")
+
+def _npm_install_package(name: str, declared: str) -> Package:
+    """``npm install name@<spec>``: only an exact version is a version."""
+    if not declared or declared == "latest":
+        return Package(name=name, version="latest", ecosystem="npm")
+    exact = npm_exact_version(declared)
+    if exact is not None:
+        return Package(name=name, version=exact, ecosystem="npm")
+    return _unresolved_install_package(name, "npm", declared)
 
 
 def _is_credential_name(name: str) -> bool:
@@ -669,10 +622,9 @@ def scan_skill_files(paths: list[Path]) -> SkillScanResult:
         result = parse_skill_file(path)
         merged.source_files.extend(result.source_files)
         merged.raw_content.update(result.raw_content)
-
-        # Keep the first valid metadata (typically from SKILL.md)
-        if result.metadata is not None and merged.metadata is None:
-            merged.metadata = result.metadata
+        if result.metadata is not None:
+            merged.metadata_by_file[str(path)] = result.metadata
+            merged.metadata = merged.metadata or result.metadata  # the first valid one, typically SKILL.md
 
         for pkg in result.packages:
             key = (pkg.name.lower(), pkg.ecosystem)
@@ -689,5 +641,9 @@ def scan_skill_files(paths: list[Path]) -> SkillScanResult:
             if cred not in seen_creds:
                 seen_creds.add(cred)
                 merged.credential_env_vars.append(cred)
+
+        for reference in result.manifest_references:
+            if reference not in merged.manifest_references:
+                merged.manifest_references.append(reference)
 
     return merged

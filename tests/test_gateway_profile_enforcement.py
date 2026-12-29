@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from agent_bom.api.mcp_config_store import (
     McpClientConfigAssignment,
     set_mcp_config_store,
 )
-from agent_bom.gateway_server import GatewaySettings, create_gateway_app
+from agent_bom.gateway_server import GatewayAuditDeliveryUnavailableError, GatewaySettings, create_gateway_app
 from agent_bom.gateway_upstreams import UpstreamConfig, UpstreamRegistry
 
 
@@ -94,6 +95,7 @@ def _settings(
         audit_sink=_sink,
         listener_host=listener_host,
         bearer_token="gateway-transport-token" if listener_host != "127.0.0.1" else None,
+        bearer_token_expires_at=(datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat(),
         runtime_profile_enforcement_mode=mode,
         runtime_profile_environment=environment,
         allow_runtime_profile_dev_bypass=allow_loopback_bypass,
@@ -115,6 +117,25 @@ def _relay(
         headers=headers,
         json=_call(token),
     )
+
+
+@pytest.mark.parametrize("mode", ["warn", "enforce"])
+def test_profile_audit_outage_fails_closed_before_upstream(mode: str) -> None:
+    calls: list[dict[str, Any]] = []
+    settings = _settings(calls, [], listener_host="127.0.0.1", mode=mode)
+
+    async def unavailable_audit(_event: dict[str, Any]) -> None:
+        raise GatewayAuditDeliveryUnavailableError("hostile audit detail /private/profile.db")
+
+    settings.audit_sink = unavailable_audit
+    with TestClient(create_gateway_app(settings), raise_server_exceptions=False) as client:
+        response = client.post("/mcp/filesystem", json=_call(""))
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == -32003
+    assert response.json()["id"] == 1
+    assert "/private/profile.db" not in response.text
+    assert calls == []
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +242,9 @@ def test_upstream_restriction_applies_to_non_tool_jsonrpc_messages() -> None:
     assert response.json()["error"]["data"]["reason_code"] == "upstream_not_allowed"
     assert calls == []
     assert all(event.get("event_type") != "gateway.tool_call.blocked" for event in audits)
+    profile_blocked = [event for event in audits if event.get("event_type") == "gateway.runtime_profile.blocked"]
+    assert len(profile_blocked) == 1
+    assert profile_blocked[0]["decision"] == "deny"
 
 
 def test_caller_environment_header_cannot_satisfy_operator_profile_environment() -> None:
@@ -258,6 +282,9 @@ def test_loopback_profile_bypass_requires_explicit_flag_and_is_audited() -> None
     assert len(calls) == 1
     bypass = [event for event in audits if event.get("action") == "gateway.runtime_profile_dev_bypass"]
     assert len(bypass) == 1
+    assert bypass[0]["event_type"] == "gateway.runtime_profile.dev_bypass"
+    assert bypass[0]["decision"] == "allow"
+    assert bypass[0]["decision_id"] == bypass[0]["event_id"]
     assert bypass[0]["reason_code"] == "profile_not_found"
     assert bypass[0]["development_mode"] is True
     allowed_events = [event for event in audits if event.get("event_type") == "gateway.tool_call.allowed"]
@@ -295,6 +322,9 @@ def test_warn_mode_audits_unsanctioned_profile_without_claiming_profile_attribut
     assert len(calls) == 1
     warned = [event for event in audits if event.get("action") == "gateway.runtime_profile_warned"]
     assert len(warned) == 1
+    assert warned[0]["event_type"] == "gateway.runtime_profile.warned"
+    assert warned[0]["decision"] == "allow"
+    assert warned[0]["decision_id"] == warned[0]["event_id"]
     assert warned[0]["reason_code"] == "profile_not_found"
     allowed = [event for event in audits if event.get("event_type") == "gateway.tool_call.allowed"]
     assert allowed[0]["profile_id"] == ""

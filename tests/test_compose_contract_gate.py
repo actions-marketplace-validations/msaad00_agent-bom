@@ -48,18 +48,22 @@ class TestDiscovery:
         standalone, overlays = gate.discover()
         found = {p.relative_to(ROOT).as_posix() for p in [*standalone, *overlays]}
         expected = {
-            "deploy/docker-compose.yml",
+            "compose.yaml",
             "deploy/docker-compose.pilot.yml",
             "deploy/docker-compose.fullstack.yml",
             "deploy/docker-compose.platform.yml",
             "deploy/docker-compose.runtime-example.yml",
             "deploy/docker-compose.hosted-poc.yml",
             "deploy/docker-compose.product.yml",
-            "deploy/docker-compose.demo-override.yml",
             "deploy/supabase/clickhouse/docker-compose.yml",
             "examples/docker-compose-monitoring.yml",
         }
         assert expected <= found
+
+    def test_root_compose_delegates_to_the_pilot_profile(self):
+        root = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+        assert "deploy/docker-compose.pilot.yml" in root
+        assert "services:" not in root
 
     def test_overlays_are_classified_as_overlays(self):
         _, overlays = gate.discover()
@@ -81,7 +85,7 @@ class TestRenderedAssertions:
     """`docker compose config` exiting 0 is not proof the graph is usable."""
 
     def _target(self) -> gate.Target:
-        return gate.Target(files=[ROOT / "deploy" / "docker-compose.yml"], label="synthetic")
+        return gate.Target(files=[ROOT / "deploy" / "docker-compose.fullstack.yml"], label="synthetic")
 
     def test_service_without_image_or_build_is_caught(self):
         target = self._target()

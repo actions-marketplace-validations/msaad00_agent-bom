@@ -24,6 +24,31 @@ from agent_bom.version_utils import compare_version_order
 # CPE versions are bare dotted strings with no ecosystem; use the generic
 # comparator path.
 _CPE_ECOSYSTEM = "generic"
+_CPE_ANY = frozenset({"*", "-", ""})
+_OPENSSL_RELEASE_RE = re.compile(r"^(?P<release>\d+(?:\.\d+){2})(?P<letter_suffix>[a-z]*)$", re.IGNORECASE)
+
+
+def _compare_cpe_versions(left: str, right: str, vendor: str, product: str) -> int | None:
+    """Compare CPE versions where the product has known non-PEP 440 releases.
+
+    OpenSSL releases such as ``1.0.2zc`` use an alphabetic suffix after the
+    three-part release. PEP 440 cannot order that sequence, so generic CPE
+    matching previously failed closed for versions inside NVD's published
+    ranges. Keep the special case narrow and leave unknown product version
+    schemes to the normal conservative comparator.
+    """
+    if vendor == "openssl" and product == "openssl":
+        left_match = _OPENSSL_RELEASE_RE.fullmatch(left.strip())
+        right_match = _OPENSSL_RELEASE_RE.fullmatch(right.strip())
+        if left_match and right_match:
+            left_release = tuple(int(part) for part in left_match["release"].split("."))
+            right_release = tuple(int(part) for part in right_match["release"].split("."))
+            left_suffix = left_match["letter_suffix"].lower()
+            right_suffix = right_match["letter_suffix"].lower()
+            left_key = (*left_release, left_suffix)
+            right_key = (*right_release, right_suffix)
+            return (left_key > right_key) - (left_key < right_key)
+    return compare_version_order(left, right, _CPE_ECOSYSTEM)
 
 
 def normalize_cpe_product(name: str) -> str:
@@ -43,6 +68,56 @@ def candidate_cpe_products(name: str) -> list[str]:
         if candidate and candidate not in out:
             out.append(candidate)
     return out
+
+
+def cpe_identity(pkg: Any) -> tuple[str, str] | None:
+    """``(vendor, product)`` from a component's explicit ``cpe:2.3`` identity."""
+    parts = str(getattr(pkg, "cpe", None) or "").split(":")
+    if len(parts) < 5 or parts[:2] != ["cpe", "2.3"] or not parts[3] or not parts[4] or "*" in parts[3:5]:
+        return None
+    return parts[3], parts[4]
+
+
+def cpe_applicability(pkg: Any) -> tuple[str | None, str | None]:
+    """``(version, target_sw)`` pinned by a component's explicit CPE; ``None`` where it is a wildcard."""
+    parts = str(getattr(pkg, "cpe", None) or "").split(":")
+    if len(parts) != 13 or parts[:2] != ["cpe", "2.3"]:
+        return None, None
+    version, target_sw = parts[5], parts[10]
+    return (None if version in _CPE_ANY else version), (None if target_sw in _CPE_ANY else target_sw)
+
+
+def _target_sw_applies(criteria: str, target_sw: str) -> bool:
+    parts = criteria.split(":")
+    return len(parts) < 11 or parts[10] in _CPE_ANY or parts[10] == target_sw
+
+
+def cpe_vendor_hint(pkg: Any) -> str | None:
+    """Infer a conservative NVD vendor hint from a package's CPE or purl metadata."""
+    identity = cpe_identity(pkg)
+    if identity is not None:
+        return identity[0]
+    if pkg.purl:
+        try:
+            from packageurl import PackageURL
+
+            parsed = PackageURL.from_string(pkg.purl)
+        except Exception:
+            parsed = None
+        if parsed is not None and parsed.type == "maven" and parsed.namespace:
+            # Maven group IDs identify projects and often end in artifact
+            # names, while NVD uses the publisher as the CPE vendor.
+            group_id = parsed.namespace.strip().lower()
+            return "apache" if group_id == "log4j" or group_id.startswith("org.apache.") else None
+        if parsed is not None and parsed.namespace:
+            namespace = parsed.namespace.strip().strip("/")
+            if namespace:
+                return namespace.rsplit("/", 1)[-1]
+    if pkg.ecosystem.lower() == "maven" and ":" in pkg.name:
+        group_id = pkg.name.split(":", 1)[0].strip().lower()
+        if group_id == "log4j" or group_id.startswith("org.apache."):
+            return "apache"
+    return None
 
 
 def _cpe_range_applies(version: str, row: sqlite3.Row) -> bool:
@@ -66,7 +141,7 @@ def _cpe_range_applies(version: str, row: sqlite3.Row) -> bool:
         return True
 
     if start:
-        order = compare_version_order(version, start, _CPE_ECOSYSTEM)
+        order = _compare_cpe_versions(version, start, row["vendor"], row["product"])
         if order is None:
             return False  # incomparable -> fail safe
         if row["version_start_op"] == "excluding":
@@ -75,7 +150,7 @@ def _cpe_range_applies(version: str, row: sqlite3.Row) -> bool:
         elif order < 0:  # including: need version >= start
             return False
     if end:
-        order = compare_version_order(version, end, _CPE_ECOSYSTEM)
+        order = _compare_cpe_versions(version, end, row["vendor"], row["product"])
         if order is None:
             return False  # incomparable -> fail safe
         if row["version_end_op"] == "including":
@@ -93,8 +168,12 @@ def match_component_cpe(
     *,
     vendor: Optional[str] = None,
     limit: int = 500,
+    target_sw: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Return ``nvd_cpe_candidate`` CVE matches for a component (name, version).
+
+    ``target_sw`` (e.g. ``linux`` for a Linux GPU driver) skips criteria scoped
+    to a different platform, such as Windows-only driver release ranges.
 
     When ``vendor`` is supplied (e.g. inferred from a purl namespace or
     Maven groupId) the candidate set is constrained to that CPE vendor, which is
@@ -110,7 +189,7 @@ def match_component_cpe(
 
     placeholders = ",".join("?" * len(products))
     query = (
-        "SELECT cve_id, criteria, version, version_start, version_start_op, "
+        "SELECT cve_id, criteria, vendor, product, version, version_start, version_start_op, "
         "version_end, version_end_op "
         f"FROM cpe_matches WHERE product IN ({placeholders})"  # nosec B608 - placeholders are generated solely from "?" markers
     )
@@ -125,23 +204,31 @@ def match_component_cpe(
     params.append(limit)
     rows = conn.execute(query, params).fetchall()
 
-    matched: dict[str, str] = {}
+    matched: dict[str, sqlite3.Row] = {}
     for row in rows:
         cve_id = row["cve_id"]
-        if cve_id in matched:
+        if cve_id in matched or (target_sw and not _target_sw_applies(row["criteria"], target_sw)):
             continue
         try:
             applies = _cpe_range_applies(version, row)
         except Exception:  # noqa: BLE001 - a malformed range must not abort the scan
             applies = False
         if applies:
-            matched[cve_id] = row["criteria"]
+            matched[cve_id] = row
 
     return [
         {
             "cve_id": cve_id,
-            "cpe": criteria,
+            "cpe": row["criteria"],
+            "fixed_version": _range_fix(row),
             "match_confidence_tier": MATCH_CONFIDENCE_NVD_CPE_CANDIDATE,
         }
-        for cve_id, criteria in matched.items()
+        for cve_id, row in matched.items()
     ]
+
+
+def _range_fix(row: sqlite3.Row) -> str | None:
+    """The first fixed release of the matched range: an exclusive upper bound is it."""
+    if row["version"] or row["version_end_op"] == "including":
+        return None
+    return row["version_end"] or None

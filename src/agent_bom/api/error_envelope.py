@@ -1,0 +1,350 @@
+"""Shared v1 error responses for route handlers and pre-routing admission."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import uuid
+from collections.abc import Callable, Coroutine, Sequence
+from functools import wraps
+from typing import Any, cast
+
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import JSONResponse, Response
+
+from agent_bom.api.error_models import (
+    _ERROR_CODE_BY_STATUS,
+)
+from agent_bom.api.error_models import (
+    ERROR_RESPONSES as ERROR_RESPONSES,
+)
+from agent_bom.api.error_models import (
+    ErrorBody as ErrorBody,
+)
+from agent_bom.api.error_models import (
+    ErrorCode as ErrorCode,
+)
+from agent_bom.api.error_models import (
+    ErrorEnvelope as ErrorEnvelope,
+)
+from agent_bom.security import sanitize_error
+
+__all__ = ["ERROR_RESPONSES", "ErrorBody", "ErrorCode", "ErrorEnvelope", "install_error_envelope", "with_middleware_error_envelope"]
+
+_logger = logging.getLogger(__name__)
+
+# A busy store usually frees within a few seconds (one writer finishing); the
+# client retries instead of a worker thread waiting on the lock.
+STORAGE_RETRY_AFTER_SECONDS = 5
+_STORAGE_UNAVAILABLE_MESSAGE = "A backing store is temporarily busy or unreachable; retry after the Retry-After interval"
+
+
+def _error_code_for_status(status_code: int) -> str:
+    return _ERROR_CODE_BY_STATUS.get(status_code, "INTERNAL_ERROR")
+
+
+def _error_message_for(status_code: int, detail: object) -> str:
+    """Best-effort short human message derived from the FastAPI detail."""
+    if isinstance(detail, str) and detail.strip():
+        return detail
+    if isinstance(detail, list) and detail:
+        # RequestValidationError serializes to a list of field-level errors;
+        # collapse the first message so the envelope still has a human field.
+        first = detail[0]
+        if isinstance(first, dict):
+            msg = first.get("msg")
+            if isinstance(msg, str) and msg.strip():
+                return msg
+    if isinstance(detail, dict):
+        msg = detail.get("message") or detail.get("msg")
+        if isinstance(msg, str) and msg.strip():
+            return msg
+    return {
+        400: "Bad request",
+        401: "Authentication required",
+        403: "Forbidden",
+        404: "Not found",
+        409: "Conflict",
+        413: "Payload too large",
+        422: "Validation error",
+        429: "Rate limited",
+        500: "Internal error",
+        503: "Service unavailable",
+    }.get(status_code, "Request failed")
+
+
+def _json_safe_validation_errors(errors: Sequence[object]) -> list[dict[str, object]]:
+    """Make Pydantic validation errors JSON-serializable and value-free.
+
+    Two failure modes are handled here:
+
+    * ``model_validator`` failures embed a live ``ValueError`` in
+      ``ctx['error']``, and a non-JSON request body (``text/plain``, form
+      encoding, or no ``Content-Type`` at all) makes Pydantic report the raw
+      ``bytes`` in ``input``. Serializing either verbatim raises *inside* the
+      validation handler, so the caller got a bare 500 with no ``error.code``
+      and no ``correlation_id`` — on every POST/PUT/PATCH.
+    * ``input`` reflected the submitted value back verbatim, so a
+      credential-shaped field ended up in CI logs, proxies, and error trackers.
+
+    Dropping ``input`` fixes both; ``jsonable_encoder`` is the backstop for any
+    remaining non-JSON value elsewhere in the error record.
+    """
+    from fastapi.encoders import jsonable_encoder
+
+    safe: list[dict[str, object]] = []
+    for err in errors:
+        if not isinstance(err, dict):
+            safe.append({"error": str(err)})
+            continue
+        item = {key: value for key, value in err.items() if key != "input"}
+        ctx = item.get("ctx")
+        if isinstance(ctx, dict):
+            item["ctx"] = {key: str(value) if isinstance(value, BaseException) else value for key, value in ctx.items()}
+        try:
+            safe.append(cast(dict[str, object], jsonable_encoder(item)))
+        except Exception:  # noqa: BLE001 — the error envelope must never fail to serialize
+            safe.append(
+                {
+                    "type": str(item.get("type", "value_error")),
+                    "loc": [str(part) for part in cast(Sequence[object], item.get("loc") or ())],
+                    "msg": str(item.get("msg", "Validation error")),
+                }
+            )
+    return safe
+
+
+def _build_error_envelope(
+    *,
+    status_code: int,
+    detail: object,
+    correlation_id: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    payload = {
+        "error": {
+            "code": _error_code_for_status(status_code),
+            "message": _error_message_for(status_code, detail),
+            "correlation_id": correlation_id,
+            # Preserve the original FastAPI detail payload for backward
+            # compatibility — existing UIs that displayed `detail` still work
+            # while new clients can read `error.code` / `error.message`.
+            "details": detail,
+        },
+        # Top-level alias kept so callers that grew up on
+        # ``{"detail": "..."}`` still parse. New code should read ``error``.
+        "detail": detail,
+    }
+    response_headers = dict(headers or {})
+    response_headers.setdefault("X-Request-ID", correlation_id)
+    return JSONResponse(status_code=status_code, content=payload, headers=response_headers)
+
+
+def _with_middleware_error_envelope(request: StarletteRequest, response: Response) -> Response:
+    """Add the v1 envelope to locally constructed middleware errors.
+
+    Downstream streaming responses and the SCIM protocol keep their own shape.
+    Existing body fields and headers (including rate limits) are retained.
+    """
+    if not isinstance(response, JSONResponse) or response.status_code < 400:
+        return response
+    if getattr(request, "scope", {}).get("path", "").startswith("/scim/"):
+        return response
+    payload = json.loads(bytes(response.body))
+    if not isinstance(payload, dict) or "detail" not in payload or "error" in payload:
+        return response
+    correlation_id = getattr(getattr(request, "state", None), "request_id", "") or request.headers.get("x-request-id") or str(uuid.uuid4())
+    envelope = _build_error_envelope(
+        status_code=response.status_code,
+        detail=payload["detail"],
+        correlation_id=correlation_id,
+    )
+    payload.update(json.loads(bytes(envelope.body)))
+    response.body = response.render(payload)
+    response.headers["Content-Length"] = str(len(response.body))
+    response.headers["X-Request-ID"] = correlation_id
+    return response
+
+
+def install_error_envelope(application: object) -> None:
+    """Register FastAPI exception handlers that emit the v1 error envelope.
+
+    The envelope is ``{error: {code, message, correlation_id, details}}`` and
+    is also surfaced as a top-level ``detail`` field for backward compatibility
+    with the historical FastAPI shape.
+    """
+    from fastapi import HTTPException
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from agent_bom.api.idempotency_store import IdempotencyPayloadError
+
+    def _correlation_id(request: StarletteRequest) -> str:
+        return getattr(request.state, "request_id", "") or request.headers.get("x-request-id") or str(uuid.uuid4())
+
+    async def http_exception_handler(request: StarletteRequest, exc: HTTPException) -> JSONResponse:
+        if request.url.path.startswith("/scim/"):
+            from agent_bom.api.scim_errors import scim_error_body
+
+            correlation_id = _correlation_id(request)
+            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+            payload = scim_error_body(status_code=exc.status_code, detail=detail)
+            response_headers = dict(getattr(exc, "headers", None) or {})
+            response_headers.setdefault("X-Request-ID", correlation_id)
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=payload,
+                media_type="application/scim+json",
+                headers=response_headers,
+            )
+        correlation_id = _correlation_id(request)
+        return _build_error_envelope(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            correlation_id=correlation_id,
+            headers=_storage_retry_headers(request, exc, correlation_id),
+        )
+
+    async def starlette_http_exception_handler(request: StarletteRequest, exc: StarletteHTTPException) -> JSONResponse:
+        correlation_id = _correlation_id(request)
+        return _build_error_envelope(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            correlation_id=correlation_id,
+            headers=_storage_retry_headers(request, exc, correlation_id),
+        )
+
+    async def validation_exception_handler(request: StarletteRequest, exc: RequestValidationError) -> JSONResponse:
+        return _build_error_envelope(
+            status_code=422,
+            detail=_json_safe_validation_errors(exc.errors()),
+            correlation_id=_correlation_id(request),
+        )
+
+    async def idempotency_payload_exception_handler(request: StarletteRequest, exc: Exception) -> JSONResponse:
+        # The payload that could not be fingerprinted is caller-controlled, so
+        # this is a client error — not an unhandled 500 that poisons 5xx alerting.
+        return _build_error_envelope(
+            status_code=422,
+            detail=sanitize_error(exc) or "Request payload could not be processed",
+            correlation_id=_correlation_id(request),
+        )
+
+    async def storage_operational_error_handler(request: StarletteRequest, exc: Exception) -> JSONResponse:
+        return _unexpected_error_response(request, exc, _correlation_id(request))
+
+    async def unhandled_exception_handler(request: StarletteRequest, exc: Exception) -> JSONResponse:
+        # Starlette re-raises after this response so the server still logs the traceback.
+        return _unexpected_error_response(request, exc, _correlation_id(request))
+
+    application.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[attr-defined]
+    application.add_exception_handler(StarletteHTTPException, starlette_http_exception_handler)  # type: ignore[attr-defined]
+    application.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[attr-defined]
+    application.add_exception_handler(IdempotencyPayloadError, idempotency_payload_exception_handler)  # type: ignore[attr-defined]
+    application.add_exception_handler(sqlite3.OperationalError, storage_operational_error_handler)  # type: ignore[attr-defined]
+    application.add_exception_handler(Exception, unhandled_exception_handler)  # type: ignore[attr-defined]
+
+
+def _unexpected_error_response(request: StarletteRequest, exc: Exception, correlation_id: str) -> JSONResponse:
+    """Enveloped 503 for storage contention/outage, enveloped generic 500 otherwise; never raw exception text."""
+    path = getattr(request, "url", None)
+    route = path.path if path is not None else ""
+    if _is_backend_unavailable(exc):
+        _logger.warning(
+            "storage unavailable on %s %s (%s): %s; correlation_id=%s",
+            request.method,
+            route,
+            type(exc).__name__,
+            sanitize_error(exc),
+            correlation_id,
+        )
+        return _build_error_envelope(
+            status_code=503,
+            detail=_STORAGE_UNAVAILABLE_MESSAGE,
+            correlation_id=correlation_id,
+            headers={"Retry-After": str(STORAGE_RETRY_AFTER_SECONDS)},
+        )
+    _logger.error(
+        "unhandled %s on %s %s: %s; correlation_id=%s",
+        type(exc).__name__,
+        request.method,
+        route,
+        sanitize_error(exc),
+        correlation_id,
+    )
+    return _build_error_envelope(status_code=500, detail=sanitize_error(exc, generic=True), correlation_id=correlation_id)
+
+
+def with_middleware_error_envelope(
+    dispatch: Callable[[Any, StarletteRequest, RequestResponseEndpoint], Coroutine[Any, Any, Response]],
+) -> Callable[[Any, StarletteRequest, RequestResponseEndpoint], Coroutine[Any, Any, Response]]:
+    """Apply the route error contract to an admission middleware's own response."""
+
+    @wraps(dispatch)
+    async def wrapped(self: Any, request: StarletteRequest, call_next: RequestResponseEndpoint) -> Response:
+        try:
+            response = await dispatch(self, request, call_next)
+        except Exception as exc:
+            if not _is_backend_unavailable(exc):
+                raise
+            correlation_id = getattr(request.state, "request_id", "") or request.headers.get("x-request-id") or str(uuid.uuid4())
+            return _unexpected_error_response(request, exc, correlation_id)
+        return _with_middleware_error_envelope(request, response)
+
+    return wrapped
+
+
+def _storage_outage_cause(exc: BaseException) -> Exception | None:
+    """The storage outage a route converted into its own error, if any."""
+    seen: set[int] = set()
+    cause = exc.__cause__ or exc.__context__
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, Exception) and _is_backend_unavailable(cause):
+            return cause
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
+def _storage_retry_headers(request: StarletteRequest, exc: Exception, correlation_id: str) -> dict[str, str] | None:
+    """A route's 503 raised from a storage outage gets the same Retry-After as an unhandled one."""
+    headers = dict(getattr(exc, "headers", None) or {})
+    if getattr(exc, "status_code", None) != 503 or "Retry-After" in headers:
+        return headers or None
+    cause = _storage_outage_cause(exc)
+    if cause is None:
+        return headers or None
+    path = getattr(request, "url", None)
+    _logger.warning(
+        "storage unavailable on %s %s (%s): %s; correlation_id=%s",
+        request.method,
+        path.path if path is not None else "",
+        type(cause).__name__,
+        sanitize_error(cause),
+        correlation_id,
+    )
+    headers["Retry-After"] = str(STORAGE_RETRY_AFTER_SECONDS)
+    return headers
+
+
+def _is_backend_unavailable(exc: BaseException) -> bool:
+    """True for storage connectivity failures, which are retryable 503s rather than 500s."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        return _is_sqlite_lock_contention(exc)
+    return any(
+        cls.__module__.split(".")[0] in {"psycopg", "psycopg_pool"} and cls.__name__ in {"OperationalError", "PoolTimeout"}
+        for cls in type(exc).__mro__
+    )
+
+
+def _is_sqlite_lock_contention(exc: sqlite3.OperationalError) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED: another connection holds the lock past the busy timeout."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(exc).lower()
+    return "database is locked" in message or "database is busy" in message or "database table is locked" in message

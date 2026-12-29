@@ -33,21 +33,63 @@ Non-goals (explicitly):
 
 ## User-visible surface
 
+### Runtime ownership
+
+`gateway_server.py` composes the HTTP application. Its public settings, relay and
+audit imports remain compatible while the runtime package owns their behavior:
+
+- `runtime/gateway_settings.py`: caller-supplied settings, without environment
+  reads during construction; CLI/environment precedence remains in the CLI.
+- `runtime/gateway_relay.py`: pooled upstream clients and tenant-specific circuit
+  state, consuming the bounded `RelaySettings` protocol.
+- `runtime/gateway_audit.py`: bounded delivery queues, acknowledgements, retries
+  and shutdown; `gateway_audit_registry.py` owns secret-free recovery markers.
+- `runtime/gateway_audit_local.py`: local HMAC/SQLite persistence and unavailable
+  state. `gateway_contracts.py` owns callback and audit-failure contracts.
+
+Cancellation restores the unacknowledged batch for replay. A reconstructed queue
+keeps its batch identity and requires a current credential before remote delivery.
+Failure to retain an event or obtain required pre-execution acknowledgement remains
+fail-closed. Local HMAC chaining does not establish independently retained evidence
+against an actor controlling both records and keys.
+
 ### CLI
 
 ```bash
+# Reads AGENT_BOM_CONTROL_PLANE_TOKEN and AGENT_BOM_GATEWAY_BEARER_TOKEN from the environment; tokens never go on the command line.
 agent-bom gateway serve \
   --bind 0.0.0.0:8090 \
   --upstreams upstreams.yaml \
   --from-control-plane https://agent-bom.example.com \
-  --control-plane-token "$CP_TOKEN" \
   --policy-reload-seconds 30 \
-  --bearer-token "$GATEWAY_TOKEN"
+  --bearer-token-expires-at "$AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT"
 ```
 
 The gateway pushes runtime audit events to the control plane when
 `--from-control-plane` is configured. `--response-sign-key` is a **proxy-only**
 option; it is not accepted by `gateway serve`.
+
+### Incoming credential lifetime
+
+Static incoming bearer tokens now require `--bearer-token-expires-at` (or
+`AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT`): an absolute timezone-aware
+ISO-8601 deadline later than startup and no more than one hour away. Provision
+the token and its deadline together through the deployment credential manager.
+Missing, malformed, expired or overlong deadlines stop startup; at the deadline,
+requests fail with 401. Restarting with the same values does not renew access.
+Python integrations supply `GatewaySettings.bearer_token_expires_at` explicitly.
+
+This changes existing static-token deployments: add the deadline and rotate the
+credential before it expires. Replace both configured values and restart the
+gateway; changing environment variables alone does not update a running process.
+There is no unlimited static-token fallback. Revoking a separately stored API key
+does not revoke the same value deliberately configured as a static credential.
+
+For managed rotation and revocation, leave the static bearer setting unset and
+use the shared API-key store. That path retains its existing expiry, revocation,
+tenant, analyst/admin role and `gateway:relay` scope checks. Its configured
+lifetime policy is independent of the one-hour static-token bound. Per-agent
+identity checks remain separate from incoming transport authentication.
 
 ### Canonical client-profile enforcement
 
@@ -61,10 +103,11 @@ enforced mode when it is absent. Do not reuse the broader control-plane Secret:
 it can contain unrelated session, audit, login, or encryption credentials:
 
 ```bash
+# Reads AGENT_BOM_GATEWAY_BEARER_TOKEN from the environment; tokens never go on the command line.
 agent-bom gateway serve \
   --bind 0.0.0.0:8090 \
   --upstreams upstreams.yaml \
-  --bearer-token "$GATEWAY_TOKEN" \
+  --bearer-token-expires-at "$AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT" \
   --profile-enforcement enforce \
   --profile-environment prod
 ```
@@ -179,7 +222,7 @@ flowchart LR
 | Requirement | Existing code | Change |
 |---|---|---|
 | Policy evaluation | [`check_policy`](../../src/agent_bom/proxy.py) | Reuse unchanged — pure function |
-| Policy fetch from control plane | `control_plane_url` / `control_plane_token` path in [`run_proxy`](../../src/agent_bom/proxy.py:527) | Extract into a module both `run_proxy` and `gateway serve` call |
+| Policy fetch from control plane | `control_plane_url` / `control_plane_token` path in [`run_proxy`](../../src/agent_bom/proxy.py) | Extract into a module both `run_proxy` and `gateway serve` call |
 | Runtime detectors | [`agent_bom.runtime.detectors`](../../src/agent_bom/runtime/detectors.py) | Reuse unchanged |
 | Audit-push client | Proxy's current HTTPX POST to `/v1/proxy/audit` | Extract |
 | Response signing | `response_signing_key` path in `run_proxy` | Proxy-only; gateway audit events use the control-plane audit chain when configured |
@@ -190,7 +233,7 @@ flowchart LR
 Net new code:
 
 - `src/agent_bom/gateway_server.py` — the FastAPI app, upstream registry, HTTP JSON-RPC relay
-- `src/agent_bom/cli/gateway.py` — `agent-bom gateway serve` entry point
+- `src/agent_bom/cli/_gateway.py` — `agent-bom gateway serve` entry point
 - `src/agent_bom/gateway_upstreams.py` — upstream config loader + auth injector
 - `tests/test_gateway_server.py` — real upstream + real policy + TestClient integration
 

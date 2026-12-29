@@ -64,37 +64,25 @@ _PROVIDER_GO_MODULES: dict[str, str] = {
     "snowflake-labs/snowflake": "github.com/Snowflake-Labs/terraform-provider-snowflake",
 }
 
-# ─── Sensitive key name patterns ──────────────────────────────────────────────
 
-_SENSITIVE_PATTERNS = [
-    "api_key",
-    "apikey",
-    "api-key",
-    "secret",
-    "password",
-    "token",
-    "credential",
-    "private_key",
-    "private-key",
-    "privatekey",
-    "access_key",
-    "secret_key",
-    "auth_token",
-    "bearer_token",
-    "openai",
-    "anthropic",
-    "cohere",
-    "mistral",
-    "huggingface",
-    "hf_token",
-]
+# ─── Hardcoded secret regexes ─────────────────────────────────────────────────
 
-# ─── Hardcoded secret regex (inside default = "..." or = "..." assignments) ───
+# Only a variable's own ``default`` attribute holds its value; ``description``
+# and ``validation`` text are documentation and must never be read as a value.
+_VAR_DEFAULT_RE = re.compile(r'^\s*default\s*=\s*"([^"]{12,})"', re.MULTILINE)
 
-_HARDCODED_RE = re.compile(
-    r"(?:default\s*=\s*|=\s*)"  # assignment or default =
-    r'"([^"]{12,})"',  # a string value >= 12 chars
+# A line-leading ``name = "literal"`` assignment (resource/locals/module args).
+_ASSIGNMENT_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]{12,})"')
+
+# Names that point at, configure or describe a credential rather than hold one.
+_REFERENCE_NAME_RE = re.compile(
+    r"(?:^(?:create|enable|enabled|use|manage|rotate)_)|"
+    r"(?:_(?:name|names|arn|arns|id|ids|path|paths|ttl|generation|version|enabled|ready|prefix|suffix|"
+    r"type|length|days|count|issuer|subject|audience|mode|policy|ref|refs|uri|location)$)",
 )
+
+# Values that are references or prose, not literal credentials.
+_REFERENCE_VALUE_RE = re.compile(r"\$\{|^arn:|^[a-z][a-z0-9+.-]*://[^@\s]*$|\s")
 
 # Variable / local name patterns that suggest a credential
 _CRED_NAME_RE = re.compile(
@@ -105,9 +93,6 @@ _CRED_NAME_RE = re.compile(
 
 # resource "type" "name" pattern
 _RESOURCE_RE = re.compile(r'^resource\s+"([a-zA-Z][a-zA-Z0-9_]+)"\s+"([^"]+)"', re.MULTILINE)
-
-# required_providers block
-_REQ_PROV_RE = re.compile(r"required_providers\s*\{([^}]+(?:\{[^}]*\}[^}]*)*)\}", re.DOTALL)
 
 # source = "hashicorp/aws" inside a provider stanza
 _PROV_SOURCE_RE = re.compile(r'source\s*=\s*"([^"]+)"')
@@ -192,11 +177,19 @@ def _extract_providers(tf_contents: list[tuple[Path, str]]) -> dict[str, str]:
                 ver_m = _PROV_VER_RE.search(inner_block)
                 if src_m:
                     source = src_m.group(1)
-                    version = ver_m.group(1).lstrip("~>=<^! ") if ver_m else "unknown"
-                    version = re.sub(r"[,\s].*", "", version)
+                    version = ver_m.group(1).strip() if ver_m else "unknown"
                     if source:
                         providers[source] = version
     return providers
+
+
+_EXACT_PROVIDER_VERSION_RE = re.compile(r"^=?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
+
+
+def _exact_provider_version(constraint: str) -> str | None:
+    """Return the version an exact ``= X.Y.Z`` / ``X.Y.Z`` provider constraint pins."""
+    match = _EXACT_PROVIDER_VERSION_RE.match(constraint.strip())
+    return match.group(1) if match else None
 
 
 def _extract_ai_resources(tf_contents: list[tuple[Path, str]]) -> list[tuple[str, str, str]]:
@@ -210,48 +203,50 @@ def _extract_ai_resources(tf_contents: list[tuple[Path, str]]) -> list[tuple[str
     return found
 
 
+def _snake_case(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
+
+
+def _is_secret_name(name: str) -> bool:
+    """A name that holds a credential, not one that names, locates or toggles it."""
+    return bool(_CRED_NAME_RE.search(name)) and not _REFERENCE_NAME_RE.search(_snake_case(name))
+
+
+def _is_secret_literal(value: str) -> bool:
+    if len(value) < 12 or _REFERENCE_VALUE_RE.search(value):
+        return False
+    lowered = value.lower()
+    return not any(placeholder in lowered for placeholder in _PLACEHOLDERS)
+
+
 def _detect_hardcoded_secrets(tf_contents: list[tuple[Path, str]]) -> list[TerraformSecret]:
-    """Detect hardcoded credential values in variable defaults and local assignments."""
+    """Detect hardcoded credential literals in variable defaults and attribute assignments."""
     secrets: list[TerraformSecret] = []
 
     for path, content in tf_contents:
         lines = content.splitlines()
 
-        # Check variable blocks: variable "OPENAI_API_KEY" { default = "sk-..." }
+        # Variable blocks: variable "OPENAI_API_KEY" { default = "sk-..." }
         for var_m in _VAR_BLOCK_RE.finditer(content):
             var_name = var_m.group(1)
-            if not _CRED_NAME_RE.search(var_name):
+            if not _is_secret_name(var_name):
                 continue
-            block = var_m.group(2)
-            val_m = _HARDCODED_RE.search(block)
-            if not val_m:
+            val_m = _VAR_DEFAULT_RE.search(var_m.group(2))
+            if not val_m or not _is_secret_literal(val_m.group(1)):
                 continue
-            value = val_m.group(1)
-            if any(p in value.lower() for p in _PLACEHOLDERS):
-                continue
-            if len(value) < 12:
-                continue
-            # Find line number of the variable block
             var_start = content[: var_m.start()].count("\n") + 1
             secrets.append(TerraformSecret(path.name, var_start, var_name))
 
-        # Check inline assignments for names matching credential patterns
+        # Attribute assignments whose own name is credential-shaped: openai_api_key = "sk-..."
         for i, line in enumerate(lines, 1):
             stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+            if not stripped or stripped.startswith(("#", "//")):
                 continue
-            # Pattern: openai_api_key = "sk-abc123..."
-            assign_m = re.match(
-                r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]{12,})"',
-                stripped,
-            )
+            assign_m = _ASSIGNMENT_RE.match(stripped)
             if not assign_m:
                 continue
-            key = assign_m.group(1)
-            value = assign_m.group(2)
-            if not _CRED_NAME_RE.search(key):
-                continue
-            if any(p in value.lower() for p in _PLACEHOLDERS):
+            key, value = assign_m.group(1), assign_m.group(2)
+            if not _is_secret_name(key) or not _is_secret_literal(value):
                 continue
             secrets.append(TerraformSecret(path.name, i, key.upper()))
 
@@ -269,7 +264,7 @@ def _detect_hardcoded_secrets(tf_contents: list[tuple[Path, str]]) -> list[Terra
 # ─── Public API ───────────────────────────────────────────────────────────────
 
 
-def scan_terraform_dir(tf_dir: str) -> tuple[list[Agent], list[str]]:
+def scan_terraform_dir(tf_dir: str, *, report_missing: bool = True) -> tuple[list[Agent], list[str]]:
     """Scan a Terraform directory for AI agent resources, providers, and hardcoded secrets.
 
     Parameters
@@ -293,7 +288,7 @@ def scan_terraform_dir(tf_dir: str) -> tuple[list[Agent], list[str]]:
     tf_contents = _read_tf_files(tf_path)
 
     if not tf_contents:
-        return [], [f"No .tf files found in {tf_dir}"]
+        return [], [f"No .tf files found in {tf_dir}"] if report_missing else []
 
     providers = _extract_providers(tf_contents)
     ai_resources = _extract_ai_resources(tf_contents)
@@ -310,15 +305,34 @@ def scan_terraform_dir(tf_dir: str) -> tuple[list[Agent], list[str]]:
     provider_packages: list[Package] = []
     for source, version in providers.items():
         go_module = _PROVIDER_GO_MODULES.get(source)
-        if go_module and version != "unknown":
+        if not go_module or version == "unknown":
+            continue
+        exact = _exact_provider_version(version)
+        if exact is not None:
             provider_packages.append(
                 Package(
                     name=go_module,
-                    version=version,
+                    version=exact,
                     ecosystem="go",
-                    purl=f"pkg:golang/{go_module}@{version}",
+                    purl=f"pkg:golang/{go_module}@{exact}",
+                    declared_version=version,
                 )
             )
+            continue
+        # ``~> 5.30`` / ``>= 5.0, < 6`` constrain the provider; the version
+        # terraform init selects is unknown without .terraform.lock.hcl, so no
+        # advisory is matched against the constraint's lower bound.
+        provider_packages.append(
+            Package(
+                name=go_module,
+                version="unknown",
+                ecosystem="go",
+                declared_version=version,
+                floating_reference=True,
+                floating_reference_reason=f"declared as a provider version constraint ({version}), not an exact pin",
+                version_confidence="low",
+            )
+        )
 
     agents: list[Agent] = []
 

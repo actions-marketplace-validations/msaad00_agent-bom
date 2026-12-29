@@ -1,3 +1,13 @@
+import { hostReading } from "@/lib/graph-host-reading";
+import { attributeRollups } from "@/lib/graph-rollup-edges";
+import { graphEvidenceDash } from "@/lib/graph-edge-evidence";
+import { rankedVisiblePath } from "@/lib/graph-ranked-spine";
+import { recordSemanticLayer } from "@/lib/graph-semantic-columns";
+import { agentContextRelationshipLabel, graphAgentContext, platformAgentCount } from "@/lib/graph-agent-context";
+import { graphEdgeEvidence, graphEdgeEvidenceLabel } from "@/lib/graph-edge-evidence";
+import { GRAPH_EDGE_KIND_META, type GraphEdgeKindKey } from "@/lib/graph-schema.generated";
+import { nodeRiskAssessment } from "@/lib/node-risk-assessment";
+import { graphRepositoryContext } from "@/lib/graph-repository-context";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
 
 import {
@@ -13,16 +23,17 @@ import {
   readReachBreakdown,
   readReachScore,
   reachEdgeWidth,
-  reachStrokeColor,
 } from "@/lib/effective-reach";
 import {
-  NODE_COLOR_MAP,
-  NODE_TYPE_LEGEND_ORDER,
+  legendItemsForVisibleNodes,
+  relationshipEdgeLabelText,
   relationshipLegendItem,
   type LegendItem,
 } from "@/lib/graph-utils";
 import { displayContextDescription } from "@/lib/context-graph";
-import { lineageNodeTypeForEntity } from "@/lib/graph-entity-mapping";
+import { FLOW_NODE_TYPES, lineageNodeTypeForEntity } from "@/lib/graph-entity-mapping";
+import { assignCollisionScopes, assignOccurrenceRoles } from "@/lib/graph-occurrence-role";
+import { assignScopeContext } from "@/lib/graph-scope-context";
 import {
   EntityType,
   type UnifiedEdge,
@@ -40,11 +51,23 @@ export interface UnifiedGraphFlowFilters {
   maxDepth: number;
 }
 
+export interface FindingSeverityCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  unrated: number;
+}
+
 export interface UnifiedGraphFlowSummary {
   agents: number;
   servers: number;
   findings: number;
+  /** Findings with a recorded critical severity. KEV status and risk scores never raise this. */
   critical: number;
+  findingSeverity: FindingSeverityCounts;
+  /** Findings listed in CISA KEV, counted independently of severity. */
+  kevListed: number;
   attackPaths: number;
   runtimeEdges: number;
   /** Rolling 30-day spend across the nodes currently visible, in USD. */
@@ -84,47 +107,6 @@ export interface UnifiedGraphFlowResult {
   summary: UnifiedGraphFlowSummary;
 }
 
-const FLOW_NODE_TYPES: Record<LineageNodeType, string> = {
-  provider: "providerNode",
-  agent: "agentNode",
-  org: "providerNode",
-  account: "providerNode",
-  user: "userNode",
-  group: "groupNode",
-  role: "credentialNode",
-  policy: "credentialNode",
-  serviceAccount: "serviceAccountNode",
-  servicePrincipal: "serviceAccountNode",
-  federatedIdentity: "serviceAccountNode",
-  environment: "environmentNode",
-  fleet: "fleetNode",
-  cluster: "clusterNode",
-  server: "serverNode",
-  sharedServer: "sharedServerNode",
-  package: "packageNode",
-  vulnerability: "vulnNode",
-  credential: "credentialNode",
-  tool: "toolNode",
-  model: "modelNode",
-  framework: "frameworkNode",
-  dataset: "datasetNode",
-  container: "containerNode",
-  cloudResource: "cloudResourceNode",
-  misconfiguration: "misconfigNode",
-  managedIdentity: "managedIdentityNode",
-  accessGrant: "accessGrantNode",
-  accessPolicy: "accessPolicyNode",
-  driftIncident: "driftIncidentNode",
-  dataStore: "dataStoreNode",
-  directory: "containerNode",
-  sourceFile: "packageNode",
-  configFile: "packageNode",
-  codeModule: "packageNode",
-  ciJob: "toolNode",
-  apiGateway: "cloudResourceNode",
-  toolCall: "toolNode",
-  blueprint: "accessPolicyNode",
-};
 
 /** Resolve an API entity to the renderer registered by the graph canvas. */
 export function flowRendererTypeForEntity(entityType: EntityType | string): string | null {
@@ -132,127 +114,18 @@ export function flowRendererTypeForEntity(entityType: EntityType | string): stri
   return nodeType ? FLOW_NODE_TYPES[nodeType] : null;
 }
 
-const NODE_LABELS: Record<LineageNodeType, string> = {
-  provider: "Provider",
-  agent: "Agent",
-  org: "Organization",
-  account: "Account",
-  user: "User",
-  group: "Group",
-  role: "Role",
-  policy: "Policy",
-  serviceAccount: "Service Account",
-  servicePrincipal: "Service Principal",
-  federatedIdentity: "Federated Identity",
-  environment: "Environment",
-  fleet: "Fleet",
-  cluster: "Cluster",
-  server: "Server",
-  sharedServer: "Shared Server",
-  package: "Package",
-  vulnerability: "Vulnerability",
-  credential: "Credential",
-  tool: "Tool",
-  model: "Model",
-  framework: "Framework",
-  dataset: "Dataset",
-  container: "Container",
-  cloudResource: "Cloud Resource",
-  misconfiguration: "Misconfiguration",
-  managedIdentity: "Managed Identity",
-  accessGrant: "Access Grant",
-  accessPolicy: "Access Policy",
-  driftIncident: "Drift Incident",
-  dataStore: "Data Store",
-  directory: "Directory",
-  sourceFile: "Source File",
-  configFile: "Config File",
-  codeModule: "Code Module",
-  ciJob: "CI/CD Job",
-  apiGateway: "API Gateway",
-  toolCall: "Tool Call",
-  blueprint: "Blueprint",
-};
-
-const NODE_LAYERS: Record<LineageNodeType, string> = {
-  provider: "infra",
-  agent: "orchestration",
-  org: "identity",
-  account: "identity",
-  user: "user",
-  group: "identity",
-  role: "identity",
-  policy: "identity",
-  serviceAccount: "identity",
-  servicePrincipal: "identity",
-  federatedIdentity: "identity",
-  environment: "infra",
-  fleet: "infra",
-  cluster: "infra",
-  server: "mcp_server",
-  sharedServer: "mcp_server",
-  package: "package",
-  vulnerability: "finding",
-  credential: "identity",
-  tool: "tool",
-  model: "asset",
-  framework: "orchestration",
-  dataset: "asset",
-  container: "infra",
-  cloudResource: "infra",
-  misconfiguration: "finding",
-  managedIdentity: "identity",
-  accessGrant: "identity",
-  accessPolicy: "identity",
-  driftIncident: "finding",
-  dataStore: "asset",
-  directory: "code",
-  sourceFile: "code",
-  configFile: "code",
-  codeModule: "code",
-  ciJob: "ci",
-  apiGateway: "api_gateway",
-  toolCall: "runtime_evidence",
-  blueprint: "orchestration",
-};
 
 const FINDING_NODE_TYPES = new Set<LineageNodeType>([
   "vulnerability",
   "misconfiguration",
 ]);
-const RUNTIME_RELATIONSHIPS = new Set<string>([
-  RelationshipType.INVOKED,
-  RelationshipType.CALLED,
-  RelationshipType.ACCESSED,
-  RelationshipType.USED_CREDENTIAL,
-  RelationshipType.DELEGATED_TO,
-]);
-const ANIMATED_RELATIONSHIPS = new Set<string>([
-  RelationshipType.VULNERABLE_TO,
-  RelationshipType.EXPLOITABLE_VIA,
-  RelationshipType.LATERAL_PATH,
-  RelationshipType.SHARES_SERVER,
-  RelationshipType.SHARES_CRED,
-  RelationshipType.EXPOSED_TO,
-  RelationshipType.HAS_PERMISSION,
-  RelationshipType.EXHIBITS_DRIFT,
-  ...RUNTIME_RELATIONSHIPS,
-]);
-const DASHED_RELATIONSHIPS = new Set<string>([
-  RelationshipType.EXPOSES_CRED,
-  RelationshipType.REACHES_TOOL,
-  RelationshipType.EXPLOITABLE_VIA,
-  RelationshipType.SHARES_SERVER,
-  RelationshipType.SHARES_CRED,
-  RelationshipType.LATERAL_PATH,
-  RelationshipType.EXPOSED_TO,
-  RelationshipType.HAS_PERMISSION,
-  ...RUNTIME_RELATIONSHIPS,
-]);
 
 export function buildUnifiedFlowGraph(
   graph: UnifiedGraphData,
   filters: UnifiedGraphFlowFilters,
+  retainedNodeIds?: ReadonlySet<string>,
+  /** The selected path's hops, when the view is focused on one path. */
+  pathHops: readonly string[] = graph.attack_paths?.length === 1 ? graph.attack_paths[0]!.hops : [],
 ): UnifiedGraphFlowResult {
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
   const outgoing = buildAdjacency(graph.edges, "source");
@@ -285,12 +158,14 @@ export function buildUnifiedFlowGraph(
   }
 
   const prePrunedNodeIds = new Set(nodes.map((node) => node.id));
-  const prePrunedEdges: Edge[] = graph.edges
+  // A focused path keeps its hosting step in path direction; other views read it as "Hosts".
+  const pathSteps = new Set(pathHops.slice(1).map((target, index) => `${pathHops[index]}\0${target}`));
+  const prePrunedEdges: Edge[] = attributeRollups(graph.edges, prePrunedNodeIds)
     .filter(
       (edge) =>
         prePrunedNodeIds.has(edge.source) && prePrunedNodeIds.has(edge.target),
     )
-    .map((edge) => toFlowEdge(edge));
+    .map((edge) => pathSteps.has(`${edge.source}\0${edge.target}`) ? toFlowEdge(edge, nodeById) : hostReading(toFlowEdge(edge, nodeById), edge, nodeById));
 
   const connectedNodeIds = new Set<string>();
   for (const edge of prePrunedEdges) {
@@ -306,8 +181,11 @@ export function buildUnifiedFlowGraph(
       )
       .map((node) => node.id),
   );
+  // An unfiltered inventory includes recorded assets even when no relationship
+  // was collected. Missing connections must not make those assets disappear.
+  const showUnconnectedInventory = !filters.vulnOnly && !filters.agentName && !filters.severity;
   const prunedNodes = nodes.filter(
-    (node) => connectedNodeIds.has(node.id) || anchorNodeIds.has(node.id),
+    (node) => showUnconnectedInventory || connectedNodeIds.has(node.id) || anchorNodeIds.has(node.id) || retainedNodeIds?.has(node.id),
   );
   const visibleNodeIds = new Set(prunedNodes.map((node) => node.id));
   const edges = prePrunedEdges.filter(
@@ -315,11 +193,21 @@ export function buildUnifiedFlowGraph(
       visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target),
   );
 
-  const visibleNodeTypes = new Set(
-    prunedNodes.map((node) => node.data.nodeType),
-  );
+  const witness = rankedVisiblePath(prunedNodes, edges, graph.attack_paths);
+  const primary = witness?.hops ?? [];
+  if (witness?.edges?.length) {
+    const relations = new Map(primary.slice(1).map((target, index) => [JSON.stringify([primary[index], target]), witness.edges![index]]));
+    for (const edge of edges) {
+      const pair = JSON.stringify([edge.source, edge.target]);
+      if (relations.has(pair)) edge.data = { ...edge.data, rankedPathWitness: edge.data?.relationship === relations.get(pair) };
+    }
+  }
+  for (const node of prunedNodes) if (primary.includes(node.id)) node.data.semanticPathIndex = primary.indexOf(node.id);
+  assignOccurrenceRoles(prunedNodes);
+  assignCollisionScopes(prunedNodes, graph.edges, new Map(graph.nodes.map((node) => [node.id, node.label])));
+  assignScopeContext(prunedNodes, graph.edges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)));
   const summary = buildSummary(prunedNodes, graph);
-  const legend = legendForNodeTypes(visibleNodeTypes);
+  const legend = legendItemsForVisibleNodes(prunedNodes);
 
   return { nodes: prunedNodes, edges, agentNames, legend, summary };
 }
@@ -329,7 +217,8 @@ function deriveVisibleNodeIds(
   filters: UnifiedGraphFlowFilters,
   undirected: Map<string, Set<string>>,
 ): Set<string> {
-  let visible = new Set(graph.nodes.map((node) => node.id));
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  let visible = new Set(nodeById.keys());
 
   if (filters.agentName) {
     const seeds = graph.nodes
@@ -384,7 +273,7 @@ function deriveVisibleNodeIds(
 
   visible = new Set(
     [...visible].filter((nodeId) => {
-      const node = graph.nodes.find((entry) => entry.id === nodeId);
+      const node = nodeById.get(nodeId);
       if (!node) return false;
       const nodeType = mapNodeType(node);
       if (!nodeType) return false;
@@ -421,10 +310,13 @@ function toLineageData(
     entityType: String(node.entity_type),
     status: String(node.status ?? ""),
     riskScore: node.risk_score,
+    riskAssessment: nodeRiskAssessment(node.risk_assessment),
     severity: node.severity,
     firstSeen: node.first_seen,
     lastSeen: node.last_seen,
     dataSources: node.data_sources ?? [],
+    dimensions: node.dimensions,
+    semanticLayer: recordSemanticLayer(node),
     complianceTags: node.compliance_tags ?? [],
     attributes,
     isCritical: isCriticalNode(node),
@@ -434,15 +326,15 @@ function toLineageData(
     evidenceNotAfter: stringAttr(node, "not_after"),
   };
 
+  const repository = graphRepositoryContext(data);
+  if (repository?.slug) data.label = repository.slug;
   switch (nodeType) {
     case "provider":
-      data.agentCount = countOutgoing(
-        node.id,
-        outgoing,
-        RelationshipType.HOSTS,
-      );
+      data.agentCount = platformAgentCount(outgoing.get(node.id) ?? [], nodeById);
+      data.countHopLimits = { agentCount: 1 };
       break;
     case "agent":
+      data.agentContext = graphAgentContext(node, outgoing.get(node.id) ?? [], incoming.get(node.id) ?? [], nodeById);
       data.agentType = agentType || stringAttr(node, "agent_type");
       if (data.agentType) {
         data.description = topologyAgentTypeLabel(data.agentType);
@@ -452,7 +344,9 @@ function toLineageData(
         node.id,
         outgoing,
         RelationshipType.USES,
+        nodeById, new Set([EntityType.SERVER]),
       );
+      data.countHopLimits = { serverCount: 1, packageCount: 3, vulnCount: 5 };
       data.packageCount = countReachableTypes(
         node.id,
         outgoing,
@@ -479,6 +373,7 @@ function toLineageData(
     case "environment":
     case "fleet":
     case "cluster":
+      data.countHopLimits = { agentCount: 4, serverCount: 4 };
       data.description =
         stringAttr(node, "environment") ||
         stringAttr(node, "provider") ||
@@ -500,6 +395,7 @@ function toLineageData(
       );
       break;
     case "server":
+      data.countHopLimits = { toolCount: 1, credentialCount: 1, packageCount: 1, vulnCount: 4 };
       data.command = safeGraphConnection(
         stringAttr(node, "command") ||
           stringAttr(node, "transport") ||
@@ -509,16 +405,19 @@ function toLineageData(
         node.id,
         outgoing,
         RelationshipType.PROVIDES_TOOL,
+        nodeById, new Set([EntityType.TOOL]),
       );
       data.credentialCount = countOutgoing(
         node.id,
         outgoing,
         RelationshipType.EXPOSES_CRED,
+        nodeById, new Set([EntityType.CREDENTIAL, EntityType.CREDENTIAL_REF]),
       );
       data.packageCount = countOutgoing(
         node.id,
         outgoing,
         RelationshipType.DEPENDS_ON,
+        nodeById, new Set([EntityType.PACKAGE]),
       );
       data.vulnCount = countReachableTypes(
         node.id,
@@ -529,6 +428,7 @@ function toLineageData(
       );
       break;
     case "package":
+      data.countHopLimits = { vulnCount: 1 };
       data.ecosystem = stringAttr(node, "ecosystem");
       data.version = stringAttr(node, "version");
       data.versionSource =
@@ -539,9 +439,11 @@ function toLineageData(
         node.id,
         outgoing,
         RelationshipType.VULNERABLE_TO,
+        nodeById, new Set([EntityType.VULNERABILITY, EntityType.MISCONFIGURATION]),
       );
       break;
     case "vulnerability":
+      data.description = stringAttr(node, "summary") || stringAttr(node, "description");
       data.cvssScore = numberAttr(node, "cvss_score");
       data.epssScore = numberAttr(node, "epss_score");
       data.isKev = booleanAttr(node, "is_kev");
@@ -615,6 +517,11 @@ function toLineageData(
         stringAttr(node, "description") || stringAttr(node, "source_url");
       data.version = stringAttr(node, "version");
       break;
+    case "evalSuite":
+      data.description =
+        [stringAttr(node, "harness"), stringAttr(node, "purpose")].filter(Boolean).join(" · ") ||
+        stringAttr(node, "file_path");
+      break;
     case "container":
       data.description =
         stringAttr(node, "container_image") || stringAttr(node, "framework");
@@ -657,22 +564,24 @@ function toLineageData(
       break;
   }
 
+  if (data.countHopLimits) data.countScope = "loaded_graph";
   return data;
 }
 
-function toFlowEdge(edge: UnifiedEdge): Edge {
+function toFlowEdge(edge: UnifiedEdge, nodeById: Map<string, UnifiedNode>): Edge {
   const relationship = String(edge.relationship);
+  const contextLabel = agentContextRelationshipLabel(edge, nodeById);
   const color = RELATIONSHIP_COLOR_MAP[relationship] ?? "#52525b";
   const legend = relationshipLegendItem(relationship);
   const reachScore = readReachScore(edge.evidence?.effective_reach_score);
-  const reachColor = reachStrokeColor(reachScore);
-  const strokeColor = reachColor ?? color;
-  const dashed = DASHED_RELATIONSHIPS.has(relationship);
-  const animated =
-    ANIMATED_RELATIONSHIPS.has(relationship) ||
-    edge.weight >= 4 ||
-    (reachScore ?? 0) >= 90;
-  const runtime = RUNTIME_RELATIONSHIPS.has(relationship);
+  const strokeColor = color;
+  const evidenceMode = graphEdgeEvidenceMode(edge);
+  const evidenceBlocked = graphEdgeEvidence(edge.evidence ?? {}).blocked;
+  // A verb or reach score never upgrades the producer's evidence tier.
+  const dash = graphEvidenceDash(evidenceMode);
+  // Motion denotes a recorded runtime receipt; severity alone is not activity.
+  const animated = evidenceMode === "runtime" && !evidenceBlocked;
+  const marker = { type: MarkerType.ArrowClosed, color: strokeColor, width: 20, height: 16 };
 
   return {
     id: edge.id || `${edge.source}:${relationship}:${edge.target}`,
@@ -681,9 +590,18 @@ function toFlowEdge(edge: UnifiedEdge): Edge {
     type: "smoothstep",
     data: {
       relationship,
-      relationshipLabel: legend.label,
+      evidence: edge.evidence,
+      sourceEntityType: nodeById.get(edge.source)?.entity_type,
+      targetEntityType: nodeById.get(edge.target)?.entity_type,
+      relationshipLabel: contextLabel ?? relationshipEdgeLabelText(relationship, { evidenceMode, evidenceBlocked }),
       relationshipCategory: legend.layer,
-      evidenceMode: runtime ? "runtime" : dashed ? "inferred" : "static",
+      traversalClass: GRAPH_EDGE_KIND_META[relationship as GraphEdgeKindKey]?.traversal_class ?? "unknown",
+      evidenceMode,
+      evidenceLabel: graphEdgeEvidenceLabel(edge),
+      evidenceBlocked,
+      hoverDescription: `${contextLabel ?? relationshipEdgeLabelText(relationship, { evidenceMode, evidenceBlocked })} · ${graphEdgeEvidenceLabel(edge)} · ${edge.direction === "bidirectional" ? "Bidirectional" : "Directed"} · Traversal ${edge.traversable ? "eligible" : "not enabled"}. Select to inspect evidence.`,
+      direction: edge.direction,
+      traversable: edge.traversable,
     },
     animated,
     style: {
@@ -693,36 +611,37 @@ function toFlowEdge(edge: UnifiedEdge): Edge {
         reachEdgeWidth(reachScore),
       ),
       opacity: animated ? 0.95 : 0.82,
-      strokeDasharray: dashed ? "6 3" : undefined,
+      strokeDasharray: dash,
     },
-    markerEnd: {
-      type: MarkerType.ArrowClosed,
-      color: strokeColor,
-      width: 14,
-      height: 10,
-    },
+    markerEnd: marker,
+    ...(edge.direction === "bidirectional" ? { markerStart: marker } : {}),
   };
+}
+
+/** A runtime-shaped verb can also come from source analysis or configuration. */
+export function graphEdgeEvidenceMode(edge: Pick<UnifiedEdge, "relationship" | "evidence">): ReturnType<typeof graphEdgeEvidence>["mode"] {
+  return graphEdgeEvidence(edge.evidence ?? {}).mode;
 }
 
 function buildSummary(
   nodes: Node<LineageNodeData>[],
   graph: UnifiedGraphData,
 ): UnifiedGraphFlowSummary {
-  const findings = nodes.filter((node) =>
-    FINDING_NODE_TYPES.has(node.data.nodeType),
-  ).length;
-  const critical = nodes.filter(
-    (node) =>
-      FINDING_NODE_TYPES.has(node.data.nodeType) &&
-      (node.data.severity?.toLowerCase() === "critical" ||
-        node.data.isCritical),
-  ).length;
+  const findingNodes = nodes.filter((node) => FINDING_NODE_TYPES.has(node.data.nodeType));
+  const findings = findingNodes.length;
+  const findingSeverity: FindingSeverityCounts = { critical: 0, high: 0, medium: 0, low: 0, unrated: 0 };
+  for (const node of findingNodes) {
+    const severity = node.data.severity?.toLowerCase();
+    if (severity === "critical" || severity === "high" || severity === "medium" || severity === "low") findingSeverity[severity] += 1;
+    else findingSeverity.unrated += 1;
+  }
+  const kevListed = findingNodes.filter((node) => node.data.isKev === true).length;
   const visibleNodeIds = new Set(nodes.map((node) => node.id));
   const runtimeEdges = graph.edges.filter(
     (edge) =>
       visibleNodeIds.has(edge.source) &&
       visibleNodeIds.has(edge.target) &&
-      RUNTIME_RELATIONSHIPS.has(String(edge.relationship)),
+      graphEdgeEvidenceMode(edge) === "runtime",
   ).length;
 
   // Spend is summed over the visible nodes only, so the header reconciles with
@@ -740,27 +659,14 @@ function buildSummary(
     agents: nodes.filter((node) => node.data.nodeType === "agent").length,
     servers: nodes.filter((node) => node.data.nodeType === "server").length,
     findings,
-    critical,
+    critical: findingSeverity.critical,
+    findingSeverity,
+    kevListed,
     attackPaths: graph.attack_paths.length,
     runtimeEdges,
     costUsd30d: Math.round(costUsd30d * 1e6) / 1e6,
     expensiveExposed,
   };
-}
-
-/**
- * Reads the canonical, exhaustiveness-guarded legend order rather than a local
- * copy — a second hand-maintained list is how framework, shared-server, and the
- * repository file types ended up rendering on the canvas with no legend row.
- */
-function legendForNodeTypes(nodeTypes: Set<LineageNodeType>): LegendItem[] {
-  return NODE_TYPE_LEGEND_ORDER.filter((nodeType) => nodeTypes.has(nodeType))
-    .map((nodeType) => ({
-      label: NODE_LABELS[nodeType],
-      color: NODE_COLOR_MAP[nodeType],
-      layer: NODE_LAYERS[nodeType],
-      shape: legendShapeForNodeType(nodeType),
-    }));
 }
 
 function buildAdjacency(
@@ -818,10 +724,13 @@ function countOutgoing(
   nodeId: string,
   outgoing: Map<string, UnifiedEdge[]>,
   relationship: RelationshipType,
+  nodeById: Map<string, UnifiedNode>,
+  entityTypes: Set<EntityType>,
 ): number {
-  return (outgoing.get(nodeId) ?? []).filter(
-    (edge) => edge.relationship === relationship,
-  ).length;
+  return new Set((outgoing.get(nodeId) ?? []).filter((edge) => {
+    const target = nodeById.get(edge.target);
+    return edge.relationship === relationship && target && entityTypes.has(target.entity_type as EntityType);
+  }).map((edge) => edge.target)).size;
 }
 
 function countReachableTypes(
@@ -843,6 +752,7 @@ function countReachableTypes(
       if (visited.has(next)) continue;
       visited.add(next);
       const nextNode = nodeById.get(next);
+      if (!nextNode) continue;
       if (nextNode && entityTypes.has(nextNode.entity_type as EntityType)) {
         matched.add(next);
       }
@@ -905,39 +815,6 @@ function addNeighbor(
   } else {
     map.set(source, new Set([target]));
   }
-}
-
-function legendShapeForNodeType(
-  nodeType: LineageNodeType,
-): LegendItem["shape"] {
-  if (nodeType === "vulnerability" || nodeType === "misconfiguration")
-    return "diamond";
-  if (nodeType === "role" || nodeType === "policy") return "diamond";
-  if (
-    nodeType === "apiGateway" ||
-    nodeType === "toolCall" ||
-    nodeType === "ciJob"
-  ) {
-    return "diamond";
-  }
-  if (
-    nodeType === "server" ||
-    nodeType === "sharedServer" ||
-    nodeType === "container" ||
-    nodeType === "cloudResource" ||
-    nodeType === "account" ||
-    nodeType === "blueprint"
-  ) {
-    return "square";
-  }
-  if (
-    nodeType === "package" ||
-    nodeType === "tool" ||
-    nodeType === "model" ||
-    nodeType === "dataset"
-  )
-    return "pill";
-  return "dot";
 }
 
 function mapNodeType(node: UnifiedNode): LineageNodeType | null {

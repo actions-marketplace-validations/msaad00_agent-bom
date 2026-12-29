@@ -140,13 +140,13 @@ CREATE TABLE IF NOT EXISTS {OBSERVATIONS_TABLE} (
 
 
 def create_observation_partition_ddl(year: int, month: int) -> str:
-    """Return idempotent DDL for one monthly child partition."""
+    """Return monthly UTC bounds, independent of the migration session timezone."""
     start, end = month_range_bounds(year, month)
     child = partition_table_name(year, month)
     return f"""
 CREATE TABLE IF NOT EXISTS {child}
     PARTITION OF {OBSERVATIONS_TABLE}
-    FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}');
+    FOR VALUES FROM ('{start.isoformat()}T00:00:00+00:00') TO ('{end.isoformat()}T00:00:00+00:00');
 """
 
 
@@ -229,17 +229,27 @@ def provision_observation_partition_runway(
     now: datetime | None = None,
     months_ahead: int = OBSERVATION_PARTITION_RUNWAY_MONTHS,
 ) -> int:
-    """Top the partition runway up to *months_ahead* months past *now*.
+    """Provision retained history plus *months_ahead* months past *now*.
 
     The deploy-time entry point, run by the migration owner (the only principal
     that may create a child and force RLS on it). Idempotent: re-running in the
     same month creates nothing, and a later run fills only the new gap, so it is
     safe to call on every ``alembic upgrade``.
 
-    ``months_behind=0`` so a top-up never resurrects a month that retention has
-    already detached and dropped.
+    Historical connector evidence is valid anywhere inside the configured
+    retention horizon. Provisioning that whole bounded window keeps runtime
+    roles DML-only while allowing those backfills; retention later drops only
+    children wholly outside the same horizon.
     """
-    return ensure_observation_partitions(conn, now=now, months_ahead=months_ahead, months_behind=0)
+    anchor = (now or _utc_now()).date()
+    oldest = anchor - timedelta(days=max(0, HUB_OBSERVATIONS_RETENTION_DAYS))
+    months_behind = max(0, _month_index(anchor) - _month_index(oldest))
+    return ensure_observation_partitions(
+        conn,
+        now=now,
+        months_ahead=months_ahead,
+        months_behind=months_behind,
+    )
 
 
 def observation_runway_end(conn: Any) -> date | None:
@@ -281,6 +291,14 @@ class ObservationPartitionRangeError(ValueError):
         )
 
 
+class ObservationPartitionUnavailableError(RuntimeError):
+    """A migration-owned child partition is missing for an in-range timestamp."""
+
+    def __init__(self, partition: str) -> None:
+        self.partition = partition
+        super().__init__("observation_partition_unavailable")
+
+
 def _month_index(value: date) -> int:
     return value.year * 12 + (value.month - 1)
 
@@ -298,6 +316,9 @@ def _parse_observed_at_month(observed_at: str) -> date | None:
             parsed = datetime.fromisoformat(text[:10])
         except ValueError:
             return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    parsed = parsed.astimezone(timezone.utc)
     return date(parsed.year, parsed.month, 1)
 
 
@@ -311,14 +332,12 @@ def ensure_observation_partition_for(
 ) -> bool:
     """Ensure the monthly partition covering *observed_at* exists.
 
-    Returns ``True`` when a partition was created. Bulk/connector ingest with an
-    ``observed_at`` older than the pre-provisioned window (behind=1) previously
-    raised a raw ``CheckViolation`` -> 500. This creates the covering partition
-    on demand within a bounded window so historical backfills succeed, and raises
-    :class:`ObservationPartitionRangeError` (mapped to 4xx by the route) for
-    values so far past/future they are almost certainly bad data. Unparseable or
-    non-partitioned tables are a no-op (the legacy single table has no partition
-    constraint, and downstream normalisation owns bad timestamps).
+    Returns ``False`` when the partition exists. Runtime roles are DML-only, so
+    this function never attempts DDL. A missing in-range child raises
+    :class:`ObservationPartitionUnavailableError` (mapped to a sanitized 503),
+    while values far outside the bounded window raise
+    :class:`ObservationPartitionRangeError` (mapped to 4xx). Unparseable or
+    non-partitioned tables remain a no-op.
     """
     if not is_observations_partitioned(conn):
         return False
@@ -342,8 +361,7 @@ def ensure_observation_partition_for(
     ).fetchone()
     if exists:
         return False
-    _create_observation_partition(conn, month.year, month.month)
-    return True
+    raise ObservationPartitionUnavailableError(child)
 
 
 def _partition_end_date(partition_name: str) -> date | None:
@@ -477,6 +495,7 @@ def _alert_observation_partition_runway(
     *,
     provisioning_failed: bool,
     now: datetime | None = None,
+    error: BaseException | None = None,
 ) -> None:
     """Report the runway, naming the date current-dated ingest starts failing.
 
@@ -484,8 +503,7 @@ def _alert_observation_partition_runway(
     the *expected* steady state — provisioning is migration-owned and both
     runtime roles are DML-only — so reporting it at ERROR on every healthy
     deployment would train operators to filter the one message that matters near
-    the cliff. It stays visible at WARNING and escalates to ERROR once the runway
-    falls below the alert threshold or has already lapsed. It is never silent.
+    the cliff. It stays visible at WARNING, escalating to ERROR once the runway is low or lapsed.
     """
     last_covered, months_left = _describe_runway(runway_end, now=now)
     urgent = months_left is None or months_left < OBSERVATION_PARTITION_RUNWAY_ALERT_MONTHS
@@ -494,10 +512,10 @@ def _alert_observation_partition_runway(
     key = f"{'denied' if provisioning_failed else 'low'}:{last_covered}"
     if not _should_emit_runway_alert(key):
         return
+    denied = getattr(error, "sqlstate", None) == "42501"  # the DML-only role's expected DDL denial
+    reason = "it is not being topped up by deploys"
     if provisioning_failed:
-        reason = "the runtime database role was denied the DDL that extends it"
-    else:
-        reason = "it is not being topped up by deploys"
+        reason = "the runtime database role was denied the DDL that extends it" if denied else "the top-up failed unexpectedly"
     logger.log(
         logging.ERROR if urgent else logging.WARNING,
         "%s partition runway ends %s (%s month(s) left) and %s. Partition provisioning is "
@@ -508,7 +526,7 @@ def _alert_observation_partition_runway(
         last_covered,
         "unknown" if months_left is None else months_left,
         reason,
-        exc_info=provisioning_failed,
+        exc_info=error if provisioning_failed and not denied and error is not None else False,
     )
 
 
@@ -541,10 +559,10 @@ def run_hub_observations_retention(*, retention_days: int | None = None) -> int:
                 ensure_observation_partition_children_rls(conn)
                 dropped = rollover_observation_partitions(conn, retention_days=days)
                 conn.commit()
-            except Exception:  # noqa: BLE001 — cleanup loop must stay fail-open
+            except Exception as exc:  # noqa: BLE001 — cleanup loop must stay fail-open
                 conn.rollback()
                 if partitioned:
-                    _alert_observation_partition_runway(runway_end, provisioning_failed=True)
+                    _alert_observation_partition_runway(runway_end, provisioning_failed=True, error=exc)
                 else:
                     logger.error("hub observations retention failed on a legacy unpartitioned table", exc_info=False)
                 return 0

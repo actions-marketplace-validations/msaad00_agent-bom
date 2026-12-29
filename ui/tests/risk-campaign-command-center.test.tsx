@@ -82,6 +82,35 @@ const response: RiskCampaignsResponse = {
 };
 
 describe("RiskCampaignCommandCenter", () => {
+  it("keeps the selected finding filter on subsequent campaign pages", async () => {
+    vi.mocked(api.listRiskCampaigns).mockResolvedValueOnce({ ...response, has_more: true, next_cursor: "page-two" })
+      .mockResolvedValueOnce({ ...response, has_more: false, campaigns: [] });
+    render(<RiskCampaignCommandCenter findingId="finding-2" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load next campaigns" }));
+    await waitFor(() => expect(api.listRiskCampaigns).toHaveBeenLastCalledWith({ cursor: "page-two", findingId: "finding-2" }));
+    expect(api.listRiskCampaigns).toHaveBeenNthCalledWith(1, { findingId: "finding-2" });
+    expect(api.listRiskCampaignVerificationQueue).not.toHaveBeenCalled();
+  });
+  it("loads later server-ranked pages without discarding the current cards", async () => {
+    vi.mocked(api.listRiskCampaigns).mockResolvedValueOnce({ ...response, total_campaigns: 2, has_more: true, next_cursor: "page-two" })
+      .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null, total_campaigns: 2, campaigns: [{ ...response.campaigns[0]!, id: "campaign-2", title: "Upgrade second package" }] });
+    render(<RiskCampaignCommandCenter />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load next campaigns" }));
+    await screen.findByText("Upgrade second package");
+    expect(api.listRiskCampaigns).toHaveBeenLastCalledWith({ cursor: "page-two" });
+    expect(screen.getAllByText("Upgrade openssl to 3.0.14").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Load next campaigns" })).not.toBeInTheDocument();
+  });
+
+  it("retains loaded evidence when a later campaign page is stale", async () => {
+    vi.mocked(api.listRiskCampaigns).mockResolvedValueOnce({ ...response, total_campaigns: 2, has_more: true, next_cursor: "stale" })
+      .mockRejectedValueOnce(new Error("stale cursor"));
+    render(<RiskCampaignCommandCenter />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load next campaigns" }));
+    await screen.findByRole("button", { name: "Refresh campaigns" });
+    expect(screen.getAllByText("Upgrade openssl to 3.0.14").length).toBeGreaterThan(0);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listRiskCampaigns).mockResolvedValue(response);
@@ -445,9 +474,24 @@ describe("RiskCampaignCommandCenter", () => {
     fireEvent.click(screen.getByRole("button", { name: /Re-verify remediation/i }));
 
     await waitFor(() => expect(api.verifyRiskCampaign).toHaveBeenCalledWith("campaign-1", { version: 4 }));
-    expect(await screen.findByText(/1 of 2 original findings remain/i)).toBeInTheDocument();
+    expect(await screen.findByText(/1 matching finding remains/i)).toBeInTheDocument();
     expect(screen.getByText(/canonical findings spine/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Verification failed/i).length).toBeGreaterThan(0);
+  });
+
+  it("keeps workflow state and explains unavailable fresh scope evidence without a misleading reload", async () => {
+    const reason = "Fresh collection evidence for the original target scope is unavailable. Alternate graph paths have not been verified.";
+    vi.mocked(api.verifyRiskCampaign).mockRejectedValue(new ApiConflictError(reason, {
+      status: 409, statusText: "Conflict", url: "/v1/campaigns/campaign-1/verify", method: "POST",
+      details: { outcome: "unavailable_evidence", retry_state: "awaiting_fresh_scope_evidence" },
+    }));
+    render(<RiskCampaignCommandCenter />);
+    await screen.findByText(response.campaigns[0]!.title);
+    fireEvent.click(screen.getByRole("button", { name: /Re-verify remediation/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(reason);
+    expect(screen.queryByRole("button", { name: "Reload campaigns" })).not.toBeInTheDocument();
+    expect(screen.getAllByText("Pending verification").length).toBeGreaterThan(0);
+    expect(api.updateRiskCampaign).not.toHaveBeenCalled();
   });
 
   it("reports successful server verification without caller-authored status", async () => {
@@ -473,7 +517,7 @@ describe("RiskCampaignCommandCenter", () => {
     await screen.findByText(response.campaigns[0]!.title);
     fireEvent.click(screen.getByRole("button", { name: /Re-verify remediation/i }));
 
-    expect(await screen.findByText(/No original findings remain/i)).toBeInTheDocument();
+    expect(await screen.findByText(/No matching findings remain/i)).toBeInTheDocument();
     expect((await screen.findAllByText("Verified")).length).toBeGreaterThan(0);
     expect(api.updateRiskCampaign).not.toHaveBeenCalled();
   });
@@ -529,7 +573,7 @@ describe("RiskCampaignCommandCenter", () => {
     fireEvent.click(screen.getByRole("button", { name: /Re-verify Upgrade retired openssl campaign/i }));
 
     await waitFor(() => expect(api.verifyRiskCampaign).toHaveBeenCalledWith("retired-campaign-1", { version: 7 }));
-    expect(await screen.findByText(/verified: no original findings remain/i)).toBeInTheDocument();
+    expect(await screen.findByText(/verified: no matching findings remain/i)).toBeInTheDocument();
     expect(await screen.findByText(/No inactive campaigns await re-verification/i)).toBeInTheDocument();
     expect(screen.queryByText("Upgrade retired openssl campaign")).not.toBeInTheDocument();
   });
@@ -577,7 +621,7 @@ describe("RiskCampaignCommandCenter", () => {
     await screen.findByText("Resolve runtime package exposure");
     fireEvent.click(screen.getByRole("button", { name: /Re-verify Resolve runtime package exposure/i }));
 
-    expect(await screen.findByText(/2 of 5 original findings remain/i)).toBeInTheDocument();
+    expect(await screen.findByText(/2 matching findings remain/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Re-verify Resolve runtime package exposure/i }));
     await waitFor(() => expect(api.verifyRiskCampaign).toHaveBeenLastCalledWith("retired-campaign-2", { version: 4 }));
   });
@@ -655,6 +699,19 @@ describe("RiskCampaignCommandCenter", () => {
     expect(api.listRiskCampaignVerificationQueue).toHaveBeenNthCalledWith(2, { cursor: "queue-page-2", limit: 25 });
     expect(api.listRiskCampaignVerificationQueue).toHaveBeenNthCalledWith(3, { cursor: "queue-page-2", limit: 25 });
     expect(screen.queryByRole("button", { name: /Load more awaiting verification/i })).not.toBeInTheDocument();
+  });
+
+  it("starts assignment editing from refreshed server values", async () => {
+    vi.mocked(api.updateRiskCampaign).mockResolvedValue({
+      ...response.campaigns[0]!, owner: "refreshed-owner", sla_due_at: "2026-08-01T00:00:00.000Z", version: 5,
+    });
+    render(<RiskCampaignCommandCenter />);
+    await screen.findByText(response.campaigns[0]!.title);
+    fireEvent.change(screen.getByLabelText(/Campaign state/i), { target: { value: "blocked" } });
+    await screen.findByText(/refreshed-owner/);
+    fireEvent.click(screen.getByRole("button", { name: /Edit owner and SLA/i }));
+    expect(screen.getByLabelText(/Campaign owner/i)).toHaveValue("refreshed-owner");
+    expect(screen.getByLabelText(/Campaign SLA/i)).toHaveValue("2026-08-01");
   });
 
   it("assigns an owner and SLA through the campaign workflow API", async () => {

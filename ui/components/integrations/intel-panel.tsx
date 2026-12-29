@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FileSearch, Loader2, Newspaper, RefreshCw, Search, ShieldAlert } from "lucide-react";
 
@@ -23,6 +24,7 @@ import {
   Pill,
   errorMessage,
 } from "@/components/integrations/panel-kit";
+import { formatProbabilityPercent } from "@/lib/probability-format";
 
 function severityTone(sev: string): "danger" | "warn" | "neutral" {
   const s = sev.toLowerCase();
@@ -130,7 +132,7 @@ export function IntelPanel() {
     <div className="space-y-5">
       <PanelIntro
         title="Threat intel"
-        description="Governed intel sources, advisory lookup, a local analyst daily brief, and inventory package matching — all served from the local intel database."
+        description="Query local advisories, match packages, and review source freshness."
       >
         <PanelButton tone="secondary" onClick={() => void load()} title="Refresh">
           <RefreshCw className="h-4 w-4" />
@@ -229,7 +231,12 @@ function AdvisoryLookup() {
       </form>
 
       {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
-      {notFound ? <InlineNotice tone="info">No advisory found for that identifier.</InlineNotice> : null}
+      {notFound ? (
+        <InlineNotice tone="info">
+          No advisory found for that identifier.{" "}
+          <Link href="/advisories?tab=declare" className="font-medium text-[color:var(--accent)] underline-offset-2 hover:underline">Declare an emergency advisory</Link>
+        </InlineNotice>
+      ) : null}
       {advisory ? (
         <div className="space-y-2 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-3" data-testid="intel-advisory-result">
           <div className="flex flex-wrap items-center gap-2">
@@ -237,7 +244,7 @@ function AdvisoryLookup() {
             <Pill tone={severityTone(advisory.severity)}>{advisory.severity || "unknown"}</Pill>
             {advisory.cvss_score != null ? <Pill tone="neutral">CVSS {advisory.cvss_score}</Pill> : null}
             {advisory.epss_probability != null ? (
-              <Pill tone="warn">EPSS {(advisory.epss_probability * 100).toFixed(1)}%</Pill>
+              <Pill tone="warn">EPSS {formatProbabilityPercent(advisory.epss_probability)}</Pill>
             ) : null}
             {advisory.is_kev ? <Pill tone="danger">KEV</Pill> : null}
           </div>
@@ -246,10 +253,12 @@ function AdvisoryLookup() {
           ) : null}
           <div className="text-xs text-[color:var(--text-tertiary)]">
             source {advisory.source || "—"}
-            {advisory.fixed_version ? ` · fixed in ${advisory.fixed_version}` : ""}
             {advisory.published_at ? ` · published ${formatDate(advisory.published_at)}` : ""}
-            {` · ${advisory.affected?.length ?? 0} affected package(s)`}
+            {` · ${advisory.affected?.length ?? 0} affected package record(s). Fixes depend on package and ecosystem.`}
           </div>
+          <Link href={`/advisories?id=${encodeURIComponent(advisory.id)}`} className="inline-flex text-xs font-medium text-[color:var(--accent)] underline-offset-2 hover:underline">
+            Which of my assets are affected?
+          </Link>
         </div>
       ) : null}
     </div>
@@ -316,7 +325,7 @@ function DailyBrief() {
         </div>
       ) : (
         <p className="text-sm text-[color:var(--text-tertiary)]">
-          Generate a local analyst brief (KEV window, high-EPSS inventory) from governed intel sources.
+          Summarize KEV and high-EPSS inventory from local sources.
         </p>
       )}
     </div>

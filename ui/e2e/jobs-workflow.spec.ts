@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./helpers/playwright-test";
 
 const source = {
   source_id: "src-prod-cloud",
@@ -8,8 +9,8 @@ const source = {
   description: "Production cloud discovery source",
   owner: "security-platform",
   connector_name: "aws",
-  credential_mode: "credential_ref",
-  credential_ref: "aws/prod/read-only",
+  credential_mode: "none",
+  credential_ref: null,
   enabled: true,
   status: "healthy",
   config: {},
@@ -55,7 +56,7 @@ const jobWithoutTelemetry = {
   request: {},
 };
 
-test("jobs page links sources to completed evidence surfaces", async ({ page }) => {
+async function routeJobs(page: Page) {
   await page.route("**/health", async (route) => {
     await route.fulfill({
       contentType: "application/json",
@@ -144,7 +145,7 @@ test("jobs page links sources to completed evidence surfaces", async ({ page }) 
     });
   });
 
-  await page.route("**/v1/scan/job-prod-cloud", async (route) => {
+  await page.route("**/v1/scan/job-prod-cloud/dashboard", async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({
@@ -213,7 +214,7 @@ test("jobs page links sources to completed evidence surfaces", async ({ page }) 
       }),
     });
   });
-  await page.route("**/v1/scan/job-no-telemetry", async (route) => {
+  await page.route("**/v1/scan/job-no-telemetry/dashboard", async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({
@@ -225,6 +226,10 @@ test("jobs page links sources to completed evidence surfaces", async ({ page }) 
     });
   });
 
+}
+
+test("jobs page links sources to completed evidence surfaces", async ({ page }) => {
+  await routeJobs(page);
   await page.goto("/jobs");
   await page.waitForLoadState("networkidle");
 
@@ -244,4 +249,167 @@ test("jobs page links sources to completed evidence surfaces", async ({ page }) 
   await expect(unavailable.getByText("Stage telemetry unavailable", { exact: true })).toBeVisible();
   await expect(unavailable.getByText("Per-stage telemetry unavailable", { exact: true })).toBeVisible();
   await expect(unavailable).toContainText("The scan result is available, but this executor did not emit stage events or stage timestamps.");
+});
+
+
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [1440, 390]) {
+    test(`pipeline labels and controls remain readable at ${width}px ${theme}`, async ({ page }, testInfo) => {
+      await routeJobs(page);
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/jobs");
+      await page.evaluate((value) => document.documentElement.setAttribute("data-theme", value), theme);
+      const panel = page.getByTestId("job-pipeline-job-prod-cloud");
+      await expect(panel.getByRole("navigation", { name: "Scan stages" })).toBeVisible();
+      const firstLabel = panel.locator('.react-flow__node[data-id="discovery"]').getByText("Discovery", { exact: true });
+      const renderedSize = () => firstLabel.evaluate((element) =>
+        Number.parseFloat(getComputedStyle(element).fontSize) *
+        new DOMMatrixReadOnly(getComputedStyle(element.closest(".react-flow__viewport")!).transform).a);
+      const discoveryInset = () => firstLabel.evaluate(element => {
+        const node = element.closest(".react-flow__node")!.getBoundingClientRect();
+        const frame = element.closest(".react-flow")!.getBoundingClientRect();
+        return node.left - frame.left;
+      });
+      const flow = panel.locator(".react-flow");
+      if (width >= 1024) {
+        // Wide frames open on the whole DAG: every stage node sits inside the canvas.
+        await expect(panel.getByRole("button", { name: "Readable view", exact: true })).toBeVisible();
+        const outside = () => flow.evaluate(frame => {
+          const box = frame.getBoundingClientRect();
+          return [...frame.querySelectorAll(".react-flow__node")].filter(node => {
+            const r = node.getBoundingClientRect();
+            return r.left < box.left || r.right > box.right || r.top < box.top || r.bottom > box.bottom;
+          }).length;
+        });
+        await expect.poll(outside).toBe(0);
+        await panel.getByRole("button", { name: "Readable view", exact: true }).click();
+      }
+      await expect.poll(renderedSize).toBeGreaterThanOrEqual(12);
+      await expect.poll(discoveryInset).toBeGreaterThanOrEqual(16);
+      await expect.poll(discoveryInset).toBeLessThanOrEqual(32);
+      await flow.scrollIntoViewIfNeeded();
+      await expect(firstLabel).toBeInViewport();
+      const zoom = panel.getByRole("button", { name: "Zoom In", exact: true });
+      const colors = await zoom.evaluate((element) => {
+        const background = getComputedStyle(element).backgroundColor;
+        const text = getComputedStyle(element).color;
+        const luminance = (color: string) => {
+          const channels = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => {
+            const normalized = value / 255;
+            return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+          });
+          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
+        };
+        const bright = Math.max(luminance(background), luminance(text));
+        const dark = Math.min(luminance(background), luminance(text));
+        return { background, text, contrast: (bright + 0.05) / (dark + 0.05) };
+      });
+      await testInfo.attach("control-colors", { body: JSON.stringify(colors), contentType: "application/json" });
+      expect(colors.contrast).toBeGreaterThanOrEqual(3);
+      if (theme === "dark") expect(colors.background).not.toBe("rgb(254, 254, 254)");
+      await panel.getByRole("navigation", { name: "Scan stages" }).getByRole("button", { name: "Cloud inventory", exact: true }).click();
+      await expect(panel.getByRole("complementary", { name: "Stage details" })).toContainText("Cloud inventory");
+      await panel.locator(".react-flow").scrollIntoViewIfNeeded();
+      await expect(panel.getByRole("button", { name: "Inspect Cloud inventory" })).toBeInViewport();
+      await panel.getByRole("button", { name: "Close stage detail" }).click();
+      if (width >= 1024) {
+        await expect(panel.getByRole("button", { name: "Readable view", exact: true })).toBeVisible();
+        await panel.getByRole("button", { name: "Readable view", exact: true }).click();
+      }
+      await expect.poll(renderedSize).toBeGreaterThanOrEqual(12);
+      await panel.getByRole("button", { name: "Fit overview", exact: true }).click();
+      await expect(panel.getByRole("button", { name: "Readable view", exact: true })).toBeVisible();
+      await panel.getByRole("button", { name: "Readable view", exact: true }).click();
+      await expect.poll(renderedSize).toBeGreaterThanOrEqual(12);
+      await expect.poll(discoveryInset).toBeGreaterThanOrEqual(16);
+      await expect.poll(discoveryInset).toBeLessThanOrEqual(32);
+      await panel.locator(".react-flow").scrollIntoViewIfNeeded();
+      await expect(firstLabel).toBeInViewport();
+      await panel.scrollIntoViewIfNeeded();
+      await panel.screenshot({ path: testInfo.outputPath(`pipeline-${theme}-${width}.png`) });
+    });
+  }
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`pipeline overview capture contains the whole readable DAG ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    await routeJobs(page);
+    await page.setViewportSize({ width: 1440, height: 980 });
+    await page.goto("/jobs?capture=1");
+    await page.evaluate(
+      (value) => document.documentElement.setAttribute("data-theme", value),
+      theme,
+    );
+    const panel = page.getByTestId("job-pipeline-job-prod-cloud");
+    const flow = panel.locator(".react-flow");
+    await expect(flow.locator(".react-flow__node")).toHaveCount(10);
+    await expect(flow.locator(".react-flow__edge")).toHaveCount(13);
+    const framing = () =>
+      flow.evaluate((frame) => {
+        const bounds = frame.getBoundingClientRect();
+        const zoom = new DOMMatrixReadOnly(
+          getComputedStyle(frame.querySelector(".react-flow__viewport")!)
+            .transform,
+        ).a;
+        const nodes = [...frame.querySelectorAll(".react-flow__node")];
+        return {
+          outside: nodes.filter((node) => {
+            const b = node.getBoundingClientRect();
+            return (
+              b.left < bounds.left ||
+              b.right > bounds.right ||
+              b.top < bounds.top ||
+              b.bottom > bounds.bottom
+            );
+          }).length,
+          font: Math.min(
+            ...nodes.map(
+              (node) =>
+                parseFloat(
+                  getComputedStyle(
+                    node.querySelector("[data-pipeline-label]") ??
+                      node.querySelector("span")!,
+                  ).fontSize,
+                ) * zoom,
+            ),
+          ),
+        };
+      });
+    await expect.poll(async () => (await framing()).outside).toBe(0);
+    await expect
+      .poll(async () => (await framing()).font)
+      .toBeGreaterThanOrEqual(12);
+    await panel.screenshot({
+      path: testInfo.outputPath(`pipeline-overview-${theme}.png`),
+    });
+  });
+}
+
+test("pipeline nodes remain measured after capture navigation and reload", async ({ page }, info) => {
+  await routeJobs(page);
+  await page.setViewportSize({ width: 1440, height: 980 });
+  await page.clock.setFixedTime(new Date("2026-06-03T16:00:00Z"));
+  for (let visit = 0; visit < 10; visit++) {
+    await page.goto("/jobs?capture=1");
+    await page.reload({ waitUntil: "load" });
+    const panel = page.getByTestId("job-pipeline-job-prod-cloud");
+    try {
+      await expect(panel.locator(".react-flow__node:visible")).toHaveCount(10);
+      await expect(panel.locator(".react-flow__edge")).toHaveCount(13);
+    } finally {
+      await info.attach(`pipeline-layout-${visit}`, {
+        contentType: "application/json",
+        body: JSON.stringify(await panel.locator(".react-flow").evaluate(frame => ({
+          frame: frame.getBoundingClientRect().toJSON(),
+          viewport: frame.querySelector(".react-flow__viewport")?.getAttribute("style"),
+          nodes: [...frame.querySelectorAll(".react-flow__node")].map(node => ({
+            id: node.getAttribute("data-id"), style: node.getAttribute("style"),
+            box: node.getBoundingClientRect().toJSON(),
+          })),
+        }))),
+      });
+    }
+  }
 });

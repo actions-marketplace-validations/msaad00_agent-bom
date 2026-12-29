@@ -88,7 +88,7 @@ GATEWAY_FAIL_MODE_MATRIX: tuple[SubsystemFailMode, ...] = (
         control="none (fixed)",
         on_failure=(
             "A control-plane bundle whose policies all fail to parse, carry "
-            "an invalid regex, or raise during evaluation denies the request; "
+            "an invalid regex, exceed regex evaluation limits, or raise during evaluation denies the request; "
             "an operator typo never silently disables enforcement."
         ),
     ),
@@ -107,7 +107,8 @@ GATEWAY_FAIL_MODE_MATRIX: tuple[SubsystemFailMode, ...] = (
         on_failure=(
             "A conditional-access evaluation error denies the request "
             "whenever any conditional-access policy exists for the tenant, "
-            "or when the policy store cannot be read to prove none exist."
+            "or when the policy store cannot be read to prove none exist. "
+            "Untrusted or missing required context denies; risk bounds require finite evidence."
         ),
     ),
     SubsystemFailMode(
@@ -152,24 +153,33 @@ GATEWAY_FAIL_MODE_MATRIX: tuple[SubsystemFailMode, ...] = (
     ),
     SubsystemFailMode(
         subsystem="fleet_quarantine_enforcement",
-        default_posture=FailPosture.OPEN,
+        default_posture=FailPosture.CLOSED,
         follows_gateway_fail_mode=False,
-        control="fleet_enforcement_mode (default: off)",
-        on_failure="Fleet-store errors during the quarantine lookup are logged and never block the relay.",
+        control="fleet_enforcement_mode (default: enforce)",
+        on_failure="Fleet-store lookup failures block in enforce mode and are audited in warn mode; off skips this check.",
     ),
     SubsystemFailMode(
         subsystem="drift_enforcement",
         default_posture=FailPosture.OPEN,
         follows_gateway_fail_mode=False,
         control="drift_enforcement_mode (default: off)",
-        on_failure="Drift-store errors during the behavioral-drift lookup never block the relay.",
+        on_failure=(
+            "A drift-store error, or more open incidents for the caller's blueprint than one lookup reads (200), "
+            "is reported as unavailable: warn and loopback enforce mode allow and audit gateway.drift_binding_unavailable; "
+            "enforce mode with required agent identity denies. Open incidents on other blueprints never count toward the cap."
+        ),
     ),
     SubsystemFailMode(
         subsystem="graph_reachability_enforcement",
         default_posture=FailPosture.OPEN,
         follows_gateway_fail_mode=False,
-        control="graph_reachability_enforcement_mode (default: off)",
-        on_failure="A reachability-map evaluation error is logged and never blocks the relay.",
+        control=(
+            "graph_reachability_enforcement_mode (default: off) and graph_reachability_failure_mode (default: allow; deny is strict opt-in)"
+        ),
+        on_failure=(
+            "Missing, expired, tenant-mismatched, or invalid signed evidence allows by default; "
+            "an explicit graph_reachability_failure_mode=deny blocks while enforcement is enabled."
+        ),
     ),
     SubsystemFailMode(
         subsystem="device_posture_enrichment",
@@ -188,7 +198,31 @@ GATEWAY_FAIL_MODE_MATRIX: tuple[SubsystemFailMode, ...] = (
         follows_gateway_fail_mode=False,
         control="none (fixed)",
         on_failure=(
-            "Audit-sink, SIEM webhook, and OCSF interop delivery failures never block the relay; decisions are made before export."
+            "SIEM webhook and OCSF interop delivery failures never block the relay; decisions are made before export. "
+            "Control-plane audit admission is a separate subsystem (audit_admission)."
+        ),
+    ),
+    SubsystemFailMode(
+        subsystem="audit_admission",
+        default_posture=FailPosture.CLOSED,
+        follows_gateway_fail_mode=False,
+        control="AGENT_BOM_GATEWAY_AUDIT_BACKEND (local | postgres); none for the posture itself (fixed)",
+        on_failure=(
+            "When a control-plane audit sink is configured, every tools/call is admitted only after its gateway "
+            "decision is durably acknowledged (local spill or shared Postgres outbox, up to 20 seconds). An "
+            "unavailable sink, an open delivery circuit, or an unacknowledged batch denies the call with 503; "
+            "the relay never forwards a call whose decision could be lost."
+        ),
+    ),
+    SubsystemFailMode(
+        subsystem="injection_protection",
+        default_posture=FailPosture.OPEN,
+        follows_gateway_fail_mode=False,
+        control="--injection-mode / AGENT_BOM_GATEWAY_INJECTION_MODE / policy injection_mode (default: alert)",
+        on_failure=(
+            "A tool-description or tool-result injection detector error forwards the message with a detector_error alert "
+            "in the default alert profile; the enforce profile withholds the affected tool or result with the same alert "
+            "tagged blocked or stripped. An invalid hot-reloaded policy injection_mode resolves to enforce."
         ),
     ),
 )

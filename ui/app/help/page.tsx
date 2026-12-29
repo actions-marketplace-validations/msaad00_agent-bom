@@ -7,6 +7,7 @@ import { AlertCircle, ArrowUpRight, Bug, CheckCircle2, Copy, MessageSquareQuote 
 
 import { useDeploymentContext } from "@/hooks/use-deployment-context";
 import { api, type AuthDebugResponse, type VersionInfo } from "@/lib/api";
+import { deploymentModeLabel } from "@/lib/deployment-context";
 import { buildIssueUrl, buildSupportBundle } from "@/lib/feedback";
 
 export default function HelpPage() {
@@ -59,7 +60,7 @@ export default function HelpPage() {
   }
 
   const bugTitle = `bug(ui): issue from ${from}`;
-  const feedbackTitle = `feedback(ui): ${counts?.deployment_mode ?? "self-hosted"} operator feedback`;
+  const feedbackTitle = `feedback(ui): ${deploymentModeLabel(counts?.deployment_mode)} operator feedback`;
 
   return (
     <div className="space-y-6">
@@ -78,7 +79,7 @@ export default function HelpPage() {
           </div>
           <div className="rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-4 py-3 text-xs text-[color:var(--text-secondary)]">
             <div>Opened from: <span className="font-mono text-[color:var(--foreground)]">{from}</span></div>
-            <div>Deployment mode: <span className="font-mono text-[color:var(--foreground)]">{counts?.deployment_mode ?? "unknown"}</span></div>
+            <div>Evidence sources: <span className="font-mono text-[color:var(--foreground)]">{deploymentModeLabel(counts?.deployment_mode)}</span></div>
             <div>Version: <span className="font-mono text-[color:var(--foreground)]">{version?.version ?? (loading ? "Loading…" : "unknown")}</span></div>
           </div>
         </div>
@@ -87,7 +88,7 @@ export default function HelpPage() {
       <section className="grid gap-4 lg:grid-cols-2">
         <article className="rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-5">
           <div className="mb-4 flex items-center gap-3">
-            <div className="rounded-xl bg-emerald-500/10 p-2 text-emerald-400">
+            <div className="rounded-xl bg-emerald-500/10 p-2 text-emerald-800 dark:text-emerald-400">
               <MessageSquareQuote className="h-5 w-5" />
             </div>
             <div>
@@ -145,7 +146,7 @@ export default function HelpPage() {
                 href={buildIssueUrl("bug_report.yml", bugTitle)}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-2 rounded-lg bg-rose-500 px-3 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+                className="inline-flex items-center gap-2 rounded-lg bg-rose-700 px-3 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
               >
                 Open bug report
                 <ArrowUpRight className="h-4 w-4" />
@@ -172,7 +173,7 @@ export default function HelpPage() {
           </div>
           <div className="text-xs">
             {copyState === "copied" && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-emerald-400">
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-emerald-800 dark:text-emerald-400">
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 Copied
               </span>
@@ -186,6 +187,7 @@ export default function HelpPage() {
           </div>
         </div>
         <textarea
+          aria-label="Support bundle preview"
           readOnly
           value={supportBundle}
           className="min-h-[340px] w-full rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-4 font-mono text-xs leading-6 text-[color:var(--foreground)] outline-none"
@@ -204,21 +206,21 @@ export default function HelpPage() {
         </ul>
         <div className="mt-4 flex flex-wrap gap-3">
           <Link
-            href="https://github.com/msaad00/agent-bom/blob/main/SECURITY.md"
+            href="https://github.com/koda-ai-studio/agent-bom/blob/main/SECURITY.md"
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-2 text-sm font-medium text-emerald-400 hover:text-emerald-300"
+            className="inline-flex items-center gap-2 text-sm font-medium text-emerald-800 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300"
           >
             Security policy
             <ArrowUpRight className="h-4 w-4" />
           </Link>
           <Link
-            href="https://github.com/msaad00/agent-bom/discussions"
+            href="https://github.com/koda-ai-studio/agent-bom/blob/main/SUPPORT.md#where-to-ask"
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-2 text-sm font-medium text-emerald-400 hover:text-emerald-300"
+            className="inline-flex items-center gap-2 text-sm font-medium text-emerald-800 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300"
           >
-            Discussions
+            Where to ask
             <ArrowUpRight className="h-4 w-4" />
           </Link>
         </div>

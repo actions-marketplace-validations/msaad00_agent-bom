@@ -39,10 +39,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from agent_bom.cloud.normalization import coerce_truthy
+from agent_bom.core.severity import SEVERITY_BUCKETS_ASPM, SEVERITY_RANK, SEVERITY_RISK_SCORE
+from agent_bom.graph.asset_identity import is_compute_instance
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import NodeDimensions, UnifiedNode
-from agent_bom.graph.severity import SEVERITY_BUCKETS_ASPM, SEVERITY_RANK, SEVERITY_RISK_SCORE
+from agent_bom.graph.relationship_specs import relationship_spec
 from agent_bom.graph.types import EntityType, GraphSemanticLayer, RelationshipType
 
 _OVERLAY_SOURCE = "aspm-overlay"
@@ -134,6 +137,21 @@ def _manifest_roots(findings: list[Any]) -> list[str]:
     return sorted(roots, key=lambda r: (-(r.count("/") + 1) if r else 0, r))
 
 
+_NON_APPLICATION_ASSET_TYPES = frozenset({"package", "agent", "mcp_server", "server", "mcp_tool", "tool", "identity", "credential"})
+
+
+_HOST_RESOURCE_TYPES = frozenset({"host", "node"})
+
+
+def _is_compute_host(asset: dict[str, Any]) -> bool:
+    # A VM or host runs applications; naming an application after it would
+    # mint one empty application per machine.
+    resource_type = asset.get("resource_type")
+    if str(resource_type or "").casefold() in _HOST_RESOURCE_TYPES:
+        return True
+    return is_compute_instance(resource_type, asset.get("identifier") or asset.get("stable_id"))
+
+
 def _app_identity(finding: Any, manifest_roots: list[str]) -> tuple[str, str]:
     """Derive ``(app_key, app_label)`` for a finding, deterministically.
 
@@ -150,7 +168,13 @@ def _app_identity(finding: Any, manifest_roots: list[str]) -> tuple[str, str]:
     human-facing name. Returns ``("", "")`` when nothing identifies an app.
     """
     asset = _finding_asset(finding)
+    asset_type = str(asset.get("asset_type") or "").lower()
+    if asset_type == "cloud_resource" and _is_compute_host(asset):
+        return ("", "")
     location = _norm_path(asset.get("location"))
+    if location and asset_type in _NON_APPLICATION_ASSET_TYPES and any(ch.isspace() for ch in location):
+        # An MCP server's "location" is its launch command, not a source path.
+        location = ""
     if location:
         segments = location.split("/")
         is_manifest = segments[-1].lower() in _MANIFEST_FILES
@@ -167,11 +191,29 @@ def _app_identity(finding: Any, manifest_roots: list[str]) -> tuple[str, str]:
                 return root.lower(), root
         return _repo_root(segments)
 
+    if asset_type in _NON_APPLICATION_ASSET_TYPES:
+        # A package, agent, server, or tool name identifies that component, not
+        # the application that ships it; without a path there is no app to name.
+        return "", ""
     asset_name = asset.get("name")
     if isinstance(asset_name, str) and asset_name.strip():
         clean = asset_name.strip()
+        # A name is unique only inside its provider account (a Vercel team, a
+        # cloud account): the same project name in two accounts is two apps.
+        account = str(asset.get("account_ref") or _finding_field(finding, "account_ref") or "").strip()
+        provider = str(asset.get("provider") or "").strip().lower()
+        if account:
+            return f"{provider}:{account}:{clean.lower()}", clean
         return clean.lower(), clean
     return "", ""
+
+
+def _app_alias_attrs(app_key: str, label: str) -> dict[str, Any]:
+    """An account-scoped app keeps its pre-scope id as a historical alias."""
+    previous = label.lower()
+    if app_key == previous or not app_key.endswith(":" + previous):
+        return {}
+    return {"identity": {"basis": "account_scoped_name", "aliases": [_app_node_id(previous)]}}
 
 
 def _repo_root(segments: list[str]) -> tuple[str, str]:
@@ -240,13 +282,21 @@ def _finding_node_id(graph: UnifiedGraph, finding: Any) -> str | None:
     candidates: list[str] = []
     if isinstance(cve, str) and cve.strip():
         candidates.append(f"vuln:{cve.strip()}")
+    # Connector rows name the node they were projected onto and the asset node.
+    for field_name in ("finding_node_id", "node_id"):
+        val = _finding_field(finding, field_name)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
     asset = _finding_asset(finding)
     for field_name in ("stable_id", "canonical_id"):
         val = asset.get(field_name)
         if isinstance(val, str) and val.strip():
             candidates.append(val.strip())
+    belongs_to = relationship_spec(RelationshipType.BELONGS_TO)
     for candidate in candidates:
-        if graph.has_node(candidate):
+        node = graph.get_node(candidate)
+        # A component the contract does not let belong to an application is never attached.
+        if node is not None and (belongs_to is None or belongs_to.allows(node.entity_type, EntityType.APPLICATION)):
             return candidate
     return None
 
@@ -269,11 +319,9 @@ def _node_is_exposed(node: UnifiedNode | None) -> bool:
     if node is None:
         return False
     attrs = node.attributes
-    return bool(
-        attrs.get("internet_exposed")
-        or attrs.get("toxic_exposed_vulnerable")
-        or attrs.get("toxic_exposed_sensitive")
-        or attrs.get("on_attack_path")
+    return any(
+        coerce_truthy(attrs.get(key))
+        for key in ("internet_exposed", "toxic_exposed_vulnerable", "toxic_exposed_sensitive", "on_attack_path")
     )
 
 
@@ -502,12 +550,14 @@ def apply_aspm_overlay(
                 "reachable_finding_count": reachable_count,
                 "finding_sources": sorted(all_sources),
                 "component_count": len({occ["component"] for occ in occurrences.values()}),
+                **_app_alias_attrs(app_key, app["label"]),
             },
             data_sources=[_OVERLAY_SOURCE],
             dimensions=NodeDimensions(surface=GraphSemanticLayer.APP.value),
         )
-        if app_node_id not in graph.nodes:
-            applications_created += 1
+        if occurrences and not severity_counts.get(_UNKNOWN):
+            node.mark_risk_assessed(basis="sum_of_recorded_finding_severity_weights", scope="recorded_application_finding_occurrences")
+        applications_created += app_node_id not in graph.nodes
         graph.add_node(node)
 
         # BELONGS_TO from each existing finding/component node → application.

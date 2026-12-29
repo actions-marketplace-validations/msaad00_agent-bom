@@ -7,6 +7,7 @@ duplicating inventory and materialising millions of paths (memory blow-up).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from agent_bom.parsers.dataset_cards import discover_dataset_files
@@ -166,3 +167,132 @@ def test_discover_skill_files_skips_worktree_copies(tmp_path):
 def test_vendor_skip_dirs_cover_common_generated_trees():
     for name in {".git", ".venv", "node_modules", "__pycache__", "site-packages"}:
         assert name in VENDOR_SKIP_DIRS
+
+
+def test_all_consumers_record_ancestor_pruning(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="agent_bom.traversal")
+    from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
+
+    reset_scan_warnings()
+    try:
+        for directory in ("env", "testing", "build/output"):
+            path = tmp_path / directory
+            path.mkdir(parents=True)
+            (path / "rules.prompt").write_text("secret prompt")
+        # This list-returning consumer has no on_prune callback of its own.
+        discover_prompt_files(tmp_path)
+        warnings = consume_coverage_warnings()
+        assert warnings
+        assert sum(w["excluded_count"] for w in warnings) >= 1
+        assert "contents were not inspected" in caplog.text
+        assert str(tmp_path) not in caplog.text
+    finally:
+        reset_scan_warnings()
+
+
+def test_traversal_limit_requires_an_actual_uninspected_file(tmp_path):
+    from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
+
+    reset_scan_warnings()
+    try:
+        (tmp_path / "one.txt").write_text("one")
+        limits = []
+        assert len(list(iter_discovery_files(tmp_path, max_files=1, on_limit=limits.append))) == 1
+        assert limits == []
+        assert consume_coverage_warnings() == []
+        (tmp_path / "two.txt").write_text("two")
+        assert len(list(iter_discovery_files(tmp_path, max_files=1, on_limit=limits.append))) == 1
+        assert limits == [1]
+        assert consume_coverage_warnings()[0]["reason"] == "discovery_file_limit"
+        assert list(iter_discovery_files(tmp_path, max_files=0)) == []
+    finally:
+        reset_scan_warnings()
+
+
+def test_pruning_counts_ancestors_without_exposing_paths(tmp_path):
+    from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
+
+    reset_scan_warnings()
+    try:
+        for directory in ("build", "dist", "node_modules"):
+            (tmp_path / directory).mkdir()
+        list(iter_discovery_files(tmp_path))
+        warnings = consume_coverage_warnings()
+        assert len(warnings) == 1
+        assert warnings[0]["excluded_count"] == 3
+        assert str(tmp_path) not in str(warnings)
+    finally:
+        reset_scan_warnings()
+
+
+def _skip_without_posix_permissions():
+    import os
+    import sys
+
+    import pytest
+
+    if sys.platform.startswith("win") or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        pytest.skip("directory permission bits are not enforced here")
+
+
+def test_unreadable_directory_is_skipped_and_counted_not_fatal(tmp_path):
+    from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
+
+    _skip_without_posix_permissions()
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "skills" / "SKILL.md").write_text("# ok\n")
+    (tmp_path / "CLAUDE.md").write_text("# root\n")
+    locked = tmp_path / "locked"
+    (locked / "inner").mkdir(parents=True)
+    reset_scan_warnings()
+    locked.chmod(0)
+    try:
+        files = {p.relative_to(tmp_path).as_posix() for p in iter_discovery_files(tmp_path)}
+        assert files == {"skills/SKILL.md", "CLAUDE.md"}
+        skills = discover_skill_files(tmp_path)
+        assert {p.name for p in skills} == {"SKILL.md", "CLAUDE.md"}
+        warnings = consume_coverage_warnings()
+        read_errors = [w for w in warnings if w["reason"] == "directory_read_error"]
+        assert read_errors and all(w["excluded_count"] >= 1 for w in read_errors)
+        assert all(w["source_labels"] == ["<path:locked>"] for w in read_errors)
+        assert str(tmp_path) not in str(warnings)
+    finally:
+        locked.chmod(0o755)
+        reset_scan_warnings()
+
+
+def test_listable_but_unsearchable_directory_yields_nothing_and_is_counted(tmp_path):
+    # r-- without x: names can be listed but no entry can be stat'ed or opened,
+    # so yielding them only moves the PermissionError into every consumer.
+    from agent_bom.iac import scan_iac_directory
+    from agent_bom.scanners.state import consume_coverage_warnings, reset_scan_warnings
+
+    _skip_without_posix_permissions()
+    (tmp_path / "CLAUDE.md").write_text("# root\n")
+    listable = tmp_path / "listable"
+    (listable / "skills").mkdir(parents=True)
+    (listable / "skills" / "SKILL.md").write_text("# hidden\n")
+    (listable / "AGENTS.md").write_text("# hidden\n")
+    (listable / "main.tf").write_text('resource "aws_s3_bucket" "b" {}\n')
+    reset_scan_warnings()
+    listable.chmod(0o444)
+    try:
+        assert [p.name for p in iter_discovery_files(tmp_path)] == ["CLAUDE.md"]
+        assert [p.name for p in discover_skill_files(tmp_path)] == ["CLAUDE.md"]
+        scan_iac_directory(tmp_path)
+        warnings = consume_coverage_warnings()
+        assert any(w["reason"] == "directory_read_error" for w in warnings)
+    finally:
+        listable.chmod(0o755)
+        reset_scan_warnings()
+
+
+def test_is_nested_worktree_root_unreadable_directory_is_not_a_worktree(tmp_path):
+    _skip_without_posix_permissions()
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert is_nested_worktree_root(locked) is False
+    finally:
+        locked.chmod(0o755)

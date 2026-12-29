@@ -44,7 +44,7 @@ INCIDENT_CHAIN: tuple[str, ...] = (
     ("cloud_resource:aws:ecr:image:member-copilot@sha256:4f2c8d66a10b490c6f5e7a2f91f7eb04cf9b1001df06d422ad2c42c5bc82f20a"),
     "kubernetes:cluster:eks/member-ai-prod",
     "kubernetes:workload:member-ai-prod/ai-prod/member-copilot",
-    "mcp:server:clinical-analytics",
+    "server:861f4341-475a-5048-9475-1a467e526e3c",
     "mcp:tool:clinical-analytics/execute_sql",
     "snowflake:database:nh_prod/analytics",
     "snowflake:table:nh_prod/analytics/phi/patient_summary",
@@ -142,8 +142,10 @@ def test_findings_attach_to_the_inventoried_asset(projected, estate, estate_find
     # MISCONFIGURATION. Projecting all of them as misconfigurations left the
     # CNAPP overlay unable to see a single vulnerable resource, so its
     # internet-exposed-AND-vulnerable combination could never fire.
+    # One node per product finding id: per advisory, per failed benchmark check, per IaC hit, else per finding.
     finding_nodes = [n for n in graph.nodes.values() if n.entity_type in (EntityType.MISCONFIGURATION, EntityType.VULNERABILITY)]
-    assert len(finding_nodes) == len(estate_findings), (len(finding_nodes), len(estate_findings))
+    assert {n.id for n in finding_nodes} == {f.finding_node_id for f in estate_findings}
+    assert len(finding_nodes) < len(estate_findings)
     assert any(n.entity_type is EntityType.VULNERABILITY for n in finding_nodes), "no CVE was projected as a vulnerability node"
     assert any(n.entity_type is EntityType.MISCONFIGURATION for n in finding_nodes)
 
@@ -156,6 +158,8 @@ def test_findings_attach_to_the_inventoried_asset(projected, estate, estate_find
             EntityType.VULNERABILITY,
         ):
             continue
+        if graph.nodes[edge.target].entity_type in (EntityType.SOURCE_FILE, EntityType.CONFIG_FILE):
+            continue  # A code finding also affects the file it names; its asset edge is checked here.
         assert edge.target in asset_ids, f"finding attached to a non-inventoried node: {edge.target}"
         affected.add(edge.target)
     # Derived, not pinned: what must hold is that every finding lands on an
@@ -172,7 +176,8 @@ def test_findings_attach_to_the_inventoried_asset(projected, estate, estate_find
     # findings list and the graph join without a heuristic.
     finding_ids = {f.id for f in estate_findings}
     for node in finding_nodes:
-        assert node.attributes.get("finding_id") in finding_ids
+        occurrences = {fid for ids in node.attributes["finding_ids_by_asset"].values() for fid in ids}
+        assert occurrences and occurrences <= finding_ids
 
 
 def test_incident_chain_is_traversable_end_to_end(projected) -> None:
@@ -205,7 +210,11 @@ def test_identity_reaches_the_asset_its_finding_names(projected, estate_findings
     checked = 0
     for finding in estate_findings:
         principal = str(finding.evidence.get("identity_asset_id") or "")
-        if not principal or principal == finding.asset.identifier:
+        if (
+            not principal
+            or principal == finding.asset.identifier
+            or graph.nodes[finding.asset.identifier].entity_type == EntityType.PACKAGE
+        ):
             # A control raised *on* a role names that role as its own principal.
             # A self-loop is not an access relationship and CONTAINS-shaped
             # traversals would cycle on it, so the projection drops it.
@@ -355,9 +364,158 @@ def test_projected_finding_nodes_carry_readable_remediation_text(projected, esta
         for node in graph.nodes.values()
         if node.entity_type in (EntityType.MISCONFIGURATION, EntityType.VULNERABILITY) and node.attributes.get("estate_id")
     ]
-    assert len(finding_nodes) == len(estate_findings)
+    assert len(finding_nodes) == len({f.finding_node_id for f in estate_findings})
     for node in finding_nodes:
         recommendation = node.attributes.get("recommendation")
         assert isinstance(recommendation, str), (node.id, type(recommendation).__name__)
         assert recommendation, f"{node.id} lost its remediation text"
         assert not recommendation.startswith("Remediation("), f"{node.id} renders a Python repr as its remediation: {recommendation[:80]!r}"
+
+
+def test_container_package_dependencies_follow_consumption_direction(projected, estate) -> None:
+    graph, _ = projected
+    pairs = _edge_pairs(graph)
+    checked = Counter()
+    for asset in estate.assets:
+        image = asset.tags.get("container_image")
+        if not image or image not in graph.nodes:
+            continue
+        if graph.nodes[asset.asset_id].entity_type == EntityType.PACKAGE:
+            assert (image, asset.asset_id, "depends_on") in pairs
+            assert (asset.asset_id, image, "depends_on") not in pairs
+            assert image in graph.impact_of(asset.asset_id, max_depth=1)["affected_nodes"]
+            checked["package"] += 1
+        else:
+            assert (asset.asset_id, image, "depends_on") in pairs
+            checked["workload"] += 1
+    assert checked["package"] > 0 and checked["workload"] > 0
+
+
+def test_declared_agent_server_links_are_projected(estate, projected):
+    graph, _ = projected
+    agents = [a for a in estate.assets if a.resource_type == "agent" and a.tags.get("agent_role")]
+    assert agents and all(a.tags.get("uses_server") for a in agents)
+    for agent in agents:
+        matching = [e for e in graph.edges if e.source == agent.asset_id and e.target == agent.tags["uses_server"]]
+        assert any(e.relationship == RelationshipType.USES for e in matching)
+
+
+def test_declared_agent_models_and_frameworks_are_projected(estate, projected) -> None:
+    graph, _ = projected
+    agents = [a for a in estate.assets if a.resource_type == "agent" and a.tags.get("agent_role")]
+    assert agents and all(a.tags.get("uses_model") and a.tags.get("uses_framework") for a in agents)
+    for agent in agents:
+        for tag, relationship, target_type in (
+            ("uses_model", RelationshipType.SERVES_MODEL, EntityType.MODEL),
+            ("uses_framework", RelationshipType.USES_FRAMEWORK, EntityType.FRAMEWORK),
+        ):
+            target = agent.tags[tag]
+            assert graph.nodes[target].entity_type == target_type
+            edges = [e for e in graph.edges if e.source == agent.asset_id and e.target == target and e.relationship == relationship]
+            assert len(edges) == 1
+            assert edges[0].evidence["reason"] == f"estate_{tag}"
+            assert edges[0].provenance["source"] == "demo-estate"
+            assert graph.nodes[target].attributes["synthetic"] is True
+        assert graph.nodes[agent.tags["uses_framework"]].label == agent.tags["agent_framework"]
+
+
+@pytest.mark.parametrize("reference", [None, "missing:model", "wrong-type"])
+def test_agent_model_links_require_declared_typed_targets(estate, reference: str | None) -> None:
+    agent = next(a for a in estate.assets if a.resource_type == "agent")
+    other = next(a for a in estate.assets if a.resource_type == "server")
+    tags = {"model_family": "gpt-4.1", "environment": agent.environment}
+    if reference is not None:
+        tags.update(
+            uses_model=other.asset_id if reference == "wrong-type" else reference,
+            uses_framework=other.asset_id if reference == "wrong-type" else reference,
+        )
+    isolated = estate.model_copy(update={"assets": (agent.model_copy(update={"tags": tags}), other)})
+    graph = UnifiedGraph(scan_id="association-contract", tenant_id=estate.tenant_id)
+    project_estate_into_graph(graph, isolated)
+    assert not any(e.relationship in {RelationshipType.SERVES_MODEL, RelationshipType.USES_FRAMEWORK} for e in graph.edges)
+    assert not graph.nodes_by_type(EntityType.MODEL)
+    assert not graph.nodes_by_type(EntityType.FRAMEWORK)
+
+
+def test_declared_agent_model_does_not_cross_tenant(estate) -> None:
+    agent = next(a for a in estate.assets if a.resource_type == "agent")
+    model = next(a for a in estate.assets if a.resource_type == "hosted_model")
+    isolated = estate.model_copy(
+        update={
+            "assets": (
+                agent.model_copy(update={"tags": {"uses_model": model.asset_id}}),
+                model.model_copy(update={"tenant_id": "other-tenant"}),
+            )
+        }
+    )
+    graph = UnifiedGraph(scan_id="association-tenant", tenant_id=estate.tenant_id)
+    project_estate_into_graph(graph, isolated)
+    assert not any(e.relationship == RelationshipType.SERVES_MODEL for e in graph.edges)
+
+
+def test_demo_agent_without_model_inventory_has_no_model_reference(estate) -> None:
+    from agent_bom.demo_estate.enterprise_ai import build_third_party_ai_assets, index_cloud_accounts
+
+    assets = build_third_party_ai_assets(
+        index_cloud_accounts(estate.assets), tenant_id=estate.tenant_id, mcp_servers=0, agents=2, external_models=0
+    )
+    agents = [asset for asset in assets if asset.resource_type == "agent"]
+    assert len(agents) == 2
+    assert all("uses_model" not in agent.tags for agent in agents)
+    known = {asset.asset_id for asset in assets}
+    assert all(agent.tags["uses_framework"] in known for agent in agents)
+
+
+def test_estate_finding_fks_resolve_exact_occurrence_in_projected_graph(projected, estate_findings):
+    graph, _summary = projected
+    for finding in estate_findings:
+        assert finding.node_id == finding.asset.identifier
+        assert finding.node_id in graph.nodes
+        assert finding.finding_node_id in graph.nodes
+        node = graph.nodes[finding.finding_node_id]
+        assert finding.id in node.attributes["finding_ids_by_asset"][finding.node_id]
+
+
+def test_package_identity_context_does_not_grant_authority(projected, estate, estate_findings):
+    graph, _ = projected
+    pairs = _edge_pairs(graph)
+    assets = {asset.asset_id: asset for asset in estate.assets}
+    packages = [asset for asset in estate.assets if asset.resource_type == "package" and asset.tags.get("uses_identity")]
+    assert packages
+    findings_by_asset = {finding.asset.identifier: finding for finding in estate_findings}
+    contextual_findings = 0
+    for package in packages:
+        principal = package.tags["uses_identity"]
+        workload = assets[package.tags["workload"]]
+        image = package.tags["container_image"]
+        assert (package.asset_id, principal, "assumes") not in pairs
+        assert (principal, package.asset_id, "can_access") not in pairs
+        assert (workload.asset_id, principal, "assumes") in pairs
+        assert (workload.asset_id, image, "depends_on") in pairs
+        assert (image, package.asset_id, "depends_on") in pairs
+        finding = findings_by_asset.get(package.asset_id)
+        if finding:
+            assert finding.evidence["identity_asset_id"] == principal
+            contextual_findings += 1
+    assert contextual_findings > 0
+
+
+def test_declarative_assets_cannot_assume_identity(projected, estate):
+    graph, _ = projected
+    declarative = {
+        asset.asset_id
+        for asset in estate.assets
+        if asset.resource_type
+        in {
+            "package",
+            "prompt_template",
+            "training_dataset",
+            "foundation_model",
+            "sagemaker_model",
+            "vertex_model",
+            "bedrock_guardrail",
+            "ai_search_index",
+        }
+    }
+    assert declarative
+    assert not any(edge.source in declarative and edge.relationship == RelationshipType.ASSUMES for edge in graph.edges)

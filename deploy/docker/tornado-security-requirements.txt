@@ -1,0 +1,10 @@
+# Older release locks contain Tornado; current main no longer depends on it.
+# Apply only when installed so new images do not regain an unused web server.
+# Tornado 6.6 fixes CVE-2026-115927, CVE-2026-116577 and CVE-2026-116578; 6.6.1 keeps those fixes.
+# PyPI cp311-abi3 musllinux_1_2 wheels: aarch64, x86_64 (compatible with 3.14).
+# Also manylinux aarch64/x86_64 for the Python 3.12 collector.
+tornado==6.6.1 \
+    --hash=sha256:b62fded687e55acaf9e36c1230b006066a35b3f6df093ba1fd3b2ff592070e1d \
+    --hash=sha256:6596f3e939962f13099ce8d1a96b83226e908ca369b193370a6efa84585a1601 \
+    --hash=sha256:da6ce2da215810d56539fa6cac77d9e27f4d8139c6868c53436b2fe933f43c79 \
+    --hash=sha256:1b6ff57cc69b339f8feb9e7b567b0e0eacb16bfaf234159496623ef7a67ba640

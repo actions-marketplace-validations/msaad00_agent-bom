@@ -20,13 +20,11 @@ from agent_bom.api.connection_store import (
 from agent_bom.api.cost_store import LLMCostRecord, get_cost_store
 from agent_bom.api.models import SourceKind, SourceRecord, SourceStatus
 from agent_bom.api.stores import _get_source_store
-from agent_bom.demo_estate.showcase_graph import SHOWCASE_TENANT
+from agent_bom.demo_estate.showcase_constants import SHOWCASE_TENANT
 
 _logger = logging.getLogger(__name__)
 
 _ANCHOR = "2026-07-06T15:30:00+00:00"
-_DEMO_CONN_PREFIX = "demo-conn-"
-_DEMO_SOURCE_PREFIX = "demo-src-"
 _DEMO_COST_CALL_ID = "demo-cost-showcase-v1"
 
 
@@ -62,7 +60,7 @@ def seed_showcase_catalog_if_empty(*, tenant_id: str = SHOWCASE_TENANT) -> dict[
             tenant_id=tenant_id,
             provider="gcp",
             display_name="GCP showcase (read-only)",
-            role_ref="agent-bom@showcase-demo.iam.gserviceaccount.com",
+            role_ref="agent-bom@showcase-demo.iam.example",
             external_id_encrypted="",
             status=STATUS_ACTIVE,
             created_at=_ANCHOR,
@@ -138,7 +136,7 @@ def seed_showcase_catalog_if_empty(*, tenant_id: str = SHOWCASE_TENANT) -> dict[
         ):
             existing_source_ids = {record.source_id for record in source_store.list_all(tenant_id=tenant_id)}
             if source.source_id not in existing_source_ids:
-                source_store.put(source)
+                source_store.put(source, tenant_id=tenant_id)
                 sources_seeded += 1
 
     cost_store = get_cost_store()

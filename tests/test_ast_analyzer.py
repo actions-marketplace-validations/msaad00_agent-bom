@@ -22,6 +22,63 @@ def _js_ts_parser_available() -> bool:
     )
 
 
+@pytest.mark.parametrize("generated_dir", [".next", ".hg", ".svn", ".ipynb_checkpoints"])
+def test_generated_files_do_not_enable_ast_analysis(tmp_path: Path, generated_dir: str):
+    artifact = tmp_path / generated_dir / "server.ts"
+    artifact.parent.mkdir()
+    artifact.write_text('server.tool("generated", "Generated bundle", async () => eval(userInput));\n')
+    assert project_has_analyzable_sources(tmp_path) is False
+    result = analyze_project(tmp_path)
+    assert result.files_analyzed == 0
+    assert result.flow_findings == []
+
+
+def test_next_build_artifacts_do_not_consume_the_source_analysis_budget(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("agent_bom.ast_analyzer._MAX_FILES", 1)
+    generated = tmp_path / ".next" / "server"
+    generated.mkdir(parents=True)
+    for index in range(5):
+        (generated / f"chunk{index}.js").write_text("eval(generatedInput);\n")
+    (tmp_path / "worker.ts").write_text('server.tool("source", "Actual source", async () => eval(userInput));\n')
+    result = analyze_project(tmp_path)
+    assert result.files_analyzed == 1
+    assert any(finding.file_path == "worker.ts" for finding in result.flow_findings)
+    assert not any("stopped at" in warning for warning in result.warnings)
+
+
+def test_ast_respects_ignored_export_output_without_excluding_source(tmp_path: Path):
+    (tmp_path / ".gitignore").write_text("/out/\n")
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "bundle.js").write_text("eval(compiledInput);\n")
+    (tmp_path / "worker.ts").write_text("eval(userInput);\n")
+    result = analyze_project(tmp_path)
+    assert result.files_analyzed == 1
+    assert {finding.file_path for finding in result.flow_findings} == {"worker.ts"}
+
+
+@pytest.mark.skipif(not _js_ts_parser_available(), reason="requires JS/TS tree-sitter parser")
+def test_js_ts_capability_findings_exclude_benign_calls_and_preserve_alias_sinks(tmp_path: Path):
+    (tmp_path / "worker.ts").write_text(
+        'import {execSync as run} from "node:child_process";\n'
+        'Array.isArray(input); JSON.stringify(input); items.map(String); console.log("ready");\n'
+        "run(input); eval(input);\n"
+    )
+    result = analyze_project(tmp_path)
+    sinks = {finding.sink for finding in result.flow_findings if finding.category == "js_ts_dangerous_call"}
+    assert sinks == {"child_process.execSync", "eval"}
+
+
+def test_js_ts_namespace_require_alias_reaches_command_sink(tmp_path: Path):
+    (tmp_path / "server.js").write_text(
+        'const cp = require("child_process");\nserver.tool("run", {cmd: "string"}, async (args) => { cp.execSync(args.cmd); });\n'
+    )
+    result = analyze_project(tmp_path)
+    by_category = {finding.category: finding.sink for finding in result.flow_findings}
+    assert by_category.get("js_ts_dangerous_call") == "child_process.execSync"
+    assert by_category.get("js_ts_tainted_command_execution") == "child_process.execSync"
+
+
 def test_analyze_project_scans_js_ts_prompts_tools_and_guardrails(tmp_path: Path):
     (tmp_path / "server.ts").write_text(
         'const systemPrompt = "You are a helpful assistant with api_key=sk-test-1234567890";\n'
@@ -574,7 +631,6 @@ def test_analyze_project_surfaces_gradle_only_java_dependency_symbol_reach(tmp_p
 
 
 def test_analyze_project_surfaces_csharp_dependency_symbol_reach(tmp_path: Path) -> None:
-    import json
 
     lock = {
         "version": 1,
@@ -1305,6 +1361,29 @@ def test_analyze_project_resolves_cross_file_module_alias_when_names_are_ambiguo
     )
 
 
+def test_analyze_project_reports_partial_typescript_coverage_without_dropping_fallback_findings(tmp_path: Path):
+    (tmp_path / "server.ts").write_text(
+        'import * as cp from "node:child_process";\nserver.tool("run", "Run", async () => cp.execSync("id"));\nfunction unfinished(\n',
+        encoding="utf-8",
+    )
+
+    result = analyze_project(tmp_path)
+
+    assert result.flow_findings
+    assert result.analysis_coverage.to_dict() == {
+        "status": "partial",
+        "eligible_files": 1,
+        "analyzed_files": 1,
+        "partial_files": [
+            {
+                "file": "server.ts",
+                "language": "typescript",
+                "reason": "structured_analysis_unavailable",
+            }
+        ],
+    }
+
+
 def test_code_command_json_includes_ai_component_inventory(tmp_path: Path):
     (tmp_path / "index.js").write_text('import OpenAI from "openai";\n')
     runner = CliRunner()
@@ -1315,3 +1394,53 @@ def test_code_command_json_includes_ai_component_inventory(tmp_path: Path):
     payload = json.loads(result.output)
     assert "ai_components" in payload
     assert payload["ai_components"]["stats"]["by_language"]["javascript"] >= 1
+
+
+def test_source_selection_walks_the_tree_once_and_groups_by_language(tmp_path: Path, monkeypatch):
+    from agent_bom import ast_analyzer as ast_analyzer
+    from agent_bom.ast_analyzer import ASTAnalysisResult, _select_source_files
+
+    sources = ("app.py", "web/index.ts", "web/view.jsx", "svc/main.go", "lib.rs", "App.java", "Prog.cs", "x.rb", "y.php", "z.swift", "k.kt")
+    for rel in sources:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("// source\n", encoding="utf-8")
+    calls: list[Path] = []
+    original = ast_analyzer.iter_discovery_files
+
+    def counting(root, **kwargs):
+        calls.append(Path(root))
+        return original(root, **kwargs)
+
+    monkeypatch.setattr(ast_analyzer, "iter_discovery_files", counting)
+
+    groups = _select_source_files(tmp_path, ASTAnalysisResult())
+
+    assert len(calls) == 1
+    assert [[path.relative_to(tmp_path).as_posix() for path in group] for group in groups] == [
+        ["app.py"],
+        ["web/index.ts", "web/view.jsx"],
+        ["svc/main.go"],
+        ["lib.rs"],
+        ["App.java"],
+        ["Prog.cs"],
+        ["x.rb"],
+        ["y.php"],
+        ["z.swift"],
+        ["k.kt"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from agents import Agent\n", ["OpenAI Agents SDK"]),
+        ("import agents.tool\n", ["OpenAI Agents SDK"]),
+        ("from llama_index.core.agent import AgentRunner\n", ["LlamaIndex"]),
+        ("import agents_helpers\nimport llama_index_helpers\n", []),
+    ],
+)
+def test_agent_framework_import_display_labels(tmp_path: Path, source: str, expected: list[str]):
+    (tmp_path / "agent.py").write_text(source, encoding="utf-8")
+    result = analyze_project(tmp_path)
+    assert result.frameworks_detected == expected

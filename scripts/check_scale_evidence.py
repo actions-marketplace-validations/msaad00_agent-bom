@@ -20,6 +20,8 @@ REQUIRED_FILES = (
     PERF_DIR / "graph-api-postgres-benchmark.md",
     PERF_DIR / "ingest-throughput.md",
     PERF_DIR / "fleet-reconciliation.md",
+    PERF_DIR / "image-layer-streaming.md",
+    PERF_DIR / "image-scan-end-to-end.md",
 )
 
 REQUIRED_MARKERS = (

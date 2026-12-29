@@ -212,8 +212,9 @@ def test_diff_accepts_sbom_baseline_and_latest_report(tmp_path):
 
     with patch("agent_bom.history.latest_report", return_value=latest), patch("agent_bom.cli._history.print_diff") as mock_print:
         result = runner.invoke(diff_cmd, [str(baseline)])
-        assert result.exit_code == 0
+        assert result.exit_code == 1  # Inventory-only SBOMs cannot prove complete vulnerability coverage.
         mock_print.assert_called_once()
+        assert mock_print.call_args.args[0]["comparison"]["status"] == "unavailable"
 
 
 def test_diff_accepts_two_sboms(tmp_path):
@@ -262,9 +263,10 @@ def test_diff_accepts_two_sboms(tmp_path):
 
     with patch("agent_bom.cli._history.print_diff") as mock_print:
         result = runner.invoke(diff_cmd, [str(baseline), str(current)])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         diff_payload = mock_print.call_args.args[0]
         assert diff_payload["summary"]["new_packages"] == 1
+        assert diff_payload["comparison"]["status"] == "unavailable"
 
 
 def test_diff_json_output(tmp_path):
@@ -357,14 +359,15 @@ def test_rescan_with_vulns(tmp_path):
     }
     base.write_text(json.dumps(baseline_data))
 
-    # Mock OSV query returning empty (vuln resolved)
+    # Empty advisory data is an observation about the baseline version, not installed state.
     with patch("agent_bom.scan_cache.ScanCache") as mock_cache_cls, patch("agent_bom.scanners.query_osv_batch", return_value={}):
         mock_cache = MagicMock()
         mock_cache.evict_many.return_value = 1
         mock_cache_cls.return_value = mock_cache
         result = runner.invoke(rescan_command, [str(base)])
         assert result.exit_code == 0
-        assert "Resolved" in result.output
+        assert "No longer reported" in result.output
+        assert "remediation is not verified" in result.output
 
 
 def test_rescan_with_remaining_vulns(tmp_path):
@@ -491,6 +494,7 @@ def _nist_report(tmp_path):
                         "affected_servers": ["filesystem"],
                         "owasp_tags": [],
                         "nist_800_53_tags": ["SI-10"],
+                        "cwe_ids": ["CWE-20"],
                     }
                 ],
             }
@@ -687,3 +691,22 @@ def test_narrative_markdown_renders_the_failing_control_drill(tmp_path):
     assert "LLM05" in out, out
     assert "CVE-2025-7788" in out, out
     assert "langchain@0.0.150" in out, out
+
+
+def test_diff_uses_invocation_console_after_another_caller_captures_output(tmp_path, monkeypatch):
+    """A prior library renderer must not redirect a new CLI invocation's output."""
+    import io
+
+    from rich.console import Console
+
+    from agent_bom import output
+
+    previous_stream = io.StringIO()
+    monkeypatch.setattr(output, "console", Console(file=previous_stream))
+    base, current = tmp_path / "base.json", tmp_path / "current.json"
+    base.write_text(json.dumps(_make_report_data()))
+    current.write_text(json.dumps(_make_report_data()))
+    result = CliRunner().invoke(diff_cmd, [str(base), str(current), "--quiet"])
+    assert result.exit_code == 1
+    assert "Comparison unverified" in result.output
+    assert previous_stream.getvalue() == ""

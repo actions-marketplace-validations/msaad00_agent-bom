@@ -1,12 +1,7 @@
 """Project the enterprise demo estate into the unified graph.
 
-:mod:`agent_bom.demo_estate.enterprise_composition` inventories the estate and
-:mod:`agent_bom.demo_estate.enterprise_findings` raises its findings, but that
-evidence reached only the demo story endpoint. The graph a prospect actually
-clicks was seeded independently from a 112-node hand-built showcase, so "one
-correlated graph at enterprise scale" rested on the 112.
-
-This module closes the gap. Three decisions carry the weight:
+The estate's inventory and findings become graph nodes and edges, so the graph
+a prospect clicks is the estate itself. Three decisions carry the weight:
 
 **One id scheme.** A projected asset's graph node id *is* its estate
 ``asset_id`` — the same string ``Finding.asset.identifier`` carries, the same
@@ -29,9 +24,8 @@ org → account → environment via ``CONTAINS``, which is the only structure
 :mod:`agent_bom.graph.rollup` can collapse. Without it a 2,000-node estate
 renders as a hairball at any framerate.
 
-Nothing here invents severity or exposure: a node's severity is the worst
-severity of the findings actually raised against it, and an asset with no
-finding stays unrated rather than being quietly coloured.
+Nothing here invents severity or exposure: a node's severity is the worst of the
+findings raised against it; an asset with no finding stays unrated.
 """
 
 from __future__ import annotations
@@ -39,25 +33,29 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from agent_bom.core.severity import SEVERITY_RISK_SCORE, normalize_severity
 from agent_bom.demo_estate.enterprise import EnterpriseEstate, EstateAsset
+from agent_bom.demo_estate.estate_classification import record_data_classification
+from agent_bom.demo_estate.estate_edges import ESTATE_DATA_SOURCE, add_estate_edge, oriented_topology_edge
+from agent_bom.demo_estate.estate_external_stages import project_external_stages, recorded_identifier_attributes
+from agent_bom.demo_estate.estate_finding_nodes import project_estate_finding
+from agent_bom.demo_estate.estate_packages import project_estate_package_lineage
+from agent_bom.demo_estate.id_schemes import retired_estate_asset_ids
 from agent_bom.graph.container import AttackPath, UnifiedGraph
+from agent_bom.graph.container_kind import container_kind_attributes
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import NodeDimensions, UnifiedNode
-from agent_bom.graph.severity import SEVERITY_RISK_SCORE, normalize_severity
+from agent_bom.graph.node_aliases import record_node_aliases
+from agent_bom.graph.storage_integration_correlation import correlate_storage_integrations
 from agent_bom.graph.types import EntityType, RelationshipType
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agent_bom.demo_estate.enterprise_correlation import EnterpriseCorrelation
     from agent_bom.finding import Finding
 
-ESTATE_GRAPH_VERSION = "estate_graph.v1"
+ESTATE_GRAPH_VERSION = "estate_graph.v4"
 
-# Data source stamped on every projected node/edge so a demo estate can always
-# be told apart from a real scan in the same graph.
-ESTATE_DATA_SOURCE = "demo-estate"
-
-# The estate resource type that *is* the organization, lifted out of the
-# account/environment hierarchy because it is the hierarchy's root.
+# The organization resource type: the root of the account/environment hierarchy.
 _ORG_RESOURCE_TYPE = "organization"
 
 # Estate resource type → graph entity type. Deliberately explicit rather than a
@@ -85,6 +83,7 @@ _RESOURCE_ENTITY_TYPES: dict[str, EntityType] = {
     "warehouse": EntityType.CLOUD_RESOURCE,
     "key_vault": EntityType.CLOUD_RESOURCE,
     "cluster": EntityType.CLUSTER,
+    "storage_integration": EntityType.CLOUD_RESOURCE,
     "deployment": EntityType.CONTAINER,
     "container_image": EntityType.CONTAINER,
     # Code / CI.
@@ -97,6 +96,7 @@ _RESOURCE_ENTITY_TYPES: dict[str, EntityType] = {
     "server": EntityType.SERVER,
     "tool": EntityType.TOOL,
     "agent": EntityType.AGENT,
+    "framework": EntityType.FRAMEWORK,
     # AI estate — first party, inside the cloud accounts. Mapped explicitly for
     # the same reason as everything above: an unmapped type silently renders as a
     # generic cloud resource, so a Bedrock agent and an EC2 instance would be
@@ -157,14 +157,46 @@ GRAPH_CANVAS_NODE_BUDGET = 5000
 # becomes a real edge, which is the difference between "we have AI assets" and
 # "this AI service reaches that data through that identity".
 _TOPOLOGY_TAGS: tuple[tuple[str, RelationshipType], ...] = (
+    ("uses_server", RelationshipType.USES),
+    ("uses_model", RelationshipType.SERVES_MODEL),
+    ("uses_framework", RelationshipType.USES_FRAMEWORK),
     ("uses_identity", RelationshipType.ASSUMES),
     ("reads_data", RelationshipType.CAN_ACCESS),
     ("delegates_to", RelationshipType.DELEGATED_TO),
     ("mcp_server", RelationshipType.PART_OF),
     ("container_image", RelationshipType.DEPENDS_ON),
     ("cluster", RelationshipType.PART_OF),
+    # The workload a server runs in: the runtime dependency paths walk.
+    ("deployment", RelationshipType.HOSTED_ON),
     ("repository", RelationshipType.PART_OF),
 )
+
+# Only executable workloads can use their declared runtime identity. Inventory
+# also carries identity context on packages, models and configuration artifacts;
+# that context is not an assumption or authorization relationship.
+_IDENTITY_WORKLOAD_TYPES = frozenset(
+    {
+        "instance",
+        "virtual_machine",
+        "function",
+        "function_app",
+        "deployment",
+        "workflow",
+        "agent",
+        "server",
+        "bedrock_agent",
+        "vertex_agent",
+        "sagemaker_endpoint",
+        "vertex_endpoint",
+        "azure_openai_deployment",
+        "gemini_api",
+        "cognitive_services_account",
+        "cortex_function",
+        "cortex_search_service",
+        "spcs_service",
+    }
+)
+_IDENTITY_TARGET_TYPES = frozenset({EntityType.ROLE, EntityType.SERVICE_ACCOUNT, EntityType.SERVICE_PRINCIPAL})
 
 # Correlation kinds whose asset path is a real multi-hop chain worth drawing.
 # A single-asset correlation has no path to draw.
@@ -176,7 +208,7 @@ def estate_org_node_id(estate: EnterpriseEstate) -> str:
     for asset in estate.assets:
         if asset.resource_type == _ORG_RESOURCE_TYPE:
             return asset.asset_id
-    return f"organization:{estate.estate_id}"
+    return f"org:enterprise:{estate.estate_id}"
 
 
 def _account_providers(estate: EnterpriseEstate) -> dict[str, str]:
@@ -221,14 +253,11 @@ def _compliance_tags(asset: EstateAsset) -> list[str]:
 def _asset_node(asset: EstateAsset, estate: EnterpriseEstate) -> UnifiedNode:
     """An inventory node, deliberately unrated.
 
-    Severity belongs to the finding, not to the thing it was raised against —
-    which is also what the live graph builder does for cloud resources. Copying
-    the worst finding's severity onto the asset would make the roll-up histogram
-    count the same risk twice and stop it reconciling with
-    ``summarize_estate_findings``.
+    Severity belongs to the finding, not to the thing it was raised against — which is also what the live
+    graph builder does for cloud resources. Copying the worst finding's severity onto the asset would make
+    the roll-up histogram count the same risk twice and stop it reconciling with ``summarize_estate_findings``.
     """
-    exposed = asset.tags.get("internet_facing") == "true"
-    return UnifiedNode(
+    node = UnifiedNode(
         id=asset.asset_id,
         entity_type=entity_type_for_resource_type(asset.resource_type),
         label=asset.display_name,
@@ -237,7 +266,7 @@ def _asset_node(asset: EstateAsset, estate: EnterpriseEstate) -> UnifiedNode:
             # The CNAPP overlay's own spelling for exposure, not a demo-only
             # one, so the estate's exposed resources take part in the same
             # toxic-combination and exposure-path logic a live scan does.
-            "internet_exposed": exposed,
+            "internet_exposed": asset.tags.get("internet_facing") == "true",
             "publicly_accessible": asset.tags.get("public_access") == "true",
             "over_permissive": asset.tags.get("over_permissive") == "true",
             "ai_lane": asset.tags.get("ai_lane", ""),
@@ -245,6 +274,7 @@ def _asset_node(asset: EstateAsset, estate: EnterpriseEstate) -> UnifiedNode:
             "resource_id": asset.native_id,
             "resource_name": asset.display_name,
             "resource_type": asset.resource_type,
+            **container_kind_attributes({"resource_type": asset.resource_type}),
             "cloud_provider": asset.provider,
             "account_id": asset.account_scope,
             "account_scope": asset.account_scope,
@@ -254,6 +284,7 @@ def _asset_node(asset: EstateAsset, estate: EnterpriseEstate) -> UnifiedNode:
             "cost_center": asset.cost_center,
             "data_classifications": list(asset.data_classifications),
             "tags": dict(asset.tags),
+            **recorded_identifier_attributes(asset.tags),
             "synthetic": True,
             "fictional": True,
             "estate_id": estate.estate_id,
@@ -266,25 +297,32 @@ def _asset_node(asset: EstateAsset, estate: EnterpriseEstate) -> UnifiedNode:
             surface=asset.resource_type,
         ),
     )
+    if asset.resource_type == "package":
+        _as_package_node(node, asset)
+    record_data_classification(node, asset)
+    record_node_aliases(node, retired_estate_asset_ids(asset.asset_id, asset.resource_type, asset.native_id, asset.tags))
+    return node
 
 
-# Finding types that are a VULNERABILITY on the graph rather than a
-# MISCONFIGURATION. The distinction is not cosmetic: ``cnapp_overlay`` builds its
-# set of vulnerable resources from ``VULNERABLE_TO`` edges, and its toxic
-# combination — internet-exposed AND vulnerable — cannot fire for a resource
-# whose CVEs were all projected as misconfigurations. Projecting 768 CVEs under
-# the wrong entity type would have made the estate's exposure story quietly
-# weaker than the evidence it holds.
-_VULNERABILITY_FINDING_TYPES: frozenset[str] = frozenset({"CVE", "MALICIOUS_PACKAGE", "MALICIOUS_MODEL"})
+_CLOUD_RESOURCE_FLAGS = ("internet_exposed", "publicly_accessible", "over_permissive")
 
 
-def _is_vulnerability(finding: Finding) -> bool:
-    return finding.finding_type.value in _VULNERABILITY_FINDING_TYPES
+def _as_package_node(node: UnifiedNode, asset: EstateAsset) -> None:
+    """Give an image package the identity fields a scanned package carries.
 
-
-def _finding_node_id(finding: Finding) -> str:
-    prefix = "vuln" if _is_vulnerability(finding) else "misconfig"
-    return f"{prefix}:demo-estate:{finding.id}"
+    Exposure belongs to the workload that runs the image, not to a library
+    inside it, so the cloud-resource flags are dropped rather than set false.
+    """
+    ecosystem = asset.tags.get("ecosystem", "")
+    for flag in _CLOUD_RESOURCE_FLAGS:
+        node.attributes.pop(flag, None)
+    node.attributes.update(
+        name=asset.tags.get("package_name", ""),
+        version=asset.tags.get("package_version", ""),
+        ecosystem=ecosystem,
+        purl=asset.native_id,
+    )
+    node.dimensions.ecosystem = ecosystem
 
 
 def project_estate_into_graph(
@@ -308,24 +346,25 @@ def project_estate_into_graph(
     account_providers = _account_providers(estate)
 
     org_asset = next((a for a in estate.assets if a.asset_id == org_id), None)
-    graph.add_node(
-        UnifiedNode(
-            id=org_id,
-            entity_type=EntityType.ORG,
-            label=org_asset.display_name if org_asset is not None else estate.display_name,
-            attributes={
-                "org_id": org_asset.native_id if org_asset is not None else estate.estate_id,
-                "estate_id": estate.estate_id,
-                "synthetic": True,
-                "fictional": True,
-                "disclosure": estate.disclosure,
-            },
-            data_sources=[ESTATE_DATA_SOURCE],
-        )
+    org_node = UnifiedNode(
+        id=org_id,
+        entity_type=EntityType.ORG,
+        label=org_asset.display_name if org_asset is not None else estate.display_name,
+        attributes={
+            "org_id": org_asset.native_id if org_asset is not None else estate.estate_id,
+            "estate_id": estate.estate_id,
+            "synthetic": True,
+            "fictional": True,
+            "disclosure": estate.disclosure,
+        },
+        data_sources=[ESTATE_DATA_SOURCE],
     )
+    if org_asset is not None:
+        record_node_aliases(org_node, retired_estate_asset_ids(org_id, org_asset.resource_type, org_asset.native_id, org_asset.tags))
+    graph.add_node(org_node)
 
     def _edge(source: str, target: str, relationship: RelationshipType, **kwargs: object) -> None:
-        graph.add_edge(UnifiedEdge(source=source, target=target, relationship=relationship, **kwargs))  # type: ignore[arg-type]
+        add_estate_edge(graph, source, target, relationship, **kwargs)
 
     accounts: set[str] = set()
     environments: set[str] = set()
@@ -378,20 +417,33 @@ def project_estate_into_graph(
         graph.add_node(_asset_node(asset, estate))
         _edge(env_id, asset.asset_id, RelationshipType.CONTAINS)
 
-    # Topology: the edges the estate's own inventory declares. Containment alone
-    # renders a tree, and a tree cannot express "this AI service assumes that
-    # role and reads that table" — which is the whole reason the AI estate was
-    # generated inside the cloud accounts rather than beside them.
-    known_asset_ids = {asset.asset_id for asset in estate.assets}
-    topology_edges = 0
+    # Topology: the edges the estate's inventory declares. Containment alone is a
+    # tree; it cannot say "this AI service assumes that role and reads that table".
+    topology_edges = project_estate_package_lineage(graph, estate.assets)
+    topology_edges += project_external_stages(graph, estate.assets)
+    assets_by_id = {asset.asset_id: asset for asset in estate.assets}
+    known_asset_ids = set(assets_by_id)
     exposure_edges = 0
     for asset in estate.assets:
         for tag, relationship in _TOPOLOGY_TAGS:
             target = asset.tags.get(tag, "")
             if not target or target not in known_asset_ids or target == asset.asset_id:
                 continue
+            if tag == "uses_identity" and (
+                asset.resource_type not in _IDENTITY_WORKLOAD_TYPES or graph.nodes[target].entity_type not in _IDENTITY_TARGET_TYPES
+            ):
+                continue
+            expected_target = {"uses_model": EntityType.MODEL, "uses_framework": EntityType.FRAMEWORK}.get(tag)
+            if expected_target is not None and (
+                graph.nodes[asset.asset_id].entity_type != EntityType.AGENT
+                or graph.nodes[target].entity_type != expected_target
+                or asset.tenant_id != estate.tenant_id
+                or assets_by_id[target].tenant_id != estate.tenant_id
+            ):
+                continue
+            source, target, relationship = oriented_topology_edge(graph, tag, asset.asset_id, target, relationship)
             _edge(
-                asset.asset_id,
+                source,
                 target,
                 relationship,
                 evidence={"reason": f"estate_{tag}"},
@@ -434,60 +486,13 @@ def project_estate_into_graph(
         severity = normalize_severity(finding.severity)
         risk = SEVERITY_RISK_SCORE.get(severity, 0.0)
         risk_by_asset[asset_id] = max(risk_by_asset.get(asset_id, 0.0), risk)
-        node_id = _finding_node_id(finding)
-        vulnerability = _is_vulnerability(finding)
-        graph.add_node(
-            UnifiedNode(
-                id=node_id,
-                entity_type=EntityType.VULNERABILITY if vulnerability else EntityType.MISCONFIGURATION,
-                label=finding.title,
-                severity=severity,
-                risk_score=SEVERITY_RISK_SCORE.get(severity, 0.0),
-                attributes={
-                    "finding_id": finding.id,
-                    "canonical_finding_id": finding.canonical_id,
-                    "finding_type": finding.finding_type.value,
-                    "check_id": str(finding.evidence.get("control_id") or ""),
-                    "cloud_provider": finding.provider or "",
-                    "resource_ids": [asset_id],
-                    # The prose, not the structured advisory. ``Finding.remediation``
-                    # is a ``Remediation`` dataclass; the graph store persists
-                    # attributes with ``json.dumps(..., default=str)``, so putting
-                    # it here did not fail — it froze the object's Python ``repr``
-                    # into the snapshot and served it as the node's remediation
-                    # text. ``remediation_guidance`` is the plain string the live
-                    # cloud builder already puts under this key.
-                    "recommendation": finding.remediation_guidance or "",
-                    "configuration": finding.evidence.get("configuration") or {},
-                    "synthetic": True,
-                    "estate_id": estate.estate_id,
-                },
-                compliance_tags=[f"{tag.framework}:{tag.control}" for tag in finding.normalized_controls()],
-                data_sources=[ESTATE_DATA_SOURCE],
-                dimensions=NodeDimensions(
-                    cloud_provider=finding.provider or "",
-                    environment=finding.environment or "",
-                ),
-            )
-        )
-        # Two edges, two jobs. AFFECTS is the correlation the rest of the
-        # product reads (it is what the live builder emits for a CIS
-        # misconfiguration, and what attack-path fusion and the CNAPP overlay
-        # traverse). CONTAINS is what the roll-up walks: without it 439 findings
-        # sit outside the containment tree, blow past the 200-orphan cap, and the
-        # default estate view degrades into a truncated chip list instead of
-        # account → environment → resource → finding.
-        _edge(node_id, asset_id, RelationshipType.AFFECTS)
-        _edge(asset_id, node_id, RelationshipType.CONTAINS)
-        if vulnerability:
-            # The reverse edge the live builder emits for a vulnerable
-            # component, and the one ``cnapp_overlay`` reads to decide which
-            # resources are vulnerable at all.
-            _edge(asset_id, node_id, RelationshipType.VULNERABLE_TO)
+        project_estate_finding(graph, finding, asset_id, severity=severity, estate_id=estate.estate_id)
         finding_count += 1
 
         principal = str(finding.evidence.get("identity_asset_id") or "")
-        if principal and principal in known_assets and principal != asset_id:
+        # A package finding can name its consuming workload's principal as
+        # context. That does not establish the principal can access the package.
+        if principal and principal in known_assets and principal != asset_id and graph.nodes[asset_id].entity_type != EntityType.PACKAGE:
             _edge(
                 principal,
                 asset_id,
@@ -497,6 +502,8 @@ def project_estate_into_graph(
             identity_edges += 1
 
     chain_edges, paths = _project_incident_chains(graph, correlations, known_assets, risk_by_asset)
+    # Cross-vendor joins come from recorded identifiers, as for a live Snowflake + AWS build.
+    topology_edges += correlate_storage_integrations(graph)
 
     node_count = len(graph.nodes)
     return {
@@ -537,8 +544,9 @@ def _project_incident_chains(
 ) -> tuple[int, int]:
     """Draw every multi-hop correlated chain as consecutive traversable edges.
 
-    ``ACCESSED`` is the runtime relationship: each hop is a step the estate's own
-    audit evidence recorded, not an inferred network reachability claim.
+    ``TRACE_STEP`` is the recorded relationship: each hop is a step one correlated
+    trace touched in the estate's own audit evidence, not an inferred network
+    reachability claim, so any asset pair may be consecutive.
     """
     chain_edges = 0
     paths = 0
@@ -558,8 +566,10 @@ def _project_incident_chains(
                 UnifiedEdge(
                     source=source,
                     target=target,
-                    relationship=RelationshipType.ACCESSED,
+                    relationship=RelationshipType.TRACE_STEP,
                     evidence={
+                        "source": ESTATE_DATA_SOURCE,
+                        "tier": "recorded",
                         "correlation_id": correlation.correlation_id,
                         "correlation_kind": correlation.kind,
                         "evidence_quality": correlation.evidence_quality,
@@ -567,7 +577,9 @@ def _project_incident_chains(
                     provenance={"source": ESTATE_DATA_SOURCE, "trace_id": correlation.trace_id},
                 )
             )
-            edge_ids.append(f"{RelationshipType.ACCESSED.value}:{source}:{target}")
+            # ``AttackPath.edges`` holds the typed relationship per hop, never an
+            # edge id: hop receipts resolve (source, target, relationship).
+            edge_ids.append(RelationshipType.TRACE_STEP.value)
             chain_edges += 1
         graph.attack_paths.append(
             AttackPath(
@@ -580,6 +592,9 @@ def _project_incident_chains(
                     f"{correlation.kind.replace('_', ' ')} correlated across "
                     f"{len(hops)} assets from {len(correlation.sources)} evidence source(s)"
                 ),
+                # Trace order records what one correlated trace touched, not an
+                # access or exposure route between consecutive assets.
+                reachability_basis=["trace_order_correlation"],
             )
         )
         paths += 1

@@ -2,49 +2,61 @@
 
 from __future__ import annotations
 
-import json
-import uuid
-from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from agent_bom.asset_provenance import (
-    agent_discovery_provenance,
-    package_discovery_provenance,
-    package_version_provenance,
-    sanitize_discovery_provenance,
-)
+from agent_bom.advisory_ids import severity_provenance_fields, vulnerability_enrichment_metadata
+from agent_bom.asset_provenance import package_discovery_provenance, package_version_provenance
 from agent_bom.canonical_ids import CANONICAL_ID_SCHEMA_VERSION
 from agent_bom.compliance_utils import effective_blast_radius_tags, framework_qualified_blast_radius_tags
+from agent_bom.evidence.iac_identity import prepare_iac_occurrences
+from agent_bom.evidence.malicious_basis import package_basis_fields
+from agent_bom.evidence.report_comparison import scan_target_scope_id
 from agent_bom.exploitability import fused_triage_priority
-from agent_bom.finding import FINDING_SCHEMA_VERSION, Finding, _forward_fixed_version
-from agent_bom.mcp_blocklist import sanitize_security_intelligence_entry
-from agent_bom.models import AIBOMReport, BlastRadius, Severity
+from agent_bom.finding import Finding, _forward_fixed_version
+from agent_bom.models import AIBOMReport, BlastRadius
 from agent_bom.output.exposure_path import exposure_path_for_report_finding
-from agent_bom.output.finding_views import cve_findings
-from agent_bom.security import (
-    sanitize_command_args,
-    sanitize_path_label,
-    sanitize_security_warnings,
-    sanitize_sensitive_payload,
-    sanitize_text,
-    sanitize_url,
-)
+from agent_bom.output.finding_views import blast_radius_output_tags, cve_findings
+from agent_bom.output.json_inventory import _DISCOVERY_PROVENANCE_SCHEMA_FIELDS as _DISCOVERY_PROVENANCE_SCHEMA_FIELDS
+from agent_bom.output.json_inventory import _INVENTORY_SCHEMA_AGENT_TYPES as _INVENTORY_SCHEMA_AGENT_TYPES
+from agent_bom.output.json_inventory import _INVENTORY_SCHEMA_ECOSYSTEMS as _INVENTORY_SCHEMA_ECOSYSTEMS
+from agent_bom.output.json_inventory import _INVENTORY_SCHEMA_TRANSPORTS as _INVENTORY_SCHEMA_TRANSPORTS
+from agent_bom.output.json_inventory import _SECURITY_INTELLIGENCE_SCHEMA_FIELDS as _SECURITY_INTELLIGENCE_SCHEMA_FIELDS
+from agent_bom.output.json_inventory import _VERSION_PROVENANCE_SCHEMA_FIELDS as _VERSION_PROVENANCE_SCHEMA_FIELDS
+from agent_bom.output.json_inventory import INVENTORY_SNAPSHOT_SCHEMA_VERSION as INVENTORY_SNAPSHOT_SCHEMA_VERSION
+from agent_bom.output.json_inventory import _build_ai_bom_entities_snapshot as _build_ai_bom_entities_snapshot
+from agent_bom.output.json_inventory import _build_inventory_snapshot as _build_inventory_snapshot
+from agent_bom.output.json_inventory import _drop_empty as _drop_empty
+from agent_bom.output.json_inventory import _schema_agent_type as _schema_agent_type
+from agent_bom.output.json_inventory import _schema_discovery_provenance as _schema_discovery_provenance
+from agent_bom.output.json_inventory import _schema_ecosystem as _schema_ecosystem
+from agent_bom.output.json_inventory import _schema_package as _schema_package
+from agent_bom.output.json_inventory import _schema_security_intelligence as _schema_security_intelligence
+from agent_bom.output.json_inventory import _schema_server as _schema_server
+from agent_bom.output.json_inventory import _schema_tool as _schema_tool
+from agent_bom.output.json_inventory import _schema_transport as _schema_transport
+from agent_bom.output.json_inventory import _schema_version_provenance as _schema_version_provenance
+from agent_bom.output.json_inventory import _snapshot_payload as _snapshot_payload
+from agent_bom.output.json_sections import _package_occurrence_to_dict, _severity_label, _severity_state, agents_json
+from agent_bom.output.json_writer import write_json_document, write_json_file
+from agent_bom.output.possibly_affected import json_section as possibly_affected_json
+from agent_bom.output.report_packing import pack_report
+from agent_bom.output.side_findings import _append_side_findings, stamp_finding_node_ids
+from agent_bom.output.vulnerability_counts import report_summary
+from agent_bom.redaction.payload import StreamingRedaction
+from agent_bom.redaction.report_paths import prepare_iac_path_redaction
+from agent_bom.security import sanitize_sensitive_payload
+from agent_bom.vex import is_vex_suppressed
 
 SCAN_REPORT_SCHEMA_VERSION = "1.0"
+__all__ = ["INVENTORY_SNAPSHOT_SCHEMA_VERSION", "_DISCOVERY_PROVENANCE_SCHEMA_FIELDS", "_INVENTORY_SCHEMA_AGENT_TYPES",
+    "_INVENTORY_SCHEMA_ECOSYSTEMS", "_INVENTORY_SCHEMA_TRANSPORTS", "_SECURITY_INTELLIGENCE_SCHEMA_FIELDS",
+    "_VERSION_PROVENANCE_SCHEMA_FIELDS", "_build_ai_bom_entities_snapshot", "_build_inventory_snapshot", "_drop_empty",
+    "_schema_agent_type", "_schema_discovery_provenance", "_schema_ecosystem", "_schema_package",
+    "_schema_security_intelligence", "_schema_server", "_schema_tool", "_schema_transport", "_schema_version_provenance",
+    "_snapshot_payload"]  # fmt: skip
 SCAN_RUN_SCHEMA_VERSION = "1"
-BLAST_RADIUS_SCHEMA_VERSION = "1"
-INVENTORY_SNAPSHOT_SCHEMA_VERSION = "1"
+BLAST_RADIUS_SCHEMA_VERSION = "2"
 _FINDING_SEVERITIES = ("critical", "high", "medium", "low", "unknown")
-
-
-def _severity_state(severity: Severity) -> str:
-    """Stable severity-state label for structured consumers."""
-    return "pending" if severity == Severity.UNKNOWN else "scored"
-
-
-def _severity_label(severity: Severity) -> str:
-    """Human-friendly label that distinguishes advisory-only findings."""
-    return "advisory" if severity == Severity.UNKNOWN else severity.value
 
 
 def _risk_narrative(item: dict) -> str:
@@ -63,31 +75,17 @@ def _risk_narrative(item: dict) -> str:
     return " ".join(parts) + "."
 
 
-def _package_occurrence_to_dict(occurrence) -> dict[str, object]:
-    """Serialize package provenance observations without importing parser internals."""
-    if hasattr(occurrence, "to_dict"):
-        return occurrence.to_dict()
-    return {
-        "layer_index": getattr(occurrence, "layer_index", None),
-        "layer_id": getattr(occurrence, "layer_id", None),
-        "layer_path": getattr(occurrence, "layer_path", None),
-        "package_path": getattr(occurrence, "package_path", None),
-        "created_by": getattr(occurrence, "created_by", None),
-        "dockerfile_instruction": getattr(occurrence, "dockerfile_instruction", None),
-    }
-
-
-def _stable_report_finding_id(*parts: object) -> str:
-    raw = ":".join(str(part or "") for part in parts)
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-bom:finding:{raw}"))
-
-
 def _build_finding_summary(findings: list[dict[str, object]]) -> dict[str, Any]:
     """Summarize the unified finding stream, independent of package CVE counts."""
     by_severity = dict.fromkeys(_FINDING_SEVERITIES, 0)
     by_type: dict[str, int] = {}
     by_source: dict[str, int] = {}
+    suppressed = 0
     for finding in findings:
+        if finding.get("suppressed") is True:
+            # Suppressed rows stay in the stream with their reason; active counts exclude them.
+            suppressed += 1
+            continue
         severity = str(finding.get("effective_severity") or finding.get("severity") or "unknown").lower()
         if severity not in by_severity:
             severity = "unknown"
@@ -97,114 +95,30 @@ def _build_finding_summary(findings: list[dict[str, object]]) -> dict[str, Any]:
         by_type[finding_type] = by_type.get(finding_type, 0) + 1
         by_source[source] = by_source.get(source, 0) + 1
     return {
-        "total": len(findings),
+        "total": len(findings) - suppressed,
+        "suppressed": suppressed,
         "by_severity": by_severity,
         "by_type": dict(sorted(by_type.items())),
         "by_source": dict(sorted(by_source.items())),
     }
 
 
-def _prompt_scan_findings(prompt_scan: dict) -> list[dict[str, object]]:
-    findings: list[dict[str, object]] = []
-    for item in prompt_scan.get("findings") or []:
-        if not isinstance(item, dict):
-            continue
-        source_file = str(item.get("source_file") or "")
-        line_number = item.get("line_number")
-        title = str(item.get("title") or "Prompt security finding")
-        category = str(item.get("category") or "prompt_security")
-        severity = str(item.get("severity") or "unknown").lower()
-        findings.append(
-            {
-                "schema_version": FINDING_SCHEMA_VERSION,
-                "id": _stable_report_finding_id("prompt_scan", source_file, line_number, title, item.get("matched_text")),
-                "canonical_id": _stable_report_finding_id("prompt_scan", source_file, line_number, title, item.get("matched_text")),
-                "finding_type": "PROMPT_SECURITY",
-                "source": "PROMPT_SCAN",
-                "asset": {
-                    "name": Path(source_file).name if source_file else "prompt",
-                    "asset_type": "prompt_template",
-                    "identifier": source_file or None,
-                    "location": source_file or None,
-                    "stable_id": _stable_report_finding_id("prompt_asset", source_file),
-                    "canonical_id": _stable_report_finding_id("prompt_asset", source_file),
-                },
-                "severity": severity,
-                "effective_severity": severity,
-                "title": title,
-                "description": item.get("detail") or title,
-                "category": category,
-                "line_number": line_number,
-                "matched_text": item.get("matched_text"),
-                "remediation_guidance": item.get("recommendation"),
-                "scan_sources": ["prompt_scan"],
-            }
-        )
-    return findings
-
-
-def _browser_extension_findings(browser_extensions: dict) -> list[dict[str, object]]:
-    findings: list[dict[str, object]] = []
-    for item in browser_extensions.get("extensions") or []:
-        if not isinstance(item, dict):
-            continue
-        risk_reasons = [str(reason) for reason in item.get("risk_reasons") or []]
-        extension_id = str(item.get("id") or item.get("name") or "unknown")
-        browser = str(item.get("browser") or "browser")
-        name = str(item.get("name") or extension_id)
-        severity = str(item.get("risk_level") or "unknown").lower()
-        findings.append(
-            {
-                "schema_version": FINDING_SCHEMA_VERSION,
-                "id": _stable_report_finding_id("browser_extension", browser, extension_id, item.get("version")),
-                "canonical_id": _stable_report_finding_id("browser_extension", browser, extension_id, item.get("version")),
-                "finding_type": "BROWSER_EXTENSION_RISK",
-                "source": "BROWSER_EXTENSION_SCAN",
-                "asset": {
-                    "name": name,
-                    "asset_type": "browser_extension",
-                    "identifier": extension_id,
-                    "location": item.get("path"),
-                    "stable_id": _stable_report_finding_id("browser_extension_asset", browser, extension_id),
-                    "canonical_id": _stable_report_finding_id("browser_extension_asset", browser, extension_id),
-                },
-                "severity": severity,
-                "effective_severity": severity,
-                "title": f"{name} browser extension risk",
-                "description": "; ".join(risk_reasons) if risk_reasons else f"{name} has {severity} browser-extension risk",
-                "browser": browser,
-                "version": item.get("version"),
-                "permissions": item.get("permissions") or [],
-                "host_permissions": item.get("host_permissions") or [],
-                "risk_reasons": risk_reasons,
-                "remediation_guidance": "Review extension permissions and remove or restrict the extension if it is not required.",
-                "scan_sources": ["browser_extensions"],
-            }
-        )
-    return findings
-
-
 def _build_remediation_json(report: AIBOMReport) -> list[dict]:
     """Build JSON-serializable remediation plan with named assets and percentages."""
-    from agent_bom.output import build_remediation_plan
-    from agent_bom.output.finding_views import cve_findings
-
-    # The CLI/API dual-write path already materializes CVE ``Finding`` objects
-    # on ``report.findings``.  Reuse that projection instead of converting every
-    # BlastRadius again while building JSON remediation output.  Besides doing
-    # redundant sanitization, the legacy conversion walks nested dataclasses and
-    # can trigger an expensive repr of transitive server/package data at scale.
+    # Reuse canonical findings; rebuilding BlastRadius projections is expensive.
     cve_rows = cve_findings(report)
-    plan = build_remediation_plan(cve_rows)
-    total_agents = report.total_agents or 1
+    return remediation_json(cve_rows, total_agents=report.total_agents)
 
-    all_creds: set[str] = set()
-    all_tools: set[str] = set()
-    for finding in cve_rows:
-        all_creds.update(finding.exposed_credentials)
-        all_tools.update(finding.exposed_tools)
-    total_creds = len(all_creds) or 1
-    total_tools = len(all_tools) or 1
+
+def remediation_json(cve_rows: list[Finding], *, total_agents: int = 0) -> list[dict]:
+    """Serialize upgrade actions consistently for reports and current findings."""
+    from agent_bom.output import build_remediation_plan
+
+    plan = build_remediation_plan(cve_rows)
+    total_agents = total_agents or len({agent for row in cve_rows for agent in row.affected_agents}) or 1
+
+    total_creds = len({name for finding in cve_rows for name in finding.exposed_credentials}) or 1
+    total_tools = len({name for finding in cve_rows for name in finding.exposed_tools}) or 1
 
     result = []
     for item in plan:
@@ -233,6 +147,8 @@ def _build_remediation_json(report: AIBOMReport) -> list[dict]:
                 "agents_pct": round(n_agents / total_agents * 100),
                 "exposed_credentials": item["creds"],
                 "credentials_pct": round(n_creds / total_creds * 100) if n_creds else 0,
+                "server_credentials": item.get("server_creds"),
+                "server_credential_count": None if item.get("server_creds") is None else len(item["server_creds"]),
                 "reachable_tools": item["tools"],
                 "tools_pct": round(n_tools / total_tools * 100) if n_tools else 0,
                 "owasp_tags": item["owasp"],
@@ -404,338 +320,6 @@ def _build_framework_summary(blast_radii: list[BlastRadius]) -> dict:
     }
 
 
-def _build_ai_bom_entities_snapshot(report: AIBOMReport) -> dict:
-    """Build a deterministic inventory snapshot for diffing and BOM operations."""
-    agents: list[dict] = []
-    servers: dict[str, dict] = {}
-    tools: dict[str, dict] = {}
-    resources: dict[str, dict] = {}
-    prompts: dict[str, dict] = {}
-    packages: dict[str, dict] = {}
-    relationships: list[dict] = []
-
-    for agent in report.agents:
-        server_ids: list[str] = []
-        agent_provenance = agent_discovery_provenance(agent)
-        agents.append(
-            {
-                "id": agent.stable_id,
-                "canonical_id": agent.canonical_id,
-                "previous_canonical_ids": agent.previous_canonical_ids,
-                "name": agent.name,
-                "agent_type": agent.agent_type.value,
-                "type": agent.agent_type.value,
-                "status": agent.status.value,
-                "discovered_at": agent.discovered_at,
-                "last_seen": agent.last_seen,
-                "config_path": sanitize_path_label(agent.config_path) if agent.config_path else "",
-                "discovery_provenance": agent_provenance,
-                "server_ids": server_ids,
-            }
-        )
-
-        for server in agent.mcp_servers:
-            server_ids.append(server.stable_id)
-            if server.stable_id not in servers:
-                servers[server.stable_id] = {
-                    "id": server.stable_id,
-                    "canonical_id": server.canonical_id,
-                    "name": server.name,
-                    "surface": server.surface.value,
-                    "fingerprint": server.fingerprint,
-                    "auth_mode": server.auth_mode,
-                    "transport": server.transport.value,
-                    "command": sanitize_text(server.command),
-                    "url": sanitize_url(server.url),
-                    "tool_ids": [],
-                    "resource_ids": [],
-                    "prompt_ids": [],
-                    "package_ids": [],
-                    "discovery_provenance": sanitize_discovery_provenance(
-                        getattr(server, "discovery_provenance", None),
-                        defaults=agent_provenance,
-                    ),
-                }
-            relationships.append({"from": agent.stable_id, "to": server.stable_id, "type": "uses"})
-
-            for tool in server.tools:
-                if tool.stable_id not in tools:
-                    tools[tool.stable_id] = {
-                        "id": tool.stable_id,
-                        "canonical_id": tool.canonical_id,
-                        "name": tool.name,
-                        "fingerprint": tool.fingerprint,
-                        "description": tool.description,
-                        "discovery_source": tool.discovery_source,
-                        "discovery_confidence": tool.discovery_confidence,
-                        "schema_findings": tool.schema_findings,
-                        "schema_rule_findings": tool.schema_rule_findings,
-                        "risk_score": tool.risk_score,
-                    }
-                if tool.stable_id not in servers[server.stable_id]["tool_ids"]:
-                    servers[server.stable_id]["tool_ids"].append(tool.stable_id)
-                relationships.append({"from": server.stable_id, "to": tool.stable_id, "type": "exposes_tool"})
-
-            for resource in server.resources:
-                if resource.stable_id not in resources:
-                    resources[resource.stable_id] = {
-                        "id": resource.stable_id,
-                        "canonical_id": resource.canonical_id,
-                        "uri": resource.uri,
-                        "name": resource.name,
-                        "fingerprint": resource.fingerprint,
-                        "mime_type": resource.mime_type,
-                        "content_findings": resource.content_findings,
-                        "risk_score": resource.risk_score,
-                    }
-                if resource.stable_id not in servers[server.stable_id]["resource_ids"]:
-                    servers[server.stable_id]["resource_ids"].append(resource.stable_id)
-                relationships.append({"from": server.stable_id, "to": resource.stable_id, "type": "exposes_resource"})
-
-            for prompt in server.prompts:
-                if prompt.stable_id not in prompts:
-                    prompts[prompt.stable_id] = {
-                        "id": prompt.stable_id,
-                        "canonical_id": prompt.canonical_id,
-                        "name": prompt.name,
-                        "fingerprint": prompt.fingerprint,
-                        "description": prompt.description,
-                        "arguments": prompt.arguments,
-                        "content_findings": prompt.content_findings,
-                        "risk_score": prompt.risk_score,
-                    }
-                if prompt.stable_id not in servers[server.stable_id]["prompt_ids"]:
-                    servers[server.stable_id]["prompt_ids"].append(prompt.stable_id)
-                relationships.append({"from": server.stable_id, "to": prompt.stable_id, "type": "exposes_prompt"})
-
-            for pkg in server.packages:
-                if pkg.stable_id not in packages:
-                    packages[pkg.stable_id] = {
-                        "id": pkg.stable_id,
-                        "canonical_id": pkg.canonical_id,
-                        "name": pkg.name,
-                        "version": pkg.version,
-                        "ecosystem": pkg.ecosystem,
-                        "purl": pkg.purl,
-                        "source_package": pkg.source_package,
-                        "distro_name": pkg.distro_name,
-                        "distro_version": pkg.distro_version,
-                        "floating_reference": pkg.floating_reference,
-                        "floating_reference_reason": pkg.floating_reference_reason,
-                        "is_malicious": pkg.is_malicious,
-                        "malicious_reason": pkg.malicious_reason,
-                        "version_provenance": package_version_provenance(pkg, inherited=agent_provenance),
-                        "discovery_provenance": package_discovery_provenance(pkg, inherited=agent_provenance),
-                        "occurrence_count": len(pkg.occurrences),
-                        "occurrences": [_package_occurrence_to_dict(occ) for occ in pkg.occurrences],
-                        "vulnerability_count": len(pkg.vulnerabilities),
-                    }
-                if pkg.stable_id not in servers[server.stable_id]["package_ids"]:
-                    servers[server.stable_id]["package_ids"].append(pkg.stable_id)
-                relationships.append({"from": server.stable_id, "to": pkg.stable_id, "type": "depends_on"})
-
-    return {
-        "summary": {
-            "agents": len(agents),
-            "servers": len(servers),
-            "tools": len(tools),
-            "resources": len(resources),
-            "prompts": len(prompts),
-            "packages": len(packages),
-            "relationships": len(relationships),
-        },
-        "agents": agents,
-        "servers": sorted(servers.values(), key=lambda x: x["id"]),
-        "tools": sorted(tools.values(), key=lambda x: x["id"]),
-        "resources": sorted(resources.values(), key=lambda x: x["id"]),
-        "prompts": sorted(prompts.values(), key=lambda x: x["id"]),
-        "packages": sorted(packages.values(), key=lambda x: x["id"]),
-        "relationships": relationships,
-    }
-
-
-_INVENTORY_SCHEMA_AGENT_TYPES = {"claude-desktop", "claude-code", "cursor", "windsurf", "cline", "custom"}
-_INVENTORY_SCHEMA_ECOSYSTEMS = {"npm", "pypi", "go", "cargo", "maven", "nuget", "hex", "pub", "unknown"}
-_INVENTORY_SCHEMA_TRANSPORTS = {"stdio", "sse", "streamable-http"}
-_SECURITY_INTELLIGENCE_SCHEMA_FIELDS = {
-    "entry_id",
-    "title",
-    "severity",
-    "confidence",
-    "default_recommendation",
-    "source_type",
-    "source",
-    "match_type",
-    "matched_value",
-    "ecosystem",
-    "package",
-    "affected_versions",
-    "first_seen",
-    "last_verified",
-    "references",
-    "remediation_actions",
-}
-_DISCOVERY_PROVENANCE_SCHEMA_FIELDS = {
-    "source_type",
-    "observed_via",
-    "source",
-    "collector",
-    "provider",
-    "service",
-    "resource_type",
-    "resource_id",
-    "resource_name",
-    "location",
-    "confidence",
-    "resolved_from_registry",
-    "version_source",
-    "version_provenance",
-}
-_VERSION_PROVENANCE_SCHEMA_FIELDS = {
-    "declared_name",
-    "declared_version",
-    "resolved_version",
-    "version_source",
-    "confidence",
-    "observed_at",
-    "version_resolved_at",
-    "resolved_from_registry",
-    "floating_reference",
-    "floating_reference_reason",
-    "evidence",
-    "version_conflicts",
-}
-
-
-def _drop_empty(value: dict[str, object | None]) -> dict[str, object]:
-    """Drop optional empty values so inventory output validates with strict schema."""
-    return {key: item for key, item in value.items() if item not in (None, "", [], {})}
-
-
-def _schema_agent_type(value: str) -> str:
-    return value if value in _INVENTORY_SCHEMA_AGENT_TYPES else "custom"
-
-
-def _schema_ecosystem(value: str | None) -> str:
-    normalized = (value or "unknown").lower()
-    return normalized if normalized in _INVENTORY_SCHEMA_ECOSYSTEMS else "unknown"
-
-
-def _schema_transport(value: str) -> str | None:
-    return value if value in _INVENTORY_SCHEMA_TRANSPORTS else None
-
-
-def _schema_security_intelligence(entry: dict[str, object]) -> dict[str, object]:
-    sanitized = sanitize_security_intelligence_entry(entry)
-    return {key: value for key, value in sanitized.items() if key in _SECURITY_INTELLIGENCE_SCHEMA_FIELDS}
-
-
-def _schema_version_provenance(value: dict[str, object] | None) -> dict[str, object] | None:
-    if not isinstance(value, dict):
-        return None
-    filtered = {key: item for key, item in value.items() if key in _VERSION_PROVENANCE_SCHEMA_FIELDS}
-    return _drop_empty(filtered)
-
-
-def _schema_discovery_provenance(value: dict[str, object] | None) -> dict[str, object] | None:
-    if not isinstance(value, dict):
-        return None
-    filtered: dict[str, object | None] = {key: item for key, item in value.items() if key in _DISCOVERY_PROVENANCE_SCHEMA_FIELDS}
-    version_provenance = value.get("version_provenance")
-    filtered["version_provenance"] = _schema_version_provenance(version_provenance if isinstance(version_provenance, dict) else None)
-    return _drop_empty(filtered)
-
-
-def _schema_package(pkg, *, inherited_provenance: dict | None = None) -> dict[str, object]:
-    provenance = _schema_discovery_provenance(package_discovery_provenance(pkg, inherited=inherited_provenance))
-    package = _drop_empty(
-        {
-            "name": sanitize_text(pkg.name),
-            "version": sanitize_text(pkg.version or "unknown"),
-            "ecosystem": _schema_ecosystem(pkg.ecosystem),
-            "purl": sanitize_text(pkg.purl) if pkg.purl else None,
-            "discovery_provenance": provenance,
-        }
-    )
-    return package
-
-
-def _schema_tool(tool) -> dict[str, object]:
-    return _drop_empty(
-        {
-            "name": sanitize_text(tool.name),
-            "description": sanitize_text(tool.description),
-            "input_schema": sanitize_sensitive_payload(tool.input_schema or {}),
-        }
-    )
-
-
-def _schema_server(server, *, inherited_provenance: dict | None = None) -> dict[str, object]:
-    raw_intel = getattr(server, "security_intelligence", []) or []
-    security_intelligence = [
-        item
-        for item in (_schema_security_intelligence(entry) for entry in raw_intel if isinstance(entry, dict))
-        if item.get("entry_id") and item.get("title") and item.get("confidence") and item.get("default_recommendation")
-    ]
-    server_payload = _drop_empty(
-        {
-            "name": sanitize_text(server.name),
-            "command": sanitize_text(server.command),
-            "args": sanitize_command_args(server.args),
-            "transport": _schema_transport(server.transport.value),
-            "url": sanitize_url(server.url) if server.url else None,
-            "mcp_version": sanitize_text(server.mcp_version) if server.mcp_version else None,
-            "working_dir": sanitize_path_label(server.working_dir) if server.working_dir else None,
-            "tools": [_schema_tool(tool) for tool in server.tools],
-            "packages": [_schema_package(pkg, inherited_provenance=inherited_provenance) for pkg in server.packages],
-            "config_path": sanitize_path_label(server.config_path) if server.config_path else None,
-            "security_blocked": server.security_blocked if server.security_blocked else None,
-            "security_warnings": sanitize_security_warnings(server.security_warnings),
-            "security_intelligence": security_intelligence,
-            "discovery_provenance": _schema_discovery_provenance(
-                sanitize_discovery_provenance(
-                    getattr(server, "discovery_provenance", None),
-                    defaults=inherited_provenance,
-                )
-            ),
-        }
-    )
-    return server_payload
-
-
-def _build_inventory_snapshot(report: AIBOMReport) -> dict:
-    """Build a strict inventory-schema payload suitable for --inventory reuse."""
-    agents: list[dict[str, object]] = []
-    packages: list[dict[str, object]] = []
-    for agent in report.agents:
-        agent_provenance = _schema_discovery_provenance(agent_discovery_provenance(agent))
-        agents.append(
-            _drop_empty(
-                {
-                    "name": sanitize_text(agent.name),
-                    "agent_type": _schema_agent_type(agent.agent_type.value),
-                    "version": sanitize_text(agent.version) if agent.version else None,
-                    "config_path": sanitize_path_label(agent.config_path) if agent.config_path else None,
-                    "source": sanitize_text(agent.source) if agent.source else None,
-                    "metadata": sanitize_sensitive_payload(agent.metadata) if agent.metadata else None,
-                    "discovered_at": agent.discovered_at,
-                    "last_seen": agent.last_seen,
-                    "mcp_servers": [_schema_server(server, inherited_provenance=agent_provenance) for server in agent.mcp_servers],
-                    "discovery_provenance": agent_provenance,
-                }
-            )
-        )
-        for server in agent.mcp_servers:
-            packages.extend(_schema_package(pkg, inherited_provenance=agent_provenance) for pkg in server.packages)
-
-    return {
-        "schema_version": INVENTORY_SNAPSHOT_SCHEMA_VERSION,
-        "generated_at": report.generated_at.isoformat(),
-        "packages": packages,
-        "agents": agents,
-    }
-
-
 def _build_asset_inventory(findings: list[dict[str, object]]) -> list[dict[str, object]]:
     """Materialize unique finding assets for cross-surface joins.
 
@@ -786,7 +370,7 @@ def _build_mcp_runtime_diff(report: AIBOMReport) -> dict | None:
         item.get("server_name"): item for item in (report.introspection_data or {}).get("results", []) if item.get("server_name")
     }
     runtime_used: dict[str, set[str]] = {}
-    for finding in (report.runtime_correlation or {}).get("correlated_findings", []):
+    for finding in report.runtime_correlation.get("correlated_findings", []) if report.runtime_correlation else []:
         server_name = finding.get("server_name")
         tool_name = finding.get("tool_name")
         if server_name and tool_name:
@@ -898,11 +482,11 @@ def _blast_radius_json_entry(
         exposed_credentials=bool(br.exposed_credentials),
         exposed_tools=bool(br.exposed_tools),
         declaration_only=br.package.reachability_evidence == "declaration_only",
+        match_confidence_tier=br.vulnerability.match_confidence_tier,
     )
     return {
         "schema_version": BLAST_RADIUS_SCHEMA_VERSION,
-        # The blast-radius block is a compatibility projection of this exact
-        # unified finding.  Preserve its identity so API consumers do not
+        # The blast-radius block is a compatibility projection of this exact unified finding.  Preserve its identity so API consumers do not
         # materialize a second anonymous row for the same CVE/package/asset.
         "canonical_id": finding.canonical_id,
         "asset": {
@@ -918,32 +502,30 @@ def _blast_radius_json_entry(
             "region": asset.region,
             "environment": asset.environment,
         },
-        "exposure_path": exposure_path,
+        **({"exposure_path_id": exposure_path["id"], "exposure_path_rank": rank}),
         **({"package_name": br.package.name, "package_version": br.package.version, "package_stable_id": br.package.stable_id}),
         "package_canonical_id": br.package.canonical_id,
-        **effective_blast_radius_tags(br),
+        **blast_radius_output_tags(br, finding),
         "risk_score": br.risk_score,
         "reachability": reach.verdict,
         "reachability_basis": list(reach.basis),
         "actionable": br.is_actionable,
         "vulnerability_id": finding.cve_id or br.vulnerability.id,
         "severity": br.vulnerability.severity.value,
-        "severity_label": _severity_label(br.vulnerability.severity),
+        "severity_label": _severity_label(br.vulnerability.severity, br.vulnerability.severity_source),
+        **severity_provenance_fields(br.vulnerability),
         "severity_state": _severity_state(br.vulnerability.severity),
         "advisory_sources": br.vulnerability.all_advisory_sources,
         "primary_advisory_source": (br.vulnerability.all_advisory_sources[0] if br.vulnerability.all_advisory_sources else None),
         "advisory_coverage_state": br.vulnerability.advisory_coverage_state,
         "match_confidence_tier": br.vulnerability.match_confidence_tier,
         "cvss_score": br.vulnerability.cvss_score,
-        "epss_score": br.vulnerability.epss_score,
-        "is_kev": br.vulnerability.is_kev,
+        **vulnerability_enrichment_metadata(br.vulnerability),
         "exploit_likelihood": br.vulnerability.exploit_likelihood,
         "published_at": br.vulnerability.published_at,
         "modified_at": br.vulnerability.modified_at,
         "nvd_status": br.vulnerability.nvd_status,
-        "vex_status": br.vulnerability.vex_status,
-        "vex_justification": br.vulnerability.vex_justification,
-        "vex_suppressed": br.risk_score == 0.0 and br.vulnerability.vex_status in {"not_affected", "fixed"},
+        **_vex_fields(br.vulnerability),
         "suppressed": getattr(br, "suppressed", False),
         "suppression_id": getattr(br, "suppression_id", None),
         "suppression_state": getattr(br, "suppression_state", None),
@@ -958,16 +540,18 @@ def _blast_radius_json_entry(
         "package_version_provenance": package_version_provenance(br.package),
         "is_malicious": br.package.is_malicious,
         "malicious_reason": br.package.malicious_reason,
+        **package_basis_fields(br.package.malicious_reason, br.package.is_malicious),
         "scorecard_score": br.package.scorecard_score,
         "scorecard_repo": br.package.scorecard_repo,
         "scorecard_lookup_state": br.package.scorecard_lookup_state,
         "affected_agents": [a.name for a in br.affected_agents],
+        "affected_agent_ids": [a.canonical_id for a in br.affected_agents],
         "affected_servers": [s.name for s in br.affected_servers],
         "exposed_credentials": br.exposed_credentials,
         "exposed_tools": [t.name for t in br.exposed_tools],
         "phantom_tools": [t.name for t in getattr(br, "phantom_tools", []) or []],
         "framework_tags": framework_qualified_blast_radius_tags(br),
-        "impact_category": getattr(br, "impact_category", "code-execution"),
+        "impact_category": getattr(br, "impact_category", "unknown"),
         "cvss_vector": getattr(br.vulnerability, "cvss_vector", None),
         "attack_vector": getattr(br.vulnerability, "attack_vector", None),
         "attack_complexity": getattr(br.vulnerability, "attack_complexity", None),
@@ -1005,8 +589,74 @@ def _blast_radius_json_entry(
         "symbol_reachability": getattr(br, "symbol_reachability", None),
         "reachable_affected_symbols": getattr(br, "reachable_affected_symbols", []),
         "symbol_reachability_reason": getattr(br, "symbol_reachability_reason", None),
+        "symbol_reachability_tainted_argument": getattr(br, "symbol_reachability_tainted_argument", None),
         "runtime_dependency_chain": getattr(br, "runtime_dependency_chain", []),
     }
+
+
+def _cve_pairs_and_exposure_paths(report: AIBOMReport) -> tuple[list[tuple[Finding, BlastRadius]], list[dict[str, Any]]]:
+    cve_pairs = list(zip(cve_findings(report, report.blast_radii), report.blast_radii, strict=True)) if report.blast_radii else []
+    exposure_paths = [exposure_path_for_report_finding(finding, br=br, rank=rank) for rank, (finding, br) in enumerate(cve_pairs, start=1)]
+    return cve_pairs, exposure_paths
+
+
+def _blast_radius_rows(cve_pairs: list[tuple[Finding, BlastRadius]], exposure_paths: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_blast_radius_json_entry(br, finding, rank, exposure_paths[rank - 1]) for rank, (finding, br) in enumerate(cve_pairs, start=1)]
+
+
+def _export_findings_json(report: AIBOMReport) -> list[dict[str, Any]]:
+    """Unified findings as exported, before prompt-scan / browser-extension rows are appended."""
+    from agent_bom.output.finding_views import anchor_first_seen, apply_workload_runtime_evidence_for_export
+
+    export_findings = apply_workload_runtime_evidence_for_export(list(report.to_findings()))
+    # Scan completion is the authoritative first-observation time for a fresh scan's findings — one
+    # source of truth for the report, the API job result, and every export that shows an SLA.
+    anchor_first_seen(export_findings, report)
+    return stamp_finding_node_ids([finding.to_dict() for finding in export_findings])
+
+
+def _vex_fields(vuln) -> dict[str, Any]:
+    return {
+        "vex_status": vuln.vex_status,
+        "vex_justification": vuln.vex_justification,
+        "vex_source": vuln.vex_source,
+        "vex_statement_id": vuln.vex_statement_id,
+        "vex_suppressed": is_vex_suppressed(vuln),
+    }
+
+
+# Report sections copied through, in output order, only when present.
+_OPTIONAL_REPORT_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("model_files", "model_files"),
+    ("model_manifests", "model_manifests"),
+    ("model_provenance", "model_provenance"),
+    ("model_hash_verification", "model_hash_verification_data"),
+    ("model_supply_chain", "model_supply_chain_data"),
+    ("enforcement", "enforcement_data"),
+    ("context_graph", "context_graph_data"),
+    ("license_report", "license_report"),
+    ("vex", "vex_data"),
+    ("toxic_combinations", "toxic_combinations"),
+    ("prioritized_findings", "prioritized_findings"),
+    ("sast", "sast_data"),
+    ("iac_findings", "iac_findings_data"),
+    ("kubernetes_inventory", "kubernetes_inventory_data"),
+)
+
+
+def _add_comparison_context(report: AIBOMReport, result: dict[str, Any]) -> None:
+    if report.project_inventory_data:
+        result["project_inventory"] = report.project_inventory_data
+    elif scope_id := scan_target_scope_id(report):
+        result["comparison_scope_id"] = scope_id
+    if report.repo_trust_data:
+        result["repo_trust"] = report.repo_trust_data
+        # Expose trust beside the folder tree for the graph overlay and UI.
+        inventory = result.get("project_inventory")
+        if isinstance(inventory, dict) and "repo_trust" not in inventory:
+            inventory = dict(inventory)
+            inventory["repo_trust"] = report.repo_trust_data
+            result["project_inventory"] = inventory
 
 
 def to_json(report: AIBOMReport) -> dict:
@@ -1018,21 +668,8 @@ def to_json(report: AIBOMReport) -> dict:
     from agent_bom.scorecard import summarize_scorecard_coverage
 
     all_packages = [pkg for agent in report.agents for server in agent.mcp_servers for pkg in server.packages]
-    cve_pairs = list(zip(cve_findings(report, report.blast_radii), report.blast_radii, strict=True)) if report.blast_radii else []
-    exposure_paths = [exposure_path_for_report_finding(finding, br=br, rank=rank) for rank, (finding, br) in enumerate(cve_pairs, start=1)]
-    from agent_bom.output.finding_views import apply_workload_runtime_evidence_for_export
-
-    export_findings = apply_workload_runtime_evidence_for_export(list(report.to_findings()))
-    # Anchor the remediation SLA window: scan completion is the authoritative
-    # first-observation time for a fresh scan's findings, so stamp it when the
-    # finding does not already carry a first-seen history. to_dict() then derives
-    # ``sla_due_at`` from this anchor (with the KEV override) — one source of
-    # truth for the report, the API job result, and every export.
-    scan_observed_at = report.generated_at.isoformat()
-    for finding in export_findings:
-        if not finding.first_seen:
-            finding.first_seen = scan_observed_at
-    unified_findings = [finding.to_dict() for finding in export_findings]
+    cve_pairs, exposure_paths = _cve_pairs_and_exposure_paths(report)
+    unified_findings = _export_findings_json(report)
     asset_inventory = _build_asset_inventory(unified_findings)
     finding_summary = _build_finding_summary(unified_findings)
     from agent_bom.evidence.scan_run import effective_scan_run
@@ -1066,244 +703,23 @@ def to_json(report: AIBOMReport) -> dict:
             **ai_bom_entities,
         },
         "packages": ai_bom_entities.get("packages", []),
-        "summary": {
-            "total_agents": report.total_agents,
-            "total_mcp_servers": report.total_servers,
-            "total_packages": report.total_packages,
-            "unique_packages": len(ai_bom_entities.get("packages", [])),
-            "total_vulnerabilities": report.total_vulnerabilities,
-            "critical_findings": len(report.critical_vulns),
-            "total_findings": finding_summary["total"],
-            "unique_assets": len(asset_inventory),
-            "critical_unified_findings": finding_summary["by_severity"]["critical"],
-            "high_unified_findings": finding_summary["by_severity"]["high"],
-            "coverage_warnings": list(report.coverage_warnings),
-        },
+        "summary": report_summary(
+            report,
+            unique_packages=len(ai_bom_entities.get("packages", [])),
+            finding_summary=finding_summary,
+            unique_assets=len(asset_inventory),
+        ),
         "finding_summary": finding_summary,
         "assets": asset_inventory,
         "coverage_warnings": list(report.coverage_warnings),
         "inventory_snapshot": inventory_snapshot,
-        "agents": [
-            {
-                "name": agent.name,
-                "stable_id": agent.stable_id,
-                "canonical_id": agent.canonical_id,
-                "previous_canonical_ids": agent.previous_canonical_ids,
-                "agent_type": agent.agent_type.value,
-                "type": agent.agent_type.value,
-                "config_path": sanitize_path_label(agent.config_path) if agent.config_path else "",
-                "source": agent.source,
-                "status": agent.status.value,
-                "discovered_at": agent.discovered_at,
-                "last_seen": agent.last_seen,
-                "discovery_provenance": agent_discovery_provenance(agent),
-                "metadata": agent.metadata,
-                "automation_settings": agent.automation_settings,
-                "mcp_servers": [
-                    {
-                        "name": server.name,
-                        "stable_id": server.stable_id,
-                        "canonical_id": server.canonical_id,
-                        "surface": server.surface.value,
-                        "fingerprint": server.fingerprint,
-                        "command": server.command,
-                        "args": sanitize_command_args(server.args),
-                        "transport": server.transport.value,
-                        "url": sanitize_url(server.url),
-                        "auth_mode": server.auth_mode,
-                        "mcp_version": server.mcp_version,
-                        "has_credentials": server.has_credentials,
-                        "credential_env_vars": server.credential_names,
-                        "identity_bindings": [binding.to_dict() for binding in server.identity_bindings],
-                        "registry_verified": server.registry_verified,
-                        "registry_badge": "verified" if server.registry_verified else "unknown",
-                        "security_blocked": server.security_blocked,
-                        "security_warnings": sanitize_security_warnings(server.security_warnings),
-                        "security_intelligence": [
-                            sanitize_security_intelligence_entry(item)
-                            for item in (server.security_intelligence or [])
-                            if isinstance(item, dict)
-                        ],
-                        "discovery_sources": server.discovery_sources,
-                        "discovery_provenance": sanitize_discovery_provenance(
-                            server.discovery_provenance,
-                            defaults=agent_discovery_provenance(agent),
-                        ),
-                        "tools": [
-                            {
-                                "name": t.name,
-                                "stable_id": t.stable_id,
-                                "canonical_id": t.canonical_id,
-                                "fingerprint": t.fingerprint,
-                                "description": t.description,
-                                "discovery_source": t.discovery_source,
-                                "discovery_confidence": t.discovery_confidence,
-                                "schema_findings": t.schema_findings,
-                                "schema_rule_findings": t.schema_rule_findings,
-                                "risk_score": t.risk_score,
-                            }
-                            for t in server.tools
-                        ],
-                        "resources": [
-                            {
-                                "uri": r.uri,
-                                "stable_id": r.stable_id,
-                                "canonical_id": r.canonical_id,
-                                "fingerprint": r.fingerprint,
-                                "name": r.name,
-                                "description": r.description,
-                                "mime_type": r.mime_type,
-                                "content_findings": r.content_findings,
-                                "risk_score": r.risk_score,
-                            }
-                            for r in server.resources
-                        ],
-                        "prompts": [
-                            {
-                                "name": p.name,
-                                "stable_id": p.stable_id,
-                                "canonical_id": p.canonical_id,
-                                "fingerprint": p.fingerprint,
-                                "description": p.description,
-                                "arguments": p.arguments,
-                                "content_findings": p.content_findings,
-                                "risk_score": p.risk_score,
-                            }
-                            for p in server.prompts
-                        ],
-                        "packages": [
-                            {
-                                "name": pkg.name,
-                                "stable_id": pkg.stable_id,
-                                "canonical_id": pkg.canonical_id,
-                                "version": pkg.version,
-                                "ecosystem": pkg.ecosystem,
-                                "purl": pkg.purl,
-                                "source_package": pkg.source_package,
-                                "distro_name": pkg.distro_name,
-                                "distro_version": pkg.distro_version,
-                                "occurrence_count": len(pkg.occurrences),
-                                "occurrences": [_package_occurrence_to_dict(occ) for occ in pkg.occurrences],
-                                "introduced_in_layer": (
-                                    _package_occurrence_to_dict(pkg.primary_occurrence) if pkg.primary_occurrence else None
-                                ),
-                                "is_direct": pkg.is_direct,
-                                "parent_package": pkg.parent_package,
-                                "dependency_depth": pkg.dependency_depth,
-                                "dependency_scope": pkg.dependency_scope,
-                                "reachability_evidence": pkg.reachability_evidence,
-                                "resolved_from_registry": pkg.resolved_from_registry,
-                                "version_source": pkg.version_source,
-                                "declared_version": pkg.declared_version,
-                                "resolved_version": pkg.resolved_version,
-                                "version_confidence": pkg.version_confidence,
-                                "version_resolved_at": pkg.version_resolved_at,
-                                "version_evidence": pkg.version_evidence or None,
-                                "version_conflicts": pkg.version_conflicts or None,
-                                "version_provenance": package_version_provenance(
-                                    pkg,
-                                    inherited=agent_discovery_provenance(agent),
-                                ),
-                                "discovery_provenance": package_discovery_provenance(
-                                    pkg,
-                                    inherited=agent_discovery_provenance(agent),
-                                ),
-                                "floating_reference": pkg.floating_reference,
-                                "floating_reference_reason": pkg.floating_reference_reason,
-                                "is_malicious": pkg.is_malicious,
-                                "malicious_reason": pkg.malicious_reason,
-                                "registry_version": pkg.registry_version,
-                                "license": pkg.license,
-                                "license_expression": pkg.license_expression,
-                                "supplier": pkg.supplier,
-                                "author": pkg.author,
-                                "description": pkg.description,
-                                "homepage": pkg.homepage,
-                                "repository_url": pkg.repository_url,
-                                "download_url": pkg.download_url,
-                                "copyright_text": pkg.copyright_text,
-                                "deps_dev_resolved": pkg.deps_dev_resolved,
-                                # --verify-integrity verdict; null means the
-                                # check never ran (not "ran and failed").
-                                "integrity_verified": pkg.integrity_verified,
-                                "provenance_attested": pkg.provenance_attested,
-                                "provenance_source": pkg.provenance_source,
-                                # Why the verdict is what it is. "unavailable"
-                                # means the registry never answered — not that
-                                # the attestation is missing.
-                                "provenance_status": pkg.provenance_status,
-                                "scorecard_score": pkg.scorecard_score,
-                                "scorecard_checks": pkg.scorecard_checks or None,
-                                "scorecard_repo": pkg.scorecard_repo,
-                                "scorecard_lookup_state": pkg.scorecard_lookup_state,
-                                "scorecard_lookup_reason": pkg.scorecard_lookup_reason,
-                                "vulnerability_count": len(pkg.vulnerabilities),
-                                "vulnerabilities": [
-                                    {
-                                        "id": v.id,
-                                        "summary": v.summary,
-                                        "severity": v.severity.value,
-                                        "severity_label": _severity_label(v.severity),
-                                        "severity_state": _severity_state(v.severity),
-                                        "severity_source": v.severity_source,
-                                        "advisory_sources": v.all_advisory_sources,
-                                        "primary_advisory_source": v.all_advisory_sources[0] if v.all_advisory_sources else None,
-                                        "advisory_coverage_state": v.advisory_coverage_state,
-                                        "match_confidence_tier": v.match_confidence_tier,
-                                        "confidence": v.confidence,
-                                        "cvss_score": v.cvss_score,
-                                        "epss_score": v.epss_score,
-                                        "epss_percentile": v.epss_percentile,
-                                        "is_kev": v.is_kev,
-                                        "kev_date_added": v.kev_date_added,
-                                        "kev_due_date": v.kev_due_date,
-                                        "exploit_likelihood": v.exploit_likelihood,
-                                        "published_at": v.published_at,
-                                        "modified_at": v.modified_at,
-                                        "aliases": v.aliases,
-                                        "exploitability": v.exploitability,
-                                        "cwe_ids": v.cwe_ids,
-                                        "fixed_version": v.fixed_version,
-                                        "references": v.references,
-                                        "nvd_published": v.nvd_published,
-                                        "nvd_modified": v.nvd_modified,
-                                        "nvd_status": v.nvd_status,
-                                        "vex_status": v.vex_status,
-                                        "vex_justification": v.vex_justification,
-                                        "compliance_tags": v.compliance_tags,
-                                    }
-                                    for v in pkg.vulnerabilities
-                                ],
-                            }
-                            for pkg in server.packages
-                        ],
-                        "permission_profile": (
-                            {
-                                "runs_as_root": server.permission_profile.runs_as_root,
-                                "container_privileged": server.permission_profile.container_privileged,
-                                "privilege_level": server.permission_profile.privilege_level,
-                                "tool_permissions": server.permission_profile.tool_permissions,
-                                "capabilities": server.permission_profile.capabilities,
-                                "network_access": server.permission_profile.network_access,
-                                "filesystem_write": server.permission_profile.filesystem_write,
-                                "shell_access": server.permission_profile.shell_access,
-                            }
-                            if server.permission_profile
-                            else None
-                        ),
-                    }
-                    for server in agent.mcp_servers
-                ],
-            }
-            for agent in report.agents
-        ],
-        "blast_radius": [
-            _blast_radius_json_entry(br, finding, rank, exposure_paths[rank - 1]) for rank, (finding, br) in enumerate(cve_pairs, start=1)
-        ],
+        "agents": agents_json(report),
+        "blast_radius": _blast_radius_rows(cve_pairs, exposure_paths),
         "exposure_paths": {
             "schema_version": "1",
             "source": "blast_radius_output",
-            "path_count": len(exposure_paths),
+            "path_count": sum(1 for path in exposure_paths if not path.get("suppressed")),
+            "suppressed_path_count": sum(1 for path in exposure_paths if path.get("suppressed")),
             "paths": exposure_paths,
         },
         "findings": unified_findings,
@@ -1333,57 +749,19 @@ def to_json(report: AIBOMReport) -> dict:
 
     if report.prompt_scan_data:
         result["prompt_scan"] = report.prompt_scan_data
-        findings = result.get("findings")
-        has_unified_prompt_findings = isinstance(findings, list) and any(
-            isinstance(finding, dict) and finding.get("source") == "PROMPT_SCAN" for finding in findings
-        )
-        if isinstance(findings, list) and not has_unified_prompt_findings:
-            findings.extend(_prompt_scan_findings(report.prompt_scan_data))
+    _append_side_findings(unified_findings, report)
 
-    if report.model_files:
-        result["model_files"] = report.model_files
+    for key, attr in _OPTIONAL_REPORT_SECTIONS:
+        if value := getattr(report, attr):
+            result[key] = value
 
-    if report.model_manifests:
-        result["model_manifests"] = report.model_manifests
-
-    if report.model_provenance:
-        result["model_provenance"] = report.model_provenance
-
-    if report.model_hash_verification_data:
-        result["model_hash_verification"] = report.model_hash_verification_data
-
-    if report.model_supply_chain_data:
-        result["model_supply_chain"] = report.model_supply_chain_data
-
-    if report.enforcement_data:
-        result["enforcement"] = report.enforcement_data
-
-    if report.context_graph_data:
-        result["context_graph"] = report.context_graph_data
-
-    if report.license_report:
-        result["license_report"] = report.license_report
-
-    if report.vex_data:
-        result["vex"] = report.vex_data
-
-    if report.toxic_combinations:
-        result["toxic_combinations"] = report.toxic_combinations
-
-    if report.prioritized_findings:
-        result["prioritized_findings"] = report.prioritized_findings
-
-    if report.sast_data:
-        result["sast"] = report.sast_data
-
-    if report.iac_findings_data:
-        result["iac_findings"] = report.iac_findings_data
-
-    if report.cloud_inventory_data:
+    if report.cloud_inventory_data is not None:
         result["cloud_inventory"] = report.cloud_inventory_data
 
     if report.aws_organization_data:
         result["aws_organization"] = report.aws_organization_data
+    if report.side_scan_results_data:
+        result["side_scan_results"] = report.side_scan_results_data
 
     if report.identity_discovery_data:
         result["identity_discovery"] = report.identity_discovery_data
@@ -1432,9 +810,8 @@ def to_json(report: AIBOMReport) -> dict:
         result["gcp_cis_benchmark"] = fail_closed_cis_bundle(report.gcp_cis_benchmark_data, cloud="gcp")
 
     if report.databricks_security_data:
-        # Canonical vendor-best-practice key; Databricks has no official CIS
-        # benchmark. ``databricks_cis_benchmark`` is retained as a deprecated
-        # alias (identical payload) for existing CIS-named consumers.
+        # Canonical vendor-best-practice key; Databricks has no official CIS benchmark. ``databricks_cis_benchmark`` is retained as a
+        # deprecated alias (identical payload) for existing CIS-named consumers.
         result["databricks_security"] = report.databricks_security_data
         result["databricks_cis_benchmark"] = report.databricks_security_data
 
@@ -1467,8 +844,8 @@ def to_json(report: AIBOMReport) -> dict:
         result["delta"] = report.delta_data
     if report.scan_performance_data:
         result["scan_performance"] = report.scan_performance_data
-    if report.vuln_data_freshness:
-        result["vuln_data_freshness"] = report.vuln_data_freshness
+    result.update({"vuln_data_freshness": report.vuln_data_freshness} if report.vuln_data_freshness else {})
+    result.update(possibly_affected_json(report))
     if report.runtime_session_graph:
         result["runtime_session_graph"] = report.runtime_session_graph
     if mcp_runtime_diff:
@@ -1483,24 +860,11 @@ def to_json(report: AIBOMReport) -> dict:
         result["serving_configs"] = report.serving_configs
     if report.browser_extensions:
         result["browser_extensions"] = report.browser_extensions
-        findings = result.get("findings")
-        if isinstance(findings, list):
-            findings.extend(_browser_extension_findings(report.browser_extensions))
     if report.endpoint_inventory_data:
         result["endpoint_inventory"] = report.endpoint_inventory_data
     if report.ai_inventory_data:
         result["ai_inventory"] = report.ai_inventory_data
-    if report.project_inventory_data:
-        result["project_inventory"] = report.project_inventory_data
-    if report.repo_trust_data:
-        result["repo_trust"] = report.repo_trust_data
-        # Convenience: nest under project_inventory when both are present so the
-        # graph overlay and UI can discover trust next to the folder tree.
-        inventory = result.get("project_inventory")
-        if isinstance(inventory, dict) and "repo_trust" not in inventory:
-            inventory = dict(inventory)
-            inventory["repo_trust"] = report.repo_trust_data
-            result["project_inventory"] = inventory
+    _add_comparison_context(report, result)
     if report.introspection_data:
         result["introspection"] = report.introspection_data
     if report.health_check_data:
@@ -1521,15 +885,16 @@ def to_json(report: AIBOMReport) -> dict:
     scorecard = compute_posture_scorecard(report)
     result["posture_scorecard"] = scorecard.to_dict()
     result["posture_grade"] = scorecard.grade
+    result["posture_grade_label"] = scorecard.grade_label
     result["credential_risk_ranking"] = compute_credential_risk_ranking(report)
     result["incident_correlation"] = compute_incident_correlation(report)
 
-    return result
+    return prepare_iac_occurrences(result)
 
 
 def redact_json_payload(report_json: dict[str, Any]) -> dict[str, Any]:
     """Redact an existing canonical report projection for public output."""
-    data = sanitize_sensitive_payload(report_json)
+    data = sanitize_sensitive_payload(prepare_iac_path_redaction(report_json))
     if isinstance(data, dict):
         return data
     return {"document_type": "AI-BOM", "redaction_error": "report sanitizer returned a non-object payload"}
@@ -1539,13 +904,16 @@ def to_redacted_json(
     report: AIBOMReport,
     *,
     report_json: dict[str, Any] | None = None,
+    report_format: str = "legacy",
 ) -> dict[str, Any]:
     """Return a JSON report payload safe for stdout and on-disk export.
 
     ``report_json`` lets finalized scan paths reuse their canonical projection;
     direct callers retain the original build-and-redact behavior.
+    ``report_format="v2"`` returns schema 2.0 (see :mod:`agent_bom.output.report_packing`).
     """
-    return redact_json_payload(report_json if report_json is not None else to_json(report))
+    redacted = redact_json_payload(report_json if report_json is not None else to_json(report))
+    return pack_report(redacted) if report_format == "v2" else redacted
 
 
 def export_json(
@@ -1553,9 +921,33 @@ def export_json(
     output_path: str,
     *,
     report_json: dict[str, Any] | None = None,
+    report_format: str = "legacy",
 ) -> None:
-    """Export report as JSON file."""
-    data = to_redacted_json(report, report_json=report_json)
-    with Path(output_path).open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
+    """Export report as redacted JSON, redacting each part as it is written.
+
+    Byte-identical to dumping :func:`to_redacted_json` with ``indent=2`` and the
+    same ``report_format``, without holding a redacted copy of the whole report
+    beside the original.
+    """
+    write_json_file(
+        _redaction_source(report, report_json, report_format), output_path, expand=StreamingRedaction().expand, context=(None, 0)
+    )
+
+
+def write_redacted_json(
+    report: AIBOMReport,
+    fh: TextIO,
+    *,
+    report_json: dict[str, Any] | None = None,
+    newline: bool = True,
+    report_format: str = "legacy",
+) -> None:
+    """Stream the redacted report to ``fh``; the bytes equal ``json.dumps(to_redacted_json(...), indent=2)``."""
+    write_json_document(
+        _redaction_source(report, report_json, report_format), fh, expand=StreamingRedaction().expand, context=(None, 0), newline=newline
+    )
+
+
+def _redaction_source(report: AIBOMReport, report_json: dict[str, Any] | None, report_format: str = "legacy") -> dict[str, Any]:
+    source = prepare_iac_path_redaction(report_json if report_json is not None else to_json(report))
+    return pack_report(source) if report_format == "v2" else source

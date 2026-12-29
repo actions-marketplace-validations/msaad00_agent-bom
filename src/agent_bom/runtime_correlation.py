@@ -25,6 +25,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from agent_bom.core.risk_display import assessed_risk_score
+from agent_bom.domain.report_payloads import CorrelatedFindingPayload, RuntimeCorrelationPayload, UncalledVulnerableToolPayload
+from agent_bom.runtime.name_candidates import candidate_name_basis
+
 if TYPE_CHECKING:
     from agent_bom.otel_ingest import ToolCallTrace
 
@@ -72,7 +76,7 @@ class CorrelatedFinding:
     affected_agents: list[str] = field(default_factory=list)
     exposed_credentials: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> CorrelatedFindingPayload:
         return {
             "vulnerability_id": self.vulnerability_id,
             "severity": self.severity,
@@ -103,10 +107,10 @@ class CorrelationReport:
     unique_tools_called: int
     vulnerable_tools_called: int
     correlated_findings: list[CorrelatedFinding]
-    uncalled_vulnerable_tools: list[dict[str, Any]]  # Vulnerable but never called
+    uncalled_vulnerable_tools: list[UncalledVulnerableToolPayload]  # Vulnerable but never called
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> RuntimeCorrelationPayload:
         return {
             "timestamp": self.timestamp,
             "total_tool_calls": self.total_tool_calls,
@@ -135,7 +139,7 @@ def load_audit_log(path: str | Path) -> list[ToolCallRecord]:
         raise FileNotFoundError(f"Audit log not found: {path}")
 
     records: list[ToolCallRecord] = []
-    for line_num, line in enumerate(path.read_text().splitlines(), 1):
+    for line_num, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
         if not line:
             continue
@@ -260,7 +264,7 @@ def _compute_amplifier(
         if hours_since <= recency_hours:
             amp += 0.3  # Recency bonus (additive)
     except (ValueError, TypeError):
-        pass
+        pass  # unparseable input: fall back to the default below
 
     if is_kev:
         amp += RISK_AMPLIFIER_KEV_CALLED - RISK_AMPLIFIER_CALLED  # +1.0 bonus for KEV
@@ -307,7 +311,7 @@ def correlate(
 
     # Build tool → vulnerability mapping from blast radii
     correlated: list[CorrelatedFinding] = []
-    uncalled: list[dict[str, Any]] = []
+    uncalled: list[UncalledVulnerableToolPayload] = []
     vulnerable_tools_seen: set[str] = set()
 
     for br in blast_radii:
@@ -341,8 +345,8 @@ def correlate(
                         first_called=call_info["first_called"],
                         was_blocked=call_info["was_blocked"],
                         risk_amplifier=amplifier,
-                        original_risk_score=br.risk_score,
-                        correlated_risk_score=min(br.risk_score * amplifier, 10.0),
+                        original_risk_score=assessed_risk_score(br),
+                        correlated_risk_score=min(assessed_risk_score(br) * amplifier, 10.0),
                         affected_agents=[a.name if hasattr(a, "name") else str(a) for a in br.affected_agents],
                         exposed_credentials=br.exposed_credentials,
                     )
@@ -353,7 +357,7 @@ def correlate(
                         "vulnerability_id": vuln.id,
                         "tool_name": tool_name,
                         "severity": vuln.severity.value,
-                        "risk_score": round(br.risk_score, 2),
+                        "risk_score": round(assessed_risk_score(br), 2),
                         "note": "vulnerable but never called (theoretical risk only)",
                     }
                 )
@@ -376,19 +380,15 @@ def correlate(
 # and how often". It joins on tool *name* and collapses every call of a tool
 # into one row — it cannot say *which traced call* hit a CVE.
 #
-# ``correlate_spans_to_attack_paths`` is the span-aware companion: it consumes
-# OTel/Langfuse tool-call spans (each carrying a trace_id + span_id from
-# ``agent_bom.otel_ingest``) and resolves *each span* to the exact BlastRadius it
-# touched — the precise reachable CVE, the credentials that row exposes, the
-# non-human identities holding those credentials, and the blast radius (agents,
-# servers, score). This unifies the span-name flagging in
-# ``otel_ingest.flag_vulnerable_tool_calls`` with the scan-side blast radius so
-# one correlation carries span identity end-to-end.
+# ``correlate_spans_to_attack_paths`` retains each span's identity while returning
+# scan-path candidates through the shared name matcher. Credential and NHI names
+# are scan context, not proof of possession, execution or exploitation. These
+# candidates are response-only and never establish graph edges.
 
 
 @dataclass
 class SpanAttackPath:
-    """One traced tool-call span resolved to the exact attack path it hit."""
+    """A name-based candidate association between a span and a scan path."""
 
     trace_id: str
     span_id: str
@@ -397,7 +397,7 @@ class SpanAttackPath:
     package_name: str
     match_basis: str  # "tool" | "server" | "package"
 
-    # Exact vulnerability this span reached
+    # Vulnerability in the candidate scan path; execution is not established
     vulnerability_id: str
     severity: str
     cvss_score: float
@@ -419,6 +419,9 @@ class SpanAttackPath:
             "server_name": self.server_name,
             "package_name": self.package_name,
             "match_basis": self.match_basis,
+            "correlation_state": "candidate_name",
+            "correlation_basis": "candidate_name",
+            "execution_proven": False,
             "vulnerability_id": self.vulnerability_id,
             "severity": self.severity,
             "cvss_score": self.cvss_score,
@@ -447,34 +450,6 @@ def _br_server_names(br: Any) -> set[str]:
     return {_entity_name(s).lower() for s in getattr(br, "affected_servers", []) if _entity_name(s)}
 
 
-def _match_basis(
-    *,
-    tool_l: str,
-    server_l: str,
-    pkg_l: str,
-    tool_names: set[str],
-    server_names: set[str],
-    br_pkg_l: str,
-) -> str | None:
-    """Decide how (if at all) a span joins to a blast radius, strongest first.
-
-    ``tool`` (the exact call is a confirmed tool on the impacted path) is the
-    most precise signal, then ``server``, then ``package``.
-    """
-    if tool_l and tool_l in tool_names:
-        return "tool"
-    if server_l and server_l in server_names:
-        return "server"
-    if br_pkg_l:
-        if pkg_l and pkg_l == br_pkg_l:
-            return "package"
-        # Fuzzy tool<->package parity with otel flag_vulnerable_tool_calls, but
-        # only when the span carried no explicit package that already missed.
-        if not pkg_l and tool_l and (br_pkg_l in tool_l or tool_l in br_pkg_l):
-            return "package"
-    return None
-
-
 def _resolve_span_nhi(
     credentials: Sequence[str],
     nhi_map: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -498,7 +473,7 @@ def correlate_spans_to_attack_paths(
     *,
     nhi_by_credential: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[SpanAttackPath]:
-    """Resolve each traced tool-call span to the exact attack path it hit.
+    """Find name-based candidate scan paths for traced spans.
 
     Args:
         traces: Parsed OTel/Langfuse tool-call spans (``ToolCallTrace``), each
@@ -507,7 +482,7 @@ def correlate_spans_to_attack_paths(
             credentials + affected agents/servers + risk score).
         nhi_by_credential: Optional map of credential env-var name -> the NHIs
             that hold it, used to resolve a span's exposed credentials to the
-            exact non-human identities. Never carries secret material.
+            candidate non-human identities. Names do not prove credential possession.
 
     Returns:
         One ``SpanAttackPath`` per (span, matched blast radius). A span that hit
@@ -531,13 +506,13 @@ def correlate_spans_to_attack_paths(
         server_l = (getattr(trace, "server_name", "") or "").lower()
         pkg_l = (getattr(trace, "package_name", "") or "").lower()
         for br, tool_names, server_names, br_pkg_l in indexed:
-            basis = _match_basis(
-                tool_l=tool_l,
-                server_l=server_l,
-                pkg_l=pkg_l,
-                tool_names=tool_names,
-                server_names=server_names,
-                br_pkg_l=br_pkg_l,
+            basis = candidate_name_basis(
+                tool=tool_l,
+                server=server_l,
+                package=pkg_l,
+                tools=tool_names,
+                servers=server_names,
+                package_name=br_pkg_l,
             )
             if basis is None:
                 continue

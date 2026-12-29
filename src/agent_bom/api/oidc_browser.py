@@ -10,7 +10,6 @@ import base64
 import hashlib
 import hmac
 import json
-import logging
 import os
 import secrets
 import time
@@ -19,10 +18,9 @@ from typing import Any, cast
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from agent_bom.api.oidc import OIDCConfig, OIDCError, discover_oidc, verify_oidc_token
+from agent_bom.api.oidc import OIDCConfig, OIDCError, classified_oidc_error, discover_oidc, verify_oidc_token
 from agent_bom.security import sanitize_error, validate_url
 
-_logger = logging.getLogger(__name__)
 _OIDC_TIMEOUT = 10
 OIDC_PKCE_COOKIE_NAME = "agent_bom_oidc_pkce"
 
@@ -245,7 +243,7 @@ def exchange_code_for_tokens(
         with urlopen(request, timeout=_OIDC_TIMEOUT) as resp:  # noqa: S310  # nosec B310 — validated above
             payload = json.loads(resp.read())
     except Exception as exc:  # noqa: BLE001
-        raise OIDCError(f"OIDC token exchange failed: {sanitize_error(exc)}") from exc
+        raise classified_oidc_error(exc, f"OIDC token exchange failed: {sanitize_error(exc)}") from exc
     if not isinstance(payload, dict):
         raise OIDCError("OIDC token endpoint returned a non-object payload")
     return payload
@@ -263,6 +261,7 @@ def verify_browser_id_token(cfg: OIDCBrowserConfig, id_token: str, *, nonce: str
         provider.jwks_uri,
         nonce,
         provider.allowed_jwks_uris,
+        single_use=True,
     )
     return claims
 

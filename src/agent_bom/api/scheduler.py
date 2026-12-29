@@ -7,13 +7,14 @@ Checks for due schedules every 60 seconds, triggers scans.
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from agent_bom.api.leader_lock import SCHEDULER_LEADER_LOCK_ID, AlwaysLeader, LeaderLock, cluster_leader_lock
+from agent_bom.api.tenant_worker import tenant_bound_context
+
 logger = logging.getLogger(__name__)
-_SCHEDULER_LEADER_LOCK_ID = 4_197_042_001
 
 
 def _uses_postgres_schedule_store(schedule_store: Any) -> bool:
@@ -134,67 +135,61 @@ async def scheduler_loop(
     import asyncio
 
     consecutive_failures = 0
-    leader_conn = None
-    uses_postgres_store = _uses_postgres_schedule_store(schedule_store)
-    needs_leader_lock = bool(os.environ.get("AGENT_BOM_POSTGRES_URL")) and uses_postgres_store
-
-    def _try_acquire_postgres_leader_lock() -> Any:
-        if not needs_leader_lock:
-            return None
-        try:
-            from agent_bom.api.postgres_store import _get_pool
-
-            pool = _get_pool()
-            conn = pool.getconn()
-            row = conn.execute("SELECT pg_try_advisory_lock(%s)", (_SCHEDULER_LEADER_LOCK_ID,)).fetchone()
-            if row and bool(row[0]):
-                logger.info("Scheduler leader lock acquired")
-                return conn
-            pool.putconn(conn)
-        except Exception:
-            logger.error("Failed to acquire scheduler leader lock")
-        return None
+    lock: LeaderLock = (
+        cluster_leader_lock(SCHEDULER_LEADER_LOCK_ID, "Scheduler")
+        if _uses_postgres_schedule_store(schedule_store)
+        else AlwaysLeader("Scheduler")
+    )
 
     try:
         while True:
             try:
-                if needs_leader_lock and leader_conn is None:
-                    leader_conn = _try_acquire_postgres_leader_lock()
-                    if leader_conn is None:
-                        await asyncio.sleep(interval_seconds)
-                        continue
+                if not await asyncio.to_thread(lock.ensure):
+                    await asyncio.sleep(interval_seconds)
+                    continue
 
                 now = datetime.now(timezone.utc)
                 now_iso = now.isoformat()
-                due = schedule_store.list_due(now_iso)
+                due = await asyncio.to_thread(schedule_store.list_due, now_iso)
 
                 for schedule in due:
-                    if not schedule.enabled:
-                        continue
-                    logger.info("Triggering scheduled scan: %s (%s)", schedule.name, schedule.schedule_id)
+                    # The database read yielded: another replica may now own
+                    # leadership or have advanced this occurrence. A stale due
+                    # list is discovery, not authorization to dispatch.
+                    if not await asyncio.to_thread(lock.ensure):
+                        break
                     try:
-                        job_id = run_scan_fn(
-                            schedule.scan_config,
-                            schedule_id=schedule.schedule_id,
-                            tenant_id=schedule.tenant_id,
-                        )
-                        schedule.last_run = now_iso
-                        schedule.last_job_id = job_id
+                        with tenant_bound_context(schedule.tenant_id):
+                            current = schedule_store.get(schedule.schedule_id, tenant_id=schedule.tenant_id)
+                            if (
+                                current is None
+                                or not current.enabled
+                                or not current.next_run
+                                or current.next_run > now_iso
+                                or current.next_run != schedule.next_run
+                            ):
+                                continue
+                            schedule = current
+                            logger.info("Triggering scheduled scan: %s (%s)", schedule.name, schedule.schedule_id)
+                            job_id = run_scan_fn(
+                                schedule.scan_config,
+                                schedule_id=schedule.schedule_id,
+                                tenant_id=schedule.tenant_id,
+                                scheduled_for=schedule.next_run or now_iso,
+                            )
+                            # Compute next run
+                            next_run = parse_cron_next(schedule.cron_expression, now)
+                            from agent_bom.api.tenant_quota import tenant_quota_guard
 
-                        # Compute next run
-                        next_run = parse_cron_next(schedule.cron_expression, now)
-                        schedule.next_run = next_run.isoformat() if next_run else None
-                        schedule.updated_at = now_iso
-                        if not uses_postgres_store:
-                            schedule_store.put(schedule)
-                        else:
-                            from agent_bom.api.postgres_store import reset_current_tenant, set_current_tenant
-
-                            tenant_token = set_current_tenant(schedule.tenant_id)
-                            try:
-                                schedule_store.put(schedule)
-                            finally:
-                                reset_current_tenant(tenant_token)
+                            with tenant_quota_guard(schedule.tenant_id):
+                                current = schedule_store.get(schedule.schedule_id, tenant_id=schedule.tenant_id)
+                                if current is None or not current.enabled:
+                                    continue
+                                current.last_run = now_iso
+                                current.last_job_id = job_id
+                                current.next_run = next_run.isoformat() if next_run else None
+                                current.updated_at = now_iso
+                                schedule_store.put(current, tenant_id=schedule.tenant_id)
                     except Exception:
                         logger.error("Failed to trigger scheduled scan: %s", schedule.name)
 
@@ -213,11 +208,4 @@ async def scheduler_loop(
 
             await asyncio.sleep(interval_seconds)
     finally:
-        if leader_conn is not None:
-            try:
-                from agent_bom.api.postgres_store import _get_pool
-
-                leader_conn.execute("SELECT pg_advisory_unlock(%s)", (_SCHEDULER_LEADER_LOCK_ID,))
-                _get_pool().putconn(leader_conn)
-            except Exception:
-                logger.error("Failed to release scheduler leader lock")
+        lock.release()

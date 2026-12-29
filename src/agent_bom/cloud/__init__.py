@@ -1,7 +1,8 @@
 """Cloud provider auto-discovery for AI agents and MCP servers.
 
 Discovers agents from AWS, Azure, GCP, CoreWeave, Databricks, Snowflake,
-Nebius, Hugging Face Hub, W&B, MLflow, OpenAI, Ollama (local), Lambda Labs,
+Nebius, Hugging Face Hub, W&B, MLflow, OpenAI, Ollama (local), self-hosted
+serving endpoints (vLLM, TGI, Triton, llama.cpp, LM Studio), Lambda Labs,
 RunPod, Vast.ai, and Crusoe Energy APIs.
 Each provider is an optional dependency — install with e.g. ``pip install 'agent-bom[aws]'``.
 """
@@ -34,6 +35,7 @@ _PROVIDERS: dict[str, str] = {
     "mlflow": "agent_bom.cloud.mlflow_provider",
     "openai": "agent_bom.cloud.openai_provider",
     "ollama": "agent_bom.cloud.ollama",
+    "serving": "agent_bom.cloud.serving_runtimes",
     "lambda": "agent_bom.cloud.lambda_labs",
     "runpod": "agent_bom.cloud.runpod",
     "vastai": "agent_bom.cloud.vastai",
@@ -91,7 +93,17 @@ _PROVIDER_PERMISSIONS_USED: dict[str, tuple[str, ...]] = {
     "mlflow": ("mlflow:experiments:read", "mlflow:models:read", "mlflow:runs:read"),
     "nebius": ("nebius:read",),
     "ollama": (),
-    "openai": ("openai:assistants:read", "openai:models:read", "openai:responses:read"),
+    "serving": (
+        "llamacpp:GET /props",
+        "llamacpp:GET /v1/models",
+        "lmstudio:GET /api/v0/models",
+        "tgi:GET /info",
+        "triton:GET /v2",
+        "triton:POST /v2/repository/index",
+        "vllm:GET /v1/models",
+        "vllm:GET /version",
+    ),
+    "openai": ("openai:fine_tuning.jobs:list",),
     "snowflake": ("snowflake:show:read", "snowflake:account_usage:read"),
     "wandb": ("wandb:artifacts:read", "wandb:runs:read"),
     "lambda": ("lambda-cloud:instances:read",),
@@ -103,7 +115,7 @@ _PROVIDER_PERMISSIONS_USED: dict[str, tuple[str, ...]] = {
 
 def _provider_capabilities(name: str) -> ExtensionCapabilities:
     scan_modes: tuple[str, ...]
-    if name == "ollama":
+    if name in {"ollama", "serving"}:
         scan_modes = ("runtime_probe",)
     elif name in {"aws", "azure", "gcp", "snowflake"}:
         scan_modes = ("direct_cloud_pull", "operator_pushed_inventory", "skill_invoked_pull")
@@ -115,7 +127,7 @@ def _provider_capabilities(name: str) -> ExtensionCapabilities:
         permissions_used=_PROVIDER_PERMISSIONS_USED.get(name, (f"{name}:read",)),
         outbound_destinations=(name,),
         data_boundary="agentless_read_only",
-        network_access=name != "ollama",
+        network_access=True,
     )
 
 
@@ -225,6 +237,9 @@ def _trust_contract_payload(capabilities: ExtensionCapabilities) -> dict[str, An
 def provider_contracts() -> dict[str, Any]:
     """Return provider capability contracts without importing provider SDK modules."""
 
+    from agent_bom.cloud_sdk_freshness import cloud_sdk_posture
+
+    sdk_posture = cloud_sdk_posture()["sdks"]
     providers: list[dict[str, Any]] = []
     for registration in list_registered_providers():
         capabilities = registration.capabilities
@@ -236,6 +251,7 @@ def provider_contracts() -> dict[str, Any]:
                 "discover_attr": registration.discover_attr,
                 "capabilities": _capabilities_payload(capabilities),
                 "trust_contract": _trust_contract_payload(capabilities),
+                "sdk_readiness": [sdk for sdk in sdk_posture if sdk["provider"] == registration.name],
             }
         )
     return {

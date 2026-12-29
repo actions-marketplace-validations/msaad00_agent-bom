@@ -73,7 +73,7 @@ def test_build_vulnerabilities_filters_invalid_cwe_ids():
     ]
 
     vulns = build_vulnerabilities(vuln_data, pkg)
-    assert vulns[0].cwe_ids == ["CWE-89", "CWE-79"]
+    assert vulns[0].cwe_ids == ["CWE-79", "CWE-89"]
 
 
 # ── CWE-based compliance tagging (no ecosystem guard) ───────────────────────
@@ -95,7 +95,7 @@ def test_vuln_compliance_cwe_tagging_for_pypi():
 
     # CWE-89 should map to owasp_llm tags (via CWE_COMPLIANCE_MAP)
     assert "owasp_llm" in tags
-    assert "LLM02" in tags["owasp_llm"]
+    assert "LLM05" in tags["owasp_llm"]
 
 
 def test_vuln_compliance_no_cwe_no_extra_tags():
@@ -115,9 +115,9 @@ def test_vuln_compliance_no_cwe_no_extra_tags():
     # Should still have base tags (nist_csf, cis, iso_27001 etc.) but
     # no CWE-derived extras
     assert "nist_csf" in tags
-    # LLM02 is a CWE-derived tag — should NOT appear without CWE data
+    # LLM05 is a CWE-derived tag — should NOT appear without CWE data
     for framework_tags in tags.values():
-        assert "LLM02" not in framework_tags
+        assert "LLM05" not in framework_tags
 
 
 def test_blast_radius_cwe_tagging_owasp():
@@ -143,7 +143,7 @@ def test_blast_radius_cwe_tagging_owasp():
     )
 
     tags = tag_blast_radius(br)
-    assert "LLM02" in tags
+    assert "LLM05" in tags
 
 
 def test_blast_radius_cwe_tagging_nist_csf():
@@ -545,7 +545,7 @@ async def test_enrich_skips_nvd_when_cwe_known() -> None:
 
     fetch_calls: list[str] = []
 
-    async def tracking_fetch(cve_id, client, api_key=None):
+    async def tracking_fetch(cve_id, client, api_key=None, *, errors=None):
         fetch_calls.append(cve_id)
         return {
             "weaknesses": [{"description": [{"value": "CWE-89"}]}],
@@ -580,7 +580,7 @@ async def test_enrich_skips_nvd_entirely_when_all_have_cwe() -> None:
 
     fetch_calls: list[str] = []
 
-    async def tracking_fetch(cve_id, client, api_key=None):
+    async def tracking_fetch(cve_id, client, api_key=None, *, errors=None):
         fetch_calls.append(cve_id)
         return None
 
@@ -605,7 +605,7 @@ async def test_enrich_extracts_cwe_from_nvd_response() -> None:
     """CWE IDs from NVD weaknesses should be added to the vulnerability."""
     vuln = Vulnerability(id="CVE-2024-5555", summary="test", severity=Severity.HIGH)
 
-    async def mock_fetch(cve_id, client, api_key=None):
+    async def mock_fetch(cve_id, client, api_key=None, *, errors=None):
         return {
             "weaknesses": [
                 {"description": [{"value": "CWE-79"}, {"value": "CWE-89"}]},

@@ -15,18 +15,33 @@ import json
 import sqlite3
 import threading
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
+from agent_bom.api.proxy_provenance import GatewaySubmissionProvenance
+from agent_bom.api.storage.gateway_activity_contract import (
+    GatewayActivityAppendResult,
+    GatewayActivityConflictError,
+    GatewayActivityCursorError,
+    GatewayActivityCursorExpiredError,
+    GatewayActivityPage,
+    GatewayActivityRecord,
+    GatewayActivityStore,
+)
+from agent_bom.api.storage.gateway_activity_window import (
+    GatewayActivityWindowSummary,
+    _window_summary,
+    ensure_activity_time_index,
+    memory_activity_window,
+    register_activity_clock,
+    sql_activity_window,
+)
 from agent_bom.api.storage_schema import ensure_sqlite_schema_version
 from agent_bom.runtime.gateway_events import (
-    GATEWAY_ALLOWED_EVENT_TYPES,
-    GATEWAY_BLOCKED_EVENT_TYPES,
-    GATEWAY_DATA_FILTER_EVENT_TYPES,
+    GATEWAY_CANONICAL_EVENT_TYPES,
 )
-from agent_bom.runtime.profile_resolution import classify_profile_shadow_reason
 from agent_bom.storage.base import BackendKind, StorageSchema, TableSchema
 
 GATEWAY_ACTIVITY_SCHEMA_VERSION = 1
@@ -120,6 +135,7 @@ def ensure_sqlite_gateway_activity_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_SQLITE_EVENTS_DDL)
     conn.execute(_SQLITE_SEQUENCES_DDL)
     conn.execute(_SQLITE_TOMBSTONES_DDL)
+    ensure_activity_time_index(conn)
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_activity_events_tenant_ordinal ON gateway_activity_events(tenant_id, ingest_ordinal)"
     )
@@ -140,7 +156,7 @@ def ensure_sqlite_gateway_activity_schema(conn: sqlite3.Connection) -> None:
     ensure_sqlite_schema_version(conn, "runtime_events", version=GATEWAY_ACTIVITY_STORAGE_VERSION)
 
 
-_EVENT_TYPES = GATEWAY_ALLOWED_EVENT_TYPES | GATEWAY_BLOCKED_EVENT_TYPES | GATEWAY_DATA_FILTER_EVENT_TYPES
+_EVENT_TYPES = GATEWAY_CANONICAL_EVENT_TYPES
 _EXPECTED_DECISIONS = {
     "gateway.tool_call.allowed": "allow",
     "gateway.tool_call.blocked": "deny",
@@ -148,6 +164,12 @@ _EXPECTED_DECISIONS = {
     "gateway.dlp.result_redacted": "allow",
     "gateway.dlp.result_blocked": "deny",
     "gateway.visual.redacted": "allow",
+    "gateway.runtime_profile.warned": "allow",
+    "gateway.runtime_profile.dev_bypass": "allow",
+    "gateway.runtime_profile.blocked": "deny",
+    "gateway.enforcement.warned": "allow",
+    "gateway.enforcement.observed": "allow",
+    "gateway.enforcement.blocked": "deny",
 }
 _ALLOWED_EVENT_FIELDS = frozenset(
     {
@@ -176,127 +198,6 @@ _ALLOWED_EVENT_FIELDS = frozenset(
         "development_mode",
     }
 )
-
-
-class GatewayActivityConflictError(ValueError):
-    """An event ID was replayed with different canonical metadata."""
-
-
-class GatewayActivityCursorError(ValueError):
-    """A cursor is malformed, foreign, unsupported, or ahead of the ledger."""
-
-
-class GatewayActivityCursorExpiredError(GatewayActivityCursorError):
-    """A cursor points below the retained tenant activity floor."""
-
-    def __init__(self, retention_floor_ordinal: int) -> None:
-        super().__init__("Gateway activity cursor is older than retained history")
-        self.retention_floor_ordinal = retention_floor_ordinal
-
-
-@dataclass(frozen=True)
-class GatewayActivityRecord:
-    tenant_id: str
-    event_id: str
-    decision_id: str
-    event_type: str
-    event_schema_version: str
-    event_timestamp: str
-    ingested_at: str
-    source_id: str
-    session_id: str
-    agent_id: str
-    upstream: str
-    tool: str
-    decision: str
-    policy_source: str
-    trace_id: str
-    identity_id: str = ""
-    profile_id: str = ""
-    profile_revision: int = 0
-    blueprint_id: str = ""
-    blueprint_revision: int = 0
-    policy_ids: tuple[str, ...] = ()
-    reason_code: str = ""
-    data_action: str = ""
-    policy_id: str = ""
-    evidence_id: str = ""
-    development_mode: bool = False
-    event_digest: str = ""
-    ingest_ordinal: int = 0
-    raw_payload_stored: bool = False
-    record_schema_version: str = "gateway.activity.record.v1"
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["policy_ids"] = list(self.policy_ids)
-        return payload
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), separators=(",", ":"), sort_keys=True)
-
-
-@dataclass(frozen=True)
-class GatewayActivityAppendResult:
-    inserted_event_ids: tuple[str, ...] = ()
-    duplicate_event_ids: tuple[str, ...] = ()
-
-    @property
-    def inserted_count(self) -> int:
-        return len(self.inserted_event_ids)
-
-    @property
-    def duplicate_count(self) -> int:
-        return len(self.duplicate_event_ids)
-
-
-@dataclass(frozen=True)
-class GatewayActivityPage:
-    tenant_id: str
-    events: list[dict[str, Any]]
-    cursor: str | None
-    next_cursor: str | None
-    has_more: bool
-    retention_floor_ordinal: int
-    latest_ordinal: int
-    max_events_per_tenant: int
-    dedupe_window_events: int
-
-
-@dataclass(frozen=True)
-class GatewayActivityWindowSummary:
-    tenant_id: str
-    start: str
-    end: str
-    tool_calls_authorized: int
-    blocked: int
-    shadow_blocked: int
-    data_filters: int
-    retention_floor_ordinal: int
-    latest_ordinal: int
-
-
-class GatewayActivityStore(Protocol):
-    """Shared contract for the tenant-scoped gateway activity ledger."""
-
-    max_events_per_tenant: int
-    max_tombstones_per_tenant: int
-
-    def init_schema(self) -> None: ...
-
-    def append_batch(self, records: list[GatewayActivityRecord]) -> GatewayActivityAppendResult: ...
-
-    def list_activity(
-        self,
-        tenant_id: str,
-        *,
-        cursor: str | None = None,
-        limit: int = 100,
-    ) -> GatewayActivityPage: ...
-
-    def encode_cursor(self, tenant_id: str, ordinal: int) -> str: ...
-
-    def summarize_window(self, tenant_id: str, *, start: str, end: str) -> GatewayActivityWindowSummary: ...
 
 
 def _required_text(value: object, field: str, *, max_len: int = 200) -> str:
@@ -370,59 +271,38 @@ def _validate_store_config(max_events_per_tenant: int, max_tombstones_per_tenant
         raise ValueError("gateway activity max_tombstones_per_tenant must be at least 1")
 
 
-_SHADOW_REASON_MARKERS = (
-    "undeclared",
-    "shadow",
-    "unknown_agent",
-    "unknown agent",
-    "unregistered",
-    "unknown-agent",
-)
-
-
-def _is_shadow_reason(reason_code: str) -> bool:
-    canonical = classify_profile_shadow_reason(reason_code)
-    if canonical is not None:
-        return canonical
-    normalized = reason_code.lower()
-    return any(marker in normalized for marker in _SHADOW_REASON_MARKERS)
-
-
-def _window_summary(
-    tenant_id: str,
-    *,
-    start: str,
-    end: str,
-    event_rows: list[tuple[str, str, int]],
-    floor: int,
-    latest: int,
-) -> GatewayActivityWindowSummary:
-    authorized = sum(count for event_type, _reason, count in event_rows if event_type in GATEWAY_ALLOWED_EVENT_TYPES)
-    blocked = sum(count for event_type, _reason, count in event_rows if event_type in GATEWAY_BLOCKED_EVENT_TYPES)
-    data_filters = sum(count for event_type, _reason, count in event_rows if event_type in GATEWAY_DATA_FILTER_EVENT_TYPES)
-    shadow_blocked = sum(
-        count for event_type, reason, count in event_rows if event_type in GATEWAY_BLOCKED_EVENT_TYPES and _is_shadow_reason(reason)
-    )
-    return GatewayActivityWindowSummary(
-        tenant_id=tenant_id,
-        start=start,
-        end=end,
-        tool_calls_authorized=authorized,
-        blocked=blocked,
-        shadow_blocked=shadow_blocked,
-        data_filters=data_filters,
-        retention_floor_ordinal=floor,
-        latest_ordinal=latest,
-    )
-
-
 def _digest_payload(record: GatewayActivityRecord) -> str:
     payload = record.to_dict()
     payload.pop("event_digest", None)
     payload.pop("ingest_ordinal", None)
     payload.pop("ingested_at", None)
+    payload.pop("receipt_trace_id", None)
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _matches_stored_digest(record: GatewayActivityRecord, stored_digest: str) -> bool:
+    """Accept exact historical-v1 replay without upgrading its unknown actor.
+
+    A v2 actor/claim change still conflicts. Historical records lack actor
+    metadata; equality proves only their original canonical event content.
+    Stored records and tombstones are never rewritten by this comparison.
+    """
+    if stored_digest == record.event_digest:
+        return True
+    if record.record_schema_version != "gateway.activity.record.v2":
+        return False
+    provenance = record.submission_provenance
+    if (
+        provenance is None
+        or provenance.reported_source_id not in ("", record.source_id)
+        or provenance.reported_session_id not in ("", record.session_id)
+    ):
+        # Historical v1 did not retain nested origins. A differing new claim
+        # cannot safely be compared and must remain an explicit conflict.
+        return False
+    legacy = replace(record, record_schema_version="gateway.activity.record.v1", submission_provenance=None)
+    return stored_digest == _digest_payload(legacy)
 
 
 def gateway_activity_record_from_event(
@@ -432,6 +312,8 @@ def gateway_activity_record_from_event(
     source_id: str,
     session_id: str,
     received_at: datetime | None = None,
+    submission_provenance: GatewaySubmissionProvenance | None = None,
+    receipt_trace_id: str = "",
 ) -> GatewayActivityRecord:
     """Validate one exact typed event and bind it to server-owned context."""
 
@@ -454,6 +336,9 @@ def gateway_activity_record_from_event(
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("gateway activity received_at must include a timezone")
     record = GatewayActivityRecord(
+        record_schema_version="gateway.activity.record.v2" if submission_provenance is not None else "gateway.activity.record.v1",
+        submission_provenance=submission_provenance,
+        receipt_trace_id=_optional_text(receipt_trace_id, "receipt_trace_id"),
         tenant_id=_required_text(tenant_id, "tenant_id"),
         event_id=event_id,
         decision_id=decision_id,
@@ -602,7 +487,7 @@ class InMemoryGatewayActivityStore:
                 tombstone = self._tombstones.get(key)
                 existing_digest = existing.event_digest if existing is not None else tombstone[0] if tombstone else None
                 if existing_digest is not None:
-                    if existing_digest != record.event_digest:
+                    if not _matches_stored_digest(record, existing_digest):
                         raise GatewayActivityConflictError(f"gateway activity event_id conflict: {record.event_id}")
                     duplicates.append(record.event_id)
                 else:
@@ -657,6 +542,11 @@ class InMemoryGatewayActivityStore:
                 max_tombstones=self.max_tombstones_per_tenant,
             )
 
+    def window_activity(self, tenant_id: str, **kwargs: Any) -> list[GatewayActivityRecord]:
+        with self._lock:
+            rows = (row for (tenant, _), row in self._events.items() if tenant == tenant_id)
+            return memory_activity_window(rows, **kwargs)
+
     def summarize_window(self, tenant_id: str, *, start: str, end: str) -> GatewayActivityWindowSummary:
         with self._lock:
             rows = [
@@ -667,15 +557,15 @@ class InMemoryGatewayActivityStore:
             all_tenant_rows = [record for (row_tenant, _), record in self._events.items() if row_tenant == tenant_id]
             latest = self._next_ordinal.get(tenant_id, 1) - 1
             floor = min((record.ingest_ordinal for record in all_tenant_rows), default=latest + 1)
-        grouped: dict[tuple[str, str], int] = {}
+        grouped: dict[tuple[str, str, str], int] = {}
         for record in rows:
-            key = (record.event_type, record.reason_code)
+            key = (record.event_type, record.reason_code, record.producer_assurance)
             grouped[key] = grouped.get(key, 0) + 1
         return _window_summary(
             tenant_id,
             start=start,
             end=end,
-            event_rows=[(event_type, reason, count) for (event_type, reason), count in grouped.items()],
+            event_rows=[(event_type, reason, count, assurance) for (event_type, reason, assurance), count in grouped.items()],
             floor=floor,
             latest=latest,
         )
@@ -705,6 +595,7 @@ class SQLiteGatewayActivityStore:
     def _conn(self) -> sqlite3.Connection:
         if not hasattr(self._local, "conn") or self._local.conn is None:
             self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            register_activity_clock(self._local.conn)
             self._local.conn.execute("PRAGMA journal_mode=WAL")
         return self._local.conn
 
@@ -749,7 +640,7 @@ class SQLiteGatewayActivityStore:
             for record in prepared:
                 digest = active.get(record.event_id) or tombstones.get(record.event_id)
                 if digest is not None:
-                    if digest != record.event_digest:
+                    if not _matches_stored_digest(record, digest):
                         raise GatewayActivityConflictError(f"gateway activity event_id conflict: {record.event_id}")
                     duplicates.append(record.event_id)
                 else:
@@ -880,6 +771,9 @@ class SQLiteGatewayActivityStore:
             max_tombstones=self.max_tombstones_per_tenant,
         )
 
+    def window_activity(self, tenant_id: str, **kwargs: Any) -> list[GatewayActivityRecord]:
+        return [_record_from_json(row) for row in sql_activity_window(self._conn, tenant_id, **kwargs)]
+
     def summarize_window(self, tenant_id: str, *, start: str, end: str) -> GatewayActivityWindowSummary:
         rows = self._conn.execute(
             """
@@ -898,12 +792,15 @@ class SQLiteGatewayActivityStore:
                 SELECT
                     json_extract(data, '$.event_type') AS event_type,
                     json_extract(data, '$.reason_code') AS reason_code,
+                    CASE WHEN json_extract(data, '$.record_schema_version') = 'gateway.activity.record.v2'
+                         AND json_extract(data, '$.submission_provenance.producer_assurance') = 'caller_asserted'
+                         THEN 'caller_asserted' ELSE 'unknown' END AS producer_assurance,
                     COUNT(*) AS event_count
                 FROM gateway_activity_events
                 WHERE tenant_id = ? AND event_timestamp >= ? AND event_timestamp <= ?
-                GROUP BY 1, 2
+                GROUP BY 1, 2, 3
             )
-            SELECT bounds.latest, bounds.floor, grouped.event_type, grouped.reason_code, grouped.event_count
+            SELECT bounds.latest, bounds.floor, grouped.event_type, grouped.reason_code, grouped.event_count, grouped.producer_assurance
             FROM bounds LEFT JOIN grouped ON TRUE
             """,
             (tenant_id, tenant_id, tenant_id, tenant_id, start, end),
@@ -914,8 +811,8 @@ class SQLiteGatewayActivityStore:
             start=start,
             end=end,
             event_rows=[
-                (str(event_type), str(reason), int(count))
-                for _, _, event_type, reason, count in rows
+                (str(event_type), str(reason), int(count), str(assurance))
+                for _, _, event_type, reason, count, assurance in rows
                 if event_type is not None and count is not None
             ],
             floor=floor,
@@ -933,7 +830,9 @@ class SQLiteGatewayActivityStore:
 
 def _record_from_json(raw: str) -> GatewayActivityRecord:
     payload = json.loads(raw)
+    raw_provenance = payload.get("submission_provenance")
     return GatewayActivityRecord(
+        submission_provenance=GatewaySubmissionProvenance.model_validate(raw_provenance) if raw_provenance is not None else None,
         tenant_id=str(payload["tenant_id"]),
         event_id=str(payload["event_id"]),
         decision_id=str(payload["decision_id"]),
@@ -956,6 +855,7 @@ def _record_from_json(raw: str) -> GatewayActivityRecord:
         policy_source=str(payload["policy_source"]),
         reason_code=str(payload.get("reason_code") or ""),
         trace_id=str(payload["trace_id"]),
+        receipt_trace_id=str(payload.get("receipt_trace_id") or ""),
         data_action=str(payload.get("data_action") or ""),
         policy_id=str(payload.get("policy_id") or ""),
         evidence_id=str(payload.get("evidence_id") or ""),

@@ -4,240 +4,30 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from agent_bom.core.severity import SEVERITY_RANK
 from agent_bom.graph.analysis import GraphAnalysisStatus, analysis_status_map_from_dict, analysis_status_map_to_dict
 from agent_bom.graph.bottleneck import BottleneckAnalysis, compute_bottlenecks
-from agent_bom.graph.edge import UnifiedEdge
+from agent_bom.graph.edge import UnifiedEdge, merge_edge_evidence
+from agent_bom.graph.integration_contract import GRAPH_ENVELOPE_VERSION, validate_graph_version
+from agent_bom.graph.legend import ENTITY_LEGEND, RELATIONSHIP_LEGEND, LegendEntry
 from agent_bom.graph.node import UnifiedNode
-from agent_bom.graph.ocsf import FINDING_ENTITY_TYPES
-from agent_bom.graph.severity import SEVERITY_RANK
-from agent_bom.graph.types import EntityType, GraphSemanticLayer, NodeStatus, RelationshipType
+from agent_bom.graph.node_merge import merge_node
+from agent_bom.graph.path_records import AttackPath as AttackPath
+from agent_bom.graph.path_records import Campaign as Campaign
+from agent_bom.graph.path_records import InteractionRisk as InteractionRisk
+from agent_bom.graph.recorded_time import stamp_edge, stamp_node
+from agent_bom.graph.rekey import rekey_in_memory
+from agent_bom.graph.relationship_contract import ContractRejections, admit_edge, merge_edge_provenance
+from agent_bom.graph.severity_floor import FINDING_ENTITY_TYPES, counts_as_finding
+from agent_bom.graph.technique_mapping import TechniqueMapping, technique_mappings_from_json
+from agent_bom.graph.types import EntityType, NodeStatus, RelationshipType, entity_type_value
 from agent_bom.graph.util import _now_iso
-
-
-@dataclass(slots=True)
-class TechniqueMapping:
-    """A typed MITRE ATT&CK / ATLAS technique mapped to one hop of an attack path.
-
-    These are *potential* techniques derived from the graph's observed evidence
-    (the hop's edge relationship type + the target node's entity type + the
-    edge's evidence), NOT a claim that the technique was detected being used.
-    ``technique_id`` / ``tactics`` always resolve against the bundled catalog
-    (see :mod:`agent_bom.graph.attack_path_mitre`); a hop whose evidence maps to
-    no known technique is simply left without a mapping (fail-closed).
-    """
-
-    hop_index: int  # 0-based position in the kill-chain edge sequence
-    technique_id: str  # e.g. "T1078" (ATT&CK) or "AML.T0053" (ATLAS)
-    technique_name: str = ""
-    catalog: str = "attack"  # "attack" | "atlas"
-    tactics: list[str] = field(default_factory=list)
-    provenance: str = ""  # observed evidence that produced the mapping
-    confidence: float = 0.0  # 0..1 signal, never an assertion of activity
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "hop_index": self.hop_index,
-            "technique_id": self.technique_id,
-            "technique_name": self.technique_name,
-            "catalog": self.catalog,
-            "tactics": self.tactics,
-            "provenance": self.provenance,
-            "confidence": self.confidence,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TechniqueMapping:
-        return cls(
-            hop_index=int(data.get("hop_index", 0)),
-            technique_id=data["technique_id"],
-            technique_name=data.get("technique_name", ""),
-            catalog=data.get("catalog", "attack"),
-            tactics=list(data.get("tactics", [])),
-            provenance=data.get("provenance", ""),
-            confidence=float(data.get("confidence", 0.0)),
-        )
-
-
-def technique_mappings_from_json(raw: object) -> list["TechniqueMapping"]:
-    """Decode persisted ``technique_mappings`` JSON into typed objects.
-
-    Tolerant of legacy rows: ``None`` / empty / malformed values yield ``[]``.
-    """
-    import json
-
-    if not raw:
-        return []
-    if isinstance(raw, (str, bytes, bytearray)):
-        try:
-            data = json.loads(raw)
-        except (ValueError, TypeError):
-            return []
-    else:
-        data = raw
-    if not isinstance(data, list):
-        return []
-    return [TechniqueMapping.from_dict(m) for m in data if isinstance(m, dict)]
-
-
-@dataclass(slots=True)
-class AttackPath:
-    """Precomputed attack path between two nodes."""
-
-    source: str
-    target: str
-    hops: list[str] = field(default_factory=list)
-    edges: list[str] = field(default_factory=list)
-    composite_risk: float = 0.0
-    summary: str = ""
-    credential_exposure: list[str] = field(default_factory=list)
-    tool_exposure: list[str] = field(default_factory=list)
-    vuln_ids: list[str] = field(default_factory=list)
-    # Stable Finding.id values that anchor this path (preferred over CVE labels
-    # in vuln_ids). Additive — empty on legacy rows; API may recompute from
-    # vulnerability node attributes.finding_id.
-    finding_ids: list[str] = field(default_factory=list)
-    # Whether the path is executable evidence (confirmed/likely), explicitly
-    # disproven (unlikely), or structural investigation context (unknown).
-    reachability: str = "unknown"
-    reachability_basis: list[str] = field(default_factory=list)
-    # Typed MITRE ATT&CK / ATLAS techniques mapped from this path's observed
-    # evidence, ordered by hop. Potential/mapped techniques for the kill-chain
-    # sequence — never a claim of observed attacker activity.
-    technique_mappings: list[TechniqueMapping] = field(default_factory=list)
-
-    def mitre_technique_ids(self) -> list[str]:
-        """Deduped, sorted technique IDs mapped across all hops (convenience)."""
-        return sorted({m.technique_id for m in self.technique_mappings})
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "source": self.source,
-            "target": self.target,
-            "hops": self.hops,
-            "edges": self.edges,
-            "composite_risk": self.composite_risk,
-            "summary": self.summary,
-            "credential_exposure": self.credential_exposure,
-            "tool_exposure": self.tool_exposure,
-            "vuln_ids": self.vuln_ids,
-            "finding_ids": self.finding_ids,
-            "reachability": self.reachability,
-            "reachability_basis": self.reachability_basis,
-            "technique_mappings": [m.to_dict() for m in self.technique_mappings],
-            "mitre_technique_ids": self.mitre_technique_ids(),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> AttackPath:
-        return cls(
-            source=data["source"],
-            target=data["target"],
-            hops=data.get("hops", []),
-            edges=data.get("edges", []),
-            composite_risk=data.get("composite_risk", 0.0),
-            summary=data.get("summary", ""),
-            credential_exposure=data.get("credential_exposure", []),
-            tool_exposure=data.get("tool_exposure", []),
-            vuln_ids=data.get("vuln_ids", []),
-            finding_ids=list(data.get("finding_ids") or []),
-            reachability=str(data.get("reachability") or "unknown"),
-            reachability_basis=[str(item) for item in data.get("reachability_basis") or []],
-            technique_mappings=[TechniqueMapping.from_dict(m) for m in data.get("technique_mappings", [])],
-        )
-
-
-@dataclass(slots=True)
-class Campaign:
-    """A deterministic cluster of fused attack paths converging on one crown jewel.
-
-    Campaigns are the large-estate decision surface: instead of thousands of raw
-    paths, an operator sees a handful of prioritized campaigns, each grouping every
-    kill-chain that terminates at the same crown-jewel data store. Identity is
-    derived from ``tenant_id`` + the jewel's canonical id, so the *same estate*
-    yields the *same* ``campaign_id`` across runs and backends.
-    """
-
-    campaign_id: str
-    crown_jewel: str
-    crown_jewel_label: str
-    partition: str
-    owner: str
-    business_impact: str
-    exploitability: float
-    expected_risk_reduction: float
-    path_count: int
-    top_path_summary: str
-    cross_partition: bool
-    evidence: list[str] = field(default_factory=list)
-    member_paths: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "campaign_id": self.campaign_id,
-            "crown_jewel": self.crown_jewel,
-            "crown_jewel_label": self.crown_jewel_label,
-            "partition": self.partition,
-            "owner": self.owner,
-            "business_impact": self.business_impact,
-            "exploitability": self.exploitability,
-            "expected_risk_reduction": self.expected_risk_reduction,
-            "path_count": self.path_count,
-            "top_path_summary": self.top_path_summary,
-            "cross_partition": self.cross_partition,
-            "evidence": self.evidence,
-            "member_paths": self.member_paths,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Campaign:
-        return cls(
-            campaign_id=str(data["campaign_id"]),
-            crown_jewel=str(data.get("crown_jewel", "")),
-            crown_jewel_label=str(data.get("crown_jewel_label", "")),
-            partition=str(data.get("partition", "")),
-            owner=str(data.get("owner", "")),
-            business_impact=str(data.get("business_impact", "")),
-            exploitability=float(data.get("exploitability", 0.0)),
-            expected_risk_reduction=float(data.get("expected_risk_reduction", 0.0)),
-            path_count=int(data.get("path_count", 0)),
-            top_path_summary=str(data.get("top_path_summary", "")),
-            cross_partition=bool(data.get("cross_partition", False)),
-            evidence=list(data.get("evidence", [])),
-            member_paths=list(data.get("member_paths", [])),
-        )
-
-
-@dataclass(slots=True)
-class InteractionRisk:
-    """Cross-agent interaction risk pattern."""
-
-    pattern: str
-    agents: list[str]
-    risk_score: float
-    description: str
-    owasp_agentic_tag: Optional[str] = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "pattern": self.pattern,
-            "agents": self.agents,
-            "risk_score": self.risk_score,
-            "description": self.description,
-            "owasp_agentic_tag": self.owasp_agentic_tag,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> InteractionRisk:
-        return cls(
-            pattern=data["pattern"],
-            agents=data.get("agents", []),
-            risk_score=data.get("risk_score", 0.0),
-            description=data.get("description", ""),
-            owasp_agentic_tag=data.get("owasp_agentic_tag"),
-        )
+from agent_bom.graph.view_filters import INVENTORY_RELATIONSHIPS
+from agent_bom.graph.view_filters import GraphFilterOptions as GraphFilterOptions
 
 
 def resolve_node_budget(budget: int | None) -> int | None:
@@ -274,7 +64,7 @@ def apply_node_budget(graph: "UnifiedGraph", budget: int | None) -> "UnifiedGrap
     graph.edges = []
     graph.adjacency = defaultdict(list)
     graph.reverse_adjacency = defaultdict(list)
-    graph._edge_keys = set()
+    graph._edge_keys = {}
     for edge in surviving:
         graph.add_edge(edge)
     graph.completeness = GraphCompleteness(
@@ -343,23 +133,30 @@ class UnifiedGraph:
     edges: list[UnifiedEdge] = field(default_factory=list)
     adjacency: dict[str, list[UnifiedEdge]] = field(default_factory=lambda: defaultdict(list))
     reverse_adjacency: dict[str, list[UnifiedEdge]] = field(default_factory=lambda: defaultdict(list))
-    _edge_keys: set[tuple[str, str, str]] = field(default_factory=set, repr=False)
+    # Only recorded directions are keys. Bidirectional entries also retain their
+    # traversal mirror so scalar updates reach both views without a neighbor scan.
+    _edge_keys: dict[tuple[str, str, str], UnifiedEdge | tuple[UnifiedEdge, UnifiedEdge]] = field(default_factory=dict, repr=False)
+    contract_rejections: ContractRejections = field(default_factory=ContractRejections, repr=False)
 
     attack_paths: list[AttackPath] = field(default_factory=list)
     attack_campaigns: list[Campaign] = field(default_factory=list)
     interaction_risks: list[InteractionRisk] = field(default_factory=list)
     analysis_status: dict[str, GraphAnalysisStatus] = field(default_factory=dict)
 
-    # NHI-governance findings materialized during the build (over-grant, dormant/
-    # orphaned, high-risk identities). Held as opaque Finding objects so callers
-    # (CLI scan_cmd + API pipeline) can route them into the unified finding
-    # stream without the container importing the finding module.
+    # NHI-governance findings and the trace-projection outcome (shadow entities)
+    # are held opaquely so callers (CLI scan_cmd + API pipeline) can route them
+    # into the unified finding stream without the container importing findings.
     nhi_governance_findings: list[Any] = field(default_factory=list)
+    runtime_trace_projection: Any = None
 
     scan_id: str = ""
     tenant_id: str = ""
     created_at: str = ""
-    completeness: "GraphCompleteness" = field(default_factory=lambda: GraphCompleteness())
+    # When the evidence was observed (the scan's time). Defaulted node and edge
+    # times resolve to it; created_at stays the build/storage time that
+    # retention and latest-snapshot selection read.
+    observed_at: str = ""
+    completeness: "GraphCompleteness" = field(default_factory=GraphCompleteness)
 
     def __post_init__(self) -> None:
         if not self.created_at:
@@ -369,87 +166,59 @@ class UnifiedGraph:
 
     def add_node(self, node: UnifiedNode) -> None:
         """Add or merge a node.  Cross-source metadata is unioned."""
+        stamp_node(node, self.observed_at or self.created_at)
         existing = self.nodes.get(node.id)
         if existing:
-            existing.last_seen = node.last_seen or _now_iso()
-            existing.attributes.update(node.attributes)
-            # Severity: higher wins
-            if SEVERITY_RANK.get(node.severity, 0) > SEVERITY_RANK.get(existing.severity, 0):
-                existing.severity = node.severity
-                existing.severity_id = node.severity_id
-            # Risk score: higher wins
-            if node.risk_score > existing.risk_score:
-                existing.risk_score = node.risk_score
-            # Union data_sources
-            existing_sources = set(existing.data_sources)
-            for ds in node.data_sources:
-                if ds not in existing_sources:
-                    existing.data_sources.append(ds)
-                    existing_sources.add(ds)
-            # Union compliance_tags
-            existing_tags = set(existing.compliance_tags)
-            for tag in node.compliance_tags:
-                if tag not in existing_tags:
-                    existing.compliance_tags.append(tag)
-                    existing_tags.add(tag)
-            # Merge dimensions (non-empty wins)
-            existing.dimensions = existing.dimensions.merge(node.dimensions)
+            merge_node(existing, node)
             return
         self.nodes[node.id] = node
 
     def add_edge(self, edge: UnifiedEdge) -> None:
-        """Add an edge with O(1) deduplication.
+        self._add_edge(edge, admit=True)
 
-        Reverse adjacency is ONLY added for bidirectional edges.
-        Directed edges are one-way in the adjacency map.
+    def rekey_nodes(self, mapping: dict[str, str]) -> int:
+        """Collapse node ids onto canonical ids, re-pointing every edge; returns dropped self-edges."""
+        return rekey_in_memory(self, mapping)
 
-        When the (source, target, relationship) triple already exists,
-        the new edge's ``evidence`` dict is **merged into** the kept
-        edge instead of being silently dropped. The graph builder adds
-        the same logical edge from multiple paths (package-path edge
-        first, blast-radius edge second); without the merge, the second
-        caller's evidence (cvss, epss, kev, attack tags) was lost.
+    def add_stored_edge(self, edge: UnifiedEdge) -> None:
+        """Add a persisted edge as stored: the relationship contract is a write-time check."""
+        self._add_edge(edge, admit=False)
+
+    def _add_edge(self, edge: UnifiedEdge, *, admit: bool) -> None:
+        """Add an edge with O(1) deduplication; reverse adjacency only for bidirectional edges.
+
+        When the (source, target, relationship) triple already exists, the new
+        edge's evidence and provenance are **merged into** the kept edge (the
+        builder adds one logical edge from several paths, e.g. package-path then
+        blast-radius). New edges pass the relationship contract first.
         """
+        stamp_edge(edge, self.observed_at or self.created_at)
         rel = edge.relationship.value if isinstance(edge.relationship, RelationshipType) else str(edge.relationship)
         key = (edge.source, edge.target, rel)
-        if key in self._edge_keys:
-            if edge.evidence:
-                for stored in self.adjacency.get(edge.source, []):
-                    if stored.target == edge.target and stored.relationship == edge.relationship:
-                        for evidence_key, value in edge.evidence.items():
-                            if value in (None, "", [], {}):
-                                continue
-                            if evidence_key not in stored.evidence or stored.evidence[evidence_key] in (None, "", [], {}):
-                                stored.evidence[evidence_key] = value
-                        break
+        existing = self._edge_keys.get(key)
+        if existing is not None:
+            stored = existing[0] if isinstance(existing, tuple) else existing
+            merge_edge_evidence(stored.evidence, edge.evidence)
+            merge_edge_provenance(stored, edge)
+            if isinstance(existing, tuple):
+                # Evidence and provenance dictionaries are shared, scalars are not.
+                mirror = existing[1]
+                mirror.confidence = stored.confidence
+                mirror.first_seen, mirror.last_seen = stored.first_seen, stored.last_seen
             return
-        self._edge_keys.add(key)
+        if admit and not admit_edge(self.nodes, edge, self.contract_rejections):
+            return
         self.edges.append(edge)
         self.adjacency[edge.source].append(edge)
-        # Reverse index: "what points at this node?" — always populated
-        self.reverse_adjacency[edge.target].append(edge)
+        self.reverse_adjacency[edge.target].append(edge)  # "what points at this node?" — always populated
         # Forward adjacency for bidirectional edges (traversal both ways)
         if edge.is_bidirectional:
-            reverse = UnifiedEdge(
-                source=edge.target,
-                target=edge.source,
-                relationship=edge.relationship,
-                direction=edge.direction,
-                weight=edge.weight,
-                traversable=edge.traversable,
-                first_seen=edge.first_seen,
-                last_seen=edge.last_seen,
-                valid_from=edge.valid_from,
-                valid_to=edge.valid_to,
-                source_scan_id=edge.source_scan_id,
-                source_run_id=edge.source_run_id,
-                evidence=edge.evidence,
-                confidence=edge.confidence,
-                provenance=edge.provenance,
-                activity_id=edge.activity_id,
-            )
+            reverse = edge.with_endpoints(edge.target, edge.source)
             self.adjacency[edge.target].append(reverse)
             self.reverse_adjacency[edge.source].append(reverse)
+            self._edge_keys[key] = (edge, reverse)
+        else:
+            self._edge_keys[key] = edge
 
     # ── Query ────────────────────────────────────────────────────────────
 
@@ -458,6 +227,24 @@ class UnifiedGraph:
 
     def nodes_by_type(self, entity_type: EntityType) -> list[UnifiedNode]:
         return [n for n in self.nodes.values() if n.entity_type == entity_type]
+
+    def iter_nodes_by_type(self, entity_type: EntityType) -> Iterator[UnifiedNode]:
+        """Stream nodes of one type for read-only scans (mutations need ``get_node``)."""
+        return (n for n in self.nodes.values() if n.entity_type == entity_type)
+
+    def finish_writes(self) -> None:
+        """Declare the build done: later reads through ``nodes`` are not expected to change nodes."""
+
+    def iter_nodes(self) -> Iterator[UnifiedNode]:
+        return iter(self.nodes.values())
+
+    def iter_nodes_of_types(self, entity_types: Iterable[EntityType]) -> Iterator[UnifiedNode]:
+        """Stream nodes of several types in insertion order for read-only scans (mutations need ``get_node``)."""
+        wanted = frozenset(entity_type_value(entity_type) for entity_type in entity_types)
+        return (n for n in self.nodes.values() if entity_type_value(n.entity_type) in wanted)
+
+    def nodes_of_types(self, entity_types: Iterable[EntityType]) -> list[UnifiedNode]:
+        return list(self.iter_nodes_of_types(entity_types))
 
     def edges_from(self, node_id: str) -> list[UnifiedEdge]:
         return self.adjacency.get(node_id, [])
@@ -482,55 +269,16 @@ class UnifiedGraph:
         return [e.source for e in self.reverse_adjacency.get(node_id, [])]
 
     def impact_of(self, node_id: str, max_depth: int = 4) -> dict:
-        """Compute blast radius / impact stats for a node.
+        """Blast radius: who can act on *node_id*, under the stores' reach policy.
 
-        Follows edges IN REVERSE: "what is affected by this node?"
-        Uses reverse_adjacency for directed edges, forward adjacency
-        for bidirectional edges.
-
-        Returns:
-            {
-                "node_id": str,
-                "affected_nodes": [str],
-                "affected_by_type": {"agent": N, "server": N, ...},
-                "affected_count": int,
-                "max_depth_reached": int,
-            }
+        Walks inbound over the dependency, authority, exposure, runtime and
+        derived classes only (see ``graph.reach_view``); a finding root enters
+        through the assets it names. Containment, correlation and sibling
+        findings are never "affected".
         """
-        if node_id not in self.nodes:
-            return {"node_id": node_id, "affected_nodes": [], "affected_by_type": {}, "affected_count": 0, "max_depth_reached": 0}
+        from agent_bom.graph.reach_memory import in_memory_impact
 
-        # BFS in reverse direction
-        visited: set[str] = {node_id}
-        queue: deque[tuple[str, int]] = deque([(node_id, 0)])
-        max_depth_reached = 0
-
-        while queue:
-            current, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-            # Follow reverse edges (who depends on / points to current?)
-            for edge in self.reverse_adjacency.get(current, []):
-                if edge.source not in visited:
-                    visited.add(edge.source)
-                    queue.append((edge.source, depth + 1))
-                    max_depth_reached = max(max_depth_reached, depth + 1)
-
-        visited.discard(node_id)
-        by_type: dict[str, int] = defaultdict(int)
-        for nid in visited:
-            node = self.nodes.get(nid)
-            if node:
-                et = node.entity_type.value if isinstance(node.entity_type, EntityType) else node.entity_type
-                by_type[et] += 1
-
-        return {
-            "node_id": node_id,
-            "affected_nodes": sorted(visited),
-            "affected_by_type": dict(by_type),
-            "affected_count": len(visited),
-            "max_depth_reached": max_depth_reached,
-        }
+        return in_memory_impact(self, node_id, max_depth)
 
     def search_nodes(self, query: str, limit: int = 50) -> list[UnifiedNode]:
         """Search nodes by label, attributes, or compliance tags.
@@ -855,7 +603,7 @@ class UnifiedGraph:
         for node in self.nodes.values():
             et = node.entity_type.value if isinstance(node.entity_type, EntityType) else node.entity_type
             type_counts[et] += 1
-            if node.severity:
+            if node.severity and counts_as_finding(entity_type=et, node_id=node.id, attributes=node.attributes):
                 severity_counts[node.severity] += 1
         rel_counts: dict[str, int] = defaultdict(int)
         for edge in self.edges:
@@ -884,6 +632,7 @@ class UnifiedGraph:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": GRAPH_ENVELOPE_VERSION,
             "scan_id": self.scan_id,
             "tenant_id": self.tenant_id,
             "created_at": self.created_at,
@@ -903,6 +652,7 @@ class UnifiedGraph:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UnifiedGraph:
+        validate_graph_version(data)
         graph = cls(
             scan_id=data.get("scan_id", ""),
             tenant_id=data.get("tenant_id", ""),
@@ -920,7 +670,7 @@ class UnifiedGraph:
         for nd in data.get("nodes", []):
             graph.add_node(UnifiedNode.from_dict(nd))
         for ed in data.get("edges", []):
-            graph.add_edge(UnifiedEdge.from_dict(ed))
+            graph.add_stored_edge(UnifiedEdge.from_dict(ed))
         for pd in data.get("attack_paths", []):
             graph.attack_paths.append(AttackPath.from_dict(pd))
         for cd in data.get("attack_campaigns", []):
@@ -971,19 +721,7 @@ class UnifiedGraph:
                     EntityType.MISCONFIGURATION,
                 )
             ),
-            edge_filter=lambda e: (
-                e.relationship
-                in (
-                    RelationshipType.HOSTS,
-                    RelationshipType.USES,
-                    RelationshipType.DEPENDS_ON,
-                    RelationshipType.PROVIDES_TOOL,
-                    RelationshipType.EXPOSES_CRED,
-                    RelationshipType.REACHES_TOOL,
-                    RelationshipType.SERVES_MODEL,
-                    RelationshipType.CONTAINS,
-                )
-            ),
+            edge_filter=lambda e: e.relationship in INVENTORY_RELATIONSHIPS,
         )
         return self._inherit_completeness(sub)
 
@@ -1014,12 +752,7 @@ class UnifiedGraph:
         return self._inherit_completeness(self._subgraph(node_filter=node_filter))
 
     def runtime_view(self) -> UnifiedGraph:
-        runtime_rels = {
-            RelationshipType.INVOKED,
-            RelationshipType.ACCESSED,
-            RelationshipType.DELEGATED_TO,
-        }
-        return self._inherit_completeness(self._subgraph(edge_filter=lambda e: e.relationship in runtime_rels))
+        return self._inherit_completeness(self._subgraph(edge_filter=lambda e: e.relationship in _DYNAMIC_RELS))
 
     def filtered_view(self, filters: GraphFilterOptions) -> UnifiedGraph:
         """Build a subgraph from user-controlled filter options."""
@@ -1148,196 +881,11 @@ class UnifiedGraph:
 
 # ── Dynamic relationship set ─────────────────────────────────────────────
 
-_DYNAMIC_RELS = {RelationshipType.INVOKED, RelationshipType.ACCESSED, RelationshipType.DELEGATED_TO}
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Graph filter options & legend
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-@dataclass(slots=True)
-class GraphFilterOptions:
-    """User-controlled filter options for graph views.
-
-    Used by both Python API and TypeScript UI (mirrored in graph-schema.ts).
-    """
-
-    # Depth/hops
-    max_depth: int = 6
-    max_hops: int = 0  # 0 = unlimited
-
-    # Severity filter
-    min_severity: str = ""  # "critical" / "high" / "medium" / "low"
-
-    # Entity type toggles (empty = all)
-    entity_types: set[EntityType] = field(default_factory=set)
-
-    # Relationship type toggles (empty = all)
-    relationship_types: set[RelationshipType] = field(default_factory=set)
-
-    # Static vs dynamic edge filters
-    static_only: bool = False
-    dynamic_only: bool = False
-
-    # Include/exclude specific node IDs
-    include_ids: set[str] = field(default_factory=set)
-    exclude_ids: set[str] = field(default_factory=set)
-
-    # Layout
-    layout: str = "dagre"  # dagre / force / radial / hierarchical / grid
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "max_depth": self.max_depth,
-            "max_hops": self.max_hops,
-            "min_severity": self.min_severity,
-            "entity_types": sorted(et.value for et in self.entity_types),
-            "relationship_types": sorted(rt.value for rt in self.relationship_types),
-            "static_only": self.static_only,
-            "dynamic_only": self.dynamic_only,
-            "include_ids": sorted(self.include_ids),
-            "exclude_ids": sorted(self.exclude_ids),
-            "layout": self.layout,
-        }
-
-
-@dataclass(slots=True)
-class LegendEntry:
-    """Single entry in the graph legend."""
-
-    key: str
-    label: str
-    color: str
-    shape: str = "circle"  # circle / diamond / square / triangle
-    layer: str = ""
-
-
-# Entity legend
-ENTITY_LEGEND: list[LegendEntry] = [
-    LegendEntry(key="agent", label="AI Agent", color="#10b981", shape="circle", layer=GraphSemanticLayer.ORCHESTRATION.value),
-    LegendEntry(key="server", label="MCP Server", color="#3b82f6", shape="circle", layer=GraphSemanticLayer.MCP_SERVER.value),
-    LegendEntry(key="package", label="Package", color="#52525b", shape="square", layer=GraphSemanticLayer.PACKAGE.value),
-    LegendEntry(key="tool", label="Tool", color="#a855f7", shape="diamond", layer=GraphSemanticLayer.TOOL.value),
-    LegendEntry(key="tool_call", label="Tool Call", color="#c084fc", shape="diamond", layer=GraphSemanticLayer.RUNTIME_EVIDENCE.value),
-    LegendEntry(key="vulnerability", label="Vulnerability", color="#ef4444", shape="triangle", layer=GraphSemanticLayer.FINDING.value),
-    LegendEntry(key="credential", label="Credential", color="#f59e0b", shape="diamond", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(
-        key="credential_ref",
-        label="Credential Reference",
-        color="#fbbf24",
-        shape="diamond",
-        layer=GraphSemanticLayer.IDENTITY.value,
-    ),
-    LegendEntry(
-        key="misconfiguration", label="Misconfiguration", color="#f97316", shape="triangle", layer=GraphSemanticLayer.FINDING.value
-    ),
-    LegendEntry(key="model", label="Model", color="#8b5cf6", shape="square", layer=GraphSemanticLayer.ASSET.value),
-    LegendEntry(
-        key="framework",
-        label="AI Framework",
-        color="#06b6d4",
-        shape="square",
-        layer=GraphSemanticLayer.ORCHESTRATION.value,
-    ),
-    LegendEntry(key="container", label="Container", color="#6366f1", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="cloud_resource", label="Cloud Resource", color="#0ea5e9", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="resource", label="Resource", color="#38bdf8", shape="square", layer=GraphSemanticLayer.ASSET.value),
-    LegendEntry(key="directory", label="Directory", color="#0d9488", shape="square", layer=GraphSemanticLayer.CODE.value),
-    LegendEntry(key="source_file", label="Source File", color="#22d3ee", shape="square", layer=GraphSemanticLayer.CODE.value),
-    LegendEntry(key="code_module", label="Code Module", color="#06b6d4", shape="circle", layer=GraphSemanticLayer.CODE.value),
-    LegendEntry(key="config_file", label="Config File", color="#f97316", shape="square", layer=GraphSemanticLayer.CODE.value),
-    LegendEntry(key="external_import", label="External Import", color="#f59e0b", shape="circle", layer=GraphSemanticLayer.CODE.value),
-    LegendEntry(key="ci_job", label="CI/CD Job", color="#a855f7", shape="diamond", layer=GraphSemanticLayer.CI.value),
-    LegendEntry(key="org", label="Organization", color="#115e59", shape="square", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="account", label="Account", color="#0f766e", shape="square", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="user", label="User", color="#14b8a6", shape="circle", layer=GraphSemanticLayer.USER.value),
-    LegendEntry(key="group", label="Group", color="#0d9488", shape="circle", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="role", label="Role", color="#ea580c", shape="circle", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="policy", label="Policy", color="#d97706", shape="diamond", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="service_account", label="Service Account", color="#0f766e", shape="circle", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(
-        key="service_principal", label="Service Principal", color="#0f766e", shape="circle", layer=GraphSemanticLayer.IDENTITY.value
-    ),
-    LegendEntry(
-        key="federated_identity",
-        label="Federated Identity",
-        color="#0e7490",
-        shape="circle",
-        layer=GraphSemanticLayer.IDENTITY.value,
-    ),
-    LegendEntry(key="fleet", label="Fleet", color="#6b7280", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="cluster", label="Cluster", color="#4b5563", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="dataset", label="Dataset", color="#06b6d4", shape="square", layer=GraphSemanticLayer.ASSET.value),
-    LegendEntry(key="environment", label="Environment", color="#9ca3af", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="provider", label="Provider", color="#d1d5db", shape="square", layer=GraphSemanticLayer.INFRA.value),
-    LegendEntry(key="managed_identity", label="Managed Identity", color="#0891b2", shape="circle", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="access_grant", label="Access Grant", color="#ca8a04", shape="diamond", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="access_policy", label="Access Policy", color="#a16207", shape="diamond", layer=GraphSemanticLayer.IDENTITY.value),
-    LegendEntry(key="drift_incident", label="Drift Incident", color="#fb923c", shape="triangle", layer=GraphSemanticLayer.FINDING.value),
-    LegendEntry(key="data_store", label="Data Store", color="#0284c7", shape="square", layer=GraphSemanticLayer.ASSET.value),
-    LegendEntry(key="application", label="Application", color="#7c3aed", shape="circle", layer=GraphSemanticLayer.APP.value),
-    LegendEntry(key="api_gateway", label="API Gateway", color="#2563eb", shape="diamond", layer=GraphSemanticLayer.API_GATEWAY.value),
-    LegendEntry(key="blueprint", label="Blueprint", color="#818cf8", shape="square", layer=GraphSemanticLayer.ORCHESTRATION.value),
-]
-
-RELATIONSHIP_LEGEND: list[LegendEntry] = [
-    # Static inventory
-    LegendEntry(key="hosts", label="Hosts", color="#6b7280"),
-    LegendEntry(key="uses", label="Uses", color="#10b981"),
-    LegendEntry(key="uses_framework", label="Uses Framework", color="#06b6d4"),
-    LegendEntry(key="depends_on", label="Depends On", color="#52525b"),
-    LegendEntry(key="provides_tool", label="Provides Tool", color="#a855f7"),
-    LegendEntry(key="exposes_cred", label="Exposes Credential", color="#f59e0b"),
-    LegendEntry(key="reaches_tool", label="Credential Reaches Tool", color="#fbbf24"),
-    LegendEntry(key="serves_model", label="Serves Model", color="#8b5cf6"),
-    LegendEntry(key="contains", label="Contains", color="#6366f1"),
-    LegendEntry(key="imports", label="Imports", color="#22d3ee"),
-    LegendEntry(key="defines", label="Defines", color="#06b6d4"),
-    LegendEntry(key="runs", label="Runs", color="#a855f7"),
-    LegendEntry(key="configures", label="Configures", color="#f97316"),
-    LegendEntry(key="observes", label="Observes", color="#22d3ee"),
-    # Vulnerability
-    LegendEntry(key="vulnerable_to", label="Vulnerable To", color="#ef4444"),
-    LegendEntry(key="affects", label="Affects", color="#dc2626"),
-    LegendEntry(key="exploitable_via", label="Exploitable Via", color="#b91c1c"),
-    LegendEntry(key="remediates", label="Remediates", color="#22c55e"),
-    LegendEntry(key="triggers", label="Triggers", color="#f97316"),
-    # Lateral movement
-    LegendEntry(key="shares_server", label="Shares Server", color="#22d3ee"),
-    LegendEntry(key="shares_cred", label="Shares Credential", color="#f97316"),
-    LegendEntry(key="lateral_path", label="Lateral Path", color="#ea580c"),
-    # Ownership
-    LegendEntry(key="manages", label="Manages", color="#14b8a6"),
-    LegendEntry(key="owns", label="Owns", color="#0d9488"),
-    LegendEntry(key="part_of", label="Part Of", color="#6b7280"),
-    LegendEntry(key="member_of", label="Member Of", color="#4b5563"),
-    LegendEntry(key="assumes", label="Assumes", color="#ea580c"),
-    LegendEntry(key="trusts", label="Trusts", color="#0891b2"),
-    LegendEntry(key="attached", label="Attached", color="#d97706"),
-    LegendEntry(key="inherits", label="Inherits", color="#a16207"),
-    LegendEntry(key="can_access", label="Can Access", color="#dc2626"),
-    LegendEntry(key="cross_account_trust", label="Cross-Account Trust", color="#be123c"),
-    # Runtime
-    LegendEntry(key="acted_as", label="Acted As (runtime)", color="#14b8a6"),
-    LegendEntry(key="invoked", label="Invoked (runtime)", color="#10b981"),
-    LegendEntry(key="called", label="Called (runtime)", color="#c084fc"),
-    LegendEntry(key="used_credential", label="Used Credential (runtime)", color="#fbbf24"),
-    LegendEntry(key="accessed", label="Accessed (runtime)", color="#3b82f6"),
-    LegendEntry(key="delegated_to", label="Delegated To (runtime)", color="#a855f7"),
-    # Cross-environment correlation (#1892)
-    LegendEntry(key="correlates_with", label="Correlates With (cross-env)", color="#0ea5e9"),
-    LegendEntry(key="possibly_correlates_with", label="Possibly Correlates With (low confidence)", color="#7dd3fc"),
-    # Agent-identity governance
-    LegendEntry(key="authenticates_as", label="Authenticates As", color="#0891b2"),
-    LegendEntry(key="scoped_to", label="Scoped To", color="#22d3ee"),
-    LegendEntry(key="governs", label="Governs", color="#a16207"),
-    LegendEntry(key="exhibits_drift", label="Exhibits Drift", color="#fb923c"),
-    # Cloud-CNAPP
-    LegendEntry(key="exposed_to", label="Exposed To", color="#e11d48"),
-    LegendEntry(key="stores", label="Stores", color="#0284c7"),
-    LegendEntry(key="has_permission", label="Has Permission", color="#dc2626"),
-    LegendEntry(key="protects", label="Protects (WAF/gateway)", color="#2563eb"),
-    # ASPM
-    LegendEntry(key="belongs_to", label="Belongs To (application)", color="#7c3aed"),
-]
+_DYNAMIC_RELS = {
+    RelationshipType.INVOKED,
+    RelationshipType.ACCESSED,
+    RelationshipType.DELEGATED_TO,
+    RelationshipType.TRACE_STEP,
+    RelationshipType.RECORDED_ACTIVITY,
+}
+__all__ = ["ENTITY_LEGEND", "LegendEntry", "RELATIONSHIP_LEGEND", "TechniqueMapping", "technique_mappings_from_json"]  # fmt: skip

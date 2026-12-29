@@ -74,11 +74,13 @@ describe("RankedPathList", () => {
   it("bounds long path titles while preserving their full value in a tooltip", () => {
     render(<RankedPathList rows={rows} selectedKey="k1" onSelect={vi.fn()} />);
 
-    const title = screen.getByText(/CVE-2026-0002/);
-    expect(title).toHaveClass("line-clamp-2", "break-normal");
-    expect(title).not.toHaveClass("break-words");
+    expect(screen.getByTestId("ranked-path-advisory")).toHaveTextContent("CVE-2026-0002");
+    const title = screen.getByText("Agent → Database → werkzeug");
+    expect(title).toHaveClass("line-clamp-3", "break-words");
+    expect(screen.getAllByText("Path priority")).toHaveLength(2);
+    expect(screen.queryByText("Path risk")).not.toBeInTheDocument();
     expect(title).toHaveAttribute("title", "CVE-2026-0002 · Agent → Database → werkzeug");
-    expect(title.closest("button")).toHaveClass("grid");
+    expect(title.closest("button")).toHaveClass("flex-col");
   });
 
   it("does not repeat a CVE prefix already present in the path title", () => {
@@ -95,10 +97,23 @@ describe("RankedPathList", () => {
       />,
     );
 
-    const title = screen.getByText("CVE-2026-0002 via Agent → Database → werkzeug");
+    expect(screen.getByTestId("ranked-path-advisory")).toHaveTextContent("CVE-2026-0002");
+    const title = screen.getByText("via Agent → Database → werkzeug");
     expect(title).toHaveAttribute(
       "title",
-      "CVE-2026-0002 via Agent → Database → werkzeug",
+      "CVE-2026-0002 · via Agent → Database → werkzeug",
     );
   });
+});
+
+it("keeps the preview compact while exposing rank, exact advisory, path and priority to keyboard users", () => {
+  const select = vi.fn();
+  render(<RankedPathList rows={rows} selectedKey="k1" onSelect={select} compact />);
+  const choices = screen.getAllByRole("button");
+  expect(choices).toHaveLength(2);
+  expect(choices[0]).toHaveAttribute("title", expect.stringContaining("Path priority 9.6"));
+  expect(within(choices[0]!).getByTestId("ranked-path-advisory")).toHaveTextContent("CVE-2026-0002");
+  expect(within(choices[0]!).getByText("agent → server → package → finding")).toBeVisible();
+  fireEvent.click(choices[1]!);
+  expect(select).toHaveBeenCalledWith("k2");
 });

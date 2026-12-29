@@ -4,14 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from enum import Enum
-from typing import Annotated, Any, Literal
+from importlib import import_module
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, field_serializer, field_validator, model_validator
 
 from agent_bom.ai_schemas import AIFindingAssessment as _CoreAIFindingAssessment
 from agent_bom.ai_schemas import AIProvenance as _CoreAIProvenance
+from agent_bom.api import policy_inputs as _policy_inputs
+from agent_bom.api.job_payload_codec import StoredResult, StoredResultDocument
+from agent_bom.api.push_models import PushEvidencePayload as _PushEvidencePayload
+from agent_bom.api.report_types import ReportFormat as ReportFormat
+from agent_bom.api.report_types import ReportJobRequest as _ReportJobRequest
 from agent_bom.config import API_MAX_BATCH_SCAN_TARGETS
-from agent_bom.finding_scope import FindingClass, FindingSeverityFilter, canonical_finding_severity_filter
+from agent_bom.evidence.semantics import EvidenceCompletenessLedger as _CoreEvidenceCompletenessLedger
+from agent_bom.evidence.semantics import SecurityDimensions as _CoreSecurityDimensions
+from agent_bom.finding_scope import FindingClass
+from agent_bom.identity.join_contract import IdentityResourceJoinContract as _CoreIdentityResourceJoinContract
 
 # ─── Enums ─────────────────────────────────────────────────────────────────
 
@@ -45,6 +54,23 @@ class AIFindingAssessment(_CoreAIFindingAssessment):
     provenance: AIProvenance
 
 
+class EvidenceCompletenessLedger(_CoreEvidenceCompletenessLedger):
+    """Public contract for explicit collection and analysis completeness."""
+
+
+class SecurityDimensions(_CoreSecurityDimensions):
+    """Public contract keeping security dimensions and evidence independent."""
+
+
+class IdentityResourceJoinContract(_CoreIdentityResourceJoinContract):
+    """Public shape for evidence-backed cross-provider identity/resource joins.
+
+    JSON Schema enforces local field/status constraints. Cross-record identity,
+    resource, freshness, and evidence-anchor invariants require the executable
+    Pydantic validator inherited from the core contract.
+    """
+
+
 # Fields that fan out one child scan job per element when a request carries more
 # than one explicit target. Mirrors scan_batches.BATCH_*_TARGET_FIELDS (kept
 # local to avoid a models -> scan_batches import cycle).
@@ -56,6 +82,12 @@ _BATCH_LIST_TARGET_FIELDS = (
     "connectors",
     "filesystem_paths",
 )
+__all__ = ["AnalyticsHealth", "ComplianceAuditIntegrity", "ComplianceEvidenceItem", "ComplianceReportBundle",
+    "ComplianceReportControl", "ComplianceReportScope", "ComplianceReportSummary", "ComplianceSignatureDisclosure",
+    "ComplianceThreatModel", "CredentialRefCreate", "CredentialRefRecord", "CredentialRefStatus", "CredentialRefUpdate",
+    "EntitlementHealth", "HealthResponse", "PostgresPortabilityHealth", "PublicHealthResponse", "SourceCohortRunRequest",
+    "SourceCreate", "SourceCredentialMode", "SourceKind", "SourceRecord", "SourceStatus", "SourceUpdate", "StorageHealth",
+    "TracingHealth", "VersionInfo"]  # fmt: skip
 _BATCH_SINGLE_TARGET_FIELDS = ("inventory", "gha_path", "sbom", "external_scan", "vex", "repo_url")
 
 _SCAN_PATH_MAX_LENGTH = 4096
@@ -193,7 +225,9 @@ class ScanRequest(BaseModel):
     ~/.cursor, …). Off by default: on the hosted/multi-tenant scan path the
     server host is not the tenant's estate, so sweeping it would fold the
     server's own AI clients into a tenant's results. Opt in only for
-    self-hosted single-tenant deployments where the host IS the scan target."""
+    self-hosted single-tenant deployments where the host IS the scan target.
+    Requires operator-enabled local scans and AGENT_BOM_API_HOST_DISCOVERY_TENANT
+    matching the authenticated tenant; the request flag cannot grant access."""
 
     scope_agents: list[ScanGlobPattern] = Field(default_factory=list)
     """Filter discovered agents by name (glob patterns, e.g. ['claude-*', 'cursor'])."""
@@ -270,9 +304,15 @@ class ScanRequest(BaseModel):
 class ScanJob(BaseModel):
     """Represents a running or completed scan job."""
 
+    # Ephemeral dispatch ownership, never accepted from or serialized to clients.
+    _dispatch_claim_owner: str | None = PrivateAttr(default=None)
+
     job_id: str
     tenant_id: str = "default"
     batch_id: str | None = None
+    correlation_cohort_id: str | None = None
+    correlation_cohort_manifest_hash: str | None = None
+    correlation_max_age_hours: int | None = None
     parent_job_id: str | None = None
     child_job_ids: list[str] = Field(default_factory=list)
     target: dict[str, Any] | None = None
@@ -287,15 +327,13 @@ class ScanJob(BaseModel):
     completed_at: str | None = None
     request: ScanRequest
     progress: list[str] = Field(default_factory=list)
-    result: dict[str, Any] | None = None
-    result_document: dict[str, Any] | str | None = None
+    result: StoredResult = None
+    result_document: StoredResultDocument = None
     """The completed result rendered in ``request.format``.
 
-    ``None`` while the job is running, and for ``format=json`` — the default —
-    because ``result`` already *is* the AI-BOM JSON and a second copy would only
-    double the payload. Any other requested format renders here, so the enum
-    published on ``ScanRequest.format`` changes what the caller gets instead of
-    being silently ignored.
+    ``None`` while the job is running, and for ``format=json`` — the default — because ``result`` already
+    *is* the AI-BOM JSON and a second copy would only double the payload. Any other requested format renders
+    here, so the enum published on ``ScanRequest.format`` changes what the caller gets instead of being ignored.
     """
     error: str | None = None
 
@@ -328,36 +366,8 @@ class ScanJob(BaseModel):
         return sanitized if isinstance(sanitized, list) else []
 
 
-class ReportFormat(str, Enum):
-    """Supported async report artifact formats."""
-
-    NDJSON = "ndjson"
-
-
-class ReportJobRequest(BaseModel):
-    """Request body for ``POST /v1/reports``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    format: ReportFormat = ReportFormat.NDJSON
-    sort: Literal["effective_reach", "cvss", "severity", "ordinal"] = "effective_reach"
-    severity: FindingSeverityFilter | None = None
-    q: str | None = Field(default=None, max_length=256)
-    scan_id: str | None = Field(default=None, max_length=128)
-    provider: str | None = Field(default=None, max_length=64)
-    account: str | None = Field(default=None, max_length=256)
-    environment: str | None = Field(default=None, max_length=64)
-    domain: str | None = Field(default=None, max_length=32)
-    owner: str | None = Field(default=None, max_length=256)
-    sla: Literal["overdue", "due", "unassigned"] | None = None
-    finding_class: FindingClass | None = None
-    status: Literal["open", "resolved", "all"] = "open"
-    window_days: int | None = Field(default=None, ge=0, le=3650)
-
-    @field_validator("severity", mode="before")
-    @classmethod
-    def _canonicalize_severity(cls, value: object) -> str | None:
-        return canonical_finding_severity_filter(value)
+class ReportJobRequest(_ReportJobRequest):
+    """Public findings report request schema."""
 
 
 class ReportJob(BaseModel):
@@ -377,8 +387,9 @@ class ReportJob(BaseModel):
     domain: str | None = None
     owner: str | None = None
     sla: Literal["overdue", "due", "unassigned"] | None = None
+    lane: str | None = Field(default=None, max_length=32)
     finding_class: FindingClass | None = None
-    finding_status: Literal["open", "resolved", "all"] = "open"
+    finding_status: Literal["open", "stale", "resolved", "all"] = "open"
     window_days: int | None = None
     created_at: str
     started_at: str | None = None
@@ -395,204 +406,6 @@ class ReportJob(BaseModel):
 
 
 # ─── Meta Models ───────────────────────────────────────────────────────────
-
-
-class VersionInfo(BaseModel):
-    version: str
-    api_version: str = "v1"
-    python_package: str = "agent-bom"
-
-
-class TracingHealth(BaseModel):
-    w3c_trace_context: bool = True
-    w3c_tracestate: bool = True
-    w3c_baggage: bool = True
-    otlp_export: str = "disabled"
-    otlp_endpoint_configured: bool = False
-    otlp_headers_configured: bool = False
-    # Audit-event OTLP *log* export (governance chain → OTLP logs), distinct from
-    # the trace-span export above.
-    otlp_logs_export: str = "disabled"
-    otlp_logs_endpoint_configured: bool = False
-    otlp_logs_headers_configured: bool = False
-
-
-class AnalyticsHealth(BaseModel):
-    backend: str = "disabled"
-    enabled: bool = False
-    buffered: bool = False
-    clickhouse_url_configured: bool = False
-    flush_interval_seconds: float | None = None
-    max_batch: int | None = None
-    queue_capacity: int | None = None
-    queue_depth: int | None = None
-    dropped_count: int | None = None
-
-
-class PostgresPortabilityHealth(BaseModel):
-    """Non-secret, operator-declared PostgreSQL compatibility posture."""
-
-    provider: str
-    declared_hint: str
-    contract: str = "postgresql"
-    evidence: str = "provider_unverified"
-    next_action: str | None = "agent-bom doctor"
-
-
-class StorageHealth(BaseModel):
-    control_plane_backend: str = "inmemory"
-    job_store: str = "inmemory"
-    fleet_store: str = "inmemory"
-    policy_store: str = "inmemory"
-    source_store: str = "inmemory"
-    credential_ref_store: str = "inmemory"
-    schedule_store: str = "inmemory"
-    exception_store: str = "inmemory"
-    trend_store: str = "inmemory"
-    graph_store: str = "inmemory"
-    key_store: str = "inmemory"
-    audit_log: str = "inmemory"
-    postgres: PostgresPortabilityHealth | None = None
-
-
-class EntitlementHealth(BaseModel):
-    status: str = "missing"
-    lane: str = "oss"
-    support_tier: str = "community"
-    enabled_feature_count: int = 0
-    metadata_only: bool = True
-    current_oss_paths_gated: bool = False
-
-
-class PublicHealthResponse(BaseModel):
-    """Non-sensitive liveness and UI bootstrap posture."""
-
-    status: str = "ok"
-    version: str
-    auth_required: bool = True
-    auth_configured: bool = False
-    configured_auth_modes: list[str] = Field(default_factory=list)
-    unauthenticated_allowed: bool = False
-
-
-class HealthResponse(BaseModel):
-    status: str = "ok"
-    version: str
-    auth_required: bool = True
-    auth_configured: bool = False
-    configured_auth_modes: list[str] = Field(default_factory=list)
-    unauthenticated_allowed: bool = False
-    # Read-only packaging honesty: recurring connection intervals only fire when
-    # AGENT_BOM_CONNECTIONS_SCHEDULER (or Helm controlPlane.connectionsScheduler)
-    # is enabled. Default false so self-hosted installs do not silently claim cadence.
-    connections_scheduler_enabled: bool = False
-    tracing: TracingHealth
-    analytics: AnalyticsHealth
-    storage: StorageHealth
-    entitlements: EntitlementHealth = Field(default_factory=EntitlementHealth)
-
-
-class ComplianceEvidenceItem(BaseModel):
-    finding_id: str
-    control_tag: str
-    vulnerability_id: str | None = None
-    package: str | None = None
-    severity: str | None = None
-    scan_id: str | None = None
-    scan_input: dict[str, Any] = Field(default_factory=dict)
-    scanner_version: str | None = None
-    scan_started_at: str | None = None
-    scan_completed_at: str | None = None
-    policy_decisions: list[dict[str, Any]] = Field(default_factory=list)
-    provenance: dict[str, Any] = Field(default_factory=dict)
-    fixed_version: str | None = None
-    agents_at_risk: list[str] = Field(default_factory=list)
-
-
-class ComplianceReportControl(BaseModel):
-    control_id: str | None = None
-    control_name: str | None = None
-    status: str = "unknown"
-    source_status: str | None = None
-    evidence_state: str = "not_evaluated"
-    finding_count: int = 0
-    evidence: list[ComplianceEvidenceItem] = Field(default_factory=list)
-
-
-class ComplianceReportScope(BaseModel):
-    since: str
-    until: str
-    control_count: int = 0
-    finding_count: int = 0
-    audit_event_count: int = 0
-    # True when the audit window held more entries than the export cap; the
-    # bundle then carries a partial (most-recent) set, not the full window.
-    audit_events_truncated: bool = False
-    audit_event_limit: int = 0
-    completed_scan_count: int = 0
-
-
-class ComplianceReportSummary(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    passed: int = Field(alias="pass")
-    warning: int = 0
-    fail: int = 0
-    incomplete: int = 0
-    not_evaluated: int = 0
-    score: float = 100.0
-
-
-class ComplianceAuditIntegrity(BaseModel):
-    verified: int = 0
-    tampered: int = 0
-    checked: int = 0
-    # True when the checked set is a truncated (partial) view of the window.
-    truncated: bool = False
-
-
-class ComplianceThreatModel(BaseModel):
-    integrity: str
-    confidentiality: str
-    replay: str
-    non_repudiation: str
-
-
-class ComplianceSignatureDisclosure(BaseModel):
-    """Whether the bundle's own signature can be verified, and by whom."""
-
-    # False when the deployment signs with a per-process HMAC key: the bundle
-    # is stamped HMAC-SHA256 but no verifier — not even the issuer after a
-    # restart — holds the key.
-    signature_verifiable: bool
-    persists_across_restart: bool
-    # verifiable_public_key | verifiable_shared_secret | unverifiable_ephemeral_key
-    verification_status: str
-    verification_guidance: str
-    # Operator action that makes evidence verifiable; null when it already is.
-    remediation: str | None = None
-
-
-class ComplianceReportBundle(BaseModel):
-    schema_version: str = "v1"
-    framework: str
-    framework_key: str
-    framework_label: str
-    tenant_id: str
-    generated_at: str
-    expires_at: str
-    nonce: str
-    scope: ComplianceReportScope
-    summary: ComplianceReportSummary
-    controls: list[ComplianceReportControl] = Field(default_factory=list)
-    audit_events: list[dict[str, Any]] = Field(default_factory=list)
-    audit_log_integrity: ComplianceAuditIntegrity
-    signature_algorithm: str
-    # Inside the signed envelope: whether the signature is checkable at all.
-    # A default deployment signs with a per-process HMAC key, so the algorithm
-    # name alone overstates what the bundle proves.
-    signature_disclosure: ComplianceSignatureDisclosure
-    threat_model: ComplianceThreatModel
 
 
 # ─── Fleet Models ──────────────────────────────────────────────────────────
@@ -615,7 +428,7 @@ class FleetAgentUpdate(BaseModel):
 # ─── Gateway Models ───────────────────────────────────────────────────────
 
 
-class PolicyCreate(BaseModel):
+class PolicyCreate(_policy_inputs.PolicyRuleValidation):
     model_config = ConfigDict(extra="forbid")
     name: str
     description: str = ""
@@ -627,7 +440,7 @@ class PolicyCreate(BaseModel):
     enabled: bool = True
 
 
-class PolicyUpdate(BaseModel):
+class PolicyUpdate(_policy_inputs.PolicyRuleValidation):
     model_config = ConfigDict(extra="forbid")
     name: str | None = None
     description: str | None = None
@@ -766,16 +579,34 @@ class ScanRunPayload(BaseModel):
     incomplete_scope_count: int = Field(default=0, ge=0, le=100)
 
 
-class PushPayload(BaseModel):
+class CorrelationCohortChildReceipt(BaseModel):
+    """Signed assignment for one external producer in an immutable cohort."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["agent-bom.correlation-cohort-child/v1"] = "agent-bom.correlation-cohort-child/v1"
+    tenant_id: str = Field(min_length=1, max_length=256)
+    correlation_cohort_id: str = Field(min_length=36, max_length=36)
+    cohort_manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    parent_job_id: str = Field(min_length=36, max_length=36)
+    child_job_id: str = Field(min_length=36, max_length=36)
+    source_id: str = Field(min_length=1, max_length=200)
+    source_kind: Literal["ingest.result_push", "runtime.proxy", "runtime.gateway"]
+    max_age_hours: int = Field(ge=1, le=8760)
+    issued_at: str = Field(min_length=1, max_length=64)
+    expires_at: str = Field(min_length=1, max_length=64)
+    signature: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class PushPayload(_PushEvidencePayload):
     model_config = ConfigDict(extra="allow")
 
-    source_id: str = Field(default="", max_length=200)
-    idempotency_key: str = ""
-    agents: list[dict[str, Any]] = Field(default_factory=list)
-    blast_radii: list[dict[str, Any]] = Field(default_factory=list)
-    warnings: list[dict[str, Any] | str] = Field(default_factory=list, max_length=100)
     scan_run: ScanRunPayload | None = None
-    endpoint_inventory: dict[str, Any] | None = None
+    correlation_cohort_id: str | None = Field(default=None, min_length=36, max_length=36)
+    correlation_child_receipt: CorrelationCohortChildReceipt | None = None
+    # The parsed request body this model was validated from and shares, set by
+    # ``parse_push_payload``; asynchronous admission stores it instead of a dump.
+    _parsed_body: dict[str, Any] | None = PrivateAttr(default=None)
 
 
 class ScheduleCreate(BaseModel):
@@ -787,151 +618,16 @@ class ScheduleCreate(BaseModel):
     tenant_id: str = "default"
 
 
-class SourceKind(str, Enum):
-    SCAN_REPO = "scan.repo"
-    SCAN_IMAGE = "scan.image"
-    SCAN_IAC = "scan.iac"
-    SCAN_CLOUD = "scan.cloud"
-    SCAN_MCP_CONFIG = "scan.mcp_config"
-    CONNECTOR_CLOUD_READ_ONLY = "connector.cloud_read_only"
-    CONNECTOR_REGISTRY = "connector.registry"
-    CONNECTOR_WAREHOUSE = "connector.warehouse"
-    INGEST_FLEET_SYNC = "ingest.fleet_sync"
-    INGEST_TRACE_PUSH = "ingest.trace_push"
-    INGEST_RESULT_PUSH = "ingest.result_push"
-    INGEST_ARTIFACT_IMPORT = "ingest.artifact_import"
-    RUNTIME_PROXY = "runtime.proxy"
-    RUNTIME_GATEWAY = "runtime.gateway"
-
-
-class SourceStatus(str, Enum):
-    CONFIGURED = "configured"
-    HEALTHY = "healthy"
-    DEGRADED = "degraded"
-    DISABLED = "disabled"
-
-
-class CredentialRefStatus(str, Enum):
-    CONFIGURED = "configured"
-    HEALTHY = "healthy"
-    DEGRADED = "degraded"
-    DISABLED = "disabled"
-    RETIRED = "retired"
-
-
-class CredentialRefRecord(BaseModel):
-    credential_ref_id: str
-    tenant_id: str = "default"
-    display_name: str
-    provider: str
-    mode: str = "external_ref"
-    external_ref: str
-    description: str = ""
-    owner: str = ""
-    scopes: list[str] = Field(default_factory=list)
-    credential_class: str = "generic"
-    last_rotated_at: str | None = None
-    expires_at: str | None = None
-    rotation_interval_days: int | None = Field(default=None, ge=1)
-    max_age_days: int | None = Field(default=None, ge=1)
-    expiry_warning_days: int | None = Field(default=None, ge=1)
-    enabled: bool = True
-    status: CredentialRefStatus = CredentialRefStatus.CONFIGURED
-    last_validated_at: str | None = None
-    last_validation_status: str | None = None
-    last_validation_message: str | None = None
-    created_at: str = ""
-    updated_at: str = ""
-
-
-class CredentialRefCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    display_name: str
-    provider: str
-    mode: str = "external_ref"
-    external_ref: str
-    description: str = ""
-    owner: str = ""
-    scopes: list[str] = Field(default_factory=list)
-    credential_class: str = "generic"
-    last_rotated_at: str | None = None
-    expires_at: str | None = None
-    rotation_interval_days: int | None = Field(default=None, ge=1)
-    max_age_days: int | None = Field(default=None, ge=1)
-    expiry_warning_days: int | None = Field(default=None, ge=1)
-    enabled: bool = True
-    tenant_id: str = "default"
-
-
-class CredentialRefUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    display_name: str | None = None
-    provider: str | None = None
-    mode: str | None = None
-    external_ref: str | None = None
-    description: str | None = None
-    owner: str | None = None
-    scopes: list[str] | None = None
-    credential_class: str | None = None
-    last_rotated_at: str | None = None
-    expires_at: str | None = None
-    rotation_interval_days: int | None = Field(default=None, ge=1)
-    max_age_days: int | None = Field(default=None, ge=1)
-    expiry_warning_days: int | None = Field(default=None, ge=1)
-    enabled: bool | None = None
-    status: CredentialRefStatus | None = None
-
-
-class SourceRecord(BaseModel):
-    source_id: str
-    tenant_id: str = "default"
-    display_name: str
-    kind: SourceKind
-    description: str = ""
-    owner: str = ""
-    connector_name: str | None = None
-    credential_mode: str = "none"
-    credential_ref: str | None = None
-    enabled: bool = True
-    status: SourceStatus = SourceStatus.CONFIGURED
-    config: dict[str, Any] = Field(default_factory=dict)
-    last_tested_at: str | None = None
-    last_test_status: str | None = None
-    last_test_message: str | None = None
-    last_run_at: str | None = None
-    last_run_status: str | None = None
-    last_job_id: str | None = None
-    created_at: str = ""
-    updated_at: str = ""
-
-
-class SourceCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    display_name: str
-    kind: SourceKind
-    description: str = ""
-    owner: str = ""
-    connector_name: str | None = None
-    credential_mode: str = "none"
-    credential_ref: str | None = None
-    enabled: bool = True
-    config: dict[str, Any] = Field(default_factory=dict)
-    tenant_id: str = "default"
-
-
-class SourceUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    display_name: str | None = None
-    description: str | None = None
-    owner: str | None = None
-    connector_name: str | None = None
-    credential_mode: str | None = None
-    credential_ref: str | None = None
-    enabled: bool | None = None
-    status: SourceStatus | None = None
-    config: dict[str, Any] | None = None
+class SourceCohortRunResponse(BaseModel):
+    correlation_cohort_id: str
+    cohort_manifest_hash: str
+    parent_job_id: str
+    child_job_ids: list[str]
+    source_ids: list[str]
+    max_age_hours: int
+    status: JobStatus
+    auto_correlation: dict[str, Any] | None = None
+    child_receipts: list[CorrelationCohortChildReceipt] = Field(default_factory=list)
 
 
 class RuntimeEvidenceSignalIn(BaseModel):
@@ -963,26 +659,30 @@ class RuntimeEvidenceIngestRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     source_id: str
-    secret: str
+    validate_only: bool = False
+    reason: str = Field(default="Runtime evidence ingestion", min_length=8, max_length=1024)
     signals: list[RuntimeEvidenceSignalIn] = Field(default_factory=list, max_length=1000)
+    correlation_cohort_id: str | None = Field(default=None, min_length=36, max_length=36)
+    correlation_child_receipt: CorrelationCohortChildReceipt | None = None
 
 
 class SideScanTriggerRequest(BaseModel):
     """Trigger one cross-cloud (Azure/GCP) agentless disk side-scan (#4158 Wave 2).
 
-    The authenticated, tenant-scoped door for the shipped
-    ``run_provider_side_scan`` executor that previously ran only from the CLI.
-    Read-only toward customer targets: agent-bom snapshots the disk, mounts a
-    temp copy on an in-account collector read-only, records SBOM + CVE + secret
-    *metadata* only, and tears every owned temporary resource down. Credentials
-    are never embedded and never accepted here — the executor resolves read-only
-    credentials from the provider's default chain. AWS EBS keeps its own CLI
-    entrypoint (its results are not persisted to the shared lifecycle store).
+    Opt-in snapshot/disk lifecycle via ``run_provider_side_scan`` that never
+    modifies the scanned disk or image, mounts a temp copy on an in-account
+    collector read-only and records SBOM + CVE + secret *metadata* only.
+    Credentials are never accepted here; a tenant-owned connection must carry an
+    operator lifecycle grant for the requested scope. AWS keeps its CLI entrypoint.
     """
 
     model_config = ConfigDict(extra="forbid")
+    connection_id: Annotated[
+        str, Field(min_length=1, max_length=256, description="Tenant-owned connection with an operator side-scan lifecycle grant.")
+    ]
     provider: Literal["azure", "gcp"]
-    target_id: Annotated[str, Field(min_length=1, max_length=1024, description="Managed/persistent disk resource id to scan.")]
+    target_id: Annotated[str, Field(min_length=1, max_length=1024, description="Disk resource id, or GCE image path (target_type=image).")]
+    target_type: Literal["disk", "image"] = "disk"
     account_id: Annotated[
         str, Field(min_length=1, max_length=256, description="Azure subscription id / GCP project id owning the disk + collector.")
     ]
@@ -1081,15 +781,20 @@ class ExecScoreConfigUpdateRequest(BaseModel):
     display_format: str | None = None
 
 
-class ExceptionRequest(BaseModel):
+class ExceptionRequest(_policy_inputs.ExceptionExpiryValidation, _policy_inputs.IaCExceptionScopeValidation):
+    """A vulnerability exception (``vuln_id`` + ``package_name``) or an IaC exception (``iac_rule_id`` + path/resource)."""
+
     model_config = ConfigDict(extra="forbid")
-    vuln_id: str
-    package_name: str
+    vuln_id: str = Field("", max_length=200)
+    package_name: str = Field("", max_length=400)
     server_name: str = ""
-    reason: str = ""
+    reason: str = Field("", max_length=2000)
     requested_by: str = ""
     expires_at: str = ""
     tenant_id: str = "default"
+    iac_rule_id: str = Field("", max_length=80, description="IaC rule id, e.g. K8S-001 (IaC exceptions only)")
+    iac_path: str = Field("", max_length=400, description="Glob on the finding's repository-relative path")
+    iac_resource: dict[str, Any] = Field(default_factory=dict, description="Resource selector: kind, name, namespace, labels")
 
 
 class IssueStatusUpdateRequest(BaseModel):
@@ -1120,7 +825,7 @@ FindingTriageJustification = Literal[
 ]
 
 
-class FindingFeedbackRequest(BaseModel):
+class FindingFeedbackRequest(_policy_inputs.ExceptionExpiryValidation):
     """Request body for POST /v1/findings/feedback."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1133,7 +838,7 @@ class FindingFeedbackRequest(BaseModel):
     expires_at: str = Field("", max_length=64)
 
 
-class FindingTriageRequest(BaseModel):
+class FindingTriageRequest(_policy_inputs.ExceptionExpiryValidation):
     """Request body for POST /v1/findings/triage."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1161,7 +866,7 @@ class FindingTriageVexIngestRequest(BaseModel):
     vex: dict[str, Any] = Field(..., description="A decoded VEX document (OpenVEX @context + statements).")
 
 
-class FindingTriageDecisionRequest(BaseModel):
+class FindingTriageDecisionRequest(_policy_inputs.ExceptionExpiryValidation):
     """Request body for PUT /v1/findings/triage/{triage_id}/decision."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1171,3 +876,115 @@ class FindingTriageDecisionRequest(BaseModel):
     decision_reason: str = Field("", max_length=2000)
     assignee: str | None = Field(None, max_length=256)
     expires_at: str | None = Field(None, max_length=64)
+
+
+class InventoryPackageResponse(BaseModel):
+    """One package occurrence in the scanned estate; empty IDs are unknown."""
+
+    name: str
+    version: str
+    ecosystem: str
+    agent: str
+    server: str
+    agent_id: str = ""
+    server_id: str = ""
+    environment: str = ""
+
+
+class InventoryResponse(BaseModel):
+    scope: Literal["scanned_estate"]
+    source: str
+    agents: list[dict[str, Any]]
+    packages: list[InventoryPackageResponse]
+    jobs: list[dict[str, str]]
+    count: int = Field(ge=0)
+    total: int = Field(ge=0)
+    package_count: int = Field(ge=0)
+    package_total: int = Field(ge=0)
+    job_count: int = Field(ge=0)
+    job_total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=1000)
+    offset: int = Field(ge=0)
+    has_more: bool
+    warnings: list[str]
+
+
+class AgentBomManifestServerResponse(BaseModel):
+    """Identified server entity with preserved observation membership."""
+
+    model_config = ConfigDict(extra="allow")
+    id: str
+    canonical_id: str
+    agent_name: str = ""
+    agent_names: list[str] = Field(default_factory=list)
+    agent_ids: list[str] = Field(default_factory=list)
+    agent_binding: Literal["inventory_identity", "unbound"] = "unbound"
+    server_stable_id: str = ""
+    identity_basis: Literal["server_identity", "observation"] = "observation"
+    observation_ids: list[str] = Field(default_factory=list)
+    observations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AgentBomManifestResponse(BaseModel):
+    """Typed identity/count boundary; other manifest sections remain additive."""
+
+    model_config = ConfigDict(extra="allow")
+    schema_version: Literal["agent-bom.manifest/v1"]
+    agents: list[dict[str, Any]]
+    mcp_servers: list[AgentBomManifestServerResponse]
+    summary: dict[str, int]
+
+
+if TYPE_CHECKING:
+    from agent_bom.api.compliance_models import ComplianceAuditIntegrity as ComplianceAuditIntegrity
+    from agent_bom.api.compliance_models import ComplianceEvidenceItem as ComplianceEvidenceItem
+    from agent_bom.api.compliance_models import ComplianceReportBundle as ComplianceReportBundle
+    from agent_bom.api.compliance_models import ComplianceReportControl as ComplianceReportControl
+    from agent_bom.api.compliance_models import ComplianceReportScope as ComplianceReportScope
+    from agent_bom.api.compliance_models import ComplianceReportSummary as ComplianceReportSummary
+    from agent_bom.api.compliance_models import ComplianceSignatureDisclosure as ComplianceSignatureDisclosure
+    from agent_bom.api.compliance_models import ComplianceThreatModel as ComplianceThreatModel
+    from agent_bom.api.health_models import AnalyticsHealth as AnalyticsHealth
+    from agent_bom.api.health_models import EntitlementHealth as EntitlementHealth
+    from agent_bom.api.health_models import HealthResponse as HealthResponse
+    from agent_bom.api.health_models import PostgresPortabilityHealth as PostgresPortabilityHealth
+    from agent_bom.api.health_models import PublicHealthResponse as PublicHealthResponse
+    from agent_bom.api.health_models import StorageHealth as StorageHealth
+    from agent_bom.api.health_models import TracingHealth as TracingHealth
+    from agent_bom.api.health_models import VersionInfo as VersionInfo
+    from agent_bom.api.source_models import CredentialRefCreate as CredentialRefCreate
+    from agent_bom.api.source_models import CredentialRefRecord as CredentialRefRecord
+    from agent_bom.api.source_models import CredentialRefStatus as CredentialRefStatus
+    from agent_bom.api.source_models import CredentialRefUpdate as CredentialRefUpdate
+    from agent_bom.api.source_models import SourceCohortRunRequest as SourceCohortRunRequest
+    from agent_bom.api.source_models import SourceCreate as SourceCreate
+    from agent_bom.api.source_models import SourceCredentialMode as SourceCredentialMode
+    from agent_bom.api.source_models import SourceKind as SourceKind
+    from agent_bom.api.source_models import SourceRecord as SourceRecord
+    from agent_bom.api.source_models import SourceStatus as SourceStatus
+    from agent_bom.api.source_models import SourceUpdate as SourceUpdate
+
+
+_MODEL_EXPORTS = {
+    **dict.fromkeys(("SourceKind", "SourceStatus", "SourceCredentialMode", "CredentialRefStatus", "CredentialRefRecord",
+        "CredentialRefCreate", "CredentialRefUpdate", "SourceRecord", "SourceCreate", "SourceUpdate",
+        "SourceCohortRunRequest",), "agent_bom.api.source_models"),
+    **dict.fromkeys(("VersionInfo", "TracingHealth", "AnalyticsHealth", "PostgresPortabilityHealth", "StorageHealth",
+        "EntitlementHealth", "PublicHealthResponse", "HealthResponse",), "agent_bom.api.health_models"),
+    **dict.fromkeys(("ComplianceEvidenceItem", "ComplianceReportControl", "ComplianceReportScope",
+        "ComplianceReportSummary", "ComplianceAuditIntegrity", "ComplianceThreatModel", "ComplianceSignatureDisclosure",
+        "ComplianceReportBundle",), "agent_bom.api.compliance_models"),
+}  # fmt: skip
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _MODEL_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _MODEL_EXPORTS.keys())

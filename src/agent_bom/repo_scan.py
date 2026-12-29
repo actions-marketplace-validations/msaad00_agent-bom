@@ -45,6 +45,7 @@ from agent_bom.config import (
     REPO_SCAN_MAX_FILES,
     REPO_SCAN_MAX_SIZE_BYTES,
 )
+from agent_bom.scanners.repo_clone import run_bounded_clone
 
 logger = logging.getLogger(__name__)
 
@@ -71,15 +72,16 @@ class RepoScanError(Exception):
     """Raised when a repository URL is unsafe or a clone cannot complete."""
 
 
-def validate_repo_url(repo_url: str) -> str:
-    """Validate that ``repo_url`` is a well-formed public ``http(s)`` git URL.
+def validate_repo_url_syntax(repo_url: str) -> str:
+    """Check the shape and configured host policy of ``repo_url`` without network access.
 
-    Rejects ssh/scp-style, ``file://``, and bare local paths so the URL can
-    never reference the local filesystem or a non-git transport. Returns the
-    normalized URL on success.
+    Every message names only the rule that failed and parts of the URL the
+    caller supplied (never embedded credentials), so it is safe to return to
+    the caller as-is.
 
     Raises:
-        RepoScanError: if the URL is malformed or uses a disallowed scheme.
+        RepoScanError: if the URL is malformed, uses a disallowed scheme, embeds
+            credentials or names a host outside the configured allowlist.
     """
     if not isinstance(repo_url, str):
         raise RepoScanError("repo_url must be a string")
@@ -120,6 +122,20 @@ def validate_repo_url(repo_url: str) -> str:
         raise RepoScanError(
             f"{_ALLOWED_HOSTS_ENV} must be set to an explicit host allowlist before scanning repositories on a remotely-bound MCP server"
         )
+    return url
+
+
+def validate_repo_url(repo_url: str) -> str:
+    """Validate that ``repo_url`` is a well-formed public ``http(s)`` git URL.
+
+    Rejects ssh/scp-style, ``file://``, and bare local paths so the URL can
+    never reference the local filesystem or a non-git transport, then resolves
+    the host to refuse internal targets. Returns the normalized URL on success.
+
+    Raises:
+        RepoScanError: if the URL is malformed or uses a disallowed scheme.
+    """
+    url = validate_repo_url_syntax(repo_url)
 
     # SSRF defense: reject IP-literal private hosts and hostnames that resolve to
     # internal / cloud-metadata targets. Reuses the shared egress guard applied on
@@ -163,10 +179,8 @@ def _directory_within_bounds(root: Path) -> None:
     total_files = 0
     total_bytes = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        # Skip the .git metadata directory from the user-facing caps; it is a
-        # clone artifact, not repository content.
-        if ".git" in dirnames:
-            dirnames.remove(".git")
+        if any((Path(dirpath) / name).is_symlink() for name in dirnames):
+            raise RepoScanError("repository contains directory symlinks; scan coverage is incomplete")
         for name in filenames:
             total_files += 1
             if total_files > REPO_SCAN_MAX_FILES:
@@ -174,8 +188,8 @@ def _directory_within_bounds(root: Path) -> None:
             fp = Path(dirpath) / name
             try:
                 if fp.is_symlink():
-                    continue
-                total_bytes += fp.stat().st_size
+                    raise RepoScanError("repository contains file symlinks; scan coverage is incomplete")
+                total_bytes += fp.lstat().st_size
             except OSError:
                 continue
             if total_bytes > REPO_SCAN_MAX_SIZE_BYTES:
@@ -257,13 +271,11 @@ def _clone_into_tempdir(
             env["GIT_CONFIG_VALUE_0"] = f"Authorization: Bearer {token}"
 
         try:
-            result = subprocess.run(  # noqa: S603 — fixed argv, no shell, runs git only
+            result = run_bounded_clone(
                 cmd,
-                capture_output=True,
-                text=True,
-                timeout=REPO_SCAN_CLONE_TIMEOUT_SECONDS,
                 env=env,
-                check=False,
+                timeout=REPO_SCAN_CLONE_TIMEOUT_SECONDS,
+                check_bounds=lambda: _directory_within_bounds(Path(temp_dir)),
             )
         except FileNotFoundError as exc:
             raise RepoScanError("git is not installed or not on PATH") from exc

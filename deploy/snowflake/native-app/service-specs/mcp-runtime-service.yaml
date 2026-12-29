@@ -1,11 +1,12 @@
 spec:
   containers:
     - name: agent-bom-mcp-runtime
-      image: /agent_bom_provider/spcs/agent_bom_repo/agent-bom-mcp-runtime:v0_102_0
+      image: /agent_bom_provider/spcs/agent_bom_repo/agent-bom-mcp-runtime:v0_116_0
       env:
         AGENT_BOM_SNOWFLAKE_NATIVE_APP: "1"
         AGENT_BOM_MCP_MODE: "1"
         AGENT_BOM_MCP_BEARER_TOKEN: "{{ mcp_bearer_token }}"
+        AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT: "{{ mcp_bearer_token_expires_at }}"
         AGENT_BOM_LOG_LEVEL: "INFO"
       command:
         - agent-bom
@@ -32,3 +33,7 @@ spec:
     - name: mcp_runtime
       port: 8423
       public: false
+
+serviceRoles:
+  - name: mcp_runtime
+    endpoints: [mcp_runtime]

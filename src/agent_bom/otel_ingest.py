@@ -8,10 +8,12 @@ Also detects ML API spans (OpenAI, Anthropic, Cohere, etc.) using OpenTelemetry
 GenAI semantic conventions (``gen_ai.*`` attributes) and extracts model provenance:
 provider, model name/version, token usage, and deprecation advisories.
 
-Span naming convention: ``adk.tool.<tool_name>`` for Google ADK, or
-generic ``tool_call`` with ``tool.name`` attribute.
+Tool identity: current ``gen_ai.tool.name``, legacy ``tool.name``, or
+``adk.tool.<tool_name>`` for Google ADK.
 
-GenAI spans: detected via ``gen_ai.system`` attribute or span name patterns.
+GenAI spans: current ``gen_ai.provider.name``, legacy ``gen_ai.system``,
+instrumentation scopes or span names. Explicit non-inference operations do
+not become model cost calls.
 """
 
 from __future__ import annotations
@@ -19,10 +21,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-_ADK_TOOL_RE = re.compile(r"^adk\.tool\.(.+)$")
+from agent_bom.runtime.name_candidates import candidate_name_basis
+from agent_bom.runtime.trace_input import NON_INFERENCE_OPERATIONS
+from agent_bom.runtime.trace_input import duration_ms as _duration_ms
 
-# Maximum trace file size (50 MB) — prevents OOM on adversarially large files
-_MAX_TRACE_FILE_BYTES = 50 * 1024 * 1024
+_ADK_TOOL_RE = re.compile(r"^adk\.tool\.(.+)$")
+__all__ = ["_MAX_TRACE_FILE_BYTES"]  # fmt: skip
+
+_MAX_TRACE_FILE_BYTES = 50 * 1024 * 1024  # Maximum trace file size (50 MB) — prevents OOM on adversarially large files
 
 # GenAI span name patterns — instrumentation libraries emit these
 _ML_SPAN_PATTERNS = re.compile(
@@ -111,6 +117,7 @@ class FlaggedCall:
     package_name: str = ""
     matched_cve: str = ""
     matched_cves: list[str] = field(default_factory=list)
+    correlation_basis: str = field(default="candidate_name", init=False)
 
 
 @dataclass
@@ -172,15 +179,15 @@ def _extract_int_attr(attributes: list[dict], key: str) -> int:
 
 def _is_ml_span(span: dict, scope_name: str) -> bool:
     """Return True if this span represents an ML API call."""
-    # Check instrumentation scope name
+    attrs = span.get("attributes", [])
+    if _extract_attr(attrs, "gen_ai.operation.name") in NON_INFERENCE_OPERATIONS:
+        return False
     if scope_name in _ML_SCOPE_NAMES:
         return True
-    # Check for gen_ai.system attribute (OTel GenAI semantic conventions)
-    attrs = span.get("attributes", [])
+    # Support current conventions and older instrumentation side by side.
     for attr in attrs:
-        if attr.get("key") == "gen_ai.system":
+        if attr.get("key") in {"gen_ai.provider.name", "gen_ai.system"}:
             return True
-    # Check span name pattern
     name = span.get("name", "")
     if _ML_SPAN_PATTERNS.match(name):
         return True
@@ -257,11 +264,11 @@ def parse_otel_traces(trace_data: dict) -> list[ToolCallTrace]:
 
     for span in spans:
         name = span.get("name", "")
-        tool_name = ""
+        tool_name = _extract_attr(span.get("attributes", []), "gen_ai.tool.name")
 
         # ADK convention: adk.tool.<name>
         m = _ADK_TOOL_RE.match(name)
-        if m:
+        if m and not tool_name:
             tool_name = m.group(1)
 
         # Generic: check attributes for tool.name
@@ -292,13 +299,11 @@ def parse_otel_traces(trace_data: dict) -> list[ToolCallTrace]:
                 params[param_name] = val.get("stringValue", val.get("intValue", ""))
 
         # Duration
-        start = span.get("startTimeUnixNano", 0)
-        end = span.get("endTimeUnixNano", 0)
-        duration_ms = (end - start) / 1_000_000 if start and end else 0.0
+        duration_ms = _duration_ms(span)
 
         # Status
         status_obj = span.get("status", {})
-        status = "error" if status_obj.get("code") == 2 else "ok"
+        status = "error" if status_obj.get("code") == 2 else "unknown" if status_obj.get("code") == 0 else "ok"
 
         traces.append(
             ToolCallTrace(
@@ -348,8 +353,8 @@ def parse_ml_api_spans(trace_data: dict) -> list[LLMAPICall]:
                     or _extract_attr(resource_attrs, "service.name")
                 )
 
-                # Provider: gen_ai.system (OTel convention) or infer from scope
-                provider = _extract_attr(attrs, "gen_ai.system")
+                # Current convention wins over its deprecated alias.
+                provider = _extract_attr(attrs, "gen_ai.provider.name") or _extract_attr(attrs, "gen_ai.system")
                 if not provider:
                     if "openai" in scope_name.lower():
                         provider = "openai"
@@ -391,9 +396,7 @@ def parse_ml_api_spans(trace_data: dict) -> list[LLMAPICall]:
                 )
 
                 # Duration
-                start = span.get("startTimeUnixNano", 0)
-                end = span.get("endTimeUnixNano", 0)
-                duration_ms = (end - start) / 1_000_000 if start and end else 0.0
+                duration_ms = _duration_ms(span)
 
                 # Status
                 status_obj = span.get("status", {})
@@ -609,7 +612,6 @@ def flag_vulnerable_tool_calls(
         return None
 
     for trace in traces:
-        tool_lower = trace.tool_name.lower()
         server_match = None
         package_match = None
         matched_cves: list[str] = []
@@ -624,9 +626,7 @@ def flag_vulnerable_tool_calls(
 
         # Check against vulnerable package names (prefer explicit package attr, then fuzzy tool-name match)
         for pkg_name, cves in vuln_packages.items():
-            explicit_match = trace.package_name and trace.package_name.lower() == pkg_name.lower()
-            fuzzy_match = pkg_name.lower() in tool_lower or tool_lower in pkg_name.lower()
-            if explicit_match or fuzzy_match:
+            if candidate_name_basis(tool=trace.tool_name, package=trace.package_name, package_name=pkg_name):
                 package_match = pkg_name
                 matched_cves.extend(cves)
                 break
@@ -641,7 +641,7 @@ def flag_vulnerable_tool_calls(
             flagged.append(
                 FlaggedCall(
                     trace=trace,
-                    reason="; ".join(reason_parts),
+                    reason="Name-based candidate: " + "; ".join(reason_parts),
                     severity="high" if server_match else "medium",
                     server=server_match[0] if server_match else trace.server_name,
                     package_name=package_match or trace.package_name,

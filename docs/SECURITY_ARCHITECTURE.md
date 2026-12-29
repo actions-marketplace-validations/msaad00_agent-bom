@@ -52,9 +52,10 @@ Cloud scanning never moves customer data out of the account. The contract:
 - **Agentless workload scanning stays in-account.** The AWS EBS side-scan
   (`src/agent_bom/cloud/side_scan.py`) snapshots a volume, attaches it to an
   in-account collector, reads package/filesystem metadata, and deletes the temp
-  snapshot and volume in a guaranteed `try/finally`. An orphan sweep recovers
-  any leftover temp resources (tagged by the scanner) after a hard crash, so a
-  failed run leaves nothing behind. No volume bytes leave the account.
+  snapshot and volume through ordered `try/finally` cleanup. Failed unmount,
+  detach or disk deletion retains dependent resources and reports incomplete
+  cleanup. AWS crash recovery requires operator reconciliation; generic tags
+  never authorize automatic orphan deletion. No volume bytes leave the account.
   Azure Managed Disk and GCP Persistent Disk adapters use the same durable
   ownership and cleanup contract through injected, already-authenticated SDK
   clients. Their provider resources and block bytes remain inside the target
@@ -158,7 +159,7 @@ For cross-agent correlation and the broader 8-detector protection engine, run `a
 | **CodeQL** | Semantic code analysis (Python + GitHub Actions) | Every PR |
 | **pip-audit** | Python dependency vulnerabilities | Every PR |
 | **npm audit** | npm dependency vulnerabilities (`ui/` + `sdks/typescript/`) | Every PR |
-| **OSV Scanner** | Lockfile vulnerability scanning | Every PR |
+| **OSV Scanner** | Lockfile vulnerability scanning; PRs and the merge queue fail on fixable findings the change introduces, while pushes to main, the nightly run and releases fail on any fixable finding | Every PR |
 | **Container scanner** | Filesystem vulnerability scanning (HIGH/CRITICAL) | Every PR |
 | **ClusterFuzzLite** | Fuzz testing (crash/OOM/timeout detection) | Every PR |
 | **Self-scan** | agent-bom scanning its own dependencies | Every release |
@@ -238,7 +239,7 @@ Every finding includes which compliance controls it violates — enabling teams 
 
 ## Vulnerability Disclosure
 
-Security vulnerabilities should be reported via [GitHub Security Advisories](https://github.com/msaad00/agent-bom/security/advisories/new) (private). See [SECURITY.md](../SECURITY.md) for the full policy.
+Security vulnerabilities should be reported via [GitHub Security Advisories](https://github.com/koda-ai-studio/agent-bom/security/advisories/new) (private). See [SECURITY.md](../SECURITY.md) for the full policy.
 
 For the planned independent runtime and control-plane assessment before `v1.0`,
 see [docs/PENTEST_READINESS.md](PENTEST_READINESS.md).

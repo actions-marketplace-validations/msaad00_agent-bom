@@ -1,37 +1,28 @@
 name: Publish to Registries
 
-# Auto-publishes to Smithery and ClawHub after a successful Release workflow.
-# Secrets needed (add via Settings → Secrets):
-#   SMITHERY_API_TOKEN  — Smithery service token (smithery.ai → API tokens)
-#   CLAWHUB_TOKEN       — ClawHub auth token (clawhub.ai → Settings)
-#
-# The protected external endpoint publishes RFC 9728/8414 OAuth discovery and
-# a static MCP server card.  Smithery reserves Authorization for that OAuth
-# flow; do not replace it with a required bearer-token config field.  The
-# release is only fresh when the catalog converges to the released tool count.
-# Optional vars:
-#   SMITHERY_MCP_URL    — Public Streamable HTTP MCP endpoint for Smithery
-# Optional secret:
-#   GLAMA_WEBHOOK_URL   — Glama rebuild webhook (POST JSON: ref, commit, version, dockerfile)
-
+# Publishes after a successful Release workflow and reconciles every
+# idempotent registry every six hours until the public surfaces match the
+# latest release contract. Scheduled ClawHub retries also recover a release
+# event displaced from GitHub's single pending concurrency slot.
+# Smithery publishing retired after its API, accounts, proxy, and CLI shut down
+# on 2026-10-31: https://www.smithery.ai/future . Do not send credentials or
+# create releases against the retired service. The direct MCP origin remains
+# authenticated and is verified by Deployment Freshness.
+# Secrets needed (add via Settings -> Secrets): CLAWHUB_TOKEN, GLAMA_API_KEY.
 on:
+  schedule:
+    - cron: "17 */6 * * *"
   workflow_run:
     workflows: ["Release"]
     types: [completed]
   workflow_dispatch:
-    inputs:
-      glama_repair:
-        description: >-
-          Fail the run if the Glama rebuild cannot be triggered. Opt in only when
-          repairing the Glama listing is the point of this run; an ordinary
-          re-publish should leave this off so an unconfigured third-party
-          webhook cannot block the other registries.
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-registries
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -40,13 +31,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event.workflow_run.conclusion == 'success' }}
     outputs:
       version: ${{ steps.release.outputs.version }}
       release_ref: ${{ steps.release.outputs.release_ref }}
       release_sha: ${{ steps.release.outputs.release_sha }}
       tool_count: ${{ steps.release.outputs.tool_count }}
-      smithery_oauth_ready: ${{ steps.release.outputs.smithery_oauth_ready }}
+      published_at: ${{ steps.release.outputs.published_at }}
+      publish_current: ${{ steps.release.outputs.publish_current }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,10 +59,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            # Manual repair always targets the latest published release. This
-            # workflow fans out to multiple registries, so accepting an older
-            # tag here could downgrade Smithery or ClawHub as a side effect.
+          if [ "$EVENT_NAME" != "workflow_run" ]; then
+            # Manual and scheduled reconciliation always target the latest
+            # published release. Accepting an older tag here could downgrade a
+            # registry as a side effect.
             RELEASE_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest")
             RELEASE_TAG=$(echo "$RELEASE_JSON" | jq -er '.tag_name')
             if [ "$(echo "$RELEASE_JSON" | jq -r '.draft != false')" = "true" ]; then
@@ -91,12 +83,18 @@ jobs:
               echo "::error::Successful Release workflow did not report a release commit"
               exit 1
             fi
+            LATEST_RELEASE_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+            if [ "$LATEST_RELEASE_TAG" != "$RELEASE_TAG" ]; then
+              echo "publish_current=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Skipping delayed ${RELEASE_TAG} registry event because ${LATEST_RELEASE_TAG} is already the latest published release"
+              exit 0
+            fi
           fi
 
           git fetch --force --no-tags origin \
             "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           RELEASE_SHA=$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$RELEASE_SHA" != "$HEAD_SHA" ]; then
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$RELEASE_SHA" != "$HEAD_SHA" ]; then
             echo "::error::Release tag and successful workflow commit do not match"
             exit 1
           fi
@@ -114,7 +112,7 @@ jobs:
           fi
           METRICS_JSON=$(git show "${RELEASE_SHA}:docs/PRODUCT_METRICS.json")
           METRICS_VERSION=$(echo "$METRICS_JSON" | jq -er '.version')
-          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er 'first(.metrics[] | select(.name == "MCP tools") | .value)')
+          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er '(first(.metrics[] | select(.name == "MCP default tools") | .value) // first(.metrics[] | select(.name == "MCP tools") | .value))')
           if [ "$METRICS_VERSION" != "$VERSION" ]; then
             echo "::error::Published release metrics version ${METRICS_VERSION} does not match ${VERSION}"
             exit 1
@@ -123,231 +121,28 @@ jobs:
             echo "::error::Published release metrics do not declare a positive MCP tool count"
             exit 1
           fi
-          if git show "${RELEASE_SHA}:src/agent_bom/mcp_server_metadata.py" \
-            | grep -Fq '"schemes": ["oauth2"] if auth_required else []'; then
-            SMITHERY_OAUTH_READY=true
-          else
-            SMITHERY_OAUTH_READY=false
+          PUBLISHED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.published_at // empty')
+          if ! echo "$PUBLISHED_AT" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+            echo "::error::Published release has no valid publish time"
+            exit 1
           fi
           {
+            echo "published_at=$PUBLISHED_AT"
+            echo "publish_current=true"
             echo "version=$VERSION"
             echo "release_ref=refs/tags/${RELEASE_TAG}"
             echo "release_sha=$RELEASE_SHA"
             echo "tool_count=$TOOL_COUNT"
-            echo "smithery_oauth_ready=$SMITHERY_OAUTH_READY"
           } >> "$GITHUB_OUTPUT"
 
-  smithery:
-    name: Publish to Smithery
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: Check Smithery configuration
-        id: smithery_config
-        env:
-          SMITHERY_API_TOKEN: ${{ secrets.SMITHERY_API_TOKEN }}
-          SMITHERY_MCP_URL: ${{ vars.SMITHERY_MCP_URL }}
-          SMITHERY_OAUTH_READY: ${{ needs.release.outputs.smithery_oauth_ready }}
-          REGISTRY_PUBLISH_REQUIRED: ${{ github.event_name == 'workflow_run' }}
-        run: |
-          require_or_skip() {
-            reason="$1"
-            if [ "$REGISTRY_PUBLISH_REQUIRED" = "true" ]; then
-              echo "::error::Smithery publication is required for an automatic forward release: ${reason}"
-              exit 1
-            fi
-            echo "::notice::${reason} — skipping Smithery for this manual repair run"
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          if [ "$SMITHERY_OAUTH_READY" != "true" ]; then
-            require_or_skip "Latest published release predates the OAuth-capable MCP server contract; publish the next forward release"
-          fi
-          if [ -z "${SMITHERY_MCP_URL:-}" ]; then
-            require_or_skip "SMITHERY_MCP_URL is not configured"
-          fi
-          case "$SMITHERY_MCP_URL" in
-            https://server.smithery.ai/*|http://server.smithery.ai/*)
-              require_or_skip "SMITHERY_MCP_URL points at Smithery's hosted proxy instead of agent-bom's upstream MCP origin; avoid publishing the proxy back to itself"
-              ;;
-          esac
-          if [ -z "${SMITHERY_API_TOKEN:-}" ]; then
-            require_or_skip "SMITHERY_API_TOKEN is not configured"
-          fi
-          echo "enabled=true" >> "$GITHUB_OUTPUT"
-
-      - name: Validate Smithery public server card
-        if: steps.smithery_config.outputs.enabled == 'true'
-        env:
-          SMITHERY_MCP_URL: ${{ vars.SMITHERY_MCP_URL }}
-          EXPECTED_TOOL_COUNT: ${{ needs.release.outputs.tool_count }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          SERVER_CARD_URL=$(python3 -c 'import sys; from urllib.parse import urlsplit, urlunsplit; p=urlsplit(sys.argv[1]); print(urlunsplit((p.scheme, p.netloc, "/.well-known/mcp/server-card.json", "", "")))' "$SMITHERY_MCP_URL")
-          for ATTEMPT in $(seq 1 12); do
-            if curl -fsS --connect-timeout 10 --max-time 30 "$SERVER_CARD_URL" -o /tmp/smithery-server-card.json && \
-              jq -e \
-                --arg version "$VERSION" \
-                --argjson tool_count "$EXPECTED_TOOL_COUNT" \
-                '.serverInfo.version == $version and (.authentication.required == true) and (.authentication.schemes | index("oauth2") != null) and (.tools | length) == $tool_count and all(.tools[]; (.name | type == "string") and (.inputSchema | type == "object"))' \
-                /tmp/smithery-server-card.json >/dev/null; then
-              echo "Smithery server card matches v${VERSION} with ${EXPECTED_TOOL_COUNT} live tool schemas"
-              exit 0
-            fi
-            echo "Smithery server card attempt ${ATTEMPT}/12 has not reached the released contract"
-            sleep 10
-          done
-          echo "::error::Smithery server card does not match the released version/tool/schema contract"
-          exit 1
-
-      - name: Check Smithery catalog parity
-        id: smithery_catalog
-        if: steps.smithery_config.outputs.enabled == 'true'
-        run: |
-          set -euo pipefail
-          echo "fresh=false" >> "$GITHUB_OUTPUT"
-          if ! curl -fsS --connect-timeout 10 --max-time 30 \
-              "https://api.smithery.ai/servers/agent-bom/agent-bom" \
-              -o /tmp/smithery-catalog.json; then
-            echo "::notice::Smithery catalog could not be read before publication; creating a release"
-            exit 0
-          fi
-          jq -S '[.tools[].name] | sort' /tmp/smithery-server-card.json > /tmp/smithery-expected-tool-names.json
-          jq -S '[.tools[].name] | sort' /tmp/smithery-catalog.json > /tmp/smithery-actual-tool-names.json
-          if cmp -s /tmp/smithery-expected-tool-names.json /tmp/smithery-actual-tool-names.json; then
-            TOOL_COUNT=$(jq -r '.tools | length' /tmp/smithery-catalog.json)
-            echo "fresh=true" >> "$GITHUB_OUTPUT"
-            echo "Smithery already exposes the released ${TOOL_COUNT}-tool catalog; skipping a duplicate deployment"
-          else
-            EXPECTED=$(jq -r 'length' /tmp/smithery-expected-tool-names.json)
-            ACTUAL=$(jq -r 'length' /tmp/smithery-actual-tool-names.json)
-            echo "Smithery catalog differs from the released contract (${ACTUAL}/${EXPECTED} tools); publishing a new deployment"
-          fi
-
-      - name: Publish to Smithery
-        id: smithery_publish
-        if: steps.smithery_config.outputs.enabled == 'true' && steps.smithery_catalog.outputs.fresh != 'true'
-        env:
-          SMITHERY_API_TOKEN: ${{ secrets.SMITHERY_API_TOKEN }}
-          SMITHERY_MCP_URL: ${{ vars.SMITHERY_MCP_URL }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          QUALIFIED_NAME="agent-bom%2Fagent-bom"
-          MCP_URL="${SMITHERY_MCP_URL}"
-
-          echo "Publishing agent-bom v${VERSION} to Smithery..."
-
-          # Retry up to 3 times with exponential backoff (handles transient 5xx)
-          for ATTEMPT in 1 2 3; do
-            HTTP_STATUS=$(curl -s --connect-timeout 10 --max-time 30 \
-              -o /tmp/smithery-response.json -w "%{http_code}" \
-              -X PUT "https://api.smithery.ai/servers/${QUALIFIED_NAME}/releases" \
-              -H "Authorization: Bearer ${SMITHERY_API_TOKEN}" \
-              -F "payload={
-                \"type\": \"external\",
-                \"upstreamUrl\": \"${MCP_URL}\"
-              }")
-
-            echo "Smithery attempt ${ATTEMPT}/3 — HTTP ${HTTP_STATUS}"
-
-            if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
-              echo "Smithery publish succeeded"
-              RELEASE_ID=$(jq -er '.deploymentId' /tmp/smithery-response.json)
-              echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
-              break
-            elif [ "$HTTP_STATUS" -eq 429 ] && [ "$ATTEMPT" -lt 3 ]; then
-              DELAY=$((ATTEMPT * 15))
-              echo "Rate limited — retrying in ${DELAY}s..."
-              sleep "$DELAY"
-            elif [ "$HTTP_STATUS" -ge 500 ] && [ "$ATTEMPT" -lt 3 ]; then
-              DELAY=$((ATTEMPT * 10))
-              echo "Server error — retrying in ${DELAY}s..."
-              sleep "$DELAY"
-            else
-              echo "::error::Smithery publish failed with HTTP ${HTTP_STATUS}"
-              # Log only error message, not full response (may contain auth context)
-              jq -r '.error // .message // "unknown error"' /tmp/smithery-response.json 2>/dev/null || echo "(non-JSON response)"
-              exit 1
-            fi
-          done
-
-      - name: Wait for Smithery release
-        id: smithery_release
-        if: steps.smithery_config.outputs.enabled == 'true' && steps.smithery_catalog.outputs.fresh != 'true'
-        env:
-          SMITHERY_API_TOKEN: ${{ secrets.SMITHERY_API_TOKEN }}
-          RELEASE_ID: ${{ steps.smithery_publish.outputs.release_id }}
-        run: |
-          set -euo pipefail
-          for ATTEMPT in $(seq 1 90); do
-            STATUS=$(curl -fsS --connect-timeout 10 --max-time 30 \
-              "https://api.smithery.ai/servers/agent-bom%2Fagent-bom/releases/${RELEASE_ID}" \
-              -H "Authorization: Bearer ${SMITHERY_API_TOKEN}" | jq -er '.status')
-            echo "Smithery release attempt ${ATTEMPT}/90 — ${STATUS}"
-            case "$STATUS" in
-              SUCCESS)
-                echo "scan_status=SUCCESS" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-              AUTH_REQUIRED)
-                echo "::notice::Smithery is waiting for publisher authorization; authorize the pending release in the Smithery UI"
-                ;;
-              FAILURE|FAILURE_SCAN|AUTH_TIMEOUT|CANCELLED|INTERNAL_ERROR)
-                echo "::error::Smithery release did not complete successfully (${STATUS})"
-                exit 1
-                ;;
-            esac
-            sleep 10
-          done
-          echo "::error::Smithery release did not finish within 15 minutes; authorize the pending release in the Smithery UI and re-run this workflow"
-          exit 1
-
-      - name: Verify Smithery catalog inventory
-        if: steps.smithery_config.outputs.enabled == 'true'
-        env:
-          EXPECTED_TOOL_COUNT: ${{ needs.release.outputs.tool_count }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          for ATTEMPT in $(seq 1 12); do
-            if curl -fsS --connect-timeout 10 --max-time 30 \
-                "https://api.smithery.ai/servers/agent-bom/agent-bom" \
-                -o /tmp/smithery-catalog.json; then
-              jq -S '[.tools[].name] | sort' /tmp/smithery-catalog.json > /tmp/smithery-actual-tool-names.json
-              ACTUAL=$(jq -r 'length' /tmp/smithery-actual-tool-names.json)
-            else
-              ACTUAL=unavailable
-            fi
-            if [ "$ACTUAL" = "$EXPECTED_TOOL_COUNT" ] && \
-              cmp -s /tmp/smithery-expected-tool-names.json /tmp/smithery-actual-tool-names.json; then
-              echo "Smithery catalog exposes all ${ACTUAL} tools for v${VERSION}"
-              exit 0
-            fi
-            echo "Smithery catalog attempt ${ATTEMPT}/12 does not match the released ${EXPECTED_TOOL_COUNT}-tool name set (actual=${ACTUAL})"
-            sleep 10
-          done
-          echo "::error::Smithery catalog did not converge to the released ${EXPECTED_TOOL_COUNT}-tool name set"
-          exit 1
-
   glama:
-    name: Trigger Glama Rebuild
+    name: Verify Glama Directory
     needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      actions: read
       contents: read
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ needs.release.outputs.publish_current == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event.workflow_run.conclusion == 'success') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -362,69 +157,67 @@ jobs:
       - name: Verify Glama build manifest
         run: python scripts/check_glama_listing.py --verify-manifest --git-ref "${{ needs.release.outputs.release_sha }}"
 
-      - name: Trigger Glama rebuild
-        id: glama_trigger
+      - name: Extract immutable release tool contract
+        run: >-
+          python scripts/check_glama_listing.py
+          --write-tool-names /tmp/glama-expected-tool-names.json
+          --git-ref "${{ needs.release.outputs.release_sha }}"
+
+      - name: Export published release schemas for Glama
         env:
-          GLAMA_WEBHOOK_URL: ${{ secrets.GLAMA_WEBHOOK_URL }}
-          GLAMA_REPAIR: ${{ inputs.glama_repair }}
-          REGISTRY_PUBLISH_REQUIRED: ${{ github.event_name == 'workflow_run' }}
-          RELEASE_REF: ${{ needs.release.outputs.release_ref }}
-          RELEASE_SHA: ${{ needs.release.outputs.release_sha }}
-          VERSION: ${{ needs.release.outputs.version }}
-          GLAMA_DOCKERFILE: integrations/glama/Dockerfile
+          EXPECTED_VERSION: ${{ needs.release.outputs.version }}
         run: |
-          set -u
-
-          fail_or_warn() {
-            local message="$1"
-            echo "rebuild_triggered=false" >> "$GITHUB_OUTPUT"
-            if [ "$REGISTRY_PUBLISH_REQUIRED" = "true" ] || [ "$GLAMA_REPAIR" = "true" ]; then
-              echo "::error::Required Glama publication ${message}"
-              return 1
-            fi
-            echo "::warning::Automatic Glama rebuild ${message}; the freshness issue will remain open"
-            return 0
-          }
-
-          if [ -z "$GLAMA_WEBHOOK_URL" ]; then
-            echo "Release pin for Glama: ${RELEASE_REF} (${RELEASE_SHA:0:7}) dockerfile=${GLAMA_DOCKERFILE}"
-            echo "To enable instant rebuild, set GLAMA_WEBHOOK_URL as a repository Actions secret"
-            fail_or_warn "failed because GLAMA_WEBHOOK_URL is not configured. No Glama rebuild was triggered"
-            exit $?
-          fi
-          PAYLOAD=$(jq -n \
-            --arg ref "$RELEASE_REF" \
-            --arg commit "$RELEASE_SHA" \
-            --arg version "$VERSION" \
-            --arg dockerfile "$GLAMA_DOCKERFILE" \
-            '{ref: $ref, commit: $commit, version: $version, dockerfile: $dockerfile}')
-          echo "Triggering Glama rebuild for ${RELEASE_REF} (${RELEASE_SHA:0:7}) using ${GLAMA_DOCKERFILE}"
-          if ! HTTP_STATUS=$(curl -s --connect-timeout 10 --max-time 30 \
-              -o /dev/null -w "%{http_code}" \
-              -H "Content-Type: application/json" \
-              -d "$PAYLOAD" \
-              -X POST "$GLAMA_WEBHOOK_URL"); then
-            fail_or_warn "request failed before an HTTP response was received"
-            exit $?
-          fi
-          if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
-            echo "rebuild_triggered=true" >> "$GITHUB_OUTPUT"
-            echo "Glama rebuild triggered successfully"
-          else
-            fail_or_warn "returned HTTP ${HTTP_STATUS}"
-            exit $?
-          fi
+          git show "${{ needs.release.outputs.release_sha }}:uv.lock" > "$RUNNER_TEMP/release.lock"
+          python scripts/export_release_mcp_contract.py \
+            --release-lock "$RUNNER_TEMP/release.lock" \
+            --expected "$EXPECTED_VERSION" \
+            --expected-tool-names-file /tmp/glama-expected-tool-names.json \
+            --out /tmp/glama-expected-tool-contract.json
 
       - name: Verify Glama listing freshness
         env:
+          GLAMA_API_KEY: ${{ secrets.GLAMA_API_KEY }}
+          GLAMA_LISTING_URL: ${{ vars.GLAMA_LISTING_URL }}
+          GLAMA_API_URL: ${{ vars.GLAMA_API_URL }}
+          GLAMA_SCHEMA_URL: ${{ vars.GLAMA_SCHEMA_URL }}
+          GLAMA_DIAGNOSTICS_DIR: ${{ runner.temp }}/glama-response
           EXPECTED_VERSION: ${{ needs.release.outputs.version }}
           EXPECTED_TOOL_COUNT: ${{ needs.release.outputs.tool_count }}
+          RELEASE_PUBLISHED_AT: ${{ needs.release.outputs.published_at }}
+          # Glama rebuilds from the linked repository on its own schedule. A
+          # stale or unreachable listing inside this window after the release is
+          # provider sync lag (warning); after it, a real failure that pages.
+          GLAMA_SYNC_GRACE_HOURS: "72"
         run: |
+          set -euo pipefail
+          STATUS=0
           python scripts/check_glama_listing.py \
             --expected "$EXPECTED_VERSION" \
             --expected-tool-count "$EXPECTED_TOOL_COUNT" \
+            --expected-tool-names-file /tmp/glama-expected-tool-names.json \
+            --expected-tool-contract-file /tmp/glama-expected-tool-contract.json \
+            --release-published-at "$RELEASE_PUBLISHED_AT" \
+            --provider-sync-grace-hours "$GLAMA_SYNC_GRACE_HOURS" \
             --retries 6 \
-            --delay-seconds 30
+            --delay-seconds 30 || STATUS=$?
+          if [ "$STATUS" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$STATUS" -eq 3 ]; then
+            echo "::warning::Glama has not synchronized v${EXPECTED_VERSION} yet (provider-side, within the ${GLAMA_SYNC_GRACE_HOURS}h grace after release). This workflow retries every six hours. For an immediate refresh, use Sync Server in the Glama admin interface."
+            exit 0
+          fi
+          echo "::error::Glama has not synchronized the exact released catalog ${GLAMA_SYNC_GRACE_HOURS}h after release. Glama syncs linked GitHub repositories automatically at least daily, so this is no longer routine lag: use Sync Server in the Glama admin interface, check the Glama build log for integrations/glama/Dockerfile, then rerun this verification."
+          exit 1
+
+      - name: Retain failed public Glama responses
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: glama-failure-evidence
+          path: ${{ runner.temp }}/glama-response/
+          retention-days: 7
+          if-no-files-found: ignore
 
   clawhub:
     name: Publish to ClawHub
@@ -433,7 +226,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ needs.release.outputs.publish_current == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event.workflow_run.conclusion == 'success') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

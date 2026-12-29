@@ -21,7 +21,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from agent_bom.security import sanitize_error, sanitize_text
+from agent_bom.redaction.log_values import sanitize_log_value
+from agent_bom.security import sanitize_error
 from agent_bom.ticketing.connection_store import TicketingStore, TicketLink, get_ticketing_store
 from agent_bom.ticketing.factory import build_transport
 from agent_bom.ticketing.models import (
@@ -91,12 +92,12 @@ def _resolve_project(record: TicketingConnectionRecord, project: str) -> str:
 
 
 def _decrypt(record: TicketingConnectionRecord) -> str:
-    from agent_bom.api.connection_crypto import ConnectionSecretError, decrypt_secret
+    from agent_bom.api.stored_secrets.binding import TICKETING_CONNECTION, ConnectionSecretError, open_stored_secret
 
     if not record.secret_encrypted:
         return ""
     try:
-        return decrypt_secret(record.secret_encrypted)
+        return open_stored_secret(record.secret_encrypted, kind=TICKETING_CONNECTION, tenant_id=record.tenant_id, record_id=record.id)
     except ConnectionSecretError as exc:
         raise TicketingError(
             "The ticketing connection secret could not be accessed. Reconnect the ITSM connection.",
@@ -155,7 +156,7 @@ async def create_ticket_for_finding(
         logger.warning("Ticketing create failed for connection %s", record.id)
         raise TicketingError(_safe_detail(exc), code="transport_error") from exc
     finally:
-        secret = ""  # drop the plaintext reference
+        del secret  # drop the plaintext reference
 
     link.external_id = ref.external_id
     link.key = ref.key
@@ -207,10 +208,10 @@ async def sync_ticket_status(
         status = await transport.get_status(ref)
     except Exception as exc:  # noqa: BLE001
         _audit("ticketing.sync", actor=actor, tenant_id=tenant_id, connection=record, outcome="failure")
-        logger.warning("Ticketing status sync failed for ticket %s", sanitize_text(ticket_id, max_len=200))
+        logger.warning("Ticketing status sync failed for ticket %s", sanitize_log_value(ticket_id))
         raise TicketingError(_safe_detail(exc), code="transport_error") from exc
     finally:
-        secret = ""
+        del secret
 
     link.status = status.value
     link.updated_at = _now()

@@ -1,8 +1,7 @@
 """CIS Snowflake Benchmark v1.0 — live account checks.
 
 Runs read-only SQL queries against Snowflake ACCOUNT_USAGE and SHOW commands
-to evaluate security posture against the CIS Snowflake Foundations Benchmark.
-Each check returns pass/fail with evidence.
+to return control status and evidence for the CIS Snowflake Foundations Benchmark.
 
 Required privileges (all read-only):
     IMPORTED PRIVILEGES on SNOWFLAKE database (for ACCOUNT_USAGE schema)
@@ -23,88 +22,17 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from agent_bom.security import sanitize_text
 
-from .aws_cis_benchmark import CheckStatus, CISCheckResult
+from .aws_cis_benchmark import CheckStatus, CISCheckResult, not_applicable_if_empty
 from .base import CloudDiscoveryError
+from .cis_read_errors import read_error_label
 from .normalization import coerce_truthy as _sf_truthy
+from .snowflake_cis_report import SnowflakeCISReport
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class SnowflakeCISReport:
-    """Aggregated CIS Snowflake Benchmark results."""
-
-    benchmark_version: str = "1.0"
-    checks: list[CISCheckResult] = field(default_factory=list)
-    account: str = ""
-    source_health: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    @property
-    def passed(self) -> int:
-        return sum(1 for c in self.checks if c.status == CheckStatus.PASS)
-
-    @property
-    def failed(self) -> int:
-        return sum(1 for c in self.checks if c.status == CheckStatus.FAIL)
-
-    @property
-    def errored(self) -> int:
-        return sum(1 for c in self.checks if c.status == CheckStatus.ERROR)
-
-    @property
-    def not_applicable(self) -> int:
-        return sum(1 for c in self.checks if c.status == CheckStatus.NOT_APPLICABLE)
-
-    @property
-    def evaluated(self) -> int:
-        return self.passed + self.failed
-
-    @property
-    def total(self) -> int:
-        return len(self.checks)
-
-    @property
-    def pass_rate(self) -> float:
-        return (self.passed / self.evaluated * 100) if self.evaluated else 0.0
-
-    def to_dict(self) -> dict:
-        from agent_bom.cloud.benchmark_manifests import benchmark_manifest
-        from agent_bom.mitre_attack import tag_cis_check
-
-        return {
-            "benchmark": "CIS Snowflake Foundations",
-            "benchmark_version": self.benchmark_version,
-            "benchmark_manifest": benchmark_manifest("snowflake"),
-            "account": self.account,
-            "pass_rate": round(self.pass_rate, 1),
-            "passed": self.passed,
-            "failed": self.failed,
-            "errored": self.errored,
-            "not_applicable": self.not_applicable,
-            "evaluated": self.evaluated,
-            "total": self.total,
-            "source_health": self.source_health,
-            "checks": [
-                {
-                    "check_id": c.check_id,
-                    "title": c.title,
-                    "status": c.status.value,
-                    "severity": c.severity,
-                    "evidence": c.evidence,
-                    "resource_ids": c.resource_ids,
-                    "recommendation": c.recommendation,
-                    "remediation": c.remediation,
-                    "cis_section": c.cis_section,
-                    "attack_techniques": tag_cis_check(c),
-                }
-                for c in self.checks
-            ],
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +75,17 @@ def _live_password_policies(cursor: Any) -> list[dict[str, Any]]:
             }
         )
     return live
+
+
+def _password_policy_rows(cursor: Any, result: CISCheckResult, key: str) -> list[dict[str, Any]]:
+    """Live password policies for a 1.x check: FAIL *result* when none exist; reject rows missing *key*."""
+    rows = _live_password_policies(cursor)
+    if not rows:
+        result.status = CheckStatus.FAIL
+        result.evidence = "No password policies configured."
+    elif any(row.get(key) is None for row in rows):
+        raise ValueError(f"Snowflake password-policy description omitted {key.upper()}")
+    return rows
 
 
 # ACCOUNT_USAGE has no universal ingestion watermark. Snapshot-style sources
@@ -374,6 +313,7 @@ def _check_1_1(cursor: Any) -> CISCheckResult:
         result.resource_ids = no_mfa[:20]
     else:
         result.evidence = f"All {len(rows)} password-authenticated users have MFA enabled."
+        not_applicable_if_empty(result, len(rows), "password-authenticated user")
     return result
 
 
@@ -387,14 +327,9 @@ def _check_1_2(cursor: Any) -> CISCheckResult:
         cis_section=_AUTH_SECTION,
         recommendation="Set password policy: CREATE OR REPLACE PASSWORD POLICY ... PASSWORD_MIN_LENGTH = 14;",
     )
-    rows = _live_password_policies(cursor)
+    rows = _password_policy_rows(cursor, result, "password_min_length")
     if not rows:
-        result.status = CheckStatus.FAIL
-        result.evidence = "No password policies configured."
         return result
-
-    if any(row.get("password_min_length") is None for row in rows):
-        raise ValueError("Snowflake password-policy description omitted PASSWORD_MIN_LENGTH")
 
     weak = [r for r in rows if int(r.get("password_min_length") or 0) < 14]
     if weak:
@@ -463,14 +398,9 @@ def _check_1_5(cursor: Any) -> CISCheckResult:
         cis_section=_AUTH_SECTION,
         recommendation="Set password policy: CREATE OR REPLACE PASSWORD POLICY ... PASSWORD_HISTORY = 24;",
     )
-    rows = _live_password_policies(cursor)
+    rows = _password_policy_rows(cursor, result, "password_history")
     if not rows:
-        result.status = CheckStatus.FAIL
-        result.evidence = "No password policies configured."
         return result
-
-    if any(row.get("password_history") is None for row in rows):
-        raise ValueError("Snowflake password-policy description omitted PASSWORD_HISTORY")
 
     weak = [r for r in rows if int(r.get("password_history", 0) or 0) < 24]
     if weak:
@@ -492,14 +422,9 @@ def _check_1_6(cursor: Any) -> CISCheckResult:
         cis_section=_AUTH_SECTION,
         recommendation="Set password policy: CREATE OR REPLACE PASSWORD POLICY ... PASSWORD_MAX_AGE_DAYS = 90;",
     )
-    rows = _live_password_policies(cursor)
+    rows = _password_policy_rows(cursor, result, "password_max_age_days")
     if not rows:
-        result.status = CheckStatus.FAIL
-        result.evidence = "No password policies configured."
         return result
-
-    if any(row.get("password_max_age_days") is None for row in rows):
-        raise ValueError("Snowflake password-policy description omitted PASSWORD_MAX_AGE_DAYS")
 
     weak = [r for r in rows if int(r.get("password_max_age_days", 0) or 0) == 0 or int(r.get("password_max_age_days", 0) or 0) > 90]
     if weak:
@@ -632,6 +557,7 @@ def _check_3_2(cursor: Any) -> CISCheckResult:
         result.evidence += ". Review these shares for unauthorized consumers."
     else:
         result.evidence = "No outbound data shares configured."
+        not_applicable_if_empty(result, len(rows), "outbound data share")
     return result
 
 
@@ -829,7 +755,24 @@ def run_benchmark(
             raise CloudDiscoveryError(f"Could not connect to Snowflake: {exc}")
 
     report = SnowflakeCISReport(account=resolved_account)
+    try:
+        _run_checks(conn.cursor(), report, checks)
+    finally:
+        # Only close a connection we opened; an injected (brokered) one is the
+        # caller's to close.
+        if owns_conn:
+            conn.close()
 
+    # Structured remediation per #665.
+    from agent_bom.cloud.cis_remediation import attach_all
+
+    attach_all(report, cloud="snowflake")
+
+    return report
+
+
+def _run_checks(cursor: Any, report: SnowflakeCISReport, checks: list[str] | None) -> None:
+    """Preflight the selected ACCOUNT_USAGE sources, then run each selected check into *report*."""
     all_checks: list[tuple[str, Callable[..., CISCheckResult]]] = [
         ("1.1", _check_1_1),
         ("1.2", _check_1_2),
@@ -846,45 +789,32 @@ def run_benchmark(
         ("5.1", _check_5_1),
         ("5.2", _check_5_2),
     ]
+    selected_ids = {check_id for check_id, _check_fn in all_checks if not checks or check_id in checks}
+    selected_sources = {_CHECK_SOURCES[check_id] for check_id in selected_ids if check_id in _CHECK_SOURCES}
+    report.source_health = {source: _preflight_account_usage_source(cursor, source) for source in sorted(selected_sources)}
+    for check_id, check_fn in all_checks:
+        if checks and check_id not in checks:
+            continue
+        source = _CHECK_SOURCES.get(check_id)
+        if source is not None and not report.source_health[source]["usable"]:
+            report.checks.append(_source_error_result(check_id, source, report.source_health[source]))
+            continue
+        report.checks.append(_run_check(cursor, check_id, check_fn))
 
+
+def _run_check(cursor: Any, check_id: str, check_fn: Callable[..., CISCheckResult]) -> CISCheckResult:
+    """Run one check, converting an unexpected query failure into an ERROR result."""
     try:
-        cursor = conn.cursor()
-        selected_ids = {check_id for check_id, _check_fn in all_checks if not checks or check_id in checks}
-        selected_sources = {_CHECK_SOURCES[check_id] for check_id in selected_ids if check_id in _CHECK_SOURCES}
-        report.source_health = {source: _preflight_account_usage_source(cursor, source) for source in sorted(selected_sources)}
-        for check_id, check_fn in all_checks:
-            if checks and check_id not in checks:
-                continue
-            source = _CHECK_SOURCES.get(check_id)
-            if source is not None and not report.source_health[source]["usable"]:
-                report.checks.append(_source_error_result(check_id, source, report.source_health[source]))
-                continue
-            try:
-                check_result = check_fn(cursor)
-                report.checks.append(check_result)
-            except Exception as exc:
-                logger.warning("CIS Snowflake check %s failed: %s", check_id, sanitize_text(exc))
-                # Own-worded catalog title only — never docstring-derived text,
-                # which would reproduce the copyrighted CIS house-style title.
-                error_metadata = _CHECK_ERROR_METADATA.get(check_id)
-                report.checks.append(
-                    CISCheckResult(
-                        check_id=check_id,
-                        title=error_metadata[0] if error_metadata else f"Check {check_id} could not be evaluated",
-                        status=CheckStatus.ERROR,
-                        severity="unknown",
-                        evidence=f"Query error: {exc}",
-                    )
-                )
-    finally:
-        # Only close a connection we opened; an injected (brokered) one is the
-        # caller's to close.
-        if owns_conn:
-            conn.close()
-
-    # Structured remediation per #665.
-    from agent_bom.cloud.cis_remediation import attach_all
-
-    attach_all(report, cloud="snowflake")
-
-    return report
+        return check_fn(cursor)
+    except Exception as exc:
+        logger.warning("CIS Snowflake check %s failed: %s", check_id, sanitize_text(exc))
+        # Own-worded catalog title only — never docstring-derived text,
+        # which would reproduce the copyrighted CIS house-style title.
+        error_metadata = _CHECK_ERROR_METADATA.get(check_id)
+        return CISCheckResult(
+            check_id=check_id,
+            title=error_metadata[0] if error_metadata else f"Check {check_id} could not be evaluated",
+            status=CheckStatus.ERROR,
+            severity="unknown",
+            evidence=f"Query error: {read_error_label(exc)}",
+        )

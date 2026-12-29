@@ -240,7 +240,16 @@ def test_every_postgres_store_guards_runtime_schema_ddl() -> None:
     runtime_schema_files = list((ROOT / "src" / "agent_bom" / "api").glob("postgres*.py"))
     runtime_schema_files.extend(
         ROOT / "src" / "agent_bom" / "api" / name
-        for name in ("idempotency_store.py", "middleware.py", "proxy_replay_store.py", "shared_auth_state.py")
+        for name in (
+            "idempotency_store.py",
+            "lifecycle_store.py",
+            "middleware.py",
+            "rate_limit_store.py",
+            "proxy_replay_store.py",
+            "shared_auth_state.py",
+            "auth_failure_store.py",
+            "storage/gateway_delivery.py",
+        )
     )
     runtime_schema_files.append(ROOT / "src" / "agent_bom" / "cloud" / "runtime_workload_evidence_store.py")
     runtime_schema_files.append(ROOT / "src" / "agent_bom" / "ticketing" / "postgres_store.py")
@@ -279,31 +288,71 @@ def test_postgres_baseline_strips_demotable_owner_and_skips_bootstrap_role() -> 
 def test_migration_schema_covers_every_runtime_postgres_table_and_component() -> None:
     api_root = ROOT / "src" / "agent_bom" / "api"
     runtime_paths = list(api_root.glob("postgres*.py"))
+    runtime_paths.append(api_root / "source_postgres.py")
     runtime_paths.extend(
         api_root / name
         for name in (
             "hub_reference_store.py",
             "idempotency_store.py",
             "middleware.py",
+            "rate_limit_store.py",
             "proxy_replay_store.py",
+            "report_job_store.py",
+            "export_destination_store.py",
+            "storage/export_schedules.py",
+            "storage/gateway_delivery.py",
+            "lifecycle_store.py",
             "shared_auth_state.py",
+            "auth_failure_store.py",
         )
     )
+    runtime_paths.extend(_sql_layer_bootstrap_modules())
     runtime_paths.append(ROOT / "src" / "agent_bom" / "cloud" / "runtime_workload_evidence_store.py")
+    runtime_paths.append(ROOT / "src" / "agent_bom" / "cloud" / "side_scan_lifecycle_postgres.py")
     runtime_paths.append(ROOT / "src" / "agent_bom" / "ticketing" / "postgres_store.py")
+    runtime_paths.append(ROOT / "src" / "agent_bom" / "mcp_tools" / "result_store.py")
+    runtime_paths.append(ROOT / "src" / "agent_bom" / "connectors" / "endpoints" / "store.py")
     runtime_source = "\n".join(path.read_text() for path in runtime_paths)
     migration_sql = (ROOT / "deploy" / "supabase" / "postgres" / "runtime-schema.sql").read_text()
-    baseline_sql = (ROOT / "deploy" / "supabase" / "postgres" / "init.sql").read_text()
+    authority_sql = _schema_authority_sql()
 
-    runtime_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+([a-z_]+)", runtime_source, re.IGNORECASE))
-    migrated_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+([a-z_]+)", baseline_sql + migration_sql, re.IGNORECASE))
+    runtime_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+(?:public\.)?([a-z_]+)", runtime_source, re.IGNORECASE))
+    migrated_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+(?:public\.)?([a-z_]+)", authority_sql, re.IGNORECASE))
     assert runtime_tables - migrated_tables == set()
 
-    components = set(re.findall(r'ensure_postgres_schema_version\(conn,\s*"([^"]+)"', runtime_source))
+    components = set(re.findall(r'(?:ensure_postgres_schema_version\(\w+,\s*|\.bootstrap\(\s*)"([^"]+)"', runtime_source))
     components.add("proxy_replay_log")
-    marker_section = migration_sql.split("-- Readiness markers: deliberately last.", 1)[1]
-    assert components == set(re.findall(r"'([a-z_]+)'", marker_section))
+    from agent_bom.api.storage.registry_schema import REGISTRY_TABLES
+
+    components.update(REGISTRY_TABLES)
+    # Additive revisions own new components; replaying or modifying the old
+    # baseline must not be required just to make this guard recognize them.
+    marker_sections = re.findall(
+        r"INSERT INTO control_plane_schema_versions\s*\([^)]*\)(.*?)ON CONFLICT",
+        authority_sql,
+        re.IGNORECASE | re.DOTALL,
+    )
+    assert components == set(re.findall(r"'([a-z_]+)'", "\n".join(marker_sections)))
     assert migration_sql.rfind("INSERT INTO control_plane_schema_versions") > migration_sql.rfind("CREATE TABLE")
+
+
+def _sql_layer_bootstrap_modules() -> list[Path]:
+    """Stores on the shared SQL layer, found by their ``.bootstrap("component", ...)`` call.
+
+    Discovered rather than listed so a domain moved onto the layer is covered
+    without editing this file.
+    """
+    layer = SRC / "agent_bom" / "api" / "storage" / "sql.py"
+    return [
+        path
+        for path in sorted((SRC / "agent_bom").rglob("*.py"))
+        if path != layer and "agent_bom.api.storage.sql" in (text := path.read_text()) and re.search(r'\.bootstrap\(\s*"[a-z_]+"', text)
+    ]
+
+
+def test_sql_layer_stores_are_discovered_for_the_schema_guard() -> None:
+    discovered = {path.name for path in _sql_layer_bootstrap_modules()}
+    assert {"tenant_quota_store.py", "tenant_graph_retention_store.py"} <= discovered
 
 
 def _rls_forced_tables(sql: str) -> set[str]:
@@ -348,6 +397,67 @@ def test_every_tenant_columned_relation_forces_row_level_security() -> None:
     assert sorted(tenant_tables - policied) == []
 
 
+# Tenant tables created outside ``init.sql`` whose isolation the static DDL scan
+# below does not see (some are protected when a store starts, through
+# ``_ensure_tenant_rls``). ``tests/test_postgres_tenant_rls_catalog.py`` proves
+# every one of them forces RLS on a live migrated database. The list only shrinks: a new tenant table must ship
+# FORCE ROW LEVEL SECURITY and a ``<table>_tenant_isolation`` policy in its DDL.
+_NOT_PROVEN_BY_DDL = frozenset(
+    {
+        "access_review_campaigns",
+        "access_review_items",
+        "agent_conditional_access_policies",
+        "agent_identities",
+        "agent_identity_jit_grants",
+        "ai_finding_assessments",
+        "ai_system_blueprint_versions",
+        "ai_system_blueprints",
+        "ai_triage_runs",
+        "audit_chain_checkpoint",
+        "cloud_connections",
+        "compliance_hub_findings",
+        "control_plane_sources",
+        "credential_refs",
+        "endpoint_agent_bindings",
+        "endpoint_connections",
+        "endpoint_devices",
+        "endpoint_sync_events",
+        "endpoint_syncs",
+        "gateway_activity_events",
+        "gateway_activity_sequences",
+        "gateway_activity_tombstones",
+        "governance_audit_log",
+        "hub_cve_intel",
+        "hub_findings_current",
+        "hub_findings_current_observations",
+        "hub_framework_refs",
+        "model_provider_keys",
+        "model_virtual_keys",
+        "operator_advisories",
+        "operator_advisory_rematch_state",
+        "proxy_replay_log",
+        "risk_campaign_workflows",
+        "runtime_observations",
+        "runtime_sessions",
+        "scim_groups",
+        "scim_users",
+        "tenant_graph_retention_overrides",
+        "tenant_quota_overrides",
+        "tenant_score_config_overrides",
+    }
+)
+
+
+def test_every_migration_owned_tenant_table_forces_row_level_security() -> None:
+    """The ``init.sql`` guard above misses tables that runtime-schema.sql and migrations create."""
+    authority_sql = _schema_authority_sql()
+    tenant_tables = {table for table, columns in _columns_by_table(authority_sql).items() if {"tenant_id", "team_id"} & columns}
+    assert "scan_finding_digests" in tenant_tables, "the derivation no longer sees migration-owned tables"
+    protected = _rls_forced_tables(authority_sql) & _tenant_isolation_policied_tables(authority_sql)
+    assert sorted(tenant_tables - protected - _NOT_PROVEN_BY_DDL) == []
+    assert sorted(_NOT_PROVEN_BY_DDL & protected) == [], "now proven by DDL: remove from _NOT_PROVEN_BY_DDL"
+
+
 def test_teams_isolation_policy_is_keyed_on_team_id() -> None:
     """The FK root's policy must compare ``team_id``, not a ``tenant_id`` column."""
     sql = _read_sql_source(POSTGRES_DIR / "init.sql")
@@ -376,12 +486,14 @@ def test_migration_schema_uses_the_runtime_rls_contract_and_exact_dml_columns() 
         assert required_fragment in sql
 
 
-def test_runtime_events_manifest_is_v2_and_includes_gateway_activity_tables() -> None:
+def test_runtime_events_manifest_is_v4_and_includes_native_history_and_gateway_activity() -> None:
     component = next(item for item in CONTROL_PLANE_SCHEMA_COMPONENTS if item.component == "runtime_events")
-    assert component.version == 2
+    assert component.version == 4
     assert set(component.tables) == {
         "runtime_observations",
         "runtime_sessions",
+        "runtime_trace_imports",
+        "runtime_observation_revisions",
         "gateway_activity_events",
         "gateway_activity_sequences",
         "gateway_activity_tombstones",
@@ -443,3 +555,26 @@ def test_migration_authority_declares_every_column_the_postgres_stores_use() -> 
     migrated = _migration_authority_columns()
     missing = {f"{label}:{table.name}": sorted(set(table.columns) - migrated.get(table.name, set())) for label, table in declared}
     assert {key: value for key, value in missing.items() if value} == {}
+
+
+def test_managed_identity_agent_lookup_is_in_migration_authority() -> None:
+    assert "agent_id" in _migration_authority_columns()["agent_identities"]
+
+
+def test_managed_identity_store_rejects_stale_migrated_schema(monkeypatch) -> None:
+    import pytest
+
+    from agent_bom.api.postgres_agent_identity import PostgresAgentIdentityStore
+
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://agent_bom_app@postgres/agent_bom")
+    connection = _Connection()
+    with pytest.raises(RuntimeError, match="version 3 is required"):
+        PostgresAgentIdentityStore(pool=_Pool(connection))
+    assert len(connection.statements) == 1
+
+
+def test_graph_manifest_matches_required_postgres_schema_version() -> None:
+    from agent_bom.api.postgres_graph import _GRAPH_STORAGE_SCHEMA_VERSION
+
+    graph = next(component for component in CONTROL_PLANE_SCHEMA_COMPONENTS if component.component == "graph")
+    assert graph.version == _GRAPH_STORAGE_SCHEMA_VERSION

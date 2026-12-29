@@ -6,6 +6,7 @@ a model string reference, an API key, or a deprecated model call.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -97,6 +98,8 @@ class AIComponentReport:
     deprecated_models: list[AIComponent] = field(default_factory=list)
     api_keys: list[AIComponent] = field(default_factory=list)  # hardcoded keys
     framework_agents: list[dict] = field(default_factory=list)  # non-MCP agent framework relationships
+    eval_suites: list[dict] = field(default_factory=list)  # eval harness suites read from project files
+    eval_coverage: Optional[dict] = None  # what the eval-suite search covered; None when it did not run
     scan_paths: list[str] = field(default_factory=list)
     files_scanned: int = 0
     warnings: list[str] = field(default_factory=list)
@@ -139,6 +142,8 @@ class AIComponentReport:
             "deprecated_models": [c.to_dict() for c in self.deprecated_models],
             "api_keys": [c.to_dict() for c in self.api_keys],
             "framework_agents": list(self.framework_agents),
+            "eval_suites": list(self.eval_suites),
+            "eval_coverage": dict(self.eval_coverage) if self.eval_coverage else None,
             "scan_paths": list(self.scan_paths),
             "files_scanned": self.files_scanned,
             "warnings": list(self.warnings),
@@ -148,9 +153,36 @@ class AIComponentReport:
                 "deprecated_models": len(self.deprecated_models),
                 "api_keys": len(self.api_keys),
                 "framework_agents": len(self.framework_agents),
+                "eval_suites": len(self.eval_suites),
                 "unique_sdks": sorted(self.unique_sdks),
                 "unique_models": sorted(self.unique_models),
                 "by_language": {lang: len(items) for lang, items in self.by_language.items()},
                 "by_type": {component_type.value: len(items) for component_type, items in self.by_type.items()},
             },
         }
+
+
+@dataclass(frozen=True)
+class SDKPattern:
+    """A single SDK import detection pattern."""
+
+    regex: re.Pattern[str]
+    name: str  # canonical SDK name
+    component_type: AIComponentType
+    package_name: str  # package manager name for CVE linking
+    ecosystem: str  # pypi, npm, cargo, go, maven, nuget, rubygems
+    language: str  # python, javascript, java, go, rust, ruby
+    # Python import root the regex matches; set when a same-named local module
+    # could shadow the SDK and the match must be backed by a declared package.
+    import_root: str = ""
+
+
+@dataclass(frozen=True)
+class ModelPattern:
+    """A model string reference pattern."""
+
+    regex: re.Pattern[str]
+    provider: str  # openai, anthropic, google, meta, etc.
+    deprecated: bool = False
+    replacement: Optional[str] = None  # suggested replacement if deprecated
+    severity: AIComponentSeverity = AIComponentSeverity.INFO

@@ -1,7 +1,7 @@
 # Enterprise Support, Patch, And Disclosure Model
 
-> Part of the **[enterprise doc set](ENTERPRISE.md#enterprise-doc-set)**. Start
-> at [`ENTERPRISE.md`](ENTERPRISE.md) for the controls-to-code map and the full
+> Part of the **[enterprise doc set](TRUST.md#operator-references)**. Start
+> at [`TRUST.md`](TRUST.md) for the controls-to-code map and the full
 > index of enterprise docs.
 
 This document defines the support and response model for self-hosted
@@ -69,7 +69,7 @@ supply-chain risk can raise priority regardless of the initial severity.
 
 Report suspected vulnerabilities privately through GitHub Security Advisories:
 
-<https://github.com/msaad00/agent-bom/security/advisories/new>
+<https://github.com/koda-ai-studio/agent-bom/security/advisories/new>
 
 The disclosure flow is:
 

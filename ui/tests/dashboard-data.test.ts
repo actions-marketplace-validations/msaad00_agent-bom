@@ -37,6 +37,23 @@ function makeBlast(overrides: Partial<BlastRadius> = {}): BlastRadius {
 }
 
 describe("buildExposurePathView", () => {
+  it("reads server objects by name or id instead of throwing", () => {
+    const servers = [{ name: "agent-00000-mcp-00" }, { id: "srv-by-id" }, "mcp-fs", { name: "" }, 7, null];
+    const blast = makeBlast({ affected_servers: servers as unknown as string[] });
+    const view = buildExposurePathView(blast, "scan-1");
+    expect(view.nodes.find((node) => node.type === "server")?.label).toBe("agent-00000-mcp-00");
+    expect(view.affectedServices).toEqual(["agent-00000-mcp-00", "srv-by-id", "mcp-fs"]);
+    expect(view.key).toBe(buildExposurePathView(makeBlast({ affected_servers: ["agent-00000-mcp-00", "srv-by-id", "mcp-fs"] }), "scan-1").key);
+    const risk = makeTopRisk({ vulnerability_id: blast.vulnerability_id, package: blast.package ?? null, affected_agents: blast.affected_agents, affected_servers: [{ name: "agent-00000-mcp-00" }] as unknown as string[] });
+    expect(() => buildExecExposurePaths([{ ...blast, scanId: "scan-1" }], [risk])).not.toThrow();
+  });
+
+  it("preserves impact and every affected workload for the executive summary", () => {
+    const view = buildExposurePathView(makeBlast({ impact_category: "availability", affected_agents: ["claims-api", "billing-api"], fixed_version: "5.4" }), "scan-1");
+    expect(view.impactCategory).toBe("availability");
+    expect(view.affectedWorkloads).toEqual(["claims-api", "billing-api"]);
+    expect(view.fixedVersion).toBe("5.4");
+  });
   it("threads the finding's scanId into the exec→graph drill href (#3966)", () => {
     const view = buildExposurePathView(makeBlast(), "scan-abc123");
     // The drill must target the finding's own scan, not the latest snapshot.
@@ -55,7 +72,7 @@ describe("buildExposurePathView", () => {
 
   it("builds the node chain with a stable semantic key", () => {
     const view = buildExposurePathView(makeBlast(), "scan-1", 3);
-    expect(view.key).toBe("cve-2026-0002::flask::claude%20desktop::mcp-fs");
+    expect(view.key).toContain("cve-2026-0002::flask::claude%20desktop::mcp-fs::snapshot:scan-1");
     expect(buildExposurePathView(makeBlast(), "scan-1", 99).key).toBe(view.key);
     expect(view.riskScore).toBe(9.1);
     expect(view.nodes).toEqual([
@@ -69,7 +86,7 @@ describe("buildExposurePathView", () => {
 
   it("uses an index-less key for a single row", () => {
     const view = buildExposurePathView(makeBlast({ package: undefined }), "scan-1");
-    expect(view.key).toBe("cve-2026-0002::unknown::claude%20desktop::mcp-fs");
+    expect(view.key).toContain("cve-2026-0002::unknown::claude%20desktop::mcp-fs::snapshot:scan-1");
     // Package hop dropped when absent; scan still threaded.
     expect(view.href).toBe(
       "/security-graph?lens=attack-path&scan=scan-1&cve=CVE-2026-0002&agent=Claude+Desktop",
@@ -78,6 +95,12 @@ describe("buildExposurePathView", () => {
 });
 
 describe("buildTopRiskExposurePath", () => {
+  it("uses the current overview impact without joining historical scans", () => {
+    const view = buildTopRiskExposurePath(makeTopRisk({ impact_category: "availability", fixed_version: "2.31.0" }));
+    expect(view.impactCategory).toBe("availability");
+    expect(view.fixedVersion).toBe("2.31.0");
+    expect(buildTopRiskExposurePath(makeTopRisk()).impactCategory).toBeUndefined();
+  });
   it("maps an OverviewTopRisk into a CVE→package→agent chain (#4063)", () => {
     const view = buildTopRiskExposurePath(makeTopRisk(), 0);
     expect(view.riskScore).toBe(9.4);
@@ -94,6 +117,17 @@ describe("buildTopRiskExposurePath", () => {
     // Must land on real finding rows — not an empty security-graph snapshot for a
     // bulk estate that has no scan (#4063 / avoids the #4059 self-contradiction).
     expect(view.href).toBe("/findings?cve=CVE-2026-9001");
+  });
+
+  it("carries the occurrence's owner and SLA onto the risk card", () => {
+    const view = buildTopRiskExposurePath(makeTopRisk({ owner: "platform-team", sla_due_at: "2026-10-26T00:00:00Z", sla_due_at_source: "severity-kev/v1" }));
+    expect(view.ownership).toEqual({ owner: "platform-team", sla_due_at: "2026-10-26T00:00:00Z", sla_due_at_source: "severity-kev/v1" });
+    expect(buildTopRiskExposurePath(makeTopRisk()).ownership).toEqual({ owner: null, sla_due_at: null, sla_due_at_source: null });
+  });
+
+  it("drills a risk with a canonical occurrence to that exact occurrence, not the CVE's first row", () => {
+    const view = buildTopRiskExposurePath(makeTopRisk({ canonical_id: "8d96119f-27b7-596e-9e73-a540b6863817" }));
+    expect(view.href).toBe("/findings?finding=8d96119f-27b7-596e-9e73-a540b6863817");
   });
 
   it("drills a non-CVE id by severity so the target is never empty", () => {
@@ -194,5 +228,29 @@ describe("buildExecExposurePaths", () => {
   it("returns an empty strip when there are genuinely no risks", () => {
     expect(buildExecExposurePaths([], [])).toEqual([]);
     expect(buildExecExposurePaths([], null)).toEqual([]);
+  });
+});
+
+describe("canonical overview occurrence reconciliation", () => {
+  const occurrence = () => ({ ...makeBlast({ vulnerability_id: "CVE-2020-14343", package: "pyyaml@5.3" }), canonical_id: "finding-a", asset: { stable_id: "runtime-a" }, scanId: "snapshot-a" });
+  const aggregate = () => ({ ...makeTopRisk({ vulnerability_id: "CVE-2020-14343", package: "pyyaml@5.3", affected_agents: ["Claude Desktop"] }), canonical_id: "finding-a", asset_id: "runtime-a", affected_servers: ["mcp-fs"] });
+  it("suppresses the aggregate only for the same canonical occurrence", () => {
+    expect(buildExecExposurePaths([occurrence()], [aggregate()])).toHaveLength(1);
+  });
+  it("keeps different runtime identities despite equal display names", () => {
+    expect(buildExecExposurePaths([occurrence(), { ...occurrence(), canonical_id: "finding-b", asset: { stable_id: "runtime-b" } }], [], 10)).toHaveLength(2);
+    expect(buildExecExposurePaths([occurrence()], [{ ...aggregate(), canonical_id: "finding-b", asset_id: "runtime-b" }])).toHaveLength(2);
+  });
+  it("keeps distinct versions and agents even if a producer reuses an identity", () => {
+    for (const variant of [{ package: "pyyaml@5.2" }, { affected_agents: ["Other Agent"] }, { affected_agents: ["Claude Desktop", "Other Agent"] }, { affected_servers: ["other-server"] }, { affected_servers: ["mcp-fs", "other-server"] }]) {
+      expect(buildExecExposurePaths([occurrence()], [{ ...aggregate(), ...variant }])).toHaveLength(2);
+    }
+  });
+  it("keeps missing identities snapshot scoped and does not guess ambiguous aggregates", () => {
+    const unnamed = makeBlast({ package: undefined, affected_agents: [], affected_servers: [] });
+    expect(buildExecExposurePaths([unnamed, { ...unnamed }], [])).toHaveLength(2);
+    expect(buildExecExposurePaths([{ ...unnamed, scanId: "s1" }, { ...unnamed, scanId: "s2" }], [])).toHaveLength(2);
+    expect(buildExecExposurePaths([occurrence()], [{ ...aggregate(), canonical_id: undefined }])).toHaveLength(2);
+    expect(buildExecExposurePaths([occurrence(), { ...occurrence(), asset: { stable_id: "runtime-b" } }], [aggregate()], 10)).toHaveLength(2);
   });
 });

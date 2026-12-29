@@ -1,0 +1,25 @@
+name: Request signed refresh
+
+# Unprivileged notification only. Trusted main re-reads the PR and both refs.
+on:
+  pull_request:
+    branches: [main]
+    types: [auto_merge_enabled, synchronize]
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft &&
+      (github.event.action == 'auto_merge_enabled' ||
+       (github.event.action == 'synchronize' && github.event.sender.type == 'User') ||
+       github.event.review.state == 'approved')
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Request a live eligibility check on main."

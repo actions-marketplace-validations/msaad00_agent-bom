@@ -78,6 +78,13 @@ def _optional_str(value: object) -> str | None:
     return text or None
 
 
+def _active_boolean(value: Any) -> bool:
+    """SCIM active is a JSON boolean; malformed values must not change lifecycle."""
+    if not isinstance(value, bool):
+        raise HTTPException(status_code=400, detail="active must be a boolean")
+    return value
+
+
 def _user_from_payload(
     tenant_id: str,
     body: dict[str, Any],
@@ -97,7 +104,7 @@ def _user_from_payload(
         emails = body.get("emails", [])
         groups = [str(group.get("value", "")).strip() for group in body.get("groups", []) if isinstance(group, dict) and group.get("value")]
         external_id = _optional_str(body.get("externalId"))
-        active = bool(body.get("active", True))
+        active = _active_boolean(body.get("active", True))
         roles = extract_scim_roles(body)
     else:
         emails = body.get("emails", existing.emails if existing else [])
@@ -105,7 +112,7 @@ def _user_from_payload(
         external_id = _optional_str(body.get("externalId"))
         if external_id is None and existing is not None:
             external_id = existing.external_id
-        active = bool(body.get("active", existing.active if existing else True))
+        active = _active_boolean(body.get("active", existing.active if existing else True))
         roles = extract_scim_roles(body, existing_roles=existing.roles if existing else None)
     if not isinstance(emails, list):
         raise HTTPException(status_code=400, detail="emails must be a list")
@@ -224,7 +231,7 @@ def _apply_user_patch(user: SCIMUser, body: dict[str, Any]) -> SCIMUser:
             raise HTTPException(status_code=400, detail="Only add and replace patch operations are supported")
         if isinstance(value, dict) and not path:
             if "active" in value:
-                user.active = bool(value["active"])
+                user.active = _active_boolean(value["active"])
             if "displayName" in value:
                 user.display_name = str(value["displayName"]).strip()
             if "userName" in value:
@@ -235,7 +242,7 @@ def _apply_user_patch(user: SCIMUser, body: dict[str, Any]) -> SCIMUser:
                 user.roles = extract_scim_roles(value, existing_roles=user.roles)
             continue
         if path == "active":
-            user.active = bool(value)
+            user.active = _active_boolean(value)
         elif path == "displayName":
             user.display_name = str(value or "").strip()
         elif path == "userName":
@@ -284,7 +291,9 @@ def _member_entries_from_value(value: object) -> list[dict[str, Any]]:
 
 
 def _maybe_revoke_scim_credentials(user: SCIMUser, *, previously_active: bool) -> None:
-    if previously_active and not user.active:
+    # Retry credential cleanup even if a prior request persisted inactivity before
+    # the credential store failed. Revocation is idempotent.
+    if not user.active:
         from agent_bom.api.scim import revoke_credentials_for_scim_user
 
         revoke_credentials_for_scim_user(user.tenant_id, user)
@@ -507,7 +516,7 @@ def _execute_bulk_operation(request: Request, operation: dict[str, Any]) -> dict
 
 
 @router.get("/ServiceProviderConfig", name="scim_service_provider_config")
-async def service_provider_config(request: Request) -> dict[str, Any]:
+def service_provider_config(request: Request) -> dict[str, Any]:
     _require_scim(request)
     return {
         "schemas": [SCIM_SERVICE_PROVIDER_SCHEMA],
@@ -583,7 +592,7 @@ def _resource_type_resources() -> list[dict[str, Any]]:
 
 
 @router.get("/Schemas", name="scim_schemas")
-async def schemas(request: Request) -> dict[str, Any]:
+def schemas(request: Request) -> dict[str, Any]:
     _require_scim(request)
     resources = _schema_resources()
     return {
@@ -596,7 +605,7 @@ async def schemas(request: Request) -> dict[str, Any]:
 
 
 @router.get("/Schemas/{schema_id}", name="scim_get_schema")
-async def get_schema(request: Request, schema_id: str) -> dict[str, Any]:
+def get_schema(request: Request, schema_id: str) -> dict[str, Any]:
     _require_scim(request)
     for resource in _schema_resources():
         if resource["id"] == schema_id:
@@ -605,7 +614,7 @@ async def get_schema(request: Request, schema_id: str) -> dict[str, Any]:
 
 
 @router.get("/ResourceTypes", name="scim_resource_types")
-async def resource_types(request: Request) -> dict[str, Any]:
+def resource_types(request: Request) -> dict[str, Any]:
     _require_scim(request)
     resources = _resource_type_resources()
     return {
@@ -618,7 +627,7 @@ async def resource_types(request: Request) -> dict[str, Any]:
 
 
 @router.get("/ResourceTypes/{resource_type_id}", name="scim_get_resource_type")
-async def get_resource_type(request: Request, resource_type_id: str) -> dict[str, Any]:
+def get_resource_type(request: Request, resource_type_id: str) -> dict[str, Any]:
     _require_scim(request)
     for resource in _resource_type_resources():
         if resource["id"] == resource_type_id:
@@ -627,7 +636,7 @@ async def get_resource_type(request: Request, resource_type_id: str) -> dict[str
 
 
 @router.post("/Bulk", name="scim_bulk")
-async def bulk(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+def bulk(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     operations = body.get("Operations", [])
     if not isinstance(operations, list):
@@ -662,7 +671,7 @@ async def bulk(request: Request, body: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/Users", name="scim_list_users")
-async def list_users(
+def list_users(
     request: Request,
     scim_filter: str | None = Query(default=None, alias="filter"),
     start_index: int = Query(default=1, alias="startIndex", ge=1),
@@ -689,7 +698,7 @@ async def list_users(
 
 
 @router.post("/Users", status_code=201, name="scim_create_user")
-async def create_user(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+def create_user(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -712,7 +721,7 @@ async def create_user(request: Request, body: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/Users/{user_id}", name="scim_get_user")
-async def get_user(request: Request, user_id: str) -> dict[str, Any]:
+def get_user(request: Request, user_id: str) -> dict[str, Any]:
     _require_scim(request)
     user = _get_scim_store().get_user(_tenant_id(request), user_id)
     if user is None:
@@ -721,7 +730,7 @@ async def get_user(request: Request, user_id: str) -> dict[str, Any]:
 
 
 @router.patch("/Users/{user_id}", name="scim_patch_user")
-async def patch_user(request: Request, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def patch_user(request: Request, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -741,7 +750,7 @@ async def patch_user(request: Request, user_id: str, body: dict[str, Any]) -> di
 
 
 @router.put("/Users/{user_id}", name="scim_replace_user")
-async def replace_user(request: Request, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def replace_user(request: Request, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -762,7 +771,7 @@ async def replace_user(request: Request, user_id: str, body: dict[str, Any]) -> 
 
 
 @router.delete("/Users/{user_id}", status_code=204, name="scim_delete_user")
-async def delete_user(request: Request, user_id: str) -> Response:
+def delete_user(request: Request, user_id: str) -> Response:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -785,7 +794,7 @@ async def delete_user(request: Request, user_id: str) -> Response:
 
 
 @router.get("/Groups", name="scim_list_groups")
-async def list_groups(
+def list_groups(
     request: Request,
     scim_filter: str | None = Query(default=None, alias="filter"),
     start_index: int = Query(default=1, alias="startIndex", ge=1),
@@ -805,7 +814,7 @@ async def list_groups(
 
 
 @router.post("/Groups", status_code=201, name="scim_create_group")
-async def create_group(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+def create_group(request: Request, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -826,7 +835,7 @@ async def create_group(request: Request, body: dict[str, Any]) -> dict[str, Any]
 
 
 @router.get("/Groups/{group_id}", name="scim_get_group")
-async def get_group(request: Request, group_id: str) -> dict[str, Any]:
+def get_group(request: Request, group_id: str) -> dict[str, Any]:
     _require_scim(request)
     group = _get_scim_store().get_group(_tenant_id(request), group_id)
     if group is None:
@@ -835,7 +844,7 @@ async def get_group(request: Request, group_id: str) -> dict[str, Any]:
 
 
 @router.patch("/Groups/{group_id}", name="scim_patch_group")
-async def patch_group(request: Request, group_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def patch_group(request: Request, group_id: str, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -854,7 +863,7 @@ async def patch_group(request: Request, group_id: str, body: dict[str, Any]) -> 
 
 
 @router.put("/Groups/{group_id}", name="scim_replace_group")
-async def replace_group(request: Request, group_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def replace_group(request: Request, group_id: str, body: dict[str, Any]) -> dict[str, Any]:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     store = _get_scim_store()
@@ -873,7 +882,7 @@ async def replace_group(request: Request, group_id: str, body: dict[str, Any]) -
 
 
 @router.delete("/Groups/{group_id}", status_code=204, name="scim_delete_group")
-async def delete_group(request: Request, group_id: str) -> Response:
+def delete_group(request: Request, group_id: str) -> Response:
     _require_scim(request)
     tenant_id = _tenant_id(request)
     deleted = _get_scim_store().delete_group(tenant_id, group_id)

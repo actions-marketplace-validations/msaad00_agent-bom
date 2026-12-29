@@ -49,6 +49,7 @@ PROVIDERS: list[tuple[str, ScanMode, RedactionStatus]] = [
     ("agent_bom.cloud.huggingface", ScanMode.SAAS_READ_ONLY, RedactionStatus.CENTRAL_SANITIZER_APPLIED),
     ("agent_bom.cloud.openai_provider", ScanMode.SAAS_READ_ONLY, RedactionStatus.CENTRAL_SANITIZER_APPLIED),
     ("agent_bom.cloud.ollama", ScanMode.LOCAL_ONLY, RedactionStatus.NOT_APPLICABLE),
+    ("agent_bom.cloud.serving_runtimes", ScanMode.RUNTIME_PROBE, RedactionStatus.NOT_APPLICABLE),
     ("agent_bom.cloud.lambda_labs", ScanMode.CLOUD_READ_ONLY, RedactionStatus.CENTRAL_SANITIZER_APPLIED),
     ("agent_bom.cloud.runpod", ScanMode.CLOUD_READ_ONLY, RedactionStatus.CENTRAL_SANITIZER_APPLIED),
     ("agent_bom.cloud.vastai", ScanMode.CLOUD_READ_ONLY, RedactionStatus.CENTRAL_SANITIZER_APPLIED),
@@ -145,6 +146,8 @@ _READ_ONLY_ACTION_EXCEPTIONS = {
     "iam:GenerateServiceLastAccessedDetails",  # creates an IAM usage report job; changes no IAM/resource configuration
     # Authorizes quota/billing attribution for otherwise read-only GCP calls.
     "serviceusage.services.use",
+    # Triton/KServe v2 repository index: a documented listing request sent as POST with an empty body.
+    "triton:POST /v2/repository/index",
 }
 
 
@@ -197,6 +200,25 @@ def _extract_verb(perm: str) -> str | None:
     return None
 
 
+def _provider_source(mod: object) -> str:
+    """Return a provider facade's source plus every split-out subpackage it re-exports.
+
+    Large providers keep a thin facade module and move service families into a
+    sibling subpackage (``from .aws_inv.network import ...``). The read-only
+    and redaction contracts apply to the whole provider, so the subpackage
+    sources are scanned as well; reading only the facade would let a moved
+    permission catalog escape the guard.
+    """
+    path = Path(str(getattr(mod, "__file__", "")))
+    src = path.read_text()
+    packages = sorted(set(re.findall(r"^from \.(\w+)\.\w+ import", src, re.MULTILINE)))
+    for package in packages:
+        package_dir = path.parent / package
+        if (package_dir / "__init__.py").is_file():
+            src += "".join("\n" + sub.read_text() for sub in sorted(package_dir.glob("*.py")))
+    return src
+
+
 def _parse_permissions_block(src: str) -> list[str]:
     """Pull every string in a `permissions_used=(...)` tuple out of a source file.
 
@@ -238,7 +260,7 @@ def _parse_permissions_block(src: str) -> list[str]:
 def test_provider_permissions_match_expected_shape(module_path: str, scan_mode: ScanMode, redaction: RedactionStatus) -> None:
     """Every permission entry follows a known service:action / dotted shape."""
     mod = importlib.import_module(module_path)
-    src = open(mod.__file__).read()  # noqa: SIM115
+    src = _provider_source(mod)
     perms = _parse_permissions_block(src)
     assert perms, f"{module_path} declares no permissions_used"
     bad = [p for p in perms if not _PERMISSION_PATTERN.match(p)]
@@ -266,7 +288,7 @@ def test_provider_permissions_are_read_only(module_path: str, scan_mode: ScanMod
     why a write permission is being claimed.
     """
     mod = importlib.import_module(module_path)
-    src = open(mod.__file__).read()  # noqa: SIM115
+    src = _provider_source(mod)
     perms = _parse_permissions_block(src)
     write_verbs: list[tuple[str, str]] = []
     for perm in perms:
@@ -301,7 +323,7 @@ def test_provider_redaction_status_matches_expected(module_path: str, scan_mode:
     don't read sensitive values to begin with.
     """
     mod = importlib.import_module(module_path)
-    src = open(mod.__file__).read()  # noqa: SIM115
+    src = _provider_source(mod)
     needle = f"RedactionStatus.{redaction.name}"
     assert needle in src, f"{module_path} should declare {needle}"
 
@@ -400,7 +422,8 @@ def test_provider_table_covers_every_wired_provider() -> None:
         if full in exclusions:
             continue
         mod = importlib.import_module(full)
-        src = open(mod.__file__).read()  # noqa: SIM115
+        with open(mod.__file__) as stream:
+            src = stream.read()
         if "permissions_used=" in src:
             assert full in declared, (
                 f"{full} declares permissions_used but is missing from the PROVIDERS table in test_discovery_envelope_lock_in.py"
@@ -415,7 +438,7 @@ def test_docs_provider_table_matches_lock_in_matrix() -> None:
     documented = {
         match.group(1)
         for match in re.finditer(
-            r"^\| `([^`]+)` \| `(?:cloud_read_only|saas_read_only|local_only)` \|$",
+            r"^\| `([^`]+)` \| `(?:cloud_read_only|saas_read_only|local_only|runtime_probe)` \|$",
             docs,
             re.MULTILINE,
         )

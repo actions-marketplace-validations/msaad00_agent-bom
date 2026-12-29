@@ -18,15 +18,20 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
-# ---------------------------------------------------------------------------
-# Reuse existing pattern libraries
-# ---------------------------------------------------------------------------
 from agent_bom.parsers.prompt_scanner import (
     _INJECTION_PATTERNS,
     _SECRET_PATTERNS,
     _SENSITIVE_DATA_PATTERNS,
+    _TOOL_POISONING_PATTERNS,
     _UNSAFE_INSTRUCTION_PATTERNS,
 )
+
+# ---------------------------------------------------------------------------
+# Reuse existing pattern libraries
+# ---------------------------------------------------------------------------
+from agent_bom.runtime.pii_numbers import NUMBER_END as _NUM_END
+from agent_bom.runtime.pii_numbers import NUMBER_START as _NUM_START
+from agent_bom.runtime.pii_numbers import luhn_valid, redact_pii_matches
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -59,9 +64,14 @@ class ScanConfig:
 # PII patterns (new — not in prompt_scanner.py)
 # ---------------------------------------------------------------------------
 
+_EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+_EMAIL_CANDIDATE_PATTERN = re.compile(r"(?<![a-zA-Z0-9._%+\-])" + _EMAIL_PATTERN.pattern)
+
 _PII_PATTERNS: list[tuple[re.Pattern, str, str]] = [
     (
-        re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
+        # Start once per candidate local part. Without this boundary, a long
+        # ordinary token with no @ retries every suffix (quadratic work).
+        _EMAIL_CANDIDATE_PATTERN,
         "email",
         "medium",
     ),
@@ -71,12 +81,12 @@ _PII_PATTERNS: list[tuple[re.Pattern, str, str]] = [
         "high",
     ),
     (
-        re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b"),
+        re.compile(_NUM_START + r"(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})" + _NUM_END),
         "credit_card",
         "high",
     ),
     (
-        re.compile(r"\b(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),
+        re.compile(_NUM_START + r"(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}" + _NUM_END),
         "phone",
         "medium",
     ),
@@ -258,6 +268,10 @@ def _redact_excerpt(match_text: str, max_len: int = _EXCERPT_TAIL) -> str:
     return _EXCERPT_MASK + match_text[-tail:]
 
 
+def _value_valid(rule_id: str, value: str) -> bool:
+    return luhn_valid(value) if rule_id == "credit_card" else True
+
+
 def _scan_patterns(
     text: str,
     patterns: list[tuple[re.Pattern, str, str]],
@@ -267,7 +281,7 @@ def _scan_patterns(
     """Run a list of (regex, rule_id, severity) patterns against text."""
     results: list[ScanResult] = []
     for regex, rule_id, severity in patterns:
-        m = regex.search(text)
+        m = next((hit for hit in regex.finditer(text) if _value_valid(rule_id, hit.group(0))), None)
         if m:
             results.append(
                 ScanResult(
@@ -330,6 +344,7 @@ def scan_content(text: str, config: ScanConfig) -> list[ScanResult]:
     # Injection scanning
     if "injection" in config.scanners:
         results.extend(_scan_prompt_scanner_patterns(text, _INJECTION_PATTERNS, "injection", "high", is_enforce))
+        results.extend(_scan_prompt_scanner_patterns(text, _TOOL_POISONING_PATTERNS, "injection", "high", is_enforce))
         results.extend(
             _scan_prompt_scanner_patterns(
                 text,
@@ -404,11 +419,72 @@ def scan_tool_response(response_text: str, config: ScanConfig) -> list[ScanResul
 # ---------------------------------------------------------------------------
 
 
+def _redact_emails(text: str) -> str:
+    """Replace email matches without retrying every suffix of ordinary tokens."""
+    parts: list[str] = []
+    offset = 0
+    while offset < len(text):
+        # After a match, another address can begin immediately (e.g. with an
+        # underscore). Check that position without looking behind into the
+        # previous match, then search only at subsequent candidate starts.
+        match = _EMAIL_PATTERN.match(text, offset) or _EMAIL_CANDIDATE_PATTERN.search(text, offset + 1)
+        if match is None:
+            break
+        parts.extend((text[offset : match.start()], "[REDACTED:email]"))
+        offset = match.end()
+    return "".join(parts) + text[offset:] if parts else text
+
+
 def redact_pii(text: str) -> str:
     """Replace PII matches with ``[REDACTED:<type>]`` placeholders."""
     for regex, pii_type, _severity in _PII_PATTERNS:
-        text = regex.sub(f"[REDACTED:{pii_type}]", text)
+        if pii_type == "email":
+            text = _redact_emails(text)
+        elif pii_type == "credit_card":
+            text = redact_pii_matches(pii_type, regex, text, f"[REDACTED:{pii_type}]", valid=luhn_valid)
+        else:
+            text = regex.sub(f"[REDACTED:{pii_type}]", text)
     return text
+
+
+def scan_jsonrpc_response(message: dict, config: ScanConfig) -> tuple[dict, list[ScanResult]]:
+    """Apply the same response policy to stdio and SSE/HTTP JSON-RPC responses, including errors and notifications.
+
+    Audit mode leaves the response unchanged. Enforce mode replaces blocked
+    content with a protocol error or redacts PII while preserving JSON shape.
+    Failed redaction fails closed; the original result is never a fallback.
+    """
+    if not config.enabled:
+        return message, []
+    # Inspect all upstream payload fields, including error.data and notification
+    # params. Protocol envelope fields must retain request correlation.
+    payload = {key: value for key, value in message.items() if key not in {"jsonrpc", "id"}}
+    response_text = json.dumps(payload, ensure_ascii=False)
+    findings = scan_tool_response(response_text, config)
+    if config.mode != "enforce" or not findings:
+        return message, findings
+
+    blocked = any(finding.blocked for finding in findings)
+    if not blocked and config.pii_action == "redact" and any(finding.scanner == "pii" for finding in findings):
+        try:
+            redacted = json.loads(redact_pii(response_text))
+            # Detection normalizes Unicode; literal redaction can miss an
+            # obfuscated match. Never forward PII that remains detectable.
+            remaining = scan_tool_response(json.dumps(redacted, ensure_ascii=False), config)
+            blocked = any(finding.blocked or finding.scanner == "pii" for finding in remaining)
+            if not blocked:
+                return {**{key: value for key, value in message.items() if key in {"jsonrpc", "id"}}, **redacted}, findings
+        except (TypeError, ValueError):
+            blocked = True
+
+    if blocked:
+        safe_message = {key: value for key, value in message.items() if key in {"jsonrpc", "id"}}
+        safe_message["error"] = {
+            "code": -32600,
+            "message": "[BLOCKED] Security scanner detected sensitive content in response",
+        }
+        return safe_message, findings
+    return message, findings
 
 
 # ---------------------------------------------------------------------------

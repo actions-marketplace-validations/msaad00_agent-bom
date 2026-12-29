@@ -27,22 +27,22 @@ export function graphFitViewOptions(input: GraphViewportInput): GraphFitViewOpti
   const edgeCount = normalizedCount(input.edgeCount);
   const selectedBoost = input.selectedNode ? 0.1 : 0;
 
-  let padding = 0.16;
-  let maxZoom = 1.05;
+  let padding: number;
+  let maxZoom: number;
 
-  // maxZoom is the readability ceiling: when a small/medium topology is wide
-  // and short, fitView is width-bound and would otherwise zoom far out and
-  // leave the nodes tiny. A higher ceiling lets fitView scale the nodes up to
-  // a legible size before it stops.
+  // maxZoom is only a ceiling; fitting a wide topology can still produce
+  // unreadable labels. Initial large-graph framing uses a readable anchor below.
+  // Explicit Fit all retains these whole-topology options.
   if (nodeCount <= 0) {
     padding = 0.18;
     maxZoom = 1;
   } else if (nodeCount <= 6) {
+    // A handful of cards must not be blown up to fill the canvas.
     padding = 0.06;
-    maxZoom = 2;
+    maxZoom = 1.25;
   } else if (nodeCount <= 16) {
     padding = 0.08;
-    maxZoom = 1.75;
+    maxZoom = 1.25;
   } else if (nodeCount <= 32) {
     padding = 0.1;
     maxZoom = 1.5;
@@ -99,4 +99,39 @@ export function shouldShowGraphMiniMap(input: GraphViewportInput): boolean {
   if (input.selectedNode && nodeCount <= 28) return false;
   if (nodeCount <= 18 && edgeCount <= 36) return false;
   return true;
+}
+
+
+type ViewportAnchorNode = { id: string; data: { phoneLayout?: boolean | undefined; nodeType?: string } };
+
+/** Selects a viewport anchor only; never filters nodes, edges, or evidence. */
+export function graphInitialFitViewOptions(
+  nodes: readonly ViewportAnchorNode[],
+  options: GraphFitViewOptions,
+  selectedNodeId?: string | null,
+  proposedChangeIds: readonly string[] = [],
+): GraphFitViewOptions & { nodes?: { id: string }[]; minZoom?: number } {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const selected = selectedNodeId ? byId.get(selectedNodeId) : undefined;
+  const changed = [...proposedChangeIds].sort().map((id) => byId.get(id)).find(Boolean);
+  if (!selected && !changed && nodes.length <= 6) return options;
+  const contextTypes = new Set(["agent", "source_file", "server", "cloud_resource", "identity"]);
+  const stable = [...nodes].sort((left, right) => left.id.localeCompare(right.id));
+  const anchor = selected ?? changed ?? stable.find((node) => contextTypes.has(node.data.nodeType ?? "")) ?? stable[0];
+  if (!anchor) return options;
+  // A single ~260px card fits the narrow canvas at this zoom. Other nodes stay
+  // available through pan, minimap, and explicit Fit all, without tiny labels.
+  return { ...options, nodes: [{ id: anchor.id }], minZoom: 1.1, maxZoom: 1.1 };
+}
+
+/** Explicit readable framing, including compact graphs and no selection. */
+export function graphReadableFitViewOptions(
+  nodes: readonly ViewportAnchorNode[],
+  options: GraphFitViewOptions,
+  selectedNodeId?: string | null,
+) {
+  if (nodes.length && nodes.every(node => node.data.phoneLayout)) return { ...options, padding: 0.08, nodes: nodes.map(node => ({ id: node.id })), minZoom: 48 / 56, maxZoom: 1 };
+  const selected = nodes.some(node => node.id === selectedNodeId) ? selectedNodeId : null;
+  const fallback = [...nodes].sort((a, b) => a.id.localeCompare(b.id))[0]?.id;
+  return graphInitialFitViewOptions(nodes, options, selected ?? fallback);
 }

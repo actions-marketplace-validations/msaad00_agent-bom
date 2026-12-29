@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, TypeAlias
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject: TypeAlias = dict[str, JsonValue]
-QueryValue: TypeAlias = str | int | float | bool | None
+from agent_bom.connectors.client_values import _quote_path as _quote_path
+from agent_bom.connectors.client_values import _strip_none as _strip_none
+from agent_bom.connectors.client_values import _strip_query_none as _strip_query_none
+from agent_bom.connectors.endpoints.client import EndpointClientMixin
+from agent_bom.connectors.governance_client import GovernanceClientMixin
+from agent_bom.connectors.graph_client import GraphClientMixin
+from agent_bom.core.json_types import JsonObject as JsonObject
+from agent_bom.core.json_types import JsonValue as JsonValue
+from agent_bom.core.json_types import QueryValue as QueryValue
+from agent_bom.core.path_page_compact import expand_compact_attack_path_page as expand_compact_attack_path_page
 
 
 class AgentBomApiError(RuntimeError):
@@ -22,12 +29,10 @@ class AgentBomApiError(RuntimeError):
         self.body = body
 
 
-class AgentBomClient:
+class AgentBomClient(GraphClientMixin, EndpointClientMixin, GovernanceClientMixin):
     """Synchronous control-plane client for agent-bom.
 
-    The client is intentionally small and hand-written so the Python package can
-    cover the stable API primitives without adding code generation to the
-    release path.
+    Covers stable API primitives without a code-generation dependency.
     """
 
     def __init__(
@@ -69,10 +74,148 @@ class AgentBomClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def runtime_profiles(self) -> JsonObject:
+        """List tenant-scoped assignments, including lifecycle status and revisions."""
+        return self._request("GET", "/v1/mcp-config/assignments")
+
+    def create_runtime_profile(self, profile: JsonObject) -> JsonObject:
+        """Create a managed assignment; profile_id is its role blueprint."""
+        if not profile.get("identity_id") or not profile.get("environment"):
+            raise ValueError("Managed runtime profiles require identity_id and environment")
+        return self._request("POST", "/v1/mcp-config/assignments", json=profile)
+
+    def get_runtime_profile(self, config_id: str) -> JsonObject:
+        return self._request("GET", f"/v1/mcp-config/assignments/{quote(config_id, safe='')}")
+
+    def update_runtime_profile(self, config_id: str, profile: JsonObject) -> JsonObject:
+        """Replace profile settings using the required expected_revision field."""
+        return self._request("PUT", f"/v1/mcp-config/assignments/{quote(config_id, safe='')}", json=profile)
+
+    def revoke_runtime_profile(self, config_id: str) -> JsonObject:
+        return self._request("POST", f"/v1/mcp-config/assignments/{quote(config_id, safe='')}/revoke")
+
+    def validate_runtime_profile(self, config_id: str, *, issuer: str, environment: str, granted_scopes: Sequence[str] = ()) -> JsonObject:
+        """Preview the profile contract; this neither verifies credentials nor grants access."""
+        return self._request(
+            "POST",
+            "/v1/runtime/profiles/evaluate",
+            json={
+                "config_id": config_id,
+                "issuer": issuer,
+                "environment": environment,
+                "granted_scopes": list(granted_scopes),
+            },
+        )
+
+    def test_runtime_profile(
+        self, config_id: str, *, issuer: str, environment: str, upstream: str, tool: str, granted_scopes: Sequence[str] = ()
+    ) -> JsonObject:
+        """Preview a target against the profile only; never executes a tool or its policies."""
+        return self._request(
+            "POST",
+            "/v1/runtime/profiles/evaluate",
+            json={
+                "config_id": config_id,
+                "issuer": issuer,
+                "environment": environment,
+                "granted_scopes": list(granted_scopes),
+                "upstream": upstream,
+                "tool": tool,
+            },
+        )
+
+    def gateway_activity(self, *, cursor: str | None = None, limit: int = 200) -> Iterator[dict[str, Any]]:
+        """Read one SSE connection. Commit frame ids after processing their entire batch.
+
+        Reconnect with the last committed id. Terminal gap/unavailable/reconnect
+        frames are surfaced to the caller; no implicit cursor reset or retry.
+        Closing the iterator closes the response.
+        """
+        from agent_bom.runtime.activity_stream import decode_activity_stream
+
+        headers = {**self._headers(False), "accept": "text/event-stream"}
+        if cursor:
+            headers["Last-Event-ID"] = cursor
+        with self._client.stream("GET", self._url("/v1/gateway/feed/stream"), headers=headers, params={"limit": limit}) as response:
+            if not response.is_success:
+                raise AgentBomApiError("Activity stream request failed", status_code=response.status_code, body="")
+            if "text/event-stream" not in response.headers.get("content-type", ""):
+                raise ValueError("Expected activity event stream")
+            for frame in decode_activity_stream(response.iter_bytes()):
+                yield frame
+                if frame["event"] in {"gap", "unavailable", "reconnect"}:
+                    return
+
     def health(self) -> JsonObject:
         """Return the control-plane health envelope."""
 
         return self._request("GET", "/health")
+
+    def inventory_summary(
+        self,
+        *,
+        scan_id: str | None = None,
+        type: str | None = None,
+        search: str | None = None,
+        environment: str | None = None,
+        provider: str | None = None,
+        source: str | None = None,
+        severity: str | None = None,
+        min_severity: str | None = None,
+    ) -> JsonObject:
+        """Read scoped inventory summary; preserve server evidence qualifications."""
+        return self._request(
+            "GET",
+            "/v1/inventory/summary",
+            params=_strip_query_none(
+                {
+                    "scan_id": scan_id,
+                    "type": type,
+                    "search": search,
+                    "environment": environment,
+                    "provider": provider,
+                    "source": source,
+                    "severity": severity,
+                    "min_severity": min_severity,
+                }
+            ),
+        )
+
+    def inventory_assets(
+        self,
+        *,
+        scan_id: str | None = None,
+        type: str | None = None,
+        search: str | None = None,
+        environment: str | None = None,
+        provider: str | None = None,
+        source: str | None = None,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
+    ) -> JsonObject:
+        """Read scoped inventory assets; preserve server evidence qualifications."""
+        return self._request(
+            "GET",
+            "/v1/inventory/assets",
+            params=_strip_query_none(
+                {
+                    "scan_id": scan_id,
+                    "type": type,
+                    "search": search,
+                    "environment": environment,
+                    "provider": provider,
+                    "source": source,
+                    "severity": severity,
+                    "min_severity": min_severity,
+                    "limit": limit,
+                    "offset": offset,
+                    "cursor": cursor,
+                }
+            ),
+        )
 
     def exposure_paths(
         self,
@@ -80,6 +223,7 @@ class AgentBomClient:
         scan_id: str | None = None,
         limit: int | None = None,
         min_risk: float | None = None,
+        cursor: str | None = None,
         tenant_id: str | None = None,
     ) -> JsonObject:
         """List graph exposure paths for the request tenant."""
@@ -93,35 +237,15 @@ class AgentBomClient:
                     "scan_id": scan_id,
                     "limit": limit,
                     "min_risk": min_risk,
+                    "cursor": cursor,
                 }
             ),
         )
 
-    def attack_paths(
-        self,
-        *,
-        scan_id: str | None = None,
-        offset: int | None = None,
-        limit: int | None = None,
-    ) -> JsonObject:
-        """List ranked graph attack paths for the request tenant."""
-
-        return self._request(
-            "GET",
-            "/v1/graph/attack-paths",
-            params=_strip_query_none(
-                {
-                    "scan_id": scan_id,
-                    "offset": offset,
-                    "limit": limit,
-                }
-            ),
-        )
-
-    def list_campaigns(self) -> JsonObject:
+    def list_campaigns(self, *, limit: int = 25, cursor: str | None = None) -> JsonObject:
         """List risk/remediation campaigns for the request tenant."""
 
-        return self._request("GET", "/v1/campaigns")
+        return self._request("GET", "/v1/campaigns", params={"limit": limit, **({"cursor": cursor} if cursor else {})})
 
     def campaign_verification_queue(self, *, cursor: str | None = None, limit: int = 100) -> JsonObject:
         """List one bounded page of inactive campaigns awaiting verification."""
@@ -351,14 +475,16 @@ class AgentBomClient:
         kev: bool | None = None,
         window_days: int | None = None,
         cursor: str | None = None,
+        include_controls: bool = False,
+        fix: str | None = None,
+        lane: str | None = None,
+        crypto_class: str | None = None,
+        crypto_family: str | None = None,
     ) -> JsonObject:
         """List normalized findings from scan jobs and bulk ingests.
 
-        ``framework`` / ``control`` are the compliance drill-through filters
-        (epic #4790): a framework section id (e.g. ``soc2`` / ``nist-csf``) and,
-        optionally, a control code that narrows within it.
+        ``framework``/``control`` drill into a section (``soc2``) and control; ``include_controls`` adds mappings, else ``controls_count``.
         """
-
         return self._request(
             "GET",
             "/v1/findings",
@@ -381,8 +507,13 @@ class AgentBomClient:
                     "finding_class": finding_class,
                     "status": status,
                     "kev": kev,
+                    "fix": fix,
+                    "lane": lane,
+                    "crypto_class": crypto_class,
+                    "crypto_family": crypto_family,
                     "window_days": window_days,
                     "cursor": cursor,
+                    "include": "controls" if include_controls else None,
                 }
             ),
         )
@@ -540,13 +671,11 @@ class AgentBomClient:
         observed_at: str | None = None,
         reconcile_absent: bool = False,
         idempotency_key: str | None = None,
+        reconcile_options: Mapping[str, JsonValue] | None = None,
     ) -> JsonObject:
-        """Post normalized findings directly into the control plane."""
+        """Post normalized findings; ``reconcile_options`` carries ``reconcile_scope`` and ``scanned_assets``."""
 
-        extra_headers: dict[str, str] = {}
-        if idempotency_key:
-            extra_headers["Idempotency-Key"] = idempotency_key
-
+        extra_headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         return self._request(
             "POST",
             "/v1/findings/bulk",
@@ -559,113 +688,11 @@ class AgentBomClient:
                     "tenant_id": tenant_id or self.tenant_id,
                     "observed_at": observed_at,
                     "reconcile_absent": reconcile_absent or None,
+                    **dict(reconcile_options or {}),
                 }
             ),
-            extra_headers=extra_headers or None,
+            extra_headers=extra_headers,
         )
-
-    def register_dataset_version(
-        self,
-        dataset_id: str,
-        *,
-        version_id: str | None = None,
-        artifact_uri: str | None = None,
-        digest: str | None = None,
-        digest_algorithm: str | None = None,
-        source: str | None = None,
-        metadata: Mapping[str, JsonValue] | None = None,
-        tenant_id: str | None = None,
-    ) -> JsonObject:
-        """Register a dataset version artifact."""
-
-        return self._request(
-            "POST",
-            f"/v1/datasets/{_quote_path(dataset_id)}/versions",
-            json=_strip_none(
-                {
-                    "version_id": version_id,
-                    "artifact_uri": artifact_uri,
-                    "digest": digest,
-                    "digest_algorithm": digest_algorithm,
-                    "source": source,
-                    "metadata": dict(metadata) if metadata is not None else None,
-                    "tenant_id": tenant_id or self.tenant_id,
-                }
-            ),
-        )
-
-    def dataset_versions(self, dataset_id: str) -> JsonObject:
-        """List versions for a dataset."""
-
-        return self._request("GET", f"/v1/datasets/{_quote_path(dataset_id)}/versions")
-
-    def dataset_version(self, dataset_id: str, version_id: str) -> JsonObject:
-        """Return one dataset version record."""
-
-        return self._request("GET", f"/v1/datasets/{_quote_path(dataset_id)}/versions/{_quote_path(version_id)}")
-
-    def register_evaluation_run(
-        self,
-        *,
-        evaluation_id: str | None = None,
-        name: str | None = None,
-        status: str | None = None,
-        dataset_id: str | None = None,
-        dataset_version_id: str | None = None,
-        trace_id: str | None = None,
-        model: str | None = None,
-        prompt_hash: str | None = None,
-        source: str | None = None,
-        scores: Mapping[str, float] | None = None,
-        summary: Mapping[str, JsonValue] | None = None,
-        cases: Sequence[Mapping[str, JsonValue]] | None = None,
-        metadata: Mapping[str, JsonValue] | None = None,
-        tenant_id: str | None = None,
-    ) -> JsonObject:
-        """Register an evaluation run linked to datasets, traces, models, and prompt hashes."""
-
-        return self._request(
-            "POST",
-            "/v1/evaluations",
-            json=_strip_none(
-                {
-                    "evaluation_id": evaluation_id,
-                    "name": name,
-                    "status": status,
-                    "dataset_id": dataset_id,
-                    "dataset_version_id": dataset_version_id,
-                    "trace_id": trace_id,
-                    "model": model,
-                    "prompt_hash": prompt_hash,
-                    "source": source,
-                    "scores": dict(scores) if scores is not None else None,
-                    "summary": dict(summary) if summary is not None else None,
-                    "cases": [dict(case) for case in cases] if cases is not None else None,
-                    "metadata": dict(metadata) if metadata is not None else None,
-                    "tenant_id": tenant_id or self.tenant_id,
-                }
-            ),
-        )
-
-    def evaluation_runs(
-        self,
-        *,
-        dataset_id: str | None = None,
-        limit: int | None = None,
-        offset: int | None = None,
-    ) -> JsonObject:
-        """List evaluation runs for the request tenant."""
-
-        return self._request(
-            "GET",
-            "/v1/evaluations",
-            params=_strip_query_none({"dataset_id": dataset_id, "limit": limit, "offset": offset}),
-        )
-
-    def evaluation_run(self, evaluation_id: str) -> JsonObject:
-        """Return one evaluation run record."""
-
-        return self._request("GET", f"/v1/evaluations/{_quote_path(evaluation_id)}")
 
     def agent_manifest(self, *, tenant_id: str | None = None) -> JsonObject:
         """Return the tenant-scoped Agent BOM manifest."""
@@ -683,6 +710,16 @@ class AgentBomClient:
             "GET",
             "/v1/runtime/production-index",
             params=_strip_query_none({"tenant_id": tenant_id or self.tenant_id}),
+        )
+
+    def ingest_runtime_evidence(
+        self, *, source_id: str, signals: Sequence[JsonObject], reason: str = "Runtime evidence ingestion", validate_only: bool = False
+    ) -> JsonObject:
+        """Send metadata with source-scoped transport authentication."""
+        return self._request(
+            "POST",
+            "/v1/cloud/runtime-evidence/ingest",
+            json={"source_id": source_id, "signals": list(signals), "reason": reason, "validate_only": validate_only},
         )
 
     def ingest_runtime_events(
@@ -805,7 +842,7 @@ class AgentBomClient:
         provider: str,
         display_name: str,
         role_ref: str,
-        external_id: str,
+        external_id: str = "",
         regions: Sequence[str] | None = None,
         auth_params: Mapping[str, str] | None = None,
         scan_interval_minutes: int | None = None,
@@ -847,67 +884,6 @@ class AgentBomClient:
         return self._request("POST", f"/v1/cloud/connections/{_quote_path(connection_id)}/scan")
 
     # ── Governance blueprints (persisted AI-system blueprints + approval) ──────
-
-    def list_blueprints(self, *, limit: int | None = None, offset: int | None = None) -> JsonObject:
-        """List persisted AI-system blueprints for the active tenant (paginated)."""
-
-        params = _strip_query_none({"limit": limit, "offset": offset})
-        return self._request("GET", "/v1/governance/blueprints", params=params)
-
-    def get_blueprint(self, blueprint_id: str) -> JsonObject:
-        """Fetch one blueprint plus its version history and approval state."""
-
-        return self._request("GET", f"/v1/governance/blueprints/{_quote_path(blueprint_id)}")
-
-    def create_blueprint(
-        self,
-        *,
-        name: str,
-        owner: str,
-        owner_type: str | None = None,
-        description: str | None = None,
-        composition: Mapping[str, JsonValue] | None = None,
-    ) -> JsonObject:
-        """Create a blueprint with an initial draft version 1."""
-
-        body = _strip_none(
-            {
-                "name": name,
-                "owner": owner,
-                "owner_type": owner_type,
-                "description": description,
-                "composition": dict(composition) if composition is not None else None,
-            }
-        )
-        return self._request("POST", "/v1/governance/blueprints", json=body)
-
-    def seed_blueprints(self) -> JsonObject:
-        """Seed the tenant's blueprints from the canonical role archetypes (idempotent)."""
-
-        return self._request("POST", "/v1/governance/blueprints/seed")
-
-    def submit_blueprint_version(self, blueprint_id: str, version: int) -> JsonObject:
-        """Submit a draft blueprint version for approval (draft → pending)."""
-
-        return self._request("POST", f"/v1/governance/blueprints/{_quote_path(blueprint_id)}/versions/{int(version)}/submit")
-
-    def approve_blueprint_version(self, blueprint_id: str, version: int, *, note: str | None = None) -> JsonObject:
-        """Approve a pending blueprint version (requires the admin/governance role)."""
-
-        return self._request(
-            "POST",
-            f"/v1/governance/blueprints/{_quote_path(blueprint_id)}/versions/{int(version)}/approve",
-            json=_strip_none({"note": note}),
-        )
-
-    def reject_blueprint_version(self, blueprint_id: str, version: int, *, note: str | None = None) -> JsonObject:
-        """Reject a pending blueprint version (requires the admin/governance role)."""
-
-        return self._request(
-            "POST",
-            f"/v1/governance/blueprints/{_quote_path(blueprint_id)}/versions/{int(version)}/reject",
-            json=_strip_none({"note": note}),
-        )
 
     def _request(
         self,
@@ -982,13 +958,12 @@ class AgentBomClient:
         return headers
 
 
-def _quote_path(value: str) -> str:
-    return quote(value, safe="")
-
-
-def _strip_none(values: Mapping[str, Any]) -> JsonObject:
-    return {key: value for key, value in values.items() if value is not None}
-
-
-def _strip_query_none(values: Mapping[str, QueryValue]) -> dict[str, str | int | float | bool]:
-    return {key: value for key, value in values.items() if value is not None}
+# The public client surface, including re-exports SDK users import from here.
+__all__ = [
+    "AgentBomApiError",
+    "AgentBomClient",
+    "JsonObject",
+    "JsonValue",
+    "QueryValue",
+    "expand_compact_attack_path_page",
+]

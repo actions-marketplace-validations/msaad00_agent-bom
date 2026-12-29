@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 import logging
 
+from agent_bom.mcp_blocklist import blocked_server_remediations
+from agent_bom.mcp_errors import CODE_VALIDATION_INVALID_ARGUMENT, mcp_error_json
+from agent_bom.output.report_packing import UNTRUSTED_MAX_EXPANDED_BYTES, load_report_document
 from agent_bom.security import sanitize_error
 
 logger = logging.getLogger(__name__)
+
+SBOM_FORMATS = ("cyclonedx", "spdx")
 
 
 async def generate_sbom_impl(
@@ -18,6 +23,12 @@ async def generate_sbom_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the generate_sbom tool."""
+    if (format or "").lower() not in SBOM_FORMATS:
+        return mcp_error_json(
+            CODE_VALIDATION_INVALID_ARGUMENT,
+            f"Unknown SBOM format {format!r}. Supported: {', '.join(SBOM_FORMATS)}",
+            details={"argument": "format"},
+        )
     try:
         from agent_bom.models import AIBOMReport
         from agent_bom.output import to_cyclonedx, to_spdx
@@ -56,6 +67,7 @@ async def remediate_impl(
                     "package_fixes": [],
                     "credential_fixes": [],
                     "unfixable": [],
+                    "blocked_servers": [],
                     "message": "No agents found — nothing to remediate",
                 }
             )
@@ -73,6 +85,8 @@ async def remediate_impl(
                             "ecosystem": f.ecosystem,
                             "current_version": f.current_version,
                             "fixed_version": f.fixed_version,
+                            "max_severity": f.max_severity,
+                            "has_kev": f.has_kev,
                             "command": f.command,
                             "vulns": f.vulns[:5],
                             "total_vulns": len(f.vulns),
@@ -95,6 +109,7 @@ async def remediate_impl(
                     ],
                     "total_unfixable": len(plan.unfixable),
                     "unfixable": plan.unfixable[:10],
+                    "blocked_servers": blocked_server_remediations(agents),
                 },
                 indent=2,
                 default=str,
@@ -140,6 +155,7 @@ async def diff_impl(
                     default=str,
                 )
 
+        baseline = load_report_document(baseline, max_expanded_bytes=UNTRUSTED_MAX_EXPANDED_BYTES)
         result = diff_reports(baseline, current)
         save_report(current)
         return _truncate_response(json.dumps(result, indent=2, default=str))

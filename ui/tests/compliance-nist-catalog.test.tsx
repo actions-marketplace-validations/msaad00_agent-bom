@@ -87,7 +87,7 @@ describe("ComplianceNistCatalog", () => {
     // Vendor-asserted must be labeled — never implied "official".
     expect(within(panel).getByText(/vendor-asserted/i)).toBeInTheDocument();
     // Failing estate -> Non-compliant, never a green/100%.
-    expect(within(panel).getByText("Non-compliant")).toBeInTheDocument();
+    expect(within(panel).getByText("Failing checks need review")).toBeInTheDocument();
     expect(within(panel).queryByText(/100%/)).not.toBeInTheDocument();
 
     const strip = within(panel).getByTestId("nist-catalog-buckets");
@@ -98,6 +98,15 @@ describe("ComplianceNistCatalog", () => {
     expect(within(strip).getByText("1,007")).toBeInTheDocument();
     // score is over EVALUATED only — copy must say so.
     expect(within(panel).getByText(/1 of 7 evaluated controls passing/i)).toBeInTheDocument();
+  });
+
+  it("leads with the framework list's pass/fail numbers and labels the catalog basis", async () => {
+    getNist.mockResolvedValue(scenarioDrill());
+    render(<ComplianceNistCatalog mapped={{ pass: 2, warn: 0, fail: 20 }} />);
+    const panel = await screen.findByTestId("nist-catalog-panel");
+    expect(within(panel).getByTestId("nist-mapped-summary")).toHaveTextContent("Framework list: 2/22 evaluated controls pass · 20 failed");
+    expect(within(panel).getByText(/catalog check scoring, a separate basis/i)).toBeInTheDocument();
+    expect(within(panel).getByLabelText("Catalog check scoring")).toBeInTheDocument();
   });
 
   it("drills to the engineer view: family rollup + evidencing checks + ISO-by-id", async () => {

@@ -182,9 +182,9 @@ def main_check() -> None:
     )
     _require(status_ref == "#/components/schemas/DemoEstateStatus", "OpenAPI graph-owner status contract is missing")
 
-    api_client = _read("ui/lib/api.ts")
+    api_client = _read("ui/lib/api-posture.ts")
     dashboard = _read("ui/app/demo-estate/page.tsx")
-    _require('get<EnterpriseDemoStory>("/v1/demo-estate/story")' in api_client, "UI API client drifted")
+    _require('get<EnterpriseDemoStory>("/v1/demo-estate/story"' in api_client, "UI API client drifted")
     _require('get<DemoEstateStatus>("/v1/demo-estate/status")' in api_client, "UI status client drifted")
     for marker in (
         "Synthetic enterprise evidence",
@@ -195,7 +195,8 @@ def main_check() -> None:
         "Correlated posture",
         "configuration_expected",
         "on a correlated attack path",
-        "Operator scan owns the default graph",
+        # A blocked demo must say it holds non-demo data rather than present it.
+        "holds non-demo graph data",
         # The bounded lists must keep saying what they are bounded against.
         # All three: the timeline renders `events`, which the API bounds to 200
         # while the strip above it reports every observation in the estate.
@@ -210,11 +211,12 @@ def main_check() -> None:
     helm_profile = _read("deploy/helm/agent-bom/examples/synthetic-enterprise-story-values.yaml")
     for marker in (
         "AGENT_BOM_DEMO_ESTATE",
-        "AGENT_BOM_ALLOW_UNAUTHENTICATED_API",
-        "AGENT_BOM_NO_AUTH_ROLE",
-        "viewer",
+        "AGENT_BOM_API_KEYS",
+        "secretKeyRef",
     ):
         _require(marker in helm_profile, f"Helm demo profile lost {marker}")
+    # The API refuses this anonymous posture on the profile's non-loopback bind.
+    _require("AGENT_BOM_ALLOW_UNAUTHENTICATED_API" not in helm_profile, "Helm demo profile asks for anonymous access")
 
     runbook = _read("docs/ENTERPRISE_DEMO.md")
     for marker in (

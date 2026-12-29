@@ -7,7 +7,19 @@ import os
 import click
 
 from agent_bom.cli._scan_help import AliasedChoice
-from agent_bom.cli.options_helpers import _apply
+from agent_bom.cli.options_helpers import _apply, _single_value
+from agent_bom.cli.options_inputs import (
+    CONFIG_DIR_OPTION,
+    CORRELATE_OPTION,
+    EXTERNAL_SCAN_OPTION,
+    INVENTORY_OPTION,
+    PROJECT_OPTION,
+    REPO_OPTION,
+    SBOM_NAME_OPTION,
+    SBOM_OPTION,
+)
+from agent_bom.cli.options_pretty_json import PRETTY_JSON_OPTION
+from agent_bom.cli.options_report_format import REPORT_FORMAT_OPTION
 
 # Canonical `--format` choices accepted by the top-level `scan` command. The
 # focused commands (fs/iac/sbom/image) forward straight to `scan`, so they
@@ -59,22 +71,10 @@ def input_options(fn):
     """Project directory, config, inventory, SBOM, images, filesystem."""
     return _apply(
         [
-            click.option("--project", "-p", type=click.Path(exists=True), help="Project directory to scan"),
-            click.option(
-                "--repo",
-                "repo_url",
-                type=str,
-                default=None,
-                metavar="URL",
-                help=(
-                    "Public git repository URL to clone and scan (e.g. "
-                    "https://github.com/org/repo). Shallow, static, read-only: the repo is "
-                    "cloned to a temp dir, scanned without executing its code, then deleted. "
-                    "Mutually exclusive with --project/-p."
-                ),
-            ),
-            click.option("--config-dir", type=click.Path(exists=True), help="Custom agent config directory to scan"),
-            click.option("--inventory", type=str, default=None, help="Inventory file (JSON or CSV). Use '-' for stdin."),
+            PROJECT_OPTION,
+            REPO_OPTION,
+            CONFIG_DIR_OPTION,
+            INVENTORY_OPTION,
             click.option(
                 "--no-discover",
                 "no_discover",
@@ -104,19 +104,8 @@ def input_options(fn):
                     "project root. Cross-root symlinks are always skipped with a warning."
                 ),
             ),
-            click.option(
-                "--sbom",
-                "sbom_file",
-                type=click.Path(exists=True),
-                help="Existing SBOM file to ingest (CycloneDX or SPDX JSON from Syft/Grype/Trivy)",
-            ),
-            click.option(
-                "--sbom-name",
-                "sbom_name",
-                default=None,
-                metavar="NAME",
-                help="Label for the SBOM resource (e.g. 'prod-api-01', 'nginx:1.25'). Auto-detected from SBOM metadata if omitted.",
-            ),
+            SBOM_OPTION,
+            SBOM_NAME_OPTION,
             click.option(
                 "--image",
                 "images",
@@ -139,14 +128,7 @@ def input_options(fn):
                 metavar="PATH",
                 help="Filesystem directory or tar archive to scan for packages via Syft (e.g. mounted VM disk snapshot). Repeatable.",
             ),
-            click.option(
-                "--correlate",
-                "correlate_log",
-                type=click.Path(exists=True),
-                default=None,
-                metavar="AUDIT_LOG",
-                help="Cross-reference scan results with proxy audit log (JSONL) to identify which vulnerable tools were actually called.",
-            ),
+            CORRELATE_OPTION,
             click.option(
                 "--self-scan",
                 "self_scan",
@@ -155,18 +137,15 @@ def input_options(fn):
                 help="Scan agent-bom's own installed dependencies for vulnerabilities.",
             ),
             click.option(
-                "--demo", is_flag=True, default=False, help="Run a demo scan with bundled inventory containing known-vulnerable packages."
-            ),
-            click.option(
-                "--external-scan",
-                "external_scan_path",
-                type=click.Path(exists=True),
-                default=None,
+                "--demo",
+                is_flag=True,
+                default=False,
                 help=(
-                    "Path to tool-agnostic SARIF, CycloneDX, SPDX, Trivy, Grype, or Syft output. "
-                    "Imports existing evidence without executing Semgrep and adds blast-radius analysis."
+                    "Run a deterministic bundled scan with blocking findings. "
+                    "The complete demo report intentionally exits 1 as a security verdict."
                 ),
             ),
+            EXTERNAL_SCAN_OPTION,
             click.option(
                 "--os-packages",
                 "os_packages",
@@ -176,6 +155,13 @@ def input_options(fn):
             ),
         ]
     )(fn)
+
+
+QUIET_HELP = (
+    "Drop progress and banners; print only the result: a one-line verdict with counts by severity, "
+    "the reason for a non-zero exit, and the report path. When stdout carries a machine document (-f json without -o) "
+    "it goes to stderr instead; under --log-json it is one structured verdict record."
+)
 
 
 def output_options(fn):
@@ -201,10 +187,7 @@ def output_options(fn):
                 "--format",
                 "-f",
                 "output_format",
-                type=AliasedChoice(
-                    SCAN_OUTPUT_FORMATS,
-                    aliases=SCAN_OUTPUT_FORMAT_ALIASES,
-                ),
+                type=AliasedChoice(SCAN_OUTPUT_FORMATS, aliases=SCAN_OUTPUT_FORMAT_ALIASES),
                 default="console",
                 help=(
                     "Output format.\n\n"
@@ -218,6 +201,8 @@ def output_options(fn):
                     "Other: graph (Cytoscape.js graph JSON), badge (single-line status)."
                 ),
             ),
+            REPORT_FORMAT_OPTION,
+            PRETTY_JSON_OPTION,
             click.option(
                 "--iceberg-catalog-url",
                 "iceberg_catalog_url",
@@ -299,9 +284,12 @@ def output_options(fn):
                 "--reproducible",
                 is_flag=True,
                 default=False,
-                help="Use a stable generated_at timestamp for reproducible artifacts. SOURCE_DATE_EPOCH overrides the timestamp.",
+                help=(
+                    "Use a stable generated_at timestamp and an input-derived scan_id for reproducible artifacts "
+                    "(otherwise every run gets a unique scan_id). SOURCE_DATE_EPOCH overrides the timestamp."
+                ),
             ),
-            click.option("--quiet", "-q", is_flag=True, help="Suppress all output except results (for scripting)"),
+            click.option("--quiet", "-q", is_flag=True, help=QUIET_HELP),
             click.option(
                 "--agent-mode",
                 is_flag=True,
@@ -360,15 +348,24 @@ def scan_control_options(fn):
             ),
             click.option("--no-scan", is_flag=True, help="Skip vulnerability scanning (inventory only)"),
             click.option(
+                "--exclude-dev",
+                "--prod-only",
+                "exclude_dev",
+                is_flag=True,
+                default=False,
+                help="Drop packages a lockfile marks as development-only before matching, so findings, gates and "
+                "every export cover production dependencies. Packages with an unknown scope are kept.",
+            ),
+            click.option(
                 "--blast-radius-depth",
                 type=int,
                 default=1,
                 show_default=True,
                 metavar="N",
                 help=(
-                    "Multi-hop blast radius depth (1-5). Traces agent-to-agent delegation chains "
-                    "through shared MCP servers. Higher values reveal transitive risk but increase "
-                    "analysis time. Default 1 = direct impact only."
+                    "Compatibility option: scanner results retain direct scope at every depth. "
+                    "Shared configuration does not prove delegation; inspect typed graph paths "
+                    "for recorded cross-agent relationships."
                 ),
             ),
             click.option("--no-tree", is_flag=True, help="Skip dependency tree output"),
@@ -379,13 +376,28 @@ def scan_control_options(fn):
                 type=click.Choice(["ci", "enterprise", "quick", "workstation"]),
                 default=None,
                 help=(
-                    "Scan preset: ci (quiet, json, fail-on-critical), enterprise (enrich, introspect,"
+                    "Scan preset: ci (quiet, json, fail-on-high), enterprise (enrich, introspect,"
                     " transitive, verify-integrity, verify-instructions), quick (no transitive, no enrich),"
                     " workstation (repository, agents/MCP, browser extensions, host packages, MCP processes/containers, graph)"
                 ),
             ),
         ]
     )(fn)
+
+
+_DB_OSV_SCOPE_OPTION = click.option(
+    "--db-osv-scope",
+    "db_osv_scope",
+    type=click.Choice(["all", "application"]),
+    default="all",
+    show_default=True,
+    envvar="AGENT_BOM_DB_OSV_SCOPE",
+    help=(
+        "OSV archives --auto-update-db reads: every ecosystem (about 2.9 GB), or only application ecosystems (about 0.3 GB), "
+        "with OS and other packages then answered by live OSV. A database that already holds every ecosystem keeps being "
+        "refreshed whole."
+    ),
+)
 
 
 def enrichment_options(fn):
@@ -421,6 +433,16 @@ def enrichment_options(fn):
                 ),
             ),
             click.option(
+                "--allow-stale-db",
+                "allow_stale_db",
+                is_flag=True,
+                envvar="AGENT_BOM_ALLOW_STALE_DB",
+                help=(
+                    "Air-gap opt-out: accept an outdated local vuln DB that OSV did not back as complete, instead of "
+                    "failing closed with an incomplete scan (exit 1). The freshness report is unchanged."
+                ),
+            ),
+            click.option(
                 "--db-source",
                 "db_sources",
                 type=str,
@@ -428,6 +450,7 @@ def enrichment_options(fn):
                 envvar="AGENT_BOM_DB_SOURCES",
                 help="Comma-separated DB sources to sync before scanning (e.g. nvd,ghsa,osv,epss,kev).",
             ),
+            _DB_OSV_SCOPE_OPTION,
             click.option("--nvd-api-key", envvar="NVD_API_KEY", help="NVD API key for higher rate limits"),
             click.option(
                 "--scorecard",
@@ -466,9 +489,14 @@ def vex_options(fn):
                 "--vex",
                 "vex_path",
                 type=click.Path(exists=True),
-                default=None,
+                multiple=True,
+                callback=_single_value("--vex"),
                 metavar="PATH",
-                help="Apply a VEX document (OpenVEX JSON) to suppress resolved vulnerabilities",
+                help=(
+                    "Apply an operator VEX document (OpenVEX/CycloneDX/CSAF). not_affected/fixed statements for a matching"
+                    " vulnerability and product suppress the finding: kept in output with its justification, excluded"
+                    " from totals, risk scores and exit-code gates."
+                ),
             ),
             click.option(
                 "--generate-vex",
@@ -488,7 +516,8 @@ def vex_options(fn):
                 "--ignore-file",
                 "ignore_file",
                 type=click.Path(),
-                default=None,
+                multiple=True,
+                callback=_single_value("--ignore-file"),
                 metavar="PATH",
                 help=(
                     "Path to ignore/allowlist file (default: .agent-bom-ignore.yaml). "
@@ -506,7 +535,7 @@ def policy_options(fn):
             click.option(
                 "--fail-on-severity",
                 type=click.Choice(["critical", "high", "medium", "low"], case_sensitive=False),
-                help="Exit 1 if vulnerabilities of this severity or higher are found (default: critical)",
+                help="Exit 1 if vulnerabilities of this severity or higher are found (default: high, as in the GitHub Action)",
             ),
             click.option(
                 "--exit-zero",
@@ -529,12 +558,21 @@ def policy_options(fn):
             click.option(
                 "--fail-on-kev",
                 is_flag=True,
-                help="Exit 1 if any finding appears in CISA KEV (works offline from the local DB; --enrich not required)",
+                help=(
+                    "Exit 1 if any finding appears in CISA KEV. --enrich is not required: online the KEV catalog is "
+                    "fetched automatically; offline a fresh local DB or KEV cache is used, else the gate fails closed with a hint"
+                ),
             ),
             click.option("--fail-on-malicious", is_flag=True, help="Exit 1 if any package is flagged as known malicious"),
             click.option("--fail-if-ai-risk", is_flag=True, help="Exit 1 if an AI framework package with credentials has vulnerabilities"),
             click.option("--save", "save_report", is_flag=True, help="Save this scan to ~/.agent-bom/history/ for future diffing"),
-            click.option("--baseline", type=click.Path(exists=True), help="Path to a baseline report JSON to diff against current scan"),
+            click.option(
+                "--baseline",
+                type=click.Path(exists=True),
+                multiple=True,
+                callback=_single_value("--baseline"),
+                help="Path to a baseline report JSON to diff against current scan",
+            ),
             click.option(
                 "--delta",
                 "delta_mode",
@@ -546,6 +584,12 @@ def policy_options(fn):
                     "Use in CI to surface only what the current PR introduced."
                 ),
             ),
-            click.option("--policy", type=click.Path(exists=True), help="Policy file (JSON/YAML) with declarative security rules"),
+            click.option(
+                "--policy",
+                type=click.Path(exists=True),
+                multiple=True,
+                callback=_single_value("--policy"),
+                help="Policy file (JSON/YAML) with declarative security rules",
+            ),
         ]
     )(fn)

@@ -20,8 +20,8 @@ from datetime import timezone
 
 from agent_bom.context_graph import (
     build_context_graph,
+    collect_lateral_paths,
     compute_interaction_risks,
-    find_lateral_paths,
     to_serializable,
 )
 from agent_bom.models import (
@@ -46,6 +46,11 @@ from agent_bom.output.graph_export import (
     to_json as graph_to_json,
 )
 from agent_bom.output.json_fmt import to_json
+
+
+def _lateral_paths(graph, source_id, max_depth=4):
+    return collect_lateral_paths(graph, [source_id], max_depth=max_depth)[0]
+
 
 # ── Synthesized test fixtures ────────────────────────────────────────────────
 
@@ -348,12 +353,15 @@ class TestCycloneDXMLBOM:
         props = {p["name"]: p["value"] for p in cdx["metadata"]["properties"]}
         assert int(props.get("agent-bom:ml-models", "0")) >= 2
 
-    def test_bom_refs_use_stable_ids(self):
+    def test_bom_refs_agree_with_scoped_inventory_ids(self):
         report = _make_full_report()
         cdx = to_cyclonedx(report)
         refs = {comp["bom-ref"] for comp in cdx["components"]}
         assert any(report.agents[0].stable_id in ref for ref in refs)
-        assert any(report.agents[0].mcp_servers[0].stable_id in ref for ref in refs)
+        from agent_bom.agent_manifest import build_local_agent_manifest
+
+        servers = build_local_agent_manifest(report.agents)["mcp_servers"]
+        assert {"mcp-server-" + row["id"] for row in servers} <= refs
         pkg = report.agents[0].mcp_servers[0].packages[0]
         assert any(pkg.stable_id in ref for ref in refs)
 
@@ -379,7 +387,7 @@ class TestGraphVisualization:
         # Find paths from first agent
         agent_nodes = [nid for nid, n in graph.nodes.items() if n.kind.value == "agent"]
         if agent_nodes:
-            paths = find_lateral_paths(graph, agent_nodes[0])
+            paths = _lateral_paths(graph, agent_nodes[0])
             # Paths may or may not exist depending on graph topology
             assert isinstance(paths, list)
 
@@ -392,7 +400,7 @@ class TestGraphVisualization:
     def test_serializable_output(self):
         agents, blast = self._build_graph_data()
         graph = build_context_graph(agents, blast)
-        paths = find_lateral_paths(graph, list(graph.nodes.keys())[0]) if graph.nodes else []
+        paths = _lateral_paths(graph, list(graph.nodes.keys())[0]) if graph.nodes else []
         risks = compute_interaction_risks(graph)
         data = to_serializable(graph, paths, risks)
         assert "nodes" in data

@@ -40,7 +40,7 @@ import {
   summarizeAiBomEntities,
   type AiBomEvidenceSource,
 } from "@/lib/ai-bom-evidence";
-import { api, formatDate, type AgentBomManifestResponse } from "@/lib/api";
+import { api, formatDate, type AgentBomManifestResponse, type InventorySummaryResponse } from "@/lib/api";
 
 function downloadManifest(manifest: AgentBomManifestResponse) {
   const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
@@ -75,7 +75,7 @@ function BoundaryBadge({ ok, label }: { ok: boolean; label: string }) {
   );
 }
 
-function DriftStatusBadge({ status }: { status: string }) {
+function InventoryReviewBadge({ status }: { status: string }) {
   const needsReview = status === "needs_review";
   const aligned = status === "aligned";
   return (
@@ -89,7 +89,7 @@ function DriftStatusBadge({ status }: { status: string }) {
       }`}
     >
       {needsReview ? <AlertTriangle className="h-3 w-3" /> : <ShieldCheck className="h-3 w-3" />}
-      blueprint {status.replaceAll("_", " ")}
+      {needsReview ? "inventory needs review" : aligned ? "no review warnings" : "review unavailable"}
     </span>
   );
 }
@@ -105,14 +105,14 @@ function EvidenceSourceRow({ source }: { source: AiBomEvidenceSource }) {
     >
       <div className="min-w-0">
         <p className="truncate text-xs font-medium text-[color:var(--foreground)]">{source.label}</p>
-        <p className="mt-0.5 truncate text-[10px] text-[color:var(--text-tertiary)]">{source.detail}</p>
+        <p className="mt-0.5 truncate text-[10px] text-[color:var(--foreground)]">{source.detail}</p>
       </div>
       <span
         className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
-          source.active ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-[color:var(--surface)] text-[color:var(--text-tertiary)]"
+          source.active ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-[color:var(--surface)] text-[color:var(--text-secondary)]"
         }`}
       >
-        {source.active ? "Live" : "Off"}
+        {source.status}
       </span>
     </div>
   );
@@ -134,7 +134,7 @@ function MetricChip({
   href,
 }: {
   label: string;
-  value: number;
+  value: number | null;
   icon: ElementType;
   href?: string;
 }) {
@@ -146,9 +146,9 @@ function MetricChip({
     >
       <Icon className="h-3.5 w-3.5 shrink-0 text-[color:var(--text-tertiary)]" />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[10px] uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">{label}</p>
+        <p className="text-[10px] uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">{label}</p>
         <p className="font-mono text-sm font-semibold tabular-nums text-[color:var(--foreground)]">
-          {value.toLocaleString()}
+          {value === null ? "Not collected" : value.toLocaleString()}
         </p>
       </div>
     </div>
@@ -177,11 +177,11 @@ function MiniGraph({ manifest }: { manifest: AgentBomManifestResponse }) {
           href="/graph?layers=agent,server,tool,credential"
           className="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300"
         >
-          Open lineage <GitBranch className="h-3 w-3" />
+          Explore scan graph <GitBranch className="h-3 w-3" />
         </Link>
       </div>
 
-      <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+      <div tabIndex={0} role="region" aria-label="Graph nodes" className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
         {nodes.map((node) => (
           <div
             key={node.id}
@@ -200,7 +200,7 @@ function MiniGraph({ manifest }: { manifest: AgentBomManifestResponse }) {
         ) : null}
       </div>
 
-      <div className="max-h-36 overflow-auto rounded-lg border border-[color:var(--border-subtle)]">
+      <div tabIndex={0} role="region" aria-label="Graph edges" className="max-h-36 overflow-auto rounded-lg border border-[color:var(--border-subtle)]">
         <table className="w-full text-left text-[11px]">
           <thead className="sticky top-0 bg-[color:var(--surface-muted)] text-[color:var(--text-tertiary)]">
             <tr>
@@ -227,6 +227,7 @@ function MiniGraph({ manifest }: { manifest: AgentBomManifestResponse }) {
 export default function AgentBomManifestPage() {
   const { counts } = useDeploymentContext();
   const [manifest, setManifest] = useState<AgentBomManifestResponse | null>(null);
+  const [inventory, setInventory] = useState<InventorySummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState<ManifestFilters>(DEFAULT_MANIFEST_FILTERS);
@@ -239,6 +240,11 @@ export default function AgentBomManifestPage() {
       .then(setManifest)
       .catch((err) => setError(err instanceof Error ? err.message : "Manifest request failed"))
       .finally(() => setLoading(false));
+    // Optional: the roll-up falls back to manifest-only counts without a snapshot.
+    Promise.resolve()
+      .then(() => api.getInventorySummary())
+      .then(setInventory)
+      .catch(() => setInventory(null));
   };
 
   useEffect(() => {
@@ -250,7 +256,7 @@ export default function AgentBomManifestPage() {
   const options = useMemo(() => manifestFilterOptions(allRows), [allRows]);
   const hasActiveFilters = JSON.stringify(filters) !== JSON.stringify(DEFAULT_MANIFEST_FILTERS);
   const evidenceSources = useMemo(() => deriveAiBomEvidenceSources(counts, manifest), [counts, manifest]);
-  const entityRollup = useMemo(() => summarizeAiBomEntities(manifest), [manifest]);
+  const entityRollup = useMemo(() => summarizeAiBomEntities(manifest, inventory), [manifest, inventory]);
   const activeSources = countActiveEvidenceSources(evidenceSources);
   const scopeLabel = aiBomScopeLabel(counts, manifest);
 
@@ -258,13 +264,13 @@ export default function AgentBomManifestPage() {
     setFilters((current) => ({ ...current, [key]: value }));
   };
 
-  const metrics: { label: string; value: number; icon: ElementType; href?: string }[] = [
-    { label: "Agents", value: entityRollup.agents, icon: Bot, href: "/agents" },
+  const metrics: { label: string; value: number | null; icon: ElementType; href?: string }[] = [
+    { label: "Registered agents", value: entityRollup.agents, icon: Bot, href: "/agents" },
     { label: "MCP servers", value: entityRollup.mcpServers, icon: Server },
     { label: "Models", value: entityRollup.models, icon: Sparkles },
     { label: "Frameworks", value: entityRollup.frameworks, icon: Blocks },
-    { label: "Packages", value: entityRollup.packages, icon: Box },
-    { label: "Cloud assets", value: entityRollup.cloudAssets, icon: Cloud, href: "/connections" },
+    { label: "Packages", value: entityRollup.packages, icon: Box, ...(inventory ? { href: "/inventory/packages" } : {}) },
+    { label: "Cloud assets", value: entityRollup.cloudAssets, icon: Cloud, href: inventory ? "/inventory/cloud" : "/connections" },
     { label: "Credential refs", value: entityRollup.credentials, icon: KeyRound },
     { label: "Findings", value: entityRollup.findings, icon: AlertTriangle, href: "/findings" },
     {
@@ -280,7 +286,7 @@ export default function AgentBomManifestPage() {
       <PageLaneHeader
         lane="ai-estate"
         title="AI BOM"
-        subtitle="Live inventory from connected agents, cloud accounts, endpoints, and runtime — not a static upload."
+        subtitle="Registered agents and MCP configuration or runtime observations in this tenant. Scan findings and cloud inventory have separate evidence scopes."
         scopeChip={<ScopeChip label={scopeLabel} />}
         actions={
           <>
@@ -305,58 +311,69 @@ export default function AgentBomManifestPage() {
         }
       />
 
+      {error && manifest ? <p role="status" className="text-sm text-ink-secondary">Refresh unavailable; showing the previous manifest snapshot.</p> : null}
       {error ? (
         <Card className="border-red-500/30 bg-red-500/10 !p-3 text-sm text-red-700 dark:text-red-200">{error}</Card>
       ) : null}
 
-      {/* Top row: sources | inventory metrics — side by side, scroll inside */}
+      <Collapsible
+        title="Estate coverage"
+        subtitle={`${activeSources} evidence sources · ${metrics.length} inventory dimensions`}
+        defaultOpen={false}
+        data-testid="ai-bom-coverage"
+      >
+      {/* Coverage is available on demand so the inventory remains the first work area. */}
       <div className="grid gap-3 lg:grid-cols-12">
-        <section className="rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-3 lg:col-span-4">
+        <section className="min-w-0 rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-3 lg:col-span-4">
           <div className="mb-2 flex items-center justify-between gap-2">
             <div>
               <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[color:var(--text-tertiary)]">
                 Evidence sources
               </p>
               <p className="mt-0.5 text-[11px] text-[color:var(--text-secondary)]">
-                What is plugged in and feeding this BOM
+                Deployment evidence availability; collection does not imply continuous monitoring
               </p>
             </div>
             <div className="rounded-md border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2 py-1 text-right">
-              <p className="font-mono text-sm font-semibold text-emerald-300">{activeSources}</p>
-              <p className="text-[9px] uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">live</p>
+              <p className="font-mono text-sm font-semibold text-emerald-300">{counts || manifest ? activeSources : "—"}</p>
+              <p className="text-[9px] uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">available</p>
             </div>
           </div>
-          <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+          <div tabIndex={0} role="region" aria-label="Evidence sources" className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
             {evidenceSources.map((source) => (
               <EvidenceSourceRow key={source.id} source={source} />
             ))}
           </div>
         </section>
 
-        <section className="rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-3 lg:col-span-8">
+        <section className="min-w-0 rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-3 lg:col-span-8">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[color:var(--text-tertiary)]">
                 Inventory roll-up
               </p>
               <p className="mt-0.5 text-[11px] text-[color:var(--text-secondary)]">
-                Counts from the current manifest snapshot
+                {inventory
+                  ? "Agents, servers, and credentials from the manifest; packages, cloud assets, and findings from the asset inventory"
+                  : "Counts from the current manifest snapshot"}
               </p>
             </div>
             {manifest ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <BoundaryBadge ok={!manifest.boundaries.stores_credential_values} label="creds redacted" />
                 <BoundaryBadge ok={!manifest.boundaries.stores_raw_prompts} label="no raw prompts" />
-                <DriftStatusBadge status={manifest.blueprint_drift.status} />
+                <InventoryReviewBadge status={manifest.blueprint_drift.status} />
               </div>
             ) : null}
           </div>
-          {manifest || !loading ? (
-            <div className="grid max-h-52 grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-4">
+          {manifest ? (
+            <div tabIndex={0} role="region" aria-label="Inventory metrics" className="grid max-h-52 grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-4">
               {metrics.map((metric) => (
                 <MetricChip key={metric.label} {...metric} />
               ))}
             </div>
+          ) : !loading ? (
+            <p className="py-8 text-center text-sm">Inventory unavailable</p>
           ) : (
             <p className="py-8 text-center text-xs text-[color:var(--text-secondary)]">
               <Loader2 className="mr-1.5 inline h-3.5 w-3.5 animate-spin" />
@@ -370,29 +387,27 @@ export default function AgentBomManifestPage() {
           ) : null}
         </section>
       </div>
+      </Collapsible>
 
-      {manifest?.blueprint_drift.status === "needs_review" ? (
-        <Card className="border-amber-500/30 bg-amber-500/10 !p-3">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
-            <div>
-              <h2 className="text-sm font-semibold text-amber-50">Observation-only drift review</h2>
-              <p className="mt-0.5 text-xs text-amber-100/85">
-                {manifest.blueprint_drift.signal_count} signal(s) from manifest/runtime evidence. This view
-                reports drift candidates; enforcement policy is unchanged.
-              </p>
-            </div>
-          </div>
-        </Card>
+      {(manifest?.blueprint_drift.signal_count ?? 0) > 0 ? (
+        <details className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-100">
+          <summary className="cursor-pointer text-sm font-semibold">Inventory items needing review · {manifest!.blueprint_drift.signal_count}</summary>
+          <p className="mt-2 text-xs">Ownership, registration, and server warnings from the current inventory. These checks do not establish a change against an approved baseline.</p>
+          <ul tabIndex={0} aria-label="Inventory review items" className="mt-3 max-h-52 space-y-2 overflow-y-auto text-xs">
+            {(manifest!.blueprint_drift.signals ?? []).map((signal, index) => <li key={`${signal.kind}:${signal.entity_id}:${index}`}>
+              <span className="font-medium">{signal.kind.replaceAll("_", " ")}</span> · {signal.message}
+            </li>)}
+          </ul>
+        </details>
       ) : null}
 
       {manifest ? (
-        <div className="grid gap-3 lg:grid-cols-12">
-          {/* Inventory table — primary, scrollable */}
-          <div className="min-w-0 lg:col-span-8">
+        <div className="space-y-3">
+          {/* Inventory table — primary, full-width and horizontally scrollable when needed. */}
+          <div className="min-w-0">
             <Section
-              label="Agent runtime inventory"
-              description="MCP servers and credential refs from agent runtimes. Cloud models appear when connectors are linked."
+              label="MCP inventory"
+              description="Client names come from MCP observations; they do not imply fleet enrollment. Credential references do not establish privilege or finding severity."
               divider
             >
               <Card flush className="overflow-hidden">
@@ -436,7 +451,7 @@ export default function AgentBomManifestPage() {
                   ))}
                   {(
                     [
-                      ["risk", "Risk", ["all", "high", "medium", "low"]],
+                      ["review", "Review", ["all", "review needed", "not assessed"]],
                       ["freshness", "Freshness", ["all", "seen_24h", "seen_7d", "stale", "unknown"]],
                       ["runtime", "Runtime", ["all", "gateway bound", "runtime observed", "shadow runtime", "inventory only"]],
                     ] as const
@@ -468,13 +483,13 @@ export default function AgentBomManifestPage() {
                   </div>
                 </div>
 
-                <div className="max-h-[28rem] overflow-auto">
-                  <table className="w-full min-w-[720px] text-left text-xs">
+                <div tabIndex={0} role="region" aria-label="AI BOM components" className="max-h-[34rem] overflow-auto">
+                  <table className="w-full min-w-[1180px] table-fixed text-left text-xs">
                     <thead className="sticky top-0 z-10 bg-[color:var(--surface-muted)] text-[10px] uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">
                       <tr>
-                        {["Agent", "Owner", "Source", "Env", "MCP server", "Risk", "Transport", "Runtime", "Tools", "Creds", "Last seen"].map(
-                          (heading) => (
-                            <th key={heading} className="whitespace-nowrap px-3 py-2 font-medium">
+                        {["Agent", "Owner", "Source", "Env", "MCP server", "Review", "Transport", "Runtime", "Tools", "Creds", "Last seen"].map(
+                          (heading, index) => (
+                            <th key={heading} className={`whitespace-nowrap px-3 py-2 font-medium ${index === 0 || index === 4 ? "w-48" : index === 5 ? "w-44" : index === 10 ? "w-40" : "w-28"}`}>
                               {heading}
                             </th>
                           ),
@@ -484,27 +499,22 @@ export default function AgentBomManifestPage() {
                     <tbody className="divide-y divide-[color:var(--border-subtle)]">
                       {rows.map((row, index) => (
                         <tr key={`${row.id}:${index}`} className="hover:bg-[color:var(--surface-muted)]/60">
-                          <td className="px-3 py-2 text-[color:var(--foreground)]">{row.agentName}</td>
-                          <td className="px-3 py-2 text-[color:var(--text-secondary)]">{row.owner}</td>
-                          <td className="px-3 py-2 text-[color:var(--text-secondary)]">{row.source}</td>
-                          <td className="px-3 py-2 text-[color:var(--text-secondary)]">{row.environment}</td>
-                          <td className="px-3 py-2 font-medium text-[color:var(--foreground)]">{row.name}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--foreground)]" title={row.agentName}>{row.agentName}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--text-secondary)]" title={row.owner}>{row.owner}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--text-secondary)]" title={row.source}>{row.source}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--text-secondary)]" title={row.environment}>{row.environment}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 font-medium text-[color:var(--foreground)]" title={row.name}>{row.name}</td>
                           <td className="px-3 py-2">
                             <span
-                              className={`rounded-full px-1.5 py-0.5 text-[10px] ${
-                                row.riskLevel === "high"
-                                  ? "bg-red-500/10 text-red-700 dark:text-red-300"
-                                  : row.riskLevel === "medium"
-                                    ? "bg-amber-500/10 text-amber-700 dark:text-amber-200"
-                                    : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-200"
-                              }`}
+                              className={`rounded-full px-1.5 py-0.5 text-[10px] ${row.reviewStatus === "review needed" ? "bg-amber-500/10 text-amber-700 dark:text-amber-200" : "text-ink-secondary"}`}
                             >
-                              {row.riskLevel}
+                              <span className="whitespace-nowrap">{row.reviewStatus}</span>
                             </span>
+                            {row.reviewIndicators.map((indicator) => <p key={indicator} className="mt-1 max-w-56 text-xs text-ink-secondary">{indicator}</p>)}
                           </td>
-                          <td className="px-3 py-2 text-[color:var(--text-secondary)]">{row.transport}</td>
-                          <td className="px-3 py-2 text-[color:var(--text-secondary)]">{row.runtimeState}</td>
-                          <td className="px-3 py-2 text-[color:var(--foreground)]">{row.toolCount}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--text-secondary)]" title={row.transport}>{row.transport}</td>
+                          <td className="truncate whitespace-nowrap px-3 py-2 text-[color:var(--text-secondary)]" title={row.runtimeState}>{row.runtimeState}</td>
+                          <td className="whitespace-nowrap px-3 py-2 text-[color:var(--foreground)]">{row.toolCount ?? "Not collected"}</td>
                           <td className="max-w-[8rem] truncate px-3 py-2 text-[color:var(--text-secondary)]">
                             {row.credentialRefs.join(", ") || "—"}
                           </td>
@@ -527,35 +537,32 @@ export default function AgentBomManifestPage() {
             </Section>
           </div>
 
-          {/* Side column: graph + extended metrics */}
-          <aside className="space-y-3 lg:col-span-4">
-            <Collapsible
-              title="Reachability"
-              subtitle={`${manifest.graph.stats.nodes} nodes · ${manifest.graph.stats.edges} edges`}
-              defaultOpen
-              scrollMaxHeight="22rem"
-            >
-              <MiniGraph manifest={manifest} />
-            </Collapsible>
-
-            <Collapsible
-              title="Visibility"
-              subtitle="Operator metrics"
-              defaultOpen={false}
-              scrollMaxHeight="16rem"
-            >
-              <div className="grid grid-cols-2 gap-2">
-                <StatCard label="Tools" value={manifest.summary.tools} accent="info" />
-                <StatCard label="Gateway" value={manifest.summary.gateway_registered_servers} />
-                <StatCard label="Owners" value={manifest.visibility.owners} />
-                <StatCard label="Unowned" value={manifest.visibility.unowned_agents} accent="medium" />
-                <StatCard label="Shadow" value={manifest.visibility.shadow_runtime_servers} accent="high" />
-                <StatCard label="Untracked" value={manifest.visibility.untracked_runtime_servers} accent="high" />
-                <StatCard label="Warnings" value={manifest.visibility.servers_with_warnings} accent="medium" />
-                <StatCard label="Risky refs" value={manifest.visibility.risky_credential_refs} accent="critical" />
-              </div>
-            </Collapsible>
-          </aside>
+          <Collapsible
+            title="Explore relationships & visibility"
+            subtitle={`${manifest.graph.stats.nodes} nodes · ${manifest.graph.stats.edges} edges · operator metrics`}
+            defaultOpen={false}
+            data-testid="ai-bom-exploration"
+          >
+            <div className="grid gap-4 xl:grid-cols-2">
+              <section className="min-w-0 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)]/35 p-3">
+                <h2 className="mb-3 text-sm font-semibold text-[color:var(--foreground)]">Inventory relationships</h2>
+                <MiniGraph manifest={manifest} />
+              </section>
+              <section className="min-w-0 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)]/35 p-3">
+                <h2 className="mb-3 text-sm font-semibold text-[color:var(--foreground)]">Visibility</h2>
+                <div className="grid grid-cols-2 gap-2">
+                  <StatCard label="Tools" value={manifest.source === "control-plane" ? "Not collected" : manifest.summary.tools} accent="info" />
+                  <StatCard label="Gateway" value={manifest.summary.gateway_registered_servers} />
+                  <StatCard label="Owners" value={manifest.visibility.owners} />
+                  <StatCard label="Unowned" value={manifest.visibility.unowned_agents} accent="medium" />
+                  <StatCard label="Shadow" value={manifest.visibility.shadow_runtime_servers} accent="high" />
+                  <StatCard label="Untracked" value={manifest.visibility.untracked_runtime_servers} accent="high" />
+                  <StatCard label="Warnings" value={manifest.visibility.servers_with_warnings} accent="medium" />
+                  <StatCard label="Credential name hints" value={manifest.visibility.risky_credential_refs} />
+                </div>
+              </section>
+            </div>
+          </Collapsible>
         </div>
       ) : loading ? (
         <Card className="!p-6 text-sm text-[color:var(--text-secondary)]">

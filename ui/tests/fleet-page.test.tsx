@@ -75,12 +75,35 @@ describe("FleetPage protected actions", () => {
     });
   });
 
+  it("pages through the fleet and resets the cursor when the page size changes", async () => {
+    apiMock.listFleet.mockResolvedValue({ agents: [AGENT], total: 88 });
+    render(<FleetPage />);
+    fireEvent.click(await screen.findByRole("button", {name: /next/i}));
+    await waitFor(() => expect(apiMock.listFleet).toHaveBeenLastCalledWith(expect.objectContaining({limit: 25, offset: 25})));
+    fireEvent.change(await screen.findByLabelText("Rows per page"), {target: {value:"50"}});
+    await waitFor(() => expect(apiMock.listFleet).toHaveBeenLastCalledWith(expect.objectContaining({limit: 50, offset: 0})));
+  });
+
   it("keeps sync, lifecycle, and quarantine controls disabled for viewers", async () => {
     render(<FleetPage />);
+    expect(screen.getByText("Developer endpoint evidence").closest("details")).not.toHaveAttribute("open");
+    expect(screen.getByText(/Policy threshold ·/).closest("details")).not.toHaveAttribute("open");
     expect(screen.getByRole("button", { name: "Sync Now" })).toBeDisabled();
     const row = await screen.findByRole("button", { name: /Developer laptop/ });
     fireEvent.click(row);
     await waitFor(() => expect(screen.getByRole("button", { name: "Pending Review" })).toBeDisabled());
     expect(screen.getByTestId("fleet-quarantine-deny")).toBeDisabled();
+  });
+
+  it("explains why the list total is below the fleet total when quarantined agents are hidden", async () => {
+    apiMock.listFleet.mockResolvedValue({ agents: [AGENT], total: 43 });
+    apiMock.getFleetStats.mockResolvedValue({
+      total: 48,
+      by_state: { approved: 43, quarantined: 5 },
+      low_trust_count: 1,
+      avg_trust_score: 42,
+    });
+    render(<FleetPage />);
+    expect(await screen.findByText(/5 quarantined hidden/)).toBeInTheDocument();
   });
 });

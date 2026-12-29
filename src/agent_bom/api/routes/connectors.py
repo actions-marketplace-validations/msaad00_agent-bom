@@ -12,14 +12,23 @@ Endpoints:
 from __future__ import annotations
 
 import functools
-import logging
 import re as _re
 from pathlib import Path as _Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException
+import anyio.to_thread
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from agent_bom.api.agents_listing import AgentListQueryError, parse_cursor
+from agent_bom.api.ambient_access import connector_health_refusal
+from agent_bom.api.read_models import ConnectorsResponse, RegistryResponse, documented
+from agent_bom.api.read_models import runtime_estate_b as rt
+from agent_bom.api.registry_listing import MAX_REGISTRY_PAGE_SIZE, MAX_REGISTRY_QUERY_LENGTH, RegistryRisk, page_registry
+from agent_bom.api.routes.endpoint_connectors import router as endpoint_router
+from agent_bom.security import sanitize_error
 
 router = APIRouter()
-_logger = logging.getLogger(__name__)
+router.include_router(endpoint_router)
 
 
 # ─── Registry helpers ────────────────────────────────────────────────────────
@@ -57,7 +66,7 @@ def _load_registry() -> list[dict]:
     if not registry_path.exists():
         return []
     try:
-        raw = _json.loads(registry_path.read_text())
+        raw = _json.loads(registry_path.read_text(encoding="utf-8"))
     except (_json.JSONDecodeError, OSError):
         return []
     servers_dict = raw.get("servers", {})
@@ -91,24 +100,34 @@ def _load_registry() -> list[dict]:
 # ─── Connector endpoints ─────────────────────────────────────────────────────
 
 
-@router.get("/connectors", tags=["connectors"])
-async def list_available_connectors() -> dict:
+@router.get("/connectors", **documented(ConnectorsResponse), tags=["connectors"])
+def list_available_connectors() -> dict:
     """List available SaaS connectors for AI agent discovery."""
     from agent_bom.connectors import list_connectors
 
     return {"connectors": list_connectors()}
 
 
-@router.get("/connectors/{name}/health", tags=["connectors"])
-async def connector_health(name: str) -> dict:
-    """Check connectivity for a SaaS connector."""
-    try:
-        from agent_bom.connectors import check_connector_health
+@router.get("/connectors/{name}/health", **documented(rt.ConnectorHealthResponse), tags=["connectors"])
+async def connector_health(request: Request, name: str) -> dict:
+    """Check connectivity for a SaaS connector.
 
-        status = check_connector_health(name)
-        return {"connector": status.connector, "state": status.state.value, "message": status.message, "api_version": status.api_version}
+    The check authenticates with tokens from the API server's environment, so it
+    only runs for an admin once an operator sets AGENT_BOM_API_CONNECTOR_SCANS;
+    everyone else gets a ``disabled`` state and no outbound call.
+    """
+    from agent_bom.connectors import check_connector_health, list_connectors
+
+    if name not in list_connectors():
+        raise HTTPException(status_code=404, detail="Connector not found")
+    refusal = connector_health_refusal(request)
+    if refusal:
+        return {"connector": name, "state": "disabled", "message": refusal, "api_version": None}
+    try:
+        status = await anyio.to_thread.run_sync(check_connector_health, name)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Connector not found") from exc
+    return {"connector": status.connector, "state": status.state.value, "message": status.message, "api_version": status.api_version}
 
 
 # ─── Registry endpoints ──────────────────────────────────────────────────────
@@ -122,7 +141,7 @@ def _load_registry_meta() -> dict:
     if not registry_path.exists():
         return {}
     try:
-        raw = _json.loads(registry_path.read_text())
+        raw = _json.loads(registry_path.read_text(encoding="utf-8"))
     except (_json.JSONDecodeError, OSError):
         return {}
     return {
@@ -134,15 +153,38 @@ def _load_registry_meta() -> dict:
     }
 
 
-@router.get("/registry", tags=["registry"])
-async def list_registry() -> dict:
-    """List all known MCP servers from the agent-bom registry."""
-    servers = _load_registry()
-    return {"servers": servers, "count": len(servers), "meta": _load_registry_meta()}
+@router.get("/registry", **documented(RegistryResponse), tags=["registry"])
+def list_registry(
+    limit: Annotated[
+        int | None,
+        Query(ge=1, le=MAX_REGISTRY_PAGE_SIZE, description="Page size; omitted, the whole catalog is returned for older clients"),
+    ] = None,
+    offset: Annotated[int, Query(ge=0, le=1_000_000, description="Row offset of the page")] = 0,
+    cursor: Annotated[str | None, Query(max_length=16, description="Opaque next_cursor from the previous page")] = None,
+    q: Annotated[
+        str | None,
+        Query(max_length=MAX_REGISTRY_QUERY_LENGTH, description="Case-insensitive match on id, name, description, publisher, category"),
+    ] = None,
+    risk: Annotated[list[RegistryRisk] | None, Query(description="Capability risk level; repeatable")] = None,
+    category: Annotated[list[str] | None, Query(description="Catalog category; repeatable")] = None,
+) -> dict:
+    """List known MCP servers from the agent-bom registry, one bounded page at a time.
+
+    ``count`` and ``risk_counts`` cover the whole catalog, ``total`` the rows
+    matching the search and filters, ``facets`` the per-filter counts.
+    """
+    try:
+        start = parse_cursor(cursor, offset)
+        if category and (len(category) > 20 or any(len(value) > MAX_REGISTRY_QUERY_LENGTH for value in category)):
+            raise AgentListQueryError(f"at most 20 categories of up to {MAX_REGISTRY_QUERY_LENGTH} characters")
+    except AgentListQueryError as exc:
+        raise HTTPException(status_code=422, detail=sanitize_error(exc)) from exc
+    page = page_registry(_load_registry(), limit=limit, offset=start, q=q, risk=list(risk or []), category=category)
+    return {**page, "meta": _load_registry_meta()}
 
 
-@router.get("/registry/{server_id:path}", tags=["registry"])
-async def get_registry_server(server_id: str) -> dict:
+@router.get("/registry/{server_id:path}", **documented(rt.RegistryServerDetailResponse), tags=["registry"])
+def get_registry_server(server_id: str) -> dict:
     """Get a single MCP server entry by ID (e.g. 'modelcontextprotocol/filesystem')."""
     servers = _load_registry()
     for server in servers:
@@ -154,8 +196,8 @@ async def get_registry_server(server_id: str) -> dict:
 # ─── Security lookup endpoints ───────────────────────────────────────────────
 
 
-@router.get("/malicious/check", tags=["security"])
-async def check_malicious(name: str, ecosystem: str = "npm") -> dict:
+@router.get("/malicious/check", **documented(rt.MaliciousCheckResponse), tags=["security"])
+def check_malicious(name: str, ecosystem: str = "npm") -> dict:
     """Check if a package name is a known malicious package or typosquat.
 
     Query params:
@@ -173,7 +215,7 @@ async def check_malicious(name: str, ecosystem: str = "npm") -> dict:
     }
 
 
-@router.get("/scorecard/{ecosystem}/{package:path}", tags=["security"])
+@router.get("/scorecard/{ecosystem}/{package:path}", **documented(rt.ScorecardLookupResponse), tags=["security"])
 async def scorecard_lookup(ecosystem: str, package: str) -> dict:
     """Look up OpenSSF Scorecard for a package.
 

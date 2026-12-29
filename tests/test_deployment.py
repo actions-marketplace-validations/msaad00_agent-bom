@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -87,49 +88,62 @@ def test_railway_json_valid():
     assert data["deploy"]["restartPolicyType"] == "ON_FAILURE"
 
 
-def test_render_yaml_valid():
-    """render.yaml should be valid YAML with service config."""
-    import yaml
-
-    f = ROOT / "deploy" / "render.yaml"
-    assert f.exists(), "deploy/render.yaml is missing"
-    data = yaml.safe_load(f.read_text())
-    assert "services" in data
-    assert len(data["services"]) >= 1
-    svc = data["services"][0]
-    assert svc["type"] == "web"
-    assert "Dockerfile.sse" in svc["dockerfilePath"]
+RETIRED_DEPLOY_MANIFESTS = ("deploy/fly.toml", "deploy/render.yaml", "deploy/docker-compose.yml")
+_RETIRED_REFERENCE_SCAN = ("docs", "site-docs", "deploy", "scripts", ".github", "integrations")
+_RETIRED_REFERENCE_FILES = ("Makefile", "mkdocs.yml", "README.md", "AGENTS.md", "railway.json", "compose.yaml")
 
 
-def test_fly_toml_valid():
-    """fly.toml should be valid TOML with http_service config."""
-    import toml
+def test_retired_deploy_manifests_stay_removed_and_unreferenced():
+    """Retired PaaS/dev manifests must not come back or be pointed at by docs, CI, or tooling."""
+    for relative in RETIRED_DEPLOY_MANIFESTS:
+        assert not (ROOT / relative).exists(), f"{relative} was retired; do not re-add it"
 
-    f = ROOT / "deploy" / "fly.toml"
-    assert f.exists(), "deploy/fly.toml is missing"
-    data = toml.loads(f.read_text())
-    assert "build" in data
-    assert "http_service" in data
-    assert data["http_service"]["internal_port"] == 8423
-    assert data["http_service"]["force_https"] is True
+    candidates = [ROOT / name for name in _RETIRED_REFERENCE_FILES if (ROOT / name).is_file()]
+    for directory in _RETIRED_REFERENCE_SCAN:
+        base = ROOT / directory
+        if base.is_dir():
+            candidates.extend(
+                path
+                for path in base.rglob("*")
+                if path.is_file() and path.suffix in {".md", ".yml", ".yaml", ".toml", ".py", ".sh", ".json", ".txt", ""}
+            )
+    offenders = []
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        offenders.extend(f"{path.relative_to(ROOT)}: {rel}" for rel in RETIRED_DEPLOY_MANIFESTS if rel in text)
+    assert not offenders, "references to retired deploy manifests:\n" + "\n".join(offenders)
 
 
 def test_procfile_exists():
-    """Procfile should have web process with streamable-http transport."""
+    """Procfile preserves operator-configured authentication over streamable HTTP."""
     f = ROOT / "deploy" / "Procfile"
     assert f.exists(), "deploy/Procfile is missing"
     content = f.read_text().strip()
     assert content.startswith("web:")
     assert "mcp" in content and "server" in content
     assert "streamable-http" in content
-    assert "AGENT_BOM_MCP_BEARER_TOKEN" in content
+    assert "--public-readonly" not in content
+    assert "--allow-insecure-no-auth" not in content
+
+
+def test_railway_start_command_preserves_the_authenticated_image_default():
+    """Railway inherits the image CMD and must not override configured OAuth."""
+    data = json.loads((ROOT / "railway.json").read_text())
+    assert "startCommand" not in data["deploy"]
 
 
 def test_dockerfile_sse_does_not_opt_into_insecure_public_mode():
-    """The maintained SSE/HTTP image should not disable remote auth by default."""
+    """The shared SSE/HTTP image (Render, Fly) stays bearer-only by default."""
     content = (ROOT / "deploy" / "docker" / "Dockerfile.sse").read_text()
+    cmd = next(line for line in content.splitlines() if line.startswith("CMD "))
     assert "--allow-insecure-no-auth" not in content
+    assert "--public-readonly" not in cmd
+    assert "AGENT_BOM_MCP_PUBLIC_READONLY" not in [line.split("=")[0].removeprefix("ENV ") for line in content.splitlines()]
     assert "AGENT_BOM_MCP_BEARER_TOKEN" in content
+    assert "AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT" in content
 
 
 def test_clickhouse_grafana_compose_reads_admin_password_from_secret_file():
@@ -188,7 +202,7 @@ def test_dev_compose_mounts_agent_bom_home_for_abom_user():
     """Dev compose profiles persist ~/.agent-bom into the abom user home."""
     import yaml
 
-    for relative in ("deploy/docker-compose.yml", "deploy/docker-compose.fullstack.yml"):
+    for relative in ("deploy/docker-compose.fullstack.yml",):
         data = yaml.safe_load((ROOT / relative).read_text(encoding="utf-8"))
         services = data["services"]
         service = services.get("agent-bom") or services.get("api")
@@ -207,7 +221,7 @@ def test_mcp_registry_entry_valid():
     f = ROOT / "integrations" / "mcp-registry" / "server.json"
     assert f.exists()
     data = json.loads(f.read_text())
-    assert data["name"] == "io.github.msaad00/agent-bom"
+    assert data["name"] == "io.github.koda-ai-studio/agent-bom"
     assert "version" in data
     # Should have at least one package entry
     assert len(data["packages"]) >= 1
@@ -284,6 +298,7 @@ def test_server_card_tools_expose_capability_classes():
         "identity_revoke_jit",
         "ingest_external_scan",
         "runtime_evidence_ingest",
+        "graph_correlate",
         # Triggers an agentless Azure/GCP disk side-scan: creates then tears down a
         # temporary snapshot/scan-disk (destructive cloud write, read-only intent).
         "cloud_side_scan",
@@ -302,7 +317,9 @@ def test_server_card_tools_expose_capability_classes():
         "approve_exception",
         # Assigns, tickets, and verifies persisted remediation campaigns.
         "risk_campaign_workflow",
+        "endpoint_sync",
     }
+    process_execution_tools = {"tool_risk_assessment"}
     # Writes that tear down or invalidate state advertise destructiveHint; issuing
     # an identity or granting access creates state and is non-destructive.
     # ingest_external_scan mutates the control plane (bulk-ingest + reconcile
@@ -315,6 +332,7 @@ def test_server_card_tools_expose_capability_classes():
         "identity_revoke",
         "identity_revoke_jit",
         "ingest_external_scan",
+        "runtime_evidence_ingest",
         "diff",
         "create_ticket",
         "sync_ticket_status",
@@ -323,6 +341,8 @@ def test_server_card_tools_expose_capability_classes():
         "approve_exception",
         "risk_campaign_workflow",
         "cloud_side_scan",
+        "tool_risk_assessment",
+        "endpoint_sync",
     }
     card = build_server_card()
     for tool in card["tools"]:
@@ -333,6 +353,15 @@ def test_server_card_tools_expose_capability_classes():
             assert "WRITE" in classes, tool["name"]
             assert tool["annotations"]["readOnlyHint"] is False
             assert tool["annotations"]["destructiveHint"] is (tool["name"] in destructive_writes), tool["name"]
+        elif tool["name"] in process_execution_tools:
+            assert "PROCESS_EXECUTION" in classes, tool["name"]
+            assert tool["annotations"]["readOnlyHint"] is False
+            assert tool["annotations"]["destructiveHint"] is True
+        elif tool["name"] == "scan":
+            # Reads its target but keeps a local result; agent-bom's own state only.
+            assert "WRITE" not in classes
+            assert tool["annotations"]["readOnlyHint"] is False
+            assert tool["annotations"]["destructiveHint"] is False
         else:
             assert "READ" in classes, tool["name"]
             assert tool["annotations"]["readOnlyHint"] is True
@@ -378,14 +407,16 @@ def test_mcp_docs_match_resource_and_prompt_catalog():
     assert f"{len(card['tools'])} MCP tools" in docs
     assert "Most tools are read-only" in docs
     assert "AGENT_BOM_MCP_OPERATOR_TOKEN" in docs
-    write_tools = [tool["name"] for tool in card["tools"] if tool.get("annotations", {}).get("readOnlyHint") is False]
-    assert sorted(write_tools) == [
+    non_read_only_tools = [tool["name"] for tool in card["tools"] if tool.get("annotations", {}).get("readOnlyHint") is False]
+    assert sorted(non_read_only_tools) == [
         "access_review",
         "approve_exception",
         "cloud_side_scan",
         "create_ticket",
         "diff",
+        "endpoint_sync",
         "findings_triage",
+        "graph_correlate",
         "identity_grant_jit",
         "identity_issue",
         "identity_revoke",
@@ -395,13 +426,25 @@ def test_mcp_docs_match_resource_and_prompt_catalog():
         "request_exception",
         "risk_campaign_workflow",
         "runtime_evidence_ingest",
+        "scan",
         "shield_break_glass",
         "shield_start",
         "shield_unblock",
         "sync_ticket_status",
+        "tool_risk_assessment",
     ]
+    write_tools = [tool["name"] for tool in card["tools"] if "WRITE" in tool.get("capability_classes", [])]
+    process_execution_tools = [tool["name"] for tool in card["tools"] if "PROCESS_EXECUTION" in tool.get("capability_classes", [])]
     assert f"{len(write_tools)} write-annotated tools" in docs
-    for required_scope in ("cloud:write", "findings:write", "identity:write", "shield:write", "ticketing:write"):
+    assert f"{len(process_execution_tools)} process-execution tool" in docs
+    for required_scope in (
+        "cloud:write",
+        "findings:write",
+        "identity:write",
+        "scan:write",
+        "shield:write",
+        "ticketing:write",
+    ):
         assert required_scope in docs
     for resource in card["resources"]:
         assert resource["uri"] in docs
@@ -410,30 +453,14 @@ def test_mcp_docs_match_resource_and_prompt_catalog():
 
 
 def test_server_card_tool_count_matches_decorators():
-    """_SERVER_CARD_TOOLS must list every @mcp.tool across MCP tool surfaces."""
-    import inspect
-    import re
-
-    from agent_bom import (
-        mcp_server_operator_tools,
-        mcp_server_runtime_catalog,
-        mcp_server_specialized,
-        mcp_server_ticketing_tools,
-    )
+    """The card covers registrations in both server and tool-package modules."""
     from agent_bom.mcp_server import _SERVER_CARD_TOOLS, create_mcp_server
+    from agent_bom.mcp_tools.catalog import registered_mcp_tool_decorator_names
 
-    source = (
-        inspect.getsource(create_mcp_server)
-        + inspect.getsource(mcp_server_operator_tools)
-        + inspect.getsource(mcp_server_runtime_catalog)
-        + inspect.getsource(mcp_server_specialized)
-        + inspect.getsource(mcp_server_ticketing_tools)
-    )
-    decorator_count = len(re.findall(r"@mcp\.tool", source))
-    card_count = len(_SERVER_CARD_TOOLS)
-    assert card_count == decorator_count, (
-        f"_SERVER_CARD_TOOLS has {card_count} entries but MCP server surfaces define {decorator_count} @mcp.tool decorators"
-    )
+    names = {tool["name"] for tool in _SERVER_CARD_TOOLS}
+    assert len(names) == len(_SERVER_CARD_TOOLS)
+    assert names == registered_mcp_tool_decorator_names()
+    assert names == set(create_mcp_server(profile="full")._tool_manager._tools)
 
 
 def test_server_card_capabilities():
@@ -461,23 +488,26 @@ def test_server_card_metadata():
     assert card["pypi"] == "agent-bom"
     assert "stdio" in card["transport"]
     assert "sse" in card["transport"]
-    assert "github.com/msaad00/agent-bom" in card["repository"]
+    assert "github.com/koda-ai-studio/agent-bom" in card["repository"]
     assert card["serverInfo"] == {"name": "agent-bom", "version": card["version"]}
-    assert card["authentication"] == {"required": False, "schemes": []}
+    assert card["authentication"] == {"required": False, "schemes": [], "public_readonly": False, "anonymous_tools": []}
 
 
-def test_live_server_card_exposes_exact_mcp_tool_schemas():
+def test_live_server_card_exposes_exact_mcp_tool_schemas(monkeypatch):
     """Marketplace metadata must use FastMCP's live schemas, not hand-written copies."""
+    from datetime import datetime, timedelta, timezone
+
     from starlette.testclient import TestClient
 
     from agent_bom.mcp_server import _SERVER_CARD_TOOLS, create_mcp_server
 
-    server = create_mcp_server(bearer_token="test-token")
+    monkeypatch.setenv("AGENT_BOM_MCP_BEARER_TOKEN_EXPIRES_AT", (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat())
+    server = create_mcp_server(bearer_token="test-token", profile="full")
     response = TestClient(server.streamable_http_app()).get("/.well-known/mcp/server-card.json")
 
     assert response.status_code == 200
     card = response.json()
-    assert card["authentication"] == {"required": True, "schemes": ["oauth2"]}
+    assert card["authentication"] == {"required": True, "schemes": ["bearer"], "public_readonly": False, "anonymous_tools": []}
     assert len(card["tools"]) == len(_SERVER_CARD_TOOLS)
     assert all(isinstance(tool.get("inputSchema"), dict) for tool in card["tools"])
     assert all(tool["inputSchema"].get("additionalProperties") is False for tool in card["tools"])
@@ -488,7 +518,7 @@ def test_root_metadata_fields():
 
     from agent_bom.mcp_server import create_mcp_server
 
-    server = create_mcp_server()
+    server = create_mcp_server(profile="full")
     # Verify the custom routes were registered — check that root and health
     # route functions exist on the server (they're decorators on custom_route)
     assert hasattr(server, "custom_route")
@@ -500,7 +530,7 @@ def test_health_endpoint_fields():
     from agent_bom import __version__
     from agent_bom.mcp_server import _tool_metrics_snapshot, create_mcp_server
 
-    create_mcp_server()
+    create_mcp_server(profile="full")
     # The routes are registered; verify the build_server_card still works
     from agent_bom.mcp_server import build_server_card
 
@@ -511,17 +541,19 @@ def test_health_endpoint_fields():
     assert "tool_count" in summary
 
 
-def test_deployment_freshness_workflow_uses_bearer_token_and_parses_tool_count():
-    """Deployment freshness should probe authenticated MCP health endpoints safely."""
+def test_deployment_freshness_workflow_probes_auth_and_parses_tool_count():
+    """Railway verifies authorized access and anonymous rejection with a managed credential."""
     workflow = (ROOT / ".github" / "workflows" / "deployment-freshness.yml").read_text()
-    assert "RAILWAY_MCP_BEARER_TOKEN" in workflow
+    railway = workflow.split("- name: Check Railway deployment", 1)[1].split("- name: Record Smithery", 1)[0]
+    assert "RAILWAY_MCP_BEARER_TOKEN" in railway
+    assert "python3 scripts/deploy/probe_with_oauth.py --" in railway
+    assert "--require-mcp-auth" in railway
     assert "SMITHERY_SERVER_QUALIFIED_NAME" in workflow
-    assert "api.smithery.ai/servers" in workflow
-    assert "python3 -m agent_bom.deployment_probe" in workflow
+    assert "--surface smithery" in workflow
     assert "tool_count" in workflow
-    assert "smithery-oauth" in workflow
+    assert "--retired-smithery" in workflow
     assert "probe_failed=true" in workflow
-    assert "steps.railway.outputs.probe_failed != 'true'" in workflow
+    assert 'e.RAILWAY_PROBE_FAILED === "false"' in workflow
     assert "--server-card" in workflow
 
 
@@ -535,17 +567,39 @@ def test_deployment_freshness_targets_exact_published_server_card_contract():
     assert 'select(.name == "MCP tools")' in workflow
     assert "--server-card" in workflow
     assert '--expected-version "${{ steps.expected.outputs.version }}"' in workflow
-    assert '--expected-tool-count "${{ steps.expected.outputs.tool_count }}"' in workflow
-    assert "steps.railway.outputs.probe_failed == 'true'" in workflow
+    railway = workflow.split("- name: Check Railway deployment", 1)[1].split("- name: Record Smithery", 1)[0]
+    # An OAuth deployment registers only read-only tools; the probe selects the exact
+    # name set for the card's auth scheme instead of trusting one release count.
+    assert "--expected-tool-count" not in railway
+    assert "--expected-tool-names-file /tmp/deployment-expected-tool-names.json" in railway
+    assert "--expected-read-only-tool-names-file /tmp/deployment-expected-read-only-tool-names.json" in railway
+    assert 'fresh ? "closed" : "open"' in workflow
+
+
+def test_deployment_freshness_records_smithery_retirement() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "deployment-freshness.yml").read_text()
+
+    assert "EXPECTED_TOOL_COUNT: ${{ steps.expected.outputs.tool_count }}" in workflow
+    assert '--expected-tool-count "$EXPECTED_TOOL_COUNT"' in workflow
+    assert "--expected-tool-contract-file" in workflow
+    assert 'echo "stale=true" >> "$GITHUB_OUTPUT"' in workflow
+    assert "Smithery retirement status could not be recorded" in workflow
+
+
+def test_publishing_guide_does_not_pin_a_stale_mcp_tool_count() -> None:
+    guide = (ROOT / "docs" / "RELEASE_VERIFICATION.md").read_text()
+
+    assert "--expected-tool-count 84" not in guide
+    assert "--expected-tool-count 86" not in guide
 
 
 def test_deployment_freshness_uses_a_version_stable_issue_identity():
     """A clean release must close deployment alerts opened by an older version."""
     workflow = (ROOT / ".github" / "workflows" / "deployment-freshness.yml").read_text()
 
-    assert 'TITLE="supply-chain-drift: deployment surfaces out of sync"' in workflow
-    assert 'LEGACY_TITLE_PREFIX="${TITLE} with "' in workflow
-    assert workflow.count("startswith($legacy)") == 2
+    assert 'const title = "supply-chain-drift: deployment surfaces out of sync"' in workflow
+    assert "`${title} with `" in workflow
+    assert "issue.title.startsWith(legacyPrefix)" in workflow
     assert 'TITLE="supply-chain-drift: deployment surfaces out of sync with $EXPECTED"' not in workflow
 
 
@@ -561,6 +615,9 @@ def test_surface_freshness_targets_the_latest_published_release():
     # advertises a tool list. The Glama-specific spelling this used to pin is
     # still accepted by the script as an alias.
     assert '--expected-tool-count "${{ steps.expected.outputs.tool_count }}"' in workflow
+    assert "--write-tool-names /tmp/surface-expected-tool-names.json" in workflow
+    assert '--git-ref "${{ steps.expected.outputs.release_sha }}"' in workflow
+    assert "--expected-tool-names-file /tmp/surface-expected-tool-names.json" in workflow
     assert 'git show "${RELEASE_SHA}:docs/PRODUCT_METRICS.json"' in workflow
     assert 'select(.name == "MCP tools")' in workflow
     assert 'METRICS_VERSION" != "$VERSION"' in workflow
@@ -572,8 +629,11 @@ def test_docs_workflow_never_deploys_pages_from_release_tags():
     """Release tags may build docs, but Pages deploy is protected to main only."""
     workflow = (ROOT / ".github" / "workflows" / "docs.yml").read_text()
     assert "github.ref == 'refs/heads/main'" in workflow
-    assert "inputs.deploy == true" in workflow
     assert "actions/deploy-pages" in workflow
+    # The release run calls the build-only workflow; docs.yml is never callable from a tag.
+    assert "workflow_call" not in workflow
+    assert "actions/deploy-pages" not in (ROOT / ".github" / "workflows" / "docs-build.yml").read_text()
+    assert "uses: ./.github/workflows/docs.yml" not in (ROOT / ".github" / "workflows" / "release.yml").read_text()
 
 
 def test_release_registry_gate_is_deterministic_without_live_sync():
@@ -625,14 +685,25 @@ def test_release_package_verifies_dashboard_csp_hash_manifest():
 
 
 def test_security_scan_npm_installs_use_network_retries():
-    """Each audited npm install tolerates resets; the JS guard reuses SDK deps."""
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    install_count = workflow.count("npm ci --ignore-scripts")
-    assert install_count == 2  # UI + SDK audits; the supply-chain guard reuses SDK's tree.
-    assert workflow.count("npm config set fetch-retries 5") == install_count
-    assert workflow.count("npm config set fetch-retry-mintimeout 20000") == install_count
-    assert workflow.count("npm config set fetch-retry-maxtimeout 120000") == install_count
-    assert "preceding SDK audit step installed this exact lockfile" in workflow
+    """The SDK install tolerates resets and supplies the subsequent build."""
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = workflow["jobs"]["security"]["steps"]
+    installs = [step for step in steps if "npm ci" in step.get("run", "")]
+    # UI advisories read the lockfile directly; only the SDK build needs deps.
+    # Ignore comments when counting commands (the guard mentions npm ci).
+    installs = [step for step in installs if any(line.strip().startswith("npm ci") for line in step["run"].splitlines())]
+    assert len(installs) == 1
+    install = installs[0]
+    assert install["name"] == "npm bulk advisory gate (TypeScript SDK transitive deps)"
+    run = install["run"]
+    assert "cd sdks/typescript" in run
+    assert "npm ci --ignore-scripts --no-audit" in run
+    for config in ("fetch-retries 5", "fetch-retry-mintimeout 20000", "fetch-retry-maxtimeout 120000"):
+        assert run.index(f"npm config set {config}") < run.index("npm ci")
+    guard = next(step for step in steps if step.get("name") == "JavaScript supply-chain guard")
+    assert steps.index(install) < steps.index(guard)
+    assert "cd sdks/typescript" in guard["run"]
+    assert "npm run build" in guard["run"]
 
 
 def test_postgres_ci_upgrade_checks_preserved_queue_through_scoped_maintenance_role():
@@ -650,12 +721,9 @@ def test_postgres_ci_upgrade_checks_preserved_queue_through_scoped_maintenance_r
 
 
 def test_publish_registries_workflow_validates_registry_gates_and_curated_clawhub_set():
-    """Smithery publishing must never use Smithery's proxy as its upstream."""
+    """Active registry jobs remain required after retiring Smithery publishing."""
     workflow = (ROOT / ".github" / "workflows" / "publish-registries.yml").read_text()
-    assert "SMITHERY_MCP_URL" in workflow
-    assert "server.smithery.ai" in workflow
-    assert "avoid publishing the proxy back to itself" in workflow
-    assert "--forbid-auth-required" not in workflow
+    assert "SMITHERY_API_TOKEN" not in workflow
     assert "continue-on-error: true" not in workflow
     assert "integrations/openclaw/scan" in workflow
     assert "integrations/openclaw/compliance" in workflow
@@ -674,8 +742,8 @@ def test_publish_registries_workflow_validates_registry_gates_and_curated_clawhu
     # ClawHub job stages regular-file assets from the verified release object
     # without executing or checking out that tree.
     assert "ref: ${{ needs.release.outputs.release_sha }}" not in workflow
-    assert workflow.count("ref: ${{ github.event.repository.default_branch }}") == 4
-    assert workflow.count("persist-credentials: false") == 4
+    assert workflow.count("ref: ${{ github.event.repository.default_branch }}") == 3
+    assert workflow.count("persist-credentials: false") == 3
     assert "Stage exact release ClawHub assets" in workflow
     assert 'git ls-tree -r "$RELEASE_SHA" -- integrations/openclaw' in workflow
     assert 'git archive --format=tar "$RELEASE_SHA" -- integrations/openclaw' in workflow
@@ -686,9 +754,7 @@ def test_publish_registries_workflow_validates_registry_gates_and_curated_clawhu
     assert 'git merge-base --is-ancestor "$RELEASE_SHA" "origin/$DEFAULT_BRANCH"' in workflow
     assert "Release workflow must be a same-repository tag push" in workflow
     assert "workflow_run.head_sha || github.ref" not in workflow
-    assert "actions: read" in workflow
-    assert "jq -n" in workflow
-    assert "dockerfile: $dockerfile" in workflow
+    assert "actions: write" not in workflow
 
 
 def test_publish_registries_manual_repair_resolves_latest_release_only():
@@ -698,7 +764,7 @@ def test_publish_registries_manual_repair_resolves_latest_release_only():
     assert "Resolve published release" in workflow
     assert "repos/${GITHUB_REPOSITORY}/releases/latest" in workflow
     assert "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" in workflow
-    assert workflow.count("needs: release") == 3
+    assert workflow.count("needs: release") == 2
     assert "release_tag:" not in workflow
     assert "REQUESTED_TAG" not in workflow
     assert "releases/tags/${REQUESTED_TAG}" not in workflow
@@ -720,46 +786,22 @@ def test_publish_registries_uses_release_metrics_for_glama_and_clawhub_assets():
     assert 'git archive --format=tar "$RELEASE_SHA" -- integrations/openclaw' in workflow
 
 
-def test_glama_rebuild_webhook_is_secret_and_missing_secret_is_honest():
-    """A missing webhook must not leak a URL or claim a rebuild happened."""
+def test_glama_publication_uses_supported_provider_sync_and_strict_verification():
+    """Glama directory publication is provider-managed and release-verified."""
     workflow = (ROOT / ".github" / "workflows" / "publish-registries.yml").read_text()
 
-    assert "GLAMA_WEBHOOK_URL: ${{ secrets.GLAMA_WEBHOOK_URL }}" in workflow
-    assert "GLAMA_WEBHOOK_URL: ${{ vars.GLAMA_WEBHOOK_URL }}" not in workflow
-    assert "id: glama_trigger" in workflow
-    assert 'echo "rebuild_triggered=false" >> "$GITHUB_OUTPUT"' in workflow
-    assert "No Glama rebuild was triggered" in workflow
-    assert "set GLAMA_WEBHOOK_URL as a repository Actions secret" in workflow
-    assert 'HTTP_STATUS" -lt 300' in workflow
-    assert 'HTTP_STATUS" -lt 400' not in workflow
-    assert "REGISTRY_PUBLISH_REQUIRED: ${{ github.event_name == 'workflow_run' }}" in workflow
-    assert "GLAMA_REPAIR: ${{ inputs.glama_repair }}" in workflow
-    assert 'if [ "$REGISTRY_PUBLISH_REQUIRED" = "true" ] || [ "$GLAMA_REPAIR" = "true" ]; then' in workflow
-    assert "::error::Required Glama publication" in workflow
     glama_job = workflow.split("  glama:\n", 1)[1].split("  clawhub:\n", 1)[0]
+    assert "GLAMA_WEBHOOK_URL" not in glama_job
+    assert "glama_repair" not in workflow
+    assert "Trigger Glama rebuild" not in glama_job
+    assert "-X POST" not in glama_job
     assert "continue-on-error: true" not in glama_job
-    assert "python scripts/check_glama_listing.py" in glama_job
+    assert 'check_glama_listing.py --verify-manifest --git-ref "${{ needs.release.outputs.release_sha }}"' in glama_job
+    assert '--expected "$EXPECTED_VERSION"' in glama_job
+    assert '--expected-tool-count "$EXPECTED_TOOL_COUNT"' in glama_job
+    assert "Glama syncs linked GitHub repositories automatically at least daily" in glama_job
+    assert "Sync Server" in glama_job
     assert "exit 1" in workflow
-
-
-def test_smithery_publish_is_gated_on_server_card_and_catalog_parity():
-    """A 202 response alone must not be reported as a fresh marketplace listing."""
-    workflow = (ROOT / ".github" / "workflows" / "publish-registries.yml").read_text()
-
-    assert "Validate Smithery public server card" in workflow
-    assert "(.tools | length) == $tool_count" in workflow
-    assert '(.inputSchema | type == "object")' in workflow
-    assert '(.authentication.schemes | index("oauth2") != null)' in workflow
-    assert "Check Smithery catalog parity" in workflow
-    assert "smithery_catalog.outputs.fresh != 'true'" in workflow
-    assert "smithery-expected-tool-names.json" in workflow
-    assert "smithery-actual-tool-names.json" in workflow
-    assert "Wait for Smithery release" in workflow
-    assert "AUTH_REQUIRED)" in workflow
-    assert "FAILURE|FAILURE_SCAN|AUTH_TIMEOUT|CANCELLED|INTERNAL_ERROR" in workflow
-    assert "caller-supplied bearerToken by design" not in workflow
-    assert "Verify Smithery catalog inventory" in workflow
-    assert "cmp -s /tmp/smithery-expected-tool-names.json /tmp/smithery-actual-tool-names.json" in workflow
 
 
 def test_refresh_latest_container_keeps_release_code_but_applies_runtime_security_overlay():
@@ -767,7 +809,9 @@ def test_refresh_latest_container_keeps_release_code_but_applies_runtime_securit
     workflow = (ROOT / ".github" / "workflows" / "refresh-latest-container.yml").read_text()
 
     assert "main_sha=$MAIN_SHA" in workflow
-    assert 'git checkout "$TAG"' in workflow
+    assert 'git checkout --detach "$RELEASE_SHA"' in workflow
+    assert "needs.release.outputs.release_sha" in workflow
+    assert "git tag -l" not in workflow
     assert "Apply current runtime security overlay" in workflow
     assert 'git checkout "${{ steps.release.outputs.main_sha }}" -- \\' in workflow
     assert "Dockerfile \\" in workflow
@@ -775,8 +819,19 @@ def test_refresh_latest_container_keeps_release_code_but_applies_runtime_securit
     assert "deploy/docker/runtime-security-requirements.txt \\" in workflow
     assert "deploy/docker/Dockerfile.collector \\" in workflow
     assert ".image-scan-ignore \\" in workflow
-    assert "security/image-exceptions.yaml" in workflow
+    assert "docs/security/image-exceptions.yaml" in workflow
     assert "The application code and version stay pinned to the latest release tag" in workflow
+    overlay = workflow.split("Apply current runtime security overlay", 1)[1].split("- name:", 1)[0]
+    _assert_registry_layout_bridge(overlay, needs_dockerignore=True)
+
+
+def _assert_registry_layout_bridge(step: str, *, needs_dockerignore: bool) -> None:
+    """Tags cut before docs/registry/ existed must still build with main's Dockerfiles."""
+    if needs_dockerignore:
+        assert ".dockerignore \\" in step
+    assert "if [ ! -f docs/registry/PYPI_README.md ]; then" in step
+    assert "cp PYPI_README.md DOCKER_HUB_README.md DOCKER_HUB_UI_README.md docs/registry/" in step
+    assert 'readme = "docs/registry/PYPI_README.md"' in step
 
 
 def test_refresh_latest_ui_applies_current_runtime_security_overlay():
@@ -789,25 +844,64 @@ def test_refresh_latest_ui_applies_current_runtime_security_overlay():
     assert 'git checkout "${{ steps.release.outputs.main_sha }}" -- \\' in ui_job
     assert "ui/Dockerfile \\" in ui_job
     assert ".image-scan-ignore \\" in ui_job
-    assert "security/image-exceptions.yaml" in ui_job
+    assert "docs/security/image-exceptions.yaml" in ui_job
+    ui_overlay = ui_job.split("Apply current UI runtime security overlay", 1)[1].split("- name:", 1)[0]
+    _assert_registry_layout_bridge(ui_overlay, needs_dockerignore=False)
+    collector_job = workflow.split("refresh-collector-latest:", 1)[1]
+    collector_overlay = collector_job.split("Apply current runtime security overlay", 1)[1].split("- name:", 1)[0]
+    _assert_registry_layout_bridge(collector_overlay, needs_dockerignore=True)
 
 
-def test_refresh_latest_container_has_publish_budget_and_buildkit_cache():
-    """Daily latest refresh should not rebuild multi-arch images from cold every run."""
+def test_refresh_latest_container_has_publish_budget_and_rebuilds_os_layers():
+    """Daily latest refresh rebuilds from cold: a cached OS upgrade layer would republish stale packages."""
     workflow = (ROOT / ".github" / "workflows" / "refresh-latest-container.yml").read_text()
 
-    assert workflow.count("timeout-minutes: 30") >= 2
-    assert "cache-from: type=gha,scope=refresh-api-latest" in workflow
-    assert "cache-to: type=gha,mode=max,scope=refresh-api-latest" in workflow
-    assert "cache-from: type=gha,scope=refresh-ui-latest" in workflow
-    assert "cache-to: type=gha,mode=max,scope=refresh-ui-latest" in workflow
+    assert workflow.count("timeout-minutes: 45") == 3
+    assert "type=gha" not in workflow
+    assert workflow.count("no-cache: true") == 3
 
 
-def test_deploy_mcp_sse_workflow_uses_bearer_token_for_health_check():
-    """Post-deploy health verification should use the same auth contract as Railway."""
+def test_refresh_latest_keyless_signs_and_verifies_every_published_digest():
+    """A scheduled rebuild must not replace signed ``latest`` tags with unsigned digests."""
+    workflow = (ROOT / ".github" / "workflows" / "refresh-latest-container.yml").read_text()
+    jobs = (
+        (
+            workflow.split("  refresh-latest:\n", 1)[1].split("  refresh-ui-latest:\n", 1)[0],
+            "build-push",
+            "agentbom/agent-bom",
+        ),
+        (
+            workflow.split("  refresh-ui-latest:\n", 1)[1].split("  refresh-collector-latest:\n", 1)[0],
+            "build-push-ui",
+            "agentbom/agent-bom-ui",
+        ),
+        (
+            workflow.split("  refresh-collector-latest:\n", 1)[1],
+            "build-push",
+            "agentbom/agent-bom-collector",
+        ),
+    )
+
+    for job, build_step, image in jobs:
+        digest_ref = f'"{image}@${{{{ steps.{build_step}.outputs.digest }}}}"'
+        assert "sigstore/cosign-installer@" in job
+        assert f"cosign sign --yes {digest_ref}" in job
+        assert "cosign verify \\" in job
+        assert "--certificate-oidc-issuer https://token.actions.githubusercontent.com" in job
+        assert (
+            '--certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/'
+            'refresh-latest-container.yml@${{ github.ref }}"'
+        ) in job
+        assert job.count(digest_ref) >= 2
+        assert job.index("cosign sign --yes") < job.index("cosign verify")
+
+
+def test_deploy_mcp_sse_workflow_probes_the_authenticated_contract():
+    """Post-deploy verification preserves OAuth and rejects anonymous MCP access."""
     workflow = (ROOT / ".github" / "workflows" / "deploy-mcp-sse.yml").read_text()
     assert "RAILWAY_MCP_BEARER_TOKEN" in workflow
-    assert "python3 -m agent_bom.deployment_probe" in workflow
+    assert "python3 scripts/deploy/probe_with_oauth.py --" in workflow
+    assert "--server-card --require-mcp-auth" in workflow
     assert "--attempts 5" in workflow
 
 
@@ -820,8 +914,29 @@ def test_deploy_mcp_sse_fails_closed_on_exact_release_server_card_drift():
     assert "repo_tool_count=$TOOL_COUNT" in workflow
     assert "--server-card" in workflow
     assert '--expected-version "$repo_version"' in workflow
-    assert '--expected-tool-count "$repo_tool_count"' in workflow
+    assert "PYTHONPATH=src python3 scripts/deploy/write_hosted_tool_names.py" in workflow
+    assert '--expected-tool-names-file "$RUNNER_TEMP/hosted-tool-names.json"' in workflow
+    assert '--expected-read-only-tool-names-file "$RUNNER_TEMP/hosted-read-only-tool-names.json"' in workflow
+    assert "--expected-tool-count" not in workflow
+    # The release metric still has to agree with the registered default profile.
+    assert 'jq -er length "$RUNNER_TEMP/hosted-tool-names.json"' in workflow
     assert "Could not verify deployed version" not in workflow
+
+
+@pytest.mark.parametrize("legacy_release", [False, True])
+def test_deploy_mcp_gate_matches_published_profile(legacy_release):
+    from agent_bom.mcp_server_metadata import build_server_card
+
+    metrics = json.loads((ROOT / "docs/PRODUCT_METRICS.json").read_text())
+    if legacy_release:
+        metrics["metrics"] = [metric for metric in metrics["metrics"] if metric["name"] != "MCP default tools"]
+    workflow = (ROOT / ".github/workflows/deploy-mcp-sse.yml").read_text()
+    count_line = next(line for line in workflow.splitlines() if "TOOL_COUNT=$(" in line)
+    query = count_line.split("jq -er '", 1)[1].rsplit("'", 1)[0]
+    result = subprocess.run(["jq", "-er", query], input=json.dumps(metrics), text=True, capture_output=True, check=True)
+
+    profile = "full" if legacy_release else "scan"
+    assert int(result.stdout) == len(build_server_card(profile=profile)["tools"])
 
 
 def test_dockerfiles_support_proxy_and_ca_contract():
@@ -858,8 +973,9 @@ def test_primary_api_image_includes_snowflake_extra_for_snowflake_backend():
     """
     content = (ROOT / "Dockerfile").read_text()
     assert "ARG AGENT_BOM_EXTRAS=api,snowflake,postgres,aws,azure,gcp" in content
-    assert "COPY --from=ghcr.io/astral-sh/uv:0.10.9@sha256:" in content
-    assert "COPY pyproject.toml uv.lock README.md PYPI_README.md LICENSE ./" in content
+    assert "COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:" in content
+    assert "COPY pyproject.toml uv.lock README.md LICENSE ./" in content
+    assert "COPY docs/registry/PYPI_README.md ./docs/registry/" in content
     assert "uv sync --locked --no-dev --no-editable" in content
     assert "COPY --from=builder /app/.venv /app/.venv" in content
     assert 'pip install --no-cache-dir --prefix=/install ".[${AGENT_BOM_EXTRAS}]"' not in content
@@ -868,7 +984,8 @@ def test_primary_api_image_includes_snowflake_extra_for_snowflake_backend():
 def test_runtime_dockerfile_builds_from_repo_source():
     """Runtime image should install agent-bom from the checked-out source tree, not PyPI."""
     content = (ROOT / "deploy" / "docker" / "Dockerfile.runtime").read_text()
-    assert "COPY pyproject.toml uv.lock README.md PYPI_README.md LICENSE ./" in content
+    assert "COPY pyproject.toml uv.lock README.md LICENSE ./" in content
+    assert "COPY docs/registry/PYPI_README.md ./docs/registry/" in content
     assert "COPY src/ ./src/" in content
     assert "uv sync --locked --no-dev --no-editable --extra runtime" in content
     assert "COPY --from=builder /app/.venv /app/.venv" in content
@@ -888,7 +1005,7 @@ def test_runtime_dockerfile_builds_from_repo_source():
 def test_maintained_python_images_install_project_from_reviewed_lock(dockerfile):
     """Every maintained project image must reproduce the reviewed Python graph."""
     content = dockerfile.read_text()
-    assert "COPY --from=ghcr.io/astral-sh/uv:0.10.9@sha256:" in content
+    assert "COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:" in content
     assert "uv.lock" in content
     assert "uv sync --locked --no-dev --no-editable" in content
     assert "COPY --from=builder /app/.venv /app/.venv" in content
@@ -898,7 +1015,6 @@ def test_maintained_python_images_install_project_from_reviewed_lock(dockerfile)
 def test_compose_examples_pass_through_proxy_and_ca_env():
     """Compose examples should expose the same enterprise network env contract."""
     compose_files = [
-        ROOT / "deploy" / "docker-compose.yml",
         ROOT / "deploy" / "docker-compose.runtime-example.yml",
     ]
     required_tokens = [
@@ -959,20 +1075,18 @@ def test_eks_pilot_doc_matches_chart_secret_and_service_port():
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_server_help_shows_skill_tools():
-    """MCP server help should mention the expanded skill tool surface."""
+def test_mcp_server_help_explains_profile_selection():
+    """Help leads with the small default and explicit compatibility escape hatch."""
     from click.testing import CliRunner
 
     from agent_bom.cli import main
-    from agent_bom.mcp_server import _SERVER_CARD_TOOLS
 
-    runner = CliRunner()
-    result = runner.invoke(main, ["mcp", "server", "--help"])
-    assert f"{len(_SERVER_CARD_TOOLS)} security tools" in result.output
-    assert "skill_scan" in result.output
-    assert "skill_verify" in result.output
-    assert "compliance" in result.output
-    assert "remediate" in result.output
+    result = CliRunner().invoke(main, ["mcp", "server", "--help"])
+    assert result.exit_code == 0
+    assert "Default: 8" in result.output
+    assert "--profile full" in result.output
+    assert "profiles://catalog" in result.output
+    assert "Profiles do not grant authorization" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -1029,3 +1143,94 @@ def test_smithery_release_uses_oauth_discovery_not_bearer_config():
     assert '\\"configSchema\\"' not in workflow
     # The endpoint must never be published as open in place of supplying a token.
     assert "--allow-insecure-no-auth" not in workflow
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, 0),
+        ({"RAILWAY_PROBE_FAILED": "true"}, 1),
+        ({"RAILWAY_PROBE_FAILED": ""}, 1),
+        ({"RAILWAY_OUTCOME": "failure"}, 1),
+        # Smithery/"public" staleness is a known, accepted, structural OAuth
+        # gap (see PR #5317's non-blocking release gate) -- it must not fail
+        # this job. Only Railway continues to gate exactly as before.
+        ({"PUBLIC_OUTCOME": "failure"}, 0),
+        ({"PUBLIC_PROBE_FAILED": "true"}, 0),
+        ({"PUBLIC_VERSION": "stale"}, 0),
+        ({"RAILWAY_VERSION": "0.104.0"}, 1),
+        ({"EXPECTED_VERSION": ""}, 1),
+    ],
+)
+def test_deployment_workflow_verdict_requires_explicit_success(overrides, expected):
+    import os
+
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deployment-freshness.yml").read_text())
+    steps = workflow["jobs"]["check"]["steps"]
+    verdict = next(step for step in steps if step.get("name") == "Require deployment freshness")
+    assert verdict["if"] == "always()"
+    env = {
+        **os.environ,
+        "EXPECTED_VERSION": "0.105.0",
+        "RAILWAY_VERSION": "0.105.0",
+        "RAILWAY_OUTCOME": "success",
+        "RAILWAY_PROBE_FAILED": "false",
+        "PUBLIC_OUTCOME": "success",
+        "PUBLIC_PROBE_FAILED": "false",
+        "PUBLIC_VERSION": "fresh",
+        **overrides,
+    }
+    result = subprocess.run(["bash", "-c", verdict["run"]], env=env, text=True, capture_output=True, timeout=10)
+    assert result.returncode == expected, result.stdout + result.stderr
+    reconciler = next(step for step in steps if step.get("name") == "Reconcile deployment monitoring issues")
+    script = reconciler["with"]["script"]
+    fresh = script.split("const fresh =", 1)[1].split(";", 1)[0]
+    assert 'e.RAILWAY_PROBE_FAILED === "false"' in fresh
+    assert 'e.RAILWAY_OUTCOME === "success"' in fresh
+    assert "e.RAILWAY_VERSION === e.EXPECTED_VERSION" in fresh
+    assert "e.PUBLIC_" not in fresh
+
+
+def test_smithery_retirement_removes_obsolete_authorization_helper() -> None:
+    guide = (ROOT / "docs/RELEASE_VERIFICATION.md").read_text()
+    assert "October 31, 2026" in guide
+    assert not (ROOT / "scripts/authorize_smithery_release.py").exists()
+
+
+def test_source_built_images_copy_the_declared_package_readme():
+    """Every image that installs from source must ship the readme pyproject declares.
+
+    setuptools refuses to build when ``project.readme`` is missing, so a Dockerfile
+    or .dockerignore that drifts from the declared path breaks every image build.
+    """
+    import tomllib
+
+    readme = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["readme"]
+    assert (ROOT / readme).is_file()
+    copy_line = f"COPY {readme} ./{Path(readme).parent.as_posix()}/"
+    dockerfiles = [
+        ROOT / "Dockerfile",
+        ROOT / "integrations" / "glama" / "Dockerfile",
+        *sorted((ROOT / "deploy" / "docker").glob("Dockerfile*")),
+    ]
+    source_built = [path for path in dockerfiles if "COPY pyproject.toml uv.lock" in path.read_text()]
+    assert len(source_built) >= 8
+    for path in source_built:
+        assert copy_line in path.read_text(), path
+    dockerignore = (ROOT / ".dockerignore").read_text().splitlines()
+    assert f"!{readme}" in dockerignore
+
+
+def test_hosted_mcp_images_sync_the_advisory_database_before_serving():
+    """An empty advisory DB makes every intel_lookup a miss, so both hosted images sync first."""
+    for name in ("Dockerfile.sse", "Dockerfile.public-mcp"):
+        content = (ROOT / "deploy" / "docker" / name).read_text()
+        cmd = next(line for line in content.splitlines() if line.startswith("CMD "))
+        assert cmd.index("agent-bom db update") < cmd.index("agent-bom mcp server"), name
+        for source in ("--source osv", "--source kev", "--source epss"):
+            assert source in cmd, (name, source)
+        assert "ENV HOME=/home/abom" in content and "chown -R abom:abom /home/abom" in content, name
+        start = next(line for line in content.splitlines() if "--start-period=" in line)
+        assert int(start.split("--start-period=")[1].split("s")[0]) >= 240, name

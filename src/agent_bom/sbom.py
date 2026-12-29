@@ -7,16 +7,41 @@ input instead of scanning lock files, enabling integration into existing pipelin
     agent-bom scan --sbom sbom.json --inventory agents.json
 
 Supported formats:
-- CycloneDX 1.x JSON (Syft, Grype, Trivy, cdxgen)
-- SPDX 2.x / 3.0 JSON (Syft, ort, spdx-tools)
+- CycloneDX 1.x JSON and XML (Syft, Grype, Trivy, cdxgen)
+- SPDX 2.x / 3.0 JSON and SPDX 2.x tag-value (Syft, ort, spdx-tools)
+
+XML and tag-value documents are re-shaped onto the JSON document form before
+parsing (``agent_bom.sbom_formats.decode``), so every serialization of the same
+BOM yields identical packages.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from agent_bom.models import Package, Severity, Vulnerability
+from agent_bom.sbom_formats.cyclonedx import (
+    is_context_component,
+    restore_dependency_hierarchy,
+    restore_package_metadata,
+    restore_vulnerability_enrichment,
+    software_components,
+    vulnerability_for_component,
+)
+from agent_bom.sbom_formats.decode import decode_sbom_document
+from agent_bom.sbom_formats.purl_distro import apply_purl_distro
+from agent_bom.sbom_formats.spdx3 import (
+    _spdx3_annotation_kv,
+    _spdx3_cvss,
+    _spdx3_fold_annotations,
+    _spdx3_graph,
+    _spdx3_package_metadata,
+    _spdx3_purl,
+    _spdx3_references,
+    _spdx3_version,
+    upstream_enrichment_fields,
+)
+from agent_bom.sbom_formats.spdx_hierarchy import context_role, restore_spdx_hierarchy
 
 
 def _ecosystem_from_purl(purl: str) -> str:
@@ -68,26 +93,15 @@ def parse_cyclonedx(data: dict) -> list[Package]:
     """Parse a CycloneDX 1.x JSON document into Package objects.
 
     Works with output from Syft, Grype, Trivy, cdxgen, and agent-bom itself.
-    Respects component ``scope`` and ``dependencies`` array to distinguish
-    direct vs transitive dependencies.
+    Dependency edges establish directness; scope describes inclusion, not depth.
+    Imported assertions do not establish runtime reachability.
     """
     packages: list[Package] = []
     bom_ref_to_pkg: dict[str, Package] = {}
-    components = data.get("components", [])
-
-    # Build adjacency map and direct refs from dependencies array
-    dep_map: dict[str, list[str]] = {}
-    _direct_refs: set[str] = set()
-    root_ref = (data.get("metadata", {}).get("component", {}) or {}).get("bom-ref", "")
-    for dep_entry in data.get("dependencies", []):
-        ref = dep_entry.get("ref", "")
-        depends_on = dep_entry.get("dependsOn", [])
-        dep_map[ref] = depends_on
-        if ref == root_ref:
-            _direct_refs.update(depends_on)
+    components = software_components(data)
 
     for comp in components:
-        if not isinstance(comp, dict):
+        if not isinstance(comp, dict) or is_context_component(comp):
             continue
 
         name = comp.get("name", "")
@@ -155,25 +169,13 @@ def parse_cyclonedx(data: dict) -> list[Package]:
 
         copyright_val = comp.get("copyright") or None
 
-        # Determine direct vs transitive: scope field takes priority,
-        # then check if component is in root's dependsOn list.
         bom_ref = comp.get("bom-ref", "")
-        scope = comp.get("scope", "")
-        if scope == "required":
-            _is_direct = True
-        elif scope == "optional":
-            _is_direct = False
-        elif _direct_refs and bom_ref:
-            _is_direct = bom_ref in _direct_refs
-        else:
-            _is_direct = True  # fallback when no dependency info
-
         package = Package(
             name=name,
             version=version,
             ecosystem=ecosystem,
             purl=purl or None,
-            is_direct=_is_direct,
+            is_direct=False,
             resolved_from_registry=False,
             license=lic_id,
             license_expression=lic_expr,
@@ -185,32 +187,12 @@ def parse_cyclonedx(data: dict) -> list[Package]:
             download_url=download_val,
             copyright_text=copyright_val,
         )
+        restore_package_metadata(package, comp)
         packages.append(package)
         if bom_ref:
             bom_ref_to_pkg[bom_ref] = package
 
-    # Multi-hop dependency graph walking: set dependency_depth for each package
-    if dep_map and root_ref:
-
-        def _walk_deps(ref: str, depth: int, visited: set) -> None:
-            """Visit *ref* at the given depth, then recurse into its children at depth+1."""
-            if ref in visited:
-                return
-            visited.add(ref)
-            # Set depth on the current node
-            pkg = bom_ref_to_pkg.get(ref)
-            if pkg is not None:
-                if depth > pkg.dependency_depth:
-                    pkg.dependency_depth = depth
-                pkg.is_direct = pkg.dependency_depth == 0
-            # Recurse into children at the next depth level
-            for child_ref in dep_map.get(ref, []):
-                _walk_deps(child_ref, depth + 1, visited)
-
-        # Walk from root's direct children at depth=0 (direct deps)
-        _visited: set[str] = {root_ref}
-        for direct_ref in dep_map.get(root_ref, []):
-            _walk_deps(direct_ref, 0, _visited)
+    restore_dependency_hierarchy(data, bom_ref_to_pkg)
 
     # Ingest CycloneDX vulnerabilities[] array if present
     for vuln_data in data.get("vulnerabilities", []):
@@ -224,21 +206,43 @@ def parse_cyclonedx(data: dict) -> list[Package]:
         # Determine severity from ratings
         severity = Severity.UNKNOWN
         cvss_score: float | None = None
+        cvss_vector: str | None = None
         for rating in vuln_data.get("ratings", []):
             if not isinstance(rating, dict):
                 continue
             sev_str = (rating.get("severity") or "").lower()
             if sev_str in ("critical", "high", "medium", "low", "none"):
                 severity = Severity(sev_str)
+            vector = rating.get("vector")
+            cvss_vector = vector if isinstance(vector, str) else None
             score = rating.get("score")
             if score is not None:
                 try:
                     cvss_score = float(score)
                 except (TypeError, ValueError):
-                    pass
+                    pass  # unparseable input: fall back to the default below
             break  # use first rating
 
-        vuln = Vulnerability(id=vuln_id, summary=summary, severity=severity, cvss_score=cvss_score)
+        recommendation = vuln_data.get("recommendation", "")
+        fixed = (
+            recommendation.removeprefix("Upgrade to ")
+            if isinstance(recommendation, str) and recommendation.startswith("Upgrade to ")
+            else None
+        )
+        source = vuln_data.get("source", {})
+        references = [source["url"]] if isinstance(source, dict) and isinstance(source.get("url"), str) else []
+        vuln = Vulnerability(
+            id=vuln_id,
+            summary=summary,
+            severity=severity,
+            cvss_score=cvss_score,
+            cvss_vector=cvss_vector,
+            fixed_version=fixed,
+            severity_source="sbom",
+            references=references,
+        )
+
+        restore_vulnerability_enrichment(vuln, vuln_data)
 
         # Map vulnerability to affected packages via affects[] array
         for affect in vuln_data.get("affects", []):
@@ -247,84 +251,12 @@ def parse_cyclonedx(data: dict) -> list[Package]:
             affected_ref = affect.get("ref", "")
             affected_pkg = bom_ref_to_pkg.get(affected_ref)
             if affected_pkg is not None and vuln not in affected_pkg.vulnerabilities:
-                affected_pkg.vulnerabilities.append(vuln)
+                affected_pkg.vulnerabilities.append(vulnerability_for_component(vuln, vuln_data, affected_ref))
 
-    return packages
+    return apply_purl_distro(packages)
 
 
 # ─── SPDX ────────────────────────────────────────────────────────────────────
-
-# Element-level keys that may carry a package version across SPDX 3.0 emitters.
-# agent-bom emits ``versionInfo``; third-party tools emit the expanded
-# ``software/packageVersion`` / ``software_packageVersion`` / ``packageVersion``.
-_SPDX3_VERSION_KEYS = ("versionInfo", "software/packageVersion", "software_packageVersion", "packageVersion")
-# Element-level keys that may carry a flat PackageURL string.
-_SPDX3_PURL_KEYS = ("software/packageUrl", "software_packageUrl", "packageUrl")
-
-
-def _spdx3_version(elem: dict) -> str:
-    """Return the package version from an SPDX 3.0 element, or ``"unknown"``."""
-    for key in _SPDX3_VERSION_KEYS:
-        value = elem.get(key)
-        if value:
-            return str(value)
-    return "unknown"
-
-
-def _spdx3_purl(elem: dict) -> str:
-    """Return the PackageURL for an SPDX 3.0 element.
-
-    Handles every shape agent-bom and third-party tools produce:
-    - a flat ``software/packageUrl`` (or aliases) string, or
-    - an ``externalIdentifier`` that is either a single object or a list of
-      objects, each ``{"type": "PackageURL", "identifier": "pkg:..."}``.
-    """
-    for key in _SPDX3_PURL_KEYS:
-        value = elem.get(key)
-        if isinstance(value, str) and value:
-            return value
-
-    ext = elem.get("externalIdentifier")
-    candidates = ext if isinstance(ext, list) else [ext] if isinstance(ext, dict) else []
-    fallback = ""
-    for entry in candidates:
-        if not isinstance(entry, dict):
-            continue
-        identifier = entry.get("identifier") or ""
-        if not identifier:
-            continue
-        id_type = str(entry.get("type") or "").lower()
-        ext_id_type = str(entry.get("externalIdentifierType") or "").lower()
-        if id_type in ("packageurl", "purl") or ext_id_type in ("packageurl", "purl") or identifier.startswith("pkg:"):
-            return identifier
-        if not fallback:
-            fallback = identifier
-    return fallback
-
-
-def _spdx3_primary_purpose(elem: dict) -> str:
-    """Return the (upper-cased) primaryPurpose for an SPDX 3.0 element."""
-    for key in ("primaryPurpose", "software/primaryPurpose", "software_primaryPurpose"):
-        value = elem.get(key)
-        if isinstance(value, str) and value:
-            return value.upper()
-    return ""
-
-
-def _spdx3_annotation_kv(elem: dict) -> dict[str, str]:
-    """Parse ``agent-bom:key=value`` annotation statements into a dict."""
-    kv: dict[str, str] = {}
-    annotations = elem.get("annotation")
-    if isinstance(annotations, dict):
-        annotations = [annotations]
-    for ann in annotations or []:
-        if not isinstance(ann, dict):
-            continue
-        statement = ann.get("statement") or ""
-        if statement.startswith("agent-bom:") and "=" in statement:
-            key, _, value = statement[len("agent-bom:") :].partition("=")
-            kv[key] = value
-    return kv
 
 
 def _spdx3_vulnerabilities(data: dict, pkg_by_id: dict[str, Package]) -> None:
@@ -376,25 +308,19 @@ def _spdx3_vulnerabilities(data: dict, pkg_by_id: dict[str, Package]) -> None:
         vuln_id = vuln_elem.get("name") or ""
         raw_score = vuln_elem.get("score")
         score_obj: dict = raw_score if isinstance(raw_score, dict) else {}
-        sev_str = rel.get("severity") or cvss_rel.get("security_severity") or score_obj.get("severity") or "unknown"
+        ann = _spdx3_annotation_kv(vuln_elem)
+        sev_str = ann.get("severity") or rel.get("severity") or cvss_rel.get("security_severity") or score_obj.get("severity") or "unknown"
         try:
             severity = Severity(str(sev_str).lower())
         except ValueError:
             severity = Severity.UNKNOWN
-        cvss_score: float | None = None
-        raw_cvss = cvss_rel.get("security_score") if cvss_rel.get("security_score") is not None else score_obj.get("score")
-        if raw_cvss is not None:
-            try:
-                cvss_score = float(raw_cvss)
-            except (TypeError, ValueError):
-                cvss_score = None
+        cvss_score, cvss_vector = _spdx3_cvss(cvss_rel, score_obj, ann)
 
         fixed_version = None
         remediation = rel.get("security_actionStatement") or rel.get("remediation") or ""
         if remediation.startswith("Upgrade to "):
             fixed_version = remediation[len("Upgrade to ") :].strip() or None
 
-        ann = _spdx3_annotation_kv(vuln_elem)
         cwe_ids = [v for k, v in ann.items() if k == "cwe"]
 
         def _as_float(value: str | None) -> float | None:
@@ -415,33 +341,17 @@ def _spdx3_vulnerabilities(data: dict, pkg_by_id: dict[str, Package]) -> None:
                     summary=vuln_elem.get("description") or "",
                     severity=severity,
                     cvss_score=cvss_score,
+                    cvss_vector=cvss_vector,
                     fixed_version=fixed_version,
                     severity_source=ann.get("severity-source"),
                     epss_score=_as_float(ann.get("epss-score")),
                     epss_percentile=_as_float(ann.get("epss-percentile")),
                     is_kev=ann.get("kev") == "true",
                     kev_date_added=ann.get("kev-date-added"),
-                    kev_due_date=ann.get("kev-due-date"),
+                    **upstream_enrichment_fields(ann),
                     cwe_ids=cwe_ids,
                 )
             )
-
-
-def _spdx3_graph(data: dict) -> list | None:
-    """Return the JSON-LD ``@graph`` node list if ``data`` is a canonical
-    SPDX 3.0 document, else ``None``."""
-    graph = data.get("@graph")
-    if not isinstance(graph, list):
-        return None
-    ctx = data.get("@context")
-    if isinstance(ctx, str) and "spdx.org/rdf/3." in ctx:
-        return graph
-    if isinstance(ctx, list) and any(isinstance(c, str) and "spdx.org/rdf/3." in c for c in ctx):
-        return graph
-    for node in graph:
-        if isinstance(node, dict) and node.get("type") == "CreationInfo" and str(node.get("specVersion") or "").startswith("3."):
-            return graph
-    return None
 
 
 def _normalize_spdx3_graph(data: dict) -> dict:
@@ -466,6 +376,7 @@ def _normalize_spdx3_graph(data: dict) -> dict:
         elif ntype == "SpdxDocument":
             doc_id = node.get("spdxId") or node.get("SPDXID") or doc_id
             doc_name = node.get("name") or doc_name
+    graph = _spdx3_fold_annotations(graph)
     relationships = [n for n in graph if isinstance(n, dict) and str(n.get("type") or "").endswith("Relationship")]
     projected = dict(data)
     projected["spdxVersion"] = f"SPDX-{spec}" if spec else "SPDX-3.0"
@@ -488,29 +399,18 @@ def parse_spdx(data: dict) -> list[Package]:
     data = _normalize_spdx3_graph(data)
     packages: list[Package] = []
 
-    # SPDX 3.0: build direct dependency set from DEPENDS_ON relationships. These
-    # may sit among the elements (third-party emitters) or in the top-level
-    # ``relationships`` array (agent-bom). Root → package edges mark direct deps.
-    _spdx3_direct_ids: set[str] = set()
-    _doc_id = data.get("SPDXID", "")
-    for rel in [*data.get("elements", []), *data.get("relationships", [])]:
-        if not isinstance(rel, dict) or str(rel.get("relationshipType") or "").lower() != "dependson":
-            continue
-        if rel.get("from", "") == _doc_id and _doc_id:
-            to = rel.get("to", [])
-            _spdx3_direct_ids.update(to if isinstance(to, list) else [to])
-
     # SPDX 3.0 format
     if "spdxVersion" in data and data.get("spdxVersion", "").startswith("SPDX-3"):
         pkg_by_id: dict[str, Package] = {}
+        references = _spdx3_references(data)
         for elem in data.get("elements", []):
             if not isinstance(elem, dict):
                 continue
             if elem.get("type") not in ("software/Package", "SOFTWARE_PACKAGE", "software_Package"):
                 continue
-            # Skip non-library elements (agent-bom emits agents and MCP servers as
-            # a package with APPLICATION purpose; only LIBRARY-purpose elements are deps).
-            if _spdx3_primary_purpose(elem) == "APPLICATION":
+            # Explicit agent/server containers are topology, but APPLICATION
+            # alone is a valid purpose for real, scannable software packages.
+            if context_role(elem) and not _spdx3_purl(elem):
                 continue
             name = elem.get("name", "")
             if not name:
@@ -519,47 +419,29 @@ def parse_spdx(data: dict) -> list[Package]:
             purl = _spdx3_purl(elem)
             ecosystem = _ecosystem_from_purl(purl) if purl else "unknown"
 
-            # Extract SPDX 3.0 metadata
-            lic_3 = elem.get("declaredLicense") or elem.get("software/declaredLicense") or None
-            supplier_3 = elem.get("supplier") or elem.get("originatedBy") or None
-            if isinstance(supplier_3, dict):
-                supplier_3 = supplier_3.get("name")
-            desc_3 = elem.get("description") or elem.get("software/description") or None
-            copyright_3 = elem.get("copyrightText") or None
-            homepage_3 = elem.get("homepage") or None
-            download_3 = elem.get("downloadLocation") or None
-
-            elem_spdxid = elem.get("spdxId", elem.get("SPDXID", ""))
-            _is_direct_3 = elem_spdxid in _spdx3_direct_ids if _spdx3_direct_ids else True
+            elem_spdxid = str(elem.get("spdxId") or elem.get("SPDXID") or "")
 
             pkg = Package(
                 name=name,
                 version=version,
                 ecosystem=ecosystem,
                 purl=purl or None,
-                is_direct=_is_direct_3,
-                license=lic_3 if isinstance(lic_3, str) else None,
-                supplier=supplier_3 if isinstance(supplier_3, str) else None,
-                description=desc_3[:300] if desc_3 else None,
-                homepage=homepage_3 if isinstance(homepage_3, str) else None,
-                download_url=download_3 if isinstance(download_3, str) else None,
-                copyright_text=copyright_3 if isinstance(copyright_3, str) else None,
+                is_direct=None,
+                reachability_evidence="declaration_only",
+                dependency_scope="unknown",
+                version_source="sbom_ingest",
+                **_spdx3_package_metadata(elem, references),
             )
             packages.append(pkg)
             if elem_spdxid:
                 pkg_by_id[elem_spdxid] = pkg
 
+        restore_spdx_hierarchy(data, pkg_by_id)
         _spdx3_vulnerabilities(data, pkg_by_id)
-        return packages
-
-    # SPDX 2.x: build direct dependency set from relationships
-    _spdx_direct_ids: set[str] = set()
-    doc_spdxid = data.get("SPDXID", "SPDXRef-DOCUMENT")
-    for rel in data.get("relationships", []):
-        if rel.get("spdxElementId") == doc_spdxid and rel.get("relationshipType") == "DEPENDS_ON":
-            _spdx_direct_ids.add(rel.get("relatedSpdxElement", ""))
+        return apply_purl_distro(packages)
 
     # SPDX 2.x format
+    pkg_by_id = {}
     for pkg in data.get("packages", []):
         if not isinstance(pkg, dict):
             continue
@@ -575,6 +457,9 @@ def parse_spdx(data: dict) -> list[Package]:
                 break
 
         ecosystem = _ecosystem_from_purl(purl) if purl else "unknown"
+
+        if context_role(pkg) and not purl:
+            continue
 
         # SPDX 2.x supply chain metadata
         lic_declared = pkg.get("licenseDeclared") or None
@@ -594,9 +479,7 @@ def parse_spdx(data: dict) -> list[Package]:
         if copyright_2x and copyright_2x.upper() == "NOASSERTION":
             copyright_2x = None
 
-        # Direct if in document's DEPENDS_ON relationships, or fallback to True
         pkg_spdxid = pkg.get("SPDXID", "")
-        _is_direct_2x = pkg_spdxid in _spdx_direct_ids if _spdx_direct_ids else True
 
         packages.append(
             Package(
@@ -604,7 +487,10 @@ def parse_spdx(data: dict) -> list[Package]:
                 version=version,
                 ecosystem=ecosystem,
                 purl=purl or None,
-                is_direct=_is_direct_2x,
+                is_direct=None,
+                reachability_evidence="declaration_only",
+                dependency_scope="unknown",
+                version_source="sbom_ingest",
                 license=lic_declared,
                 supplier=supplier_2x,
                 description=desc_2x[:300] if desc_2x else None,
@@ -614,7 +500,11 @@ def parse_spdx(data: dict) -> list[Package]:
             )
         )
 
-    return packages
+        if pkg_spdxid:
+            pkg_by_id[pkg_spdxid] = packages[-1]
+
+    restore_spdx_hierarchy(data, pkg_by_id)
+    return apply_purl_distro(packages)
 
 
 # ─── Auto-detect + load ──────────────────────────────────────────────────────
@@ -675,7 +565,10 @@ def parse_sbom_document(data: dict, source_name: str = "<memory>") -> tuple[list
     if "ai_bom_version" in data or "blast_radius" in data:
         raise ValueError("That looks like an agent-bom report, not an SBOM. Use 'agent-bom diff' for report comparison.")
 
-    raise ValueError(f"Unrecognised SBOM format in {source_name}. Expected CycloneDX JSON (bomFormat=CycloneDX) or SPDX 2.x/3.0 JSON.")
+    raise ValueError(
+        f"Unrecognised SBOM format in {source_name}. Expected CycloneDX JSON/XML (bomFormat=CycloneDX), "
+        "SPDX 2.x/3.0 JSON or SPDX 2.x tag-value."
+    )
 
 
 def load_sbom(path: str) -> tuple[list[Package], str, str | None]:
@@ -692,6 +585,8 @@ def load_sbom(path: str) -> tuple[list[Package], str, str | None]:
     if not p.exists():
         raise FileNotFoundError(f"SBOM file not found: {path}")
 
-    data = json.loads(p.read_text())
+    data = decode_sbom_document(p.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError(f"SBOM must be a JSON object: {path}")
 
     return parse_sbom_document(data, source_name=path)

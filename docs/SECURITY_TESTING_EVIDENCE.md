@@ -20,7 +20,7 @@ already completed. External validation remains tracked separately in
 | agent-bom self-scan PR gate | `.github/workflows/pr-security-gate.yml` | SARIF upload plus JSON scan summary |
 | OSV lockfile scans | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `osv-scanner.toml` | SHA-verified OSV scanner binary and lockfile scan logs |
 | Container image scan | `.github/workflows/ci.yml`, `.github/workflows/container-rescan.yml`, `.image-scan-ignore` | Container scanner table and SARIF artifacts |
-| Fuzzing | `.github/workflows/cflite-pr.yml` | ClusterFuzzLite PR fuzzing for parser/ingest crash coverage |
+| Fuzzing | `.github/workflows/cflite-pr.yml` | ClusterFuzzLite fuzzing on every parser-affecting `main` push plus a weekly long batch, for parser/ingest crash coverage |
 | Release provenance | `.github/workflows/release.yml` | Sigstore, SLSA, SBOM, and release self-scan artifacts |
 | Backup / restore drill | `.github/workflows/backup-restore.yml` | Postgres restore and tenant-aware integrity checks |
 | Post-merge UI smoke | `.github/workflows/main-ui-smoke.yml` | Builds standalone Next bundle on every push to main, boots it, curls `/`, asserts the dashboard CSP still permits hydration; auto-opens an issue if main is broken so the regression is visible within minutes instead of when the next downstream PR opens. |
@@ -38,9 +38,9 @@ merging PR touched.
 Recommended release-review commands:
 
 ```bash
-gh pr checks <pr-number> --repo msaad00/agent-bom
-gh run view <run-id> --repo msaad00/agent-bom --log-failed
-uv run pytest tests/test_api_hardening.py tests/test_api_privacy.py tests/test_api_cross_tenant_matrix.py -q
+gh pr checks <pr-number> --repo koda-ai-studio/agent-bom
+gh run view <run-id> --repo koda-ai-studio/agent-bom --log-failed
+uv run pytest tests/api/test_api_hardening.py tests/api/test_api_privacy.py tests/api/test_api_cross_tenant_matrix.py tests/api/test_http_tenant_isolation_matrix.py tests/api/test_http_tenant_isolation_by_id.py tests/api/test_http_tenant_isolation_streams.py -q
 uv run pytest tests/test_proxy_sandbox.py tests/test_proxy_scanner.py tests/test_runtime_detectors.py -q
 ```
 
@@ -48,14 +48,14 @@ uv run pytest tests/test_proxy_sandbox.py tests/test_proxy_scanner.py tests/test
 
 | Surface | Main controls | Regression evidence |
 |---|---|---|
-| API authentication | API-key hashing, browser-session signing, OIDC/SAML/trusted-proxy auth, CSRF checks | `tests/test_api_hardening.py`, `tests/test_api_operator_policy.py`, `tests/test_api_oidc.py`, `tests/test_api_saml.py` |
-| Authorization and scopes | route role rules, scope rules, tenant-aware request state | `tests/test_api_operator_policy.py`, `tests/test_gateway_auth_tenant_e2e.py` |
-| Tenant isolation | same-tenant enforcement, cross-tenant rejection, tenant-scoped exports | `tests/test_api_cross_tenant_matrix.py`, `tests/test_cross_tenant_leakage.py`, `tests/test_api_privacy.py` |
-| Audit integrity | HMAC chaining, restart hydration, signed audit export, tamper rejection | `tests/test_audit_chain.py`, `tests/test_api_enterprise_tenant.py`, `tests/test_compliance_report.py` |
-| Runtime proxy detection | prompt/tool-call detectors, Unicode-normalized payload handling, audit records | `tests/test_proxy_scanner.py`, `tests/test_runtime_detectors.py`, `tests/test_proxy_audit.py` |
+| API authentication | API-key hashing, browser-session signing, OIDC/SAML/trusted-proxy auth, CSRF checks | `tests/api/test_api_hardening.py`, `tests/api/test_api_operator_policy.py`, `tests/api/test_api_oidc.py`, `tests/api/test_api_saml.py` |
+| Authorization and scopes | route role rules, scope rules, tenant-aware request state | `tests/api/test_api_operator_policy.py`, `tests/test_gateway_auth_tenant_e2e.py` |
+| Tenant isolation | same-tenant enforcement, cross-tenant rejection, tenant-scoped exports; every mounted `/v1` GET read with two tenant-scoped API keys over same-named seeded evidence, cross-tenant writes by id, viewer-key refusal on every write, anonymous refusal on every non-public route, and a canary secret checked in responses, logs and audit records; every templated `{id}` route the GET sweep cannot fill is probed against a real resource of the other tenant (37 resource kinds created through the API, three seeded through their store and listed in the test, 108 reads and writes expecting 403/404 with the owner's read-back intact), and a guard fails when a new templated route is neither probed, filled by the sweep, catalog-keyed nor in the reviewed list | `tests/api/test_http_tenant_isolation_matrix.py` (real app, real API keys), `tests/api/test_http_tenant_isolation_by_id.py` (templated routes, reviewed list), `tests/api/test_http_tenant_isolation_streams.py` (the gateway activity and scan progress event streams, read with time and byte caps; a guard on every streaming route), `tests/api/test_api_cross_tenant_matrix.py` (compliance and posture via trusted proxy), `tests/test_cross_tenant_leakage.py`, `tests/api/test_api_privacy.py` |
+| Audit integrity | HMAC chaining, restart hydration, signed audit export, tamper rejection | `tests/test_audit_chain.py`, `tests/api/test_api_enterprise_tenant.py`, `tests/test_compliance_report.py` |
+| Runtime proxy detection | prompt/tool-call detectors, Unicode-normalized payload handling, audit records | `tests/test_proxy_scanner.py`, `tests/test_runtime_detectors.py`, `tests/test_proxy.py` |
 | MCP sandbox | isolated Docker/Podman runtime, sensitive mount rejection, caps, egress posture, digest-aware images | `tests/test_proxy_sandbox.py`, `src/agent_bom/proxy_sandbox.py` |
 | SSRF and private egress | Connect-time DNS pinning, all-answer validation, metadata denial, operator-private provenance, redirects/proxy environment disabled | `tests/test_security.py`, `tests/test_gateway_egress_transport.py`, `tests/test_gateway_upstreams.py` |
-| Container and external scanner ingest | External scanner normalization, decompression, and argv guards | `tests/test_external_scanners.py`, `tests/test_image_scanner.py`, `tests/test_container_limits.py` |
+| Container and external scanner ingest | External scanner normalization, decompression, and argv guards | `tests/test_external_scanners.py`, `tests/test_oci_parser.py` |
 | Compliance evidence | tenant-filtered bundles, nonces, signatures, audit export links | `tests/test_compliance_report.py`, `docs/COMPLIANCE_SIGNING.md` |
 | Supply-chain policy | dependency freshness, transitive pins, action SHA pins, self-scan | `docs/SUPPLY_CHAIN.md`, `.github/workflows/pr-security-gate.yml`, `.github/workflows/release.yml` |
 
@@ -86,6 +86,11 @@ Before a third-party assessment, prepare:
 - Real Postgres integration testing is limited to named workflow drills and
   contract coverage; a broader always-on testcontainers suite is a separate
   hardening item.
+- Seven templated operations are reviewed rather than probed in the by-id
+  tenant matrix, because their records only exist after a live external call
+  (ITSM ticket, tracker issue, EDR device, failed webhook delivery, provider
+  pull, Scorecard lookup, blocked gateway span). Each is listed with its reason
+  in `tests/api/test_http_tenant_isolation_by_id.py`.
 - Published 1k/5k/10k benchmark numbers are not filled in until the benchmark
   evidence issue lands.
 - CI evidence proves repo-managed checks for the tested commit. It does not

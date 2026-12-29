@@ -13,53 +13,52 @@ in-memory (dev) and SQLite (production) backends.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import logging
 import os
-import re
+import secrets as _secrets
 import sqlite3
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
-from urllib.parse import urlparse
 from uuid import uuid4
 
+from agent_bom.api.audit_details import _AUDIT_DETAIL_KEY_RE as _AUDIT_DETAIL_KEY_RE
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAIL_COLLECTION_ITEMS as _MAX_AUDIT_DETAIL_COLLECTION_ITEMS
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAIL_DEPTH as _MAX_AUDIT_DETAIL_DEPTH
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAIL_KEY_LENGTH as _MAX_AUDIT_DETAIL_KEY_LENGTH
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAIL_KEYS as _MAX_AUDIT_DETAIL_KEYS
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAIL_STRING_LENGTH as _MAX_AUDIT_DETAIL_STRING_LENGTH
+from agent_bom.api.audit_details import _MAX_AUDIT_DETAILS_JSON_BYTES as _MAX_AUDIT_DETAILS_JSON_BYTES
+from agent_bom.api.audit_details import _safe_audit_label as _safe_audit_label
+from agent_bom.api.audit_details import _sanitize_detail_key as _sanitize_detail_key
+from agent_bom.api.audit_details import _sanitize_detail_value as _sanitize_detail_value
+from agent_bom.api.audit_details import sanitize_audit_details as sanitize_audit_details
+from agent_bom.api.audit_key_state import record_key_identity, require_verification_budget
 from agent_bom.api.secret_source import resolve_secret
-from agent_bom.api.storage_schema import ensure_sqlite_schema_version
-from agent_bom.security import sanitize_path_label, sanitize_sensitive_payload
+from agent_bom.api.storage.sqlite_connection import api_sqlite_busy_timeout_ms, set_busy_timeout
+from agent_bom.api.storage_schema import ensure_sqlite_schema_version, postgres_deployment_configured
+from agent_bom.core.settings import env_bool, env_first, env_int
+
+__all__ = ["AUTH_FAILURE_AUDIT_TENANT", "_AUDIT_DETAIL_KEY_RE", "_MAX_AUDIT_DETAILS_JSON_BYTES", "_MAX_AUDIT_DETAIL_COLLECTION_ITEMS",
+    "_MAX_AUDIT_DETAIL_DEPTH", "_MAX_AUDIT_DETAIL_KEYS", "_MAX_AUDIT_DETAIL_KEY_LENGTH", "_MAX_AUDIT_DETAIL_STRING_LENGTH",
+    "_safe_audit_label", "_sanitize_detail_key", "_sanitize_detail_value", "sanitize_audit_details"]  # fmt: skip
 
 logger = logging.getLogger(__name__)
-_AUDIT_DETAIL_KEY_RE = re.compile(r"[^a-zA-Z0-9_.:-]+")
-_MAX_AUDIT_DETAIL_KEYS = 64
-_MAX_AUDIT_DETAIL_KEY_LENGTH = 96
-_MAX_AUDIT_DETAIL_STRING_LENGTH = 2048
-_MAX_AUDIT_DETAIL_COLLECTION_ITEMS = 32
-_MAX_AUDIT_DETAIL_DEPTH = 4
-_MAX_AUDIT_DETAILS_JSON_BYTES = 16 * 1024
-# Bound on chain-head re-read retries when a concurrent writer wins the race to
-# link the current head; each retry re-reads a strictly newer head, so this only
-# caps pathological contention rather than normal operation.
+# Bound on chain-head re-read retries when a concurrent writer wins the race to link the current head; each retry re-reads a strictly newer
+# head, so this only caps pathological contention rather than normal operation.
 _MAX_APPEND_RETRIES = 50
 
 
 def _env_enabled(name: str) -> bool:
-    value = os.environ.get(name, "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    return env_bool(name, False, on_invalid="default")
 
 
 def _env_int(name: str) -> int | None:
-    value = (os.environ.get(name) or "").strip()
-    if not value:
-        return None
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed >= 0 else None
+    return env_int(name, None, minimum=0, on_invalid="default")
 
 
 def _configured_control_plane_replicas() -> int:
@@ -80,7 +79,7 @@ def _production_audit_hmac_required() -> bool:
     )
     production_env = deployment in {"prod", "production"}
     clustered = _configured_control_plane_replicas() > 1
-    shared_postgres = bool((os.environ.get("AGENT_BOM_POSTGRES_URL") or "").strip())
+    shared_postgres = postgres_deployment_configured()
     return (production_env or clustered or shared_postgres) and not _env_enabled("AGENT_BOM_ALLOW_EPHEMERAL_AUDIT_HMAC")
 
 
@@ -181,11 +180,9 @@ def _describe_rotation_posture(
     }
 
 
-# HMAC key for audit log tamper detection.  When unset, an ephemeral
-# per-process key is generated — signatures verify within the same process
-# but provide no cross-restart integrity.  Production deployments MUST set
-# AGENT_BOM_AUDIT_HMAC_KEY (or AGENT_BOM_AUDIT_HMAC_KEY_FILE) for meaningful
-# tamper detection.
+# HMAC key for audit log tamper detection.  When unset, an ephemeral per-process key is generated — signatures verify within the same
+# process but provide no cross-restart integrity.  Production deployments MUST set AGENT_BOM_AUDIT_HMAC_KEY (or
+# AGENT_BOM_AUDIT_HMAC_KEY_FILE) for meaningful tamper detection.
 _HMAC_ENV_KEY = resolve_secret("AGENT_BOM_AUDIT_HMAC_KEY")
 if _HMAC_ENV_KEY:
     _HMAC_KEY = _HMAC_ENV_KEY.encode()
@@ -196,13 +193,34 @@ else:
             "AGENT_BOM_ENV/AGENT_BOM_DEPLOYMENT_ENV/ENVIRONMENT is production, or "
             "AGENT_BOM_CONTROL_PLANE_REPLICAS is greater than 1, or AGENT_BOM_POSTGRES_URL uses a durable shared audit chain"
         )
-    import secrets as _secrets
-
     _HMAC_KEY = _secrets.token_bytes(32)
-    logger.warning(
-        "AGENT_BOM_AUDIT_HMAC_KEY not set — audit log HMAC uses ephemeral key "
-        "(signatures will not survive process restart; set env var for production)"
-    )
+
+# The operator warning is raised when the API server starts, never at import or on signing: CLI commands import this module
+# to describe signing posture or append one entry, and a server configuration line there lands mid-report.
+_EPHEMERAL_KEY_WARNED = False
+AUTH_FAILURE_AUDIT_TENANT = "__auth_security__"
+
+
+def warn_if_ephemeral_hmac_key(*, durable: bool | None = None) -> None:
+    """Warn once when a durable audit chain uses an ephemeral key; an in-memory chain (startup default) loses nothing, so it is info."""
+    global _EPHEMERAL_KEY_WARNED
+    if _HMAC_ENV_KEY or _EPHEMERAL_KEY_WARNED:
+        return
+    if not (durable or postgres_deployment_configured() or env_first("AGENT_BOM_AUDIT_DB", "AGENT_BOM_DB")):
+        logger.info("AGENT_BOM_AUDIT_HMAC_KEY not set — the in-memory audit log is signed with a per-process key")
+        return
+    _EPHEMERAL_KEY_WARNED = True
+    logger.warning("AGENT_BOM_AUDIT_HMAC_KEY not set — durable audit signatures use a per-process key and fail to verify after restart")
+
+
+def _default_signing_key() -> bytes:
+    return _HMAC_KEY
+
+
+def _hmac_sha256_hex(signing_key: bytes, payload: bytes) -> str:
+    """Authenticate an audit payload with HMAC; this is not password hashing."""
+
+    return hmac.digest(signing_key, payload, "sha256").hex()  # lgtm[py/weak-sensitive-data-hashing]
 
 
 @dataclass
@@ -227,28 +245,26 @@ class AuditEntry:
     def _canonical_details_json(self) -> str:
         return json.dumps(self.details or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
-    def _legacy_hmac(self) -> str:
+    def _legacy_hmac(self, hmac_key: bytes | None = None) -> str:
         payload = f"{self.prev_signature}|{self.entry_id}|{self.timestamp}|{self.action}|{self.actor}|{self.resource}"
-        return hmac.new(_HMAC_KEY, payload.encode(), hashlib.sha256).hexdigest()
+        return _hmac_sha256_hex(hmac_key or _default_signing_key(), payload.encode())
 
-    def compute_hmac(self) -> str:
+    def compute_hmac(self, hmac_key: bytes | None = None) -> str:
         """Compute HMAC-SHA256 signature for tamper detection (chain-hashed)."""
         payload = (
             f"{self.prev_signature}|{self.entry_id}|{self.timestamp}|"
             f"{self.action}|{self.actor}|{self.resource}|{self._canonical_details_json()}"
         )
-        # lgtm[py/weak-sensitive-data-hashing] HMAC-SHA256 authenticates an
-        # already-sanitized audit record; it does not derive or store passwords.
-        return hmac.new(_HMAC_KEY, payload.encode(), hashlib.sha256).hexdigest()
+        return _hmac_sha256_hex(hmac_key or _default_signing_key(), payload.encode())
 
-    def sign(self) -> None:
+    def sign(self, hmac_key: bytes | None = None) -> None:
         """Sign this entry."""
-        self.hmac_signature = self.compute_hmac()
+        self.hmac_signature = self.compute_hmac(hmac_key)
 
-    def verify(self) -> bool:
+    def verify(self, hmac_key: bytes | None = None) -> bool:
         """Verify HMAC signature."""
-        return hmac.compare_digest(self.hmac_signature, self.compute_hmac()) or hmac.compare_digest(
-            self.hmac_signature, self._legacy_hmac()
+        return hmac.compare_digest(self.hmac_signature, self.compute_hmac(hmac_key)) or hmac.compare_digest(
+            self.hmac_signature, self._legacy_hmac(hmac_key)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -266,7 +282,12 @@ class AuditEntry:
 
 def sign_export_payload(payload: bytes) -> str:
     """Sign an exported audit payload so downstream consumers can verify it."""
-    return hmac.new(_HMAC_KEY, payload, hashlib.sha256).hexdigest()
+    return _hmac_sha256_hex(_default_signing_key(), payload)
+
+
+def fingerprint_auth_credential(credential: str) -> str:
+    """Correlate failed credentials without an offline guessing oracle in logs."""
+    return sign_export_payload(b"auth-failure-credential\x00" + credential.encode())
 
 
 def verify_export_payload(payload: bytes, signature: str) -> bool:
@@ -343,7 +364,9 @@ class AuditLogStore(Protocol):
         offset: int = 0,
         tenant_id: str | None = None,
     ) -> list[AuditEntry]: ...
-    def count(self, action: str | None = None, tenant_id: str | None = None) -> int: ...
+    def count(
+        self, action: str | None = None, tenant_id: str | None = None, *, resource: str | None = None, since: str | None = None
+    ) -> int: ...
     def verify_integrity(self, limit: int = 1000, tenant_id: str | None = None) -> tuple[int, int]: ...
 
 
@@ -351,13 +374,13 @@ def _entry_tenant(entry: AuditEntry) -> str:
     return str((entry.details or {}).get("tenant_id") or "default")
 
 
-def _verify_audit_chain(entries: list[AuditEntry]) -> tuple[int, int]:
+def _verify_audit_chain(entries: list[AuditEntry], hmac_key: bytes | None = None) -> tuple[int, int]:
     """Verify HMAC chain from genesis (``prev_signature`` must start at ``""``)."""
     verified = 0
     tampered = 0
     prev_sig = ""
     for entry in entries:
-        if entry.prev_signature != prev_sig or not entry.verify():
+        if entry.prev_signature != prev_sig or not entry.verify(hmac_key):
             tampered += 1
         else:
             verified += 1
@@ -374,9 +397,10 @@ class _AuditChainCheckpoint:
 def _verify_audit_chain_with_checkpoint(
     entries: list[AuditEntry],
     checkpoint: _AuditChainCheckpoint | None,
+    hmac_key: bytes | None = None,
 ) -> tuple[int, int]:
     """Verify chain integrity and detect tail truncation via signed checkpoint."""
-    verified, tampered = _verify_audit_chain(entries)
+    verified, tampered = _verify_audit_chain(entries, hmac_key)
     if checkpoint is None:
         return verified, tampered
     if not entries:
@@ -389,7 +413,7 @@ def _verify_audit_chain_with_checkpoint(
 
 
 class InMemoryAuditLog:
-    """In-memory audit log for development."""
+    """In-memory audit log; it ends with the process, so an ephemeral key loses nothing."""
 
     _MAX_ENTRIES = 50_000
 
@@ -408,13 +432,12 @@ class InMemoryAuditLog:
 
     def append(self, entry: AuditEntry) -> None:
         tenant_id = _entry_tenant(entry)
-        # The chain-head read, signature, and head write must be atomic with the
-        # list append: doing the read-modify-write outside the lock lets two
-        # threads read the same head and fork the chain (both sign against one
-        # predecessor). Hold the lock across the whole sequence.
+        # The chain-head read, signature, and head write must be atomic with the list append: doing the read-modify-write outside the lock
+        # lets two threads read the same head and fork the chain (both sign against one predecessor). Hold the lock across the whole
+        # sequence.
         with self._lock:
             entry.prev_signature = self._last_sig_by_tenant[tenant_id]
-            entry.sign()
+            entry.sign(_HMAC_KEY)  # explicit key: no ephemeral-key warning (see class docstring)
             self._last_sig_by_tenant[tenant_id] = entry.hmac_signature
             self._entries.append(entry)
             self._update_checkpoint(tenant_id, entry.hmac_signature)
@@ -444,13 +467,19 @@ class InMemoryAuditLog:
             filtered = list(reversed(filtered))
             return filtered[offset : offset + limit]
 
-    def count(self, action: str | None = None, tenant_id: str | None = None) -> int:
+    def count(
+        self, action: str | None = None, tenant_id: str | None = None, *, resource: str | None = None, since: str | None = None
+    ) -> int:
         with self._lock:
             entries = self._entries
             if tenant_id is not None:
                 entries = [e for e in entries if str((e.details or {}).get("tenant_id", "")) == tenant_id]
             if action:
-                return sum(1 for e in entries if e.action == action)
+                entries = [e for e in entries if e.action == action]
+            if resource:
+                entries = [e for e in entries if e.resource.startswith(resource)]
+            if since:
+                entries = [e for e in entries if e.timestamp >= since]
             return len(entries)
 
     def verify_integrity(self, limit: int = 1000, tenant_id: str | None = None) -> tuple[int, int]:
@@ -459,6 +488,7 @@ class InMemoryAuditLog:
             filtered = self._entries
             if tenant_id is not None:
                 filtered = [e for e in filtered if str((e.details or {}).get("tenant_id", "")) == tenant_id]
+            require_verification_budget(len(filtered), limit)
             entries = filtered
             checkpoint = self._checkpoint_by_tenant.get(tenant_id or "default")
         return _verify_audit_chain_with_checkpoint(entries, checkpoint)
@@ -467,12 +497,14 @@ class InMemoryAuditLog:
 class SQLiteAuditLog:
     """SQLite-backed append-only audit log."""
 
-    def __init__(self, db_path: str = "agent_bom_audit.db") -> None:
+    def __init__(self, db_path: str = "agent_bom_audit.db", *, hmac_key: bytes | None = None) -> None:
         self._db_path = db_path
+        self._hmac_key = hmac_key
         self._local = threading.local()
         self._last_sig_by_tenant: dict[str, str] = defaultdict(str)
         self._append_lock = threading.Lock()
         self._init_db()
+        self._original_key_identity = record_key_identity(self._conn, hmac_key or _HMAC_KEY)
         self._hydrate_last_signatures()
         if os.path.exists(self._db_path):
             os.chmod(self._db_path, 0o600)
@@ -481,11 +513,10 @@ class SQLiteAuditLog:
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            busy_timeout_ms = api_sqlite_busy_timeout_ms()
+            conn = sqlite3.connect(self._db_path, timeout=busy_timeout_ms / 1000, check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL")
-            # Let a concurrent writer wait for the write lock instead of failing
-            # fast with "database is locked" under multi-thread contention.
-            conn.execute("PRAGMA busy_timeout=5000")
+            set_busy_timeout(conn, busy_timeout_ms)  # bounded wait for a concurrent writer's lock
             self._local.conn = conn
         return conn
 
@@ -505,10 +536,9 @@ class SQLiteAuditLog:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_resource ON audit_log(resource)")
-        # Materialise the canonical tenant (COALESCE-default — the same value the
-        # hash chain keys on) into a real column so tenant-scoped reads ride an
-        # index instead of a per-row json_extract scan. Derived from the signed
-        # `details`; the column itself is not part of the HMAC.
+        # Materialise the canonical tenant (COALESCE-default — the same value the hash chain keys on) into a real column so tenant-scoped
+        # reads ride an index instead of a per-row json_extract scan. Derived from the signed `details`; the column itself is not part of
+        # the HMAC.
         _audit_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(audit_log)").fetchall()}
         if "tenant_id" not in _audit_cols:
             self._conn.execute("ALTER TABLE audit_log ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
@@ -582,23 +612,21 @@ class SQLiteAuditLog:
         return _AuditChainCheckpoint(entry_count=int(row[0]), head_signature=str(row[1]))
 
     def _upsert_checkpoint(self, tenant_id: str, head_signature: str) -> None:
-        # First-seed entry_count is the tenant's TRUE audit_log row count, not a
-        # hardcoded 1: a legacy tenant whose rows predate its first checkpoint
-        # upsert would otherwise seed entry_count=1 while N historical rows exist,
-        # so verify_integrity's truncation check under-counts until N further
-        # appends accrue (#4294). The COUNT runs in the same transaction as the
-        # preceding audit_log INSERT (so it includes the just-inserted row) and
-        # only on the INSERT branch; the steady-state ON CONFLICT path stays an
-        # O(1) increment. A genuine genesis (0 prior rows) still seeds 1.
+        # COALESCE short-circuits the legacy history count once a checkpoint exists. VALUES expressions also run on conflict, so an
+        # unconditional COUNT here makes every steady-state append scan the tenant's history. First seed still counts all rows, including
+        # this transaction's insert.
         self._conn.execute(
             """
             INSERT INTO audit_chain_checkpoint (tenant_id, entry_count, head_signature)
-            VALUES (?, (SELECT COUNT(*) FROM audit_log WHERE tenant_id = ?), ?)
+            VALUES (?, COALESCE(
+                (SELECT entry_count + 1 FROM audit_chain_checkpoint WHERE tenant_id = ?),
+                (SELECT COUNT(*) FROM audit_log WHERE tenant_id = ?)
+            ), ?)
             ON CONFLICT(tenant_id) DO UPDATE SET
                 entry_count = entry_count + 1,
                 head_signature = excluded.head_signature
             """,
-            (tenant_id, tenant_id, head_signature),
+            (tenant_id, tenant_id, tenant_id, head_signature),
         )
 
     def backfill_checkpoints(self) -> int:
@@ -629,10 +657,9 @@ class SQLiteAuditLog:
         return reconciled
 
     def _latest_signature_for_tenant(self, tenant_id: str) -> str:
-        # The chain head is the LAST-APPENDED row (max rowid), not the row with
-        # the latest timestamp. Under concurrent appends a later-inserted entry
-        # can carry an earlier wall-clock timestamp, so ordering by rowid (true
-        # insertion/append order) keeps head selection aligned with the chain.
+        # The chain head is the LAST-APPENDED row (max rowid), not the row with the latest timestamp. Under concurrent appends a
+        # later-inserted entry can carry an earlier wall-clock timestamp, so ordering by rowid (true insertion/append order) keeps head
+        # selection aligned with the chain.
         row = self._conn.execute(
             """
             SELECT hmac_signature
@@ -667,11 +694,9 @@ class SQLiteAuditLog:
 
     def append(self, entry: AuditEntry) -> None:
         tenant_id = _entry_tenant(entry)
-        # An in-process lock serializes seal+insert so threads sharing this store
-        # can't read the same head and fork the chain. The DB-level
-        # UNIQUE(tenant_id, prev_signature) plus this retry handle the
-        # cross-process case (separate connections/replicas): a writer that loses
-        # the race is rejected, then re-reads the advanced head and re-links.
+        # An in-process lock serializes seal+insert so threads sharing this store can't read the same head and fork the chain. The DB-level
+        # UNIQUE(tenant_id, prev_signature) plus this retry handle the cross-process case (separate connections/replicas): a writer that
+        # loses the race is rejected, then re-reads the advanced head and re-links.
         with self._append_lock:
             attempts = 0
             while True:
@@ -680,7 +705,7 @@ class SQLiteAuditLog:
                 if prev_sig is None or prev_sig == "":
                     prev_sig = self._latest_signature_for_tenant(tenant_id)
                 entry.prev_signature = prev_sig
-                entry.sign()
+                entry.sign(self._hmac_key)
                 try:
                     self._conn.execute(
                         "INSERT INTO audit_log"
@@ -701,12 +726,11 @@ class SQLiteAuditLog:
                     )
                     self._upsert_checkpoint(tenant_id, entry.hmac_signature)
                     self._conn.commit()
-                except sqlite3.IntegrityError as exc:
+                except sqlite3.Error as exc:  # Any open write transaction would hold the file against other writers.
                     self._conn.rollback()
-                    if "prev_signature" not in str(exc) or attempts > _MAX_APPEND_RETRIES:
+                    if not isinstance(exc, sqlite3.IntegrityError) or "prev_signature" not in str(exc) or attempts > _MAX_APPEND_RETRIES:
                         raise
-                    # Another writer linked this head first — drop the stale cache
-                    # and re-read the advanced head before retrying.
+                    # Another writer linked this head first — drop the stale cache and re-read the advanced head before retrying.
                     self._last_sig_by_tenant[tenant_id] = self._latest_signature_for_tenant(tenant_id)
                     continue
                 self._last_sig_by_tenant[tenant_id] = entry.hmac_signature
@@ -758,7 +782,9 @@ class SQLiteAuditLog:
             for r in rows
         ]
 
-    def count(self, action: str | None = None, tenant_id: str | None = None) -> int:
+    def count(
+        self, action: str | None = None, tenant_id: str | None = None, *, resource: str | None = None, since: str | None = None
+    ) -> int:
         clauses = []
         params: list[object] = []
         if tenant_id is not None:
@@ -767,6 +793,12 @@ class SQLiteAuditLog:
         if action:
             clauses.append("action = ?")
             params.append(action)
+        if resource:
+            clauses.append("resource LIKE ?")
+            params.append(f"{resource}%")
+        if since:
+            clauses.append("timestamp >= ?")
+            params.append(since)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         row = self._conn.execute(f"SELECT COUNT(*) FROM audit_log{where}", params).fetchone()  # nosec B608
         return row[0] if row else 0
@@ -782,10 +814,8 @@ class SQLiteAuditLog:
             clauses.append("tenant_id = ?")
             params.append(tenant_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        # Walk the chain in true append order (rowid), which is how entries were
-        # linked. Ordering by timestamp would reorder concurrently-appended rows
-        # whose wall-clock times don't match insertion order and report a healthy
-        # chain as tampered.
+        # Walk the chain in true append order (rowid), which is how entries were linked. Ordering by timestamp would reorder
+        # concurrently-appended rows whose wall-clock times don't match insertion order and report a healthy chain as tampered.
         sql = (
             f"SELECT entry_id, timestamp, action, actor, resource, details, prev_signature, hmac_signature"  # nosec B608
             f" FROM audit_log {where} ORDER BY rowid ASC LIMIT ?"
@@ -810,10 +840,11 @@ class SQLiteAuditLog:
         """Verify chain-hashed HMAC signatures. Returns (verified_count, tampered_count)."""
         tenant_key = tenant_id or "default"
         total = self.count(tenant_id=tenant_id)
+        require_verification_budget(total, limit)
         fetch_limit = total if total else limit
         entries = self._list_entries_chronological(limit=fetch_limit, tenant_id=tenant_id)
         checkpoint = self._get_checkpoint(tenant_key)
-        return _verify_audit_chain_with_checkpoint(entries, checkpoint)
+        return _verify_audit_chain_with_checkpoint(entries, checkpoint, self._hmac_key)
 
 
 # ── Module-level singleton ──
@@ -827,8 +858,8 @@ def get_audit_log() -> AuditLogStore:
     if _audit_log is None:
         with _audit_lock:
             if _audit_log is None:
-                if os.environ.get("AGENT_BOM_POSTGRES_URL"):
-                    from agent_bom.api.postgres_store import PostgresAuditLog
+                if postgres_deployment_configured():
+                    from agent_bom.api.postgres_audit import PostgresAuditLog
 
                     _audit_log = PostgresAuditLog()
                 else:
@@ -845,7 +876,7 @@ def _default_tenant_id(details: dict[str, object]) -> str:
     if tenant not in (None, ""):
         return str(tenant)
     try:
-        from agent_bom.api.postgres_store import _current_tenant
+        from agent_bom.api.postgres_common import _current_tenant
 
         current = _current_tenant.get()
         if current:
@@ -853,84 +884,6 @@ def _default_tenant_id(details: dict[str, object]) -> str:
     except Exception:
         logger.debug("Audit tenant fallback unavailable", exc_info=False)
     return "default"
-
-
-def _sanitize_detail_key(key: object) -> str:
-    cleaned = _AUDIT_DETAIL_KEY_RE.sub("_", str(key).strip())[:_MAX_AUDIT_DETAIL_KEY_LENGTH].strip("._:-")
-    cleaned = cleaned.strip("_")
-    return cleaned or "detail"
-
-
-def _sanitize_detail_value(value: object, *, depth: int = 0) -> object:
-    if depth >= _MAX_AUDIT_DETAIL_DEPTH:
-        return "[truncated]"
-    if value is None or isinstance(value, bool | int | float):
-        return value
-    if isinstance(value, str):
-        sanitized = sanitize_sensitive_payload(value, max_str_len=_MAX_AUDIT_DETAIL_STRING_LENGTH)
-        text = str(sanitized).replace("\r", " ").replace("\n", " ").replace("\t", " ")
-        return text[:_MAX_AUDIT_DETAIL_STRING_LENGTH]
-    if isinstance(value, dict):
-        out: dict[str, object] = {}
-        for index, (raw_key, raw_value) in enumerate(value.items()):
-            if index >= _MAX_AUDIT_DETAIL_COLLECTION_ITEMS:
-                out["_truncated"] = True
-                break
-            clean_key = _sanitize_detail_key(raw_key)
-            out[clean_key] = _sanitize_detail_value(
-                sanitize_sensitive_payload(raw_value, key=clean_key, max_str_len=_MAX_AUDIT_DETAIL_STRING_LENGTH),
-                depth=depth + 1,
-            )
-        return out
-    if isinstance(value, list | tuple | set):
-        items = list(value)
-        list_out = [
-            _sanitize_detail_value(sanitize_sensitive_payload(item, max_str_len=_MAX_AUDIT_DETAIL_STRING_LENGTH), depth=depth + 1)
-            for item in items[:_MAX_AUDIT_DETAIL_COLLECTION_ITEMS]
-        ]
-        if len(items) > _MAX_AUDIT_DETAIL_COLLECTION_ITEMS:
-            list_out.append("[truncated]")
-        return list_out
-    return str(sanitize_sensitive_payload(value, max_str_len=_MAX_AUDIT_DETAIL_STRING_LENGTH))[:_MAX_AUDIT_DETAIL_STRING_LENGTH]
-
-
-def sanitize_audit_details(details: dict[str, object]) -> dict[str, object]:
-    """Bound audit metadata shape and size before persistence/export."""
-    sanitized: dict[str, object] = {}
-    for index, (raw_key, raw_value) in enumerate(details.items()):
-        if index >= _MAX_AUDIT_DETAIL_KEYS:
-            sanitized["_truncated"] = True
-            break
-        clean_key = _sanitize_detail_key(raw_key)
-        sanitized[clean_key] = _sanitize_detail_value(
-            sanitize_sensitive_payload(raw_value, key=clean_key, max_str_len=_MAX_AUDIT_DETAIL_STRING_LENGTH)
-        )
-
-    encoded = json.dumps(sanitized, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
-    if len(encoded) <= _MAX_AUDIT_DETAILS_JSON_BYTES:
-        return sanitized
-
-    tenant_id = sanitized.get("tenant_id", "default")
-    return {
-        "tenant_id": str(tenant_id)[:_MAX_AUDIT_DETAIL_STRING_LENGTH],
-        "_truncated": True,
-        "_original_bytes": len(encoded),
-    }
-
-
-def _safe_audit_label(value: object, *, key: str, default: str = "") -> str:
-    """Return a durable tier-A label for top-level actor/resource fields."""
-    if value in (None, ""):
-        return default
-    text = str(sanitize_sensitive_payload(value, key=key, max_str_len=256) or "")
-    if not text:
-        return default
-    parsed = urlparse(text)
-    if parsed.scheme and parsed.netloc:
-        return f"<url:{parsed.hostname or 'host'}>"
-    if text.startswith(("/", "~/")) or re.match(r"^[A-Za-z]:[\\/]", text):
-        return sanitize_path_label(text)
-    return text[:256]
 
 
 def set_audit_log(store: AuditLogStore) -> None:
@@ -951,10 +904,13 @@ def log_action(action: str, actor: str = "system", resource: str = "", **details
     from agent_bom.evidence import EvidenceTier, redact_for_persistence
 
     raw_details = dict(details)
+    # Tenant scope is caller-resolved routing metadata, not redactable payload. Entropy redaction (or metadata truncation) must not collapse
+    # distinct tenants into a shared audit chain or make their records inaccessible.
+    tenant_id = _default_tenant_id(raw_details)
+    raw_details.pop("tenant_id", None)
     audit_details = redact_for_persistence(raw_details, EvidenceTier.SAFE_TO_STORE)
-    if not audit_details.get("tenant_id"):
-        audit_details["tenant_id"] = _default_tenant_id(raw_details)
     audit_details = sanitize_audit_details(audit_details)
+    audit_details["tenant_id"] = tenant_id
     entry = AuditEntry(
         action=action,
         actor=_safe_audit_label(actor, key="actor_id", default="system"),
@@ -963,9 +919,9 @@ def log_action(action: str, actor: str = "system", resource: str = "", **details
     )
     get_audit_log().append(entry)
     try:
-        from agent_bom.api.stores import _get_analytics_store
+        from agent_bom.api.storage.analytics import get_analytics_store
 
-        _get_analytics_store().record_audit_event(
+        get_analytics_store().record_audit_event(
             {
                 "entry_id": entry.entry_id,
                 "timestamp": entry.timestamp,

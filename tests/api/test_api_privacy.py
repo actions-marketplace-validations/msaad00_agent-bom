@@ -108,7 +108,8 @@ def tenant_stores():
                 cron_expression="0 * * * *",
                 scan_config={},
                 tenant_id=tenant_id,
-            )
+            ),
+            tenant_id=tenant_id,
         )
         sources.put(
             SourceRecord(
@@ -118,9 +119,12 @@ def tenant_stores():
                 kind=SourceKind.SCAN_REPO,
                 credential_ref="secret/ref",
                 config={"token": "do-not-export"},
-            )
+            ),
+            tenant_id=tenant_id,
         )
-        exceptions.put(VulnException(exception_id=f"exception-{tenant_id}", vuln_id="CVE-2026-0001", tenant_id=tenant_id))
+        exceptions.put(
+            VulnException(exception_id=f"exception-{tenant_id}", vuln_id="CVE-2026-0001", tenant_id=tenant_id), tenant_id=tenant_id
+        )
         quota.put(tenant_id, {"scan_jobs": 10})
         connections.put(
             CloudConnectionRecord(
@@ -139,7 +143,8 @@ def tenant_stores():
                 display_name=f"Credential {tenant_id}",
                 provider="aws",
                 external_ref="secret/example",
-            )
+            ),
+            tenant_id=tenant_id,
         )
         keys.add(
             create_api_key_record(
@@ -268,13 +273,30 @@ def test_tenant_data_delete_removes_only_authenticated_tenant(tenant_stores) -> 
 
     assert tenant_stores["jobs"].get("job-tenant-a", tenant_id="tenant-a") is None
     assert tenant_stores["jobs"].get("job-tenant-b", tenant_id="tenant-b") is not None
-    assert tenant_stores["sources"].get("source-tenant-b") is not None
+    assert tenant_stores["sources"].get("source-tenant-b", tenant_id="tenant-b") is not None
     assert tenant_stores["connections"].get("tenant-a", "connection-tenant-a") is None
     assert tenant_stores["connections"].get("tenant-b", "connection-tenant-b") is not None
     assert tenant_stores["credentials"].get("credential-tenant-a", tenant_id="tenant-a") is None
     assert tenant_stores["credentials"].get("credential-tenant-b", tenant_id="tenant-b") is not None
     assert tenant_stores["keys"].list_keys(tenant_id="tenant-a") == []
     assert len(tenant_stores["keys"].list_keys(tenant_id="tenant-b")) == 1
+
+
+def test_tenant_data_delete_purges_only_the_tenants_scan_snapshots(tenant_stores) -> None:
+    from agent_bom.api.scan_snapshot_store import InMemoryScanSnapshotStore, set_scan_snapshot_store
+
+    snapshots = InMemoryScanSnapshotStore()
+    for tenant in ("tenant-a", "tenant-b"):
+        snapshots.put_snapshot(tenant, f"job-{tenant}", {"completed_at": "2026-10-01T00:00:00+00:00"}, [{"finding_identity": "f"}])
+    set_scan_snapshot_store(snapshots)
+    try:
+        response = delete_tenant_data("tenant-a", _request("tenant-a"), dry_run=False, confirm_tenant_id="tenant-a")
+    finally:
+        set_scan_snapshot_store(None)
+
+    assert response["deleted"]["scan_snapshots"] == 1
+    assert snapshots.get_meta("tenant-a") == {}
+    assert set(snapshots.get_meta("tenant-b")) == {"job-tenant-b"}
 
 
 def test_postgres_key_purge_is_bound_to_current_tenant() -> None:
@@ -334,8 +356,8 @@ def test_sqlite_graph_store_delete_tenant_removes_graph_rows(tmp_path) -> None:
         conn.execute("INSERT INTO graph_snapshots (scan_id, tenant_id, created_at) VALUES ('scan-b', 'tenant-b', 'now')")
         conn.execute(
             """
-            INSERT INTO attack_paths (source_node, target_node, scan_id, tenant_id, computed_at)
-            VALUES ('node-a', 'node-b', 'scan-a', 'tenant-a', 'now')
+            INSERT INTO attack_paths (source_node, target_node, scan_id, tenant_id, computed_at, path_key)
+            VALUES ('node-a', 'node-b', 'scan-a', 'tenant-a', 'now', 'path-a')
             """
         )
         conn.execute(

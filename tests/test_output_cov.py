@@ -42,6 +42,7 @@ from agent_bom.output import (
     to_sarif,
     to_spdx,
 )
+from agent_bom.output.exposure_path import blast_radius_exposure_path
 from agent_bom.output.ocsf import alert_to_ocsf
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -419,7 +420,8 @@ class TestToSarif:
         assert props["package_version_provenance"]["confidence"] == "exact"
         assert props["agent_discovery_provenance"][0]["collector"] == "cmdb-export"
 
-    def test_cve_result_uses_package_manifest_location(self, tmp_path):
+    def test_cve_result_uses_package_manifest_location(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         requirements = tmp_path / "requirements.txt"
         requirements.write_text("flask==0.12.2\njinja2==2.10\npyyaml==5.3\n")
         pkg = _make_pkg(name="pyyaml", version="5.3", ecosystem="pypi")
@@ -508,6 +510,17 @@ class TestToSpdx:
         spdx = to_spdx(report)
         assert next(n for n in spdx["@graph"] if n["type"] == "CreationInfo")["specVersion"] == "3.0.1"
 
+    def test_with_agents_and_vulns(self):
+        pkg = _make_pkg()
+        server = _make_server(packages=[pkg])
+        agent = _make_agent(servers=[server])
+        br = _make_blast_radius(pkg=pkg, agents=[agent])
+        report = _make_report(agents=[agent], blast_radii=[br])
+        pkg.vulnerabilities = [br.vulnerability]
+        elements = to_spdx(report)["@graph"]
+        assert any(item.get("name") == pkg.name and item["type"] == "software_Package" for item in elements)
+        assert any(item.get("name") == br.vulnerability.id and item["type"] == "security_Vulnerability" for item in elements)
+
 
 def test_spdx_package_preserves_version_provenance_annotations():
     pkg = _make_pkg()
@@ -518,7 +531,7 @@ def test_spdx_package_preserves_version_provenance_annotations():
 
     spdx = to_spdx(report)
     pkg_element = next(element for element in spdx["@graph"] if element.get("name") == pkg.name)
-    statements = {annotation["statement"] for annotation in pkg_element["annotation"]}
+    statements = {n["statement"] for n in spdx["@graph"] if n.get("type") == "Annotation" and n["subject"] == pkg_element["spdxId"]}
 
     assert "agent-bom:version-provenance-source=lockfile" in statements
     assert "agent-bom:version-provenance-confidence=exact" in statements
@@ -540,15 +553,6 @@ def test_json_output_redacts_server_launch_fields():
     assert server_payload["args"] == ["server", "--token", "<redacted>"]
     assert server_payload["url"] == "https://example.com/sse"
     assert server_payload["security_warnings"] == ["token <redacted>"]
-
-    def test_with_agents_and_vulns(self):
-        pkg = _make_pkg()
-        server = _make_server(packages=[pkg])
-        agent = _make_agent(servers=[server])
-        br = _make_blast_radius(pkg=pkg, agents=[agent])
-        report = _make_report(agents=[agent], blast_radii=[br])
-        spdx = to_spdx(report)
-        assert len(spdx["@graph"]) >= 1
 
 
 class TestToJson:
@@ -972,7 +976,7 @@ def test_to_json_blast_radius_uses_finding_stream():
     finding = blast_radius_to_finding(br)
 
     assert row["vulnerability_id"] == finding.cve_id
-    assert row["exposure_path"]["label"] == result["exposure_paths"]["paths"][0]["label"]
+    assert blast_radius_exposure_path(result, row)["label"] == result["exposure_paths"]["paths"][0]["label"]
     assert row["graph_reachable"] is True
     assert row["symbol_reachability"] == "confirmed"
     assert row["risk_score"] == 8.2

@@ -1,14 +1,22 @@
 # MCP Server Setup
 
-agent-bom runs as an MCP server, exposing 84 MCP tools to any MCP client.
-The server card also advertises 6 resources and 8 workflow prompts so agents can
+Start with [three investigation workflows](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/MCP_SERVER.md):
+find affected agents, explain an exposure path with receipts, and compare scans
+after a change. Each has an example prompt, expected artifact and next action;
+the credential-free walkthrough makes real MCP calls and records local timing.
+
+agent-bom starts with 8 scan-profile tools and 3 workflow prompts. Select `--profile graph`,
+`cloud`, `runtime`, or `audit` for specialized tasks. Read `profiles://catalog` for startup commands.
+The explicit `--profile full` catalog exposes 101 tools, 7 resources and 8 workflow prompts so agents can
 choose structured playbooks instead of guessing tool order.
-Most tools are read-only. 19 write-annotated tools cover scan-history
+Most tools are read-only. 21 write-annotated tools cover scan-history
 diff, Shield, identity, external ingest, CWPP runtime-evidence ingest, access
-review, finding triage and exception approval, remediation campaigns, and ticket workflows.
+review, snapshot correlation, finding triage and exception approval,
+remediation campaigns, endpoint collection, and ticket workflows. 1 process-execution tool can
+launch a discovered local MCP server only with explicit authorization.
 Each requires `operator_role=admin`, its tool-specific write scope, and an audit
 reason. The registered scope families are `cloud:write`, `findings:write`,
-`identity:write`, `shield:write`, and `ticketing:write`.
+`identity:write`, `scan:write`, `shield:write`, and `ticketing:write`.
 Those write arguments are audit context only — they no longer authorize the
 write by themselves. The request must authenticate with a separate
 `AGENT_BOM_MCP_OPERATOR_TOKEN` (the regular `AGENT_BOM_MCP_BEARER_TOKEN` is
@@ -195,9 +203,9 @@ Connect with:
 
 ## Client and skill guides
 
-- [MCP client matrix](https://github.com/msaad00/agent-bom/blob/main/docs/MCP_CLIENT_GUIDES.md)
-- [Claude Desktop / Claude Code](https://github.com/msaad00/agent-bom/blob/main/docs/CLAUDE_INTEGRATION.md)
-- [Codex CLI](https://github.com/msaad00/agent-bom/blob/main/docs/CODEX_CLI.md)
-- [Cortex CoCo / Cortex Code](https://github.com/msaad00/agent-bom/blob/main/docs/CORTEX_CODE.md)
-- [Snowflake Native App](https://github.com/msaad00/agent-bom/blob/main/docs/snowflake-native-app/INSTALL.md)
-- [Contributing agent-bom skills](https://github.com/msaad00/agent-bom/blob/main/docs/CONTRIBUTING_SKILLS.md)
+- [MCP client matrix](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/MCP_SERVER.md)
+- [Claude Desktop / Claude Code](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/CLAUDE_INTEGRATION.md)
+- [Codex CLI](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/CODEX_CLI.md)
+- [Cortex CoCo / Cortex Code](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/CORTEX_CODE.md)
+- [Snowflake Native App](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/snowflake-native-app/INSTALL.md)
+- [Contributing agent-bom skills](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/CONTRIBUTING_SKILLS.md)

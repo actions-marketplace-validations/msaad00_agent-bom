@@ -1,79 +1,106 @@
-# How agent-bom works, and why it's different
+# How agent-bom works, on one page
 
-This is the single canonical overview of the product flow. Other docs link here
-instead of re-deriving the stages with their own counts. If you are choosing
-what to run, start with [`START_HERE.md`](START_HERE.md); if you are choosing
-what to deploy, use the
-[deployment decision matrix](../site-docs/deployment/overview.md).
+agent-bom answers one question: **which AI agents can reach which vulnerable
+packages and credentials, through which MCP servers and tools, and which of
+those paths should be fixed first.** It does that read-only, without installing
+anything on the systems it inspects.
 
-## End-to-end evidence workflow
+Most of the repository is optional collectors, formats and integrations. The core
+is a staged pipeline of about ten modules.
 
-The product begins with read-only intake from repositories and CI, developer
-workstations or enrolled endpoints, images and Kubernetes, cloud and data
-platforms, and MCP/runtime surfaces. It normalizes those observations into the
-same `Finding` + `UnifiedGraph` model, correlates reachable blast radius, and
-then carries ownership, remediation, and verification state to outputs.
+## The core pipeline
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/workflow-dark.svg">
-  <img alt="agent-bom end-to-end evidence workflow from supported sources through collection, normalization, correlation, ownership, remediation, verification, reports, control plane, and runtime policy" src="images/workflow-light.svg">
-</picture>
+`agent-bom scan` runs these stages in order
+([`cli/agents/scan_pipeline/`](../src/agent_bom/cli/agents/scan_pipeline/__init__.py)).
+Each stage reads the scan options and passes its results forward on one state object.
 
-The source boundary is deliberate: raw source, secret values, and credentials
-stay local. Shared surfaces receive normalized evidence and explicit
-completeness. A permission denial, unsupported collector, or partial scan stays
-partial or unavailable; it is never shown as observed or clean.
-
-## Why it's different: symbol-level CVE reachability
-
-Most scanners stop at "this package has a CVE." `agent-bom` joins the
-CVE-affected symbols from OSV/GHSA advisories to your call graph, so you see the
-subset that is actually reachable from your code — typically a fraction of the
-raw match count — and then fuses that verdict into the agent graph. A reachable
-CVE in a package an MCP server exposes to an agent that holds a credential is a
-different risk than the same CVE sitting in dead code, and the product treats it
-that way.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/blast-radius-dark.svg">
-  <img alt="agent-bom blast radius: one vulnerable package fanning out through finding, MCP server, agent, credentials, and reachable tools" src="images/blast-radius-light.svg">
-</picture>
-
-That drilldown — package to finding to MCP server to agent to credentials and
-reachable tools — is the product's center of gravity. Everything else exists to
-produce and act on it. Function-level de-noising joins OSV/GHSA affected symbols
-to Python, npm, Go, Java, Rust, and Ruby call graphs when `--project` AST
-analysis is available; the CVE/CWE/CPE identifiers ride along on the
-reachability verdict. See [`VULNERABILITY_MATCHING.md`](VULNERABILITY_MATCHING.md)
-for the mechanics.
-
-## The three product lanes
-
-Read it as three ways to use the same evidence model: **scan** locally or in CI,
-**centralize** evidence in a self-hosted control plane, and **enforce** runtime
-tool calls through the optional gateway. Every lane uses `Finding` +
-`UnifiedGraph`; sidebar **Findings** is a triage queue inside the control plane,
-not a separate product lane.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/how-it-works-dark.svg">
-  <img alt="agent-bom three product lanes: local and CI scanning, a self-hosted control plane, and optional runtime gateway enforcement on one Finding and UnifiedGraph model" src="images/how-it-works-light.svg">
-</picture>
-
-| Lane | What happens | Key output |
+| Stage | What it does | Where |
 |---|---|---|
-| **1. Scan** | Read-only intake from repos, CI, images, IaC, MCP configs, and cloud accounts. Enrichment joins OSV / GHSA / NVD / KEV / EPSS and scores symbol-level CVE reachability. | SARIF, SBOM, HTML, JSON, and graph exports |
-| **2. Centralize** | `agent-bom serve` runs the self-hosted dashboard, Findings queue, REST API, fleet inventory, audit evidence, and Postgres-backed shared state. | reviewed posture, evidence history, and exports |
-| **3. Enforce** | `agent-bom gateway serve` applies allow / warn / block policy to live MCP tool calls and records signed audit evidence. | runtime decisions and audit trail |
+| Discover | Finds agents and their MCP servers from client configs, projects and running workloads | [`discovery/`](../src/agent_bom/discovery/__init__.py) (`discover_all`) |
+| Inventory | Resolves each server's packages from lockfiles, manifests, images and SBOMs | [`parsers/`](../src/agent_bom/parsers/__init__.py) (`extract_packages`) |
+| Match | Matches packages to advisories (OSV, a local DB, GHSA) | [`scanners/`](../src/agent_bom/scanners/__init__.py) |
+| Enrich | Adds exploit likelihood (EPSS), known exploitation (KEV), CVSS and fixes | [`enrichment.py`](../src/agent_bom/enrichment.py) |
+| Correlate | Builds one graph of agents, servers, tools, packages, credentials and findings | [`graph/builder.py`](../src/agent_bom/graph/builder.py), [`graph/container.py`](../src/agent_bom/graph/container.py) |
+| Rank | Orders attack paths by the evidence on them | [`graph/attack_path_queue_rank.py`](../src/agent_bom/graph/attack_path_queue_rank.py) |
+| Report | Writes JSON, SARIF, CycloneDX, SPDX, HTML or the console summary | [`output/`](../src/agent_bom/output/__init__.py) |
+| Gate | Sets the exit code: findings, policy, or an incomplete scan | [`scan_pipeline/gates.py`](../src/agent_bom/cli/agents/scan_pipeline/gates.py) |
 
-The scan lane computes symbol-level reachability; `UnifiedGraph` turns it into
-blast radius across agents, MCP servers, packages, credentials, and tools. The
-control plane and gateway consume that same evidence instead of rebuilding it.
+`agent-bom serve` stores the same results and serves them through a REST API
+([`api/`](../src/agent_bom/api/server.py)) and a Next.js dashboard (`ui/`).
 
-## Where to go next
+## What is optional
 
-- Deeper module and surface architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- Service lanes and backend choices: [`PRODUCT_MAP.md`](PRODUCT_MAP.md)
-- Positioning and shipped-vs-not: [`PRODUCT_BRIEF.md`](PRODUCT_BRIEF.md)
-- Deployment lanes: [`EDITIONS.md`](EDITIONS.md)
-- What to deploy first: [deployment overview](../site-docs/deployment/overview.md)
+Everything else plugs into the same pipeline and graph. None of it is needed for
+a local scan:
+
+- **Extra sources:** cloud accounts (`cloud/`), Kubernetes (`kubernetes/`), identity providers (`identity/`), container images, IaC, cryptography (`cbom/`).
+- **Runtime:** an MCP proxy and gateway that inspect tool calls inline (`runtime/`).
+- **Hand-offs:** SIEM, ticketing and finding exports (`siem/`, `ticketing/`, `connectors/`).
+- **Agent access:** an MCP server exposing agent-bom to other agents. It loads 8 tools by default; the full set is opt-in (`mcp_tools/`).
+
+Each is installed as an extra (`pip install 'agent-bom[aws]'`, `[runtime]`, …) so
+the default install stays small: 27 direct dependencies.
+
+## Three design decisions
+
+**1. Rank by evidence, not by score.** Attack paths come from several producers
+whose risk scores sit on different scales. Sorting by score let a path with no
+finding or credential outrank an agent reaching a known-exploited CVE through a
+credential-bearing server. The queue now sorts by what is on the path first:
+1. a finding reached from an agent or through a credential;
+2. then any finding;
+3. then exposure only;
+4. then nothing.
+
+The score breaks ties only within a tier
+([`attack_path_queue_rank.py`](../src/agent_bom/graph/attack_path_queue_rank.py)).
+
+**2. Zero findings is not "clean".** A scan can report zero findings for three
+reasons: coverage gaps, a policy that suppressed findings, or a genuinely clean
+inventory. Each gets its own verdict
+([`scanners/clean_verdict.py`](../src/agent_bom/scanners/clean_verdict.py)).
+An incomplete scan fails closed: if a requested collector failed or the local
+vulnerability data is stale, the scan exits 1 and the report says which part is
+missing ([exit codes](../site-docs/reference/exit-codes.md)).
+
+**3. Read what is stored; don't rebuild the estate.** At 10^6 nodes, roll-up
+drills took 59–80 s, because each drill loaded the whole snapshot. Drill
+counts are now written per scope when a scan is stored, and pages read
+covering indexes. Measured on a 10^6-node estate (SQLite):
+
+| Read | Before | After |
+|---|---|---|
+| Roll-up drills | 59–80 s | 0.01–0.35 s |
+| Cross-vendor attack-path page | 11.4 s | 0.1 s |
+
+Every other graph read in that run answered within about 1.3 s. Separately, on
+an estate of 500 agents with 22 retained scans, holding finding rows compressed
+cut the API's memory after warm-up from 4.2 GiB to 2.9 GiB
+([benchmarks](PERFORMANCE_BENCHMARKS.md)).
+
+## Measure it yourself
+
+```bash
+pip install agent-bom
+python scripts/bench/quick_bench.py          # about a minute: cold start, demo scan, 100k-node graph
+python scripts/bench/quick_bench.py --nodes 1000000
+```
+
+On an Apple M-series laptop:
+- CLI cold start: 0.3 s.
+- Offline demo scan: 1.4 s and 116 MiB peak.
+- 100k-node estate: builds in 1.2 s.
+- Blast radius of a CVE in a widely shared package: under 1 ms at 100k nodes, 6 ms at 10^6.
+
+These measure the in-process engine. Stored-API numbers are in
+[PERFORMANCE_BENCHMARKS.md](PERFORMANCE_BENCHMARKS.md).
+
+## Security model in one paragraph
+
+Scanners only read: no writes to a scanned system and no agents installed.
+Cloud accounts connect through a read-only role the scanner assumes
+([CLOUD_CONNECT.md](CLOUD_CONNECT.md)). Secret values are
+redacted before storage, and API endpoints require authentication by default
+and scope every query by tenant. The threat model is in
+[THREAT_MODEL.md](THREAT_MODEL.md) and the permissions each collector needs are
+in [PERMISSIONS.md](PERMISSIONS.md).

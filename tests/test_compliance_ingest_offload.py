@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from uuid import uuid4
 
 import pytest
@@ -25,6 +24,7 @@ from starlette.testclient import TestClient
 from agent_bom.api import compliance_hub_store as hub_store_mod
 from agent_bom.api import hub_ingest as hub_ingest_mod
 from agent_bom.api.server import app
+from tests._loop_offload import BlockingCall, assert_runs_off_loop
 from tests.auth_helpers import disable_trusted_proxy_env, enable_trusted_proxy_env, proxy_headers
 
 
@@ -122,6 +122,25 @@ def test_compliance_ingest_out_of_range_observed_at_returns_422(monkeypatch) -> 
     assert resp.status_code == 422, resp.text
 
 
+def test_compliance_ingest_missing_partition_returns_sanitized_503(monkeypatch) -> None:
+    from agent_bom.api.hub_observations_partition import ObservationPartitionUnavailableError
+
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers.update(proxy_headers(role="admin", tenant=f"cmpl-partition-{uuid4().hex}"))
+
+    def _raise_unavailable(*args, **kwargs):
+        raise ObservationPartitionUnavailableError("hub_findings_current_observations_y2026m07")
+
+    monkeypatch.setattr(hub_ingest_mod, "hub_ingest_store_writes", _raise_unavailable)
+    resp = client.post("/v1/compliance/ingest", json={"format": "sarif", "content": _sarif_content()})
+
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["detail"] == "Observation storage is not provisioned for this timestamp; run database migrations."
+    assert body["error"]["details"] == body["detail"]
+    assert "y2026m07" not in resp.text
+
+
 @pytest.mark.asyncio
 async def test_hub_store_call_keeps_event_loop_responsive() -> None:
     """The off-loop seam must run blocking work in a worker thread.
@@ -132,27 +151,59 @@ async def test_hub_store_call_keeps_event_loop_responsive() -> None:
     write does not pin the loop. Run directly on the loop, the trivial coroutine
     below could not complete until the full block elapsed.
     """
-    block_seconds = 0.5
+    call = BlockingCall()
 
     def _slow_blocking_write() -> str:
-        time.sleep(block_seconds)
+        call.block()
         return "written"
 
-    loop = asyncio.get_running_loop()
     write_task = asyncio.create_task(hub_ingest_mod.hub_store_call(_slow_blocking_write))
-    # Let the offload hand the blocking call to a worker thread.
-    await asyncio.sleep(0.05)
-    assert not write_task.done(), "blocking write should still be in flight"
+    assert await assert_runs_off_loop(write_task, call, "a store write") == "written"
 
-    async def _trivial() -> str:
-        return "responsive"
 
-    started = loop.time()
-    result = await asyncio.wait_for(_trivial(), timeout=0.15)
-    elapsed = loop.time() - started
-
-    assert result == "responsive"
-    assert elapsed < block_seconds / 2, (
-        f"event loop was blocked for {elapsed:.3f}s while a store write was in flight — offload is not effective"
+@pytest.mark.parametrize("content", [b'{"content":"secret-marker",', b"\xff", b"[]"])
+def test_malformed_compliance_body_is_a_sanitized_client_error(content):
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/compliance/ingest",
+        content=content,
+        headers={**proxy_headers(role="admin", tenant="malformed-ingest"), "Content-Type": "application/json"},
     )
-    assert await write_task == "written"
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/json")
+    assert "secret-marker" not in response.text
+
+
+@pytest.mark.parametrize(
+    "field,value", [("format", 9), ("format", True), ("reconcile_absent", "false"), ("reconcile_absent", 1), ("observed_at", {})]
+)
+def test_compliance_ingest_invalid_fields_cannot_write_or_reconcile(field, value, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hub_ingest_mod, "hub_ingest_store_writes", lambda *a, **kw: calls.append(kw))
+    body = {"format": "sarif", "content": _sarif_content(), field: value}
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.post("/v1/compliance/ingest", json=body, headers=proxy_headers(role="admin", tenant="invalid-ingest"))
+    assert response.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.parametrize("reconcile,expected_status,expected_open", [("false", 400, 2), (False, 201, 2), (True, 201, 1)])
+def test_only_explicit_true_can_retire_unrelated_ingested_findings(reconcile, expected_status, expected_open):
+    tenant = "false-reconcile-" + uuid4().hex
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = proxy_headers(role="admin", tenant=tenant)
+    first = {"title": "First vulnerable component", "severity": "high", "asset_name": "first-package"}
+    other = {"title": "Other vulnerable component", "severity": "critical", "asset_name": "other-package"}
+    initial = client.post("/v1/compliance/ingest", json={"format": "json", "content": json.dumps([first, other])}, headers=headers)
+    assert initial.status_code == 201, initial.text
+    store = hub_store_mod.get_compliance_hub_store()
+    before, _, _ = store.list_current_page(tenant, limit=100, status="open")
+    assert len(before) == 2
+    response = client.post(
+        "/v1/compliance/ingest",
+        json={"format": "json", "content": json.dumps([first]), "reconcile_absent": reconcile},
+        headers=headers,
+    )
+    after, _, _ = store.list_current_page(tenant, limit=100, status="open")
+    assert len(after) == expected_open, "Only explicit true may retire the unrelated current finding"
+    assert response.status_code == expected_status

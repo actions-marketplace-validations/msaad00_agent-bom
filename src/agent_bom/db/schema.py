@@ -18,17 +18,45 @@ import stat
 import tempfile
 from pathlib import Path
 
+from agent_bom.db.advisory_aliases import ALIAS_BACKFILL, ALIAS_SCHEMA
+from agent_bom.storage.state_home import default_product_state_dir, state_dir
+
 _logger = logging.getLogger(__name__)
 
-# Default DB path — overridable via env var
-_DEFAULT_DB_DIR = Path.home() / ".agent-bom" / "db"
-_RAW_DB_PATH = os.environ.get("AGENT_BOM_DB_PATH", str(_DEFAULT_DB_DIR / "vulns.db"))
+
+def _default_db_file() -> Path:
+    """<AGENT_BOM_STATE_DIR or ~/.agent-bom>/db/vulns.db.
+
+    Releases before 0.115 kept the DB in ~/.agent-bom/db even with
+    AGENT_BOM_STATE_DIR set. While the state dir holds no DB, an existing one
+    there is still used, so upgrading does not drop a synced (or air-gapped) DB.
+    """
+    current = state_dir() / "db" / "vulns.db"
+    legacy = default_product_state_dir() / "db" / "vulns.db"
+    if not _readable_file(current) and _readable_file(legacy):
+        _logger.info("Using the vulnerability DB at %s; %s does not exist yet", legacy, current)
+        return legacy
+    return current
+
+
+def _readable_file(path: Path) -> bool:
+    # An unprivileged container user can inherit HOME=/root; before Python 3.14
+    # Path.exists() raises PermissionError there instead of returning False.
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+# AGENT_BOM_DB_PATH overrides the default.
+_RAW_DB_PATH = os.environ.get("AGENT_BOM_DB_PATH") or str(_default_db_file())
 
 
 def _validated_db_path(raw: str) -> Path:
     """Resolve and validate the DB path.
 
-    Accepts paths inside the user's home directory or /tmp (for tests).
+    Accepts paths inside the user's home directory, the configured
+    ``AGENT_BOM_STATE_DIR`` or /tmp (for tests).
     Rejects path traversal, symlink escapes, and arbitrary filesystem locations.
     Raises ``ValueError`` on invalid paths so callers get a clear error at startup.
     """
@@ -50,8 +78,9 @@ def _validated_db_path(raw: str) -> Path:
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"AGENT_BOM_DB_PATH is not a valid path: {raw!r}") from exc
 
-    if not (resolved.is_relative_to(home) or any(resolved.is_relative_to(root) for root in temp_roots)):
-        raise ValueError(f"AGENT_BOM_DB_PATH must be inside the home directory or /tmp, got: {raw!r}")
+    allowed_roots = {home, state_dir().expanduser().resolve(), *temp_roots}
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"AGENT_BOM_DB_PATH must be inside the home directory, AGENT_BOM_STATE_DIR or /tmp, got: {raw!r}")
 
     try:
         validate_path(p)
@@ -64,7 +93,9 @@ def _validated_db_path(raw: str) -> Path:
 DB_PATH: Path = _validated_db_path(_RAW_DB_PATH)
 
 # Schema version — bump when DDL changes incompatibly
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 9
+# Public alias for readers that must detect a DB written by a newer agent-bom.
+CODE_SCHEMA_VERSION = _SCHEMA_VERSION
 
 # Migration scripts: list of (from_version, to_version, sql) tuples.
 # Add a new entry here whenever _SCHEMA_VERSION is bumped.
@@ -101,9 +132,43 @@ _MIGRATIONS: list[tuple[int, int, str]] = [
         DELETE FROM sync_meta;
         """,
     ),
+    # Re-ingest OSV metadata dropped by older versions; retain known findings.
+    (5, 6, "ALTER TABLE vulns ADD COLUMN upstream_ids TEXT DEFAULT ''; DELETE FROM sync_meta WHERE source = 'osv';"),
+    # Re-ingest OSV so qualitative severity[] ratings (distro labels) are stored.
+    (6, 7, "DELETE FROM sync_meta WHERE source = 'osv';"),
+    # Older OSV ingestion discarded limit events. Preserve those rows as
+    # unverified candidates until a full refresh restores their source bounds.
+    (
+        7,
+        8,
+        """
+        ALTER TABLE affected RENAME TO affected_v7;
+        CREATE TABLE affected (
+            vuln_id TEXT NOT NULL REFERENCES vulns(id) ON DELETE CASCADE,
+            ecosystem TEXT NOT NULL,
+            package_name TEXT NOT NULL,
+            introduced TEXT,
+            fixed TEXT,
+            last_affected TEXT,
+            limit_version TEXT DEFAULT '',
+            PRIMARY KEY (vuln_id, ecosystem, package_name, introduced, fixed, last_affected, limit_version)
+        );
+        INSERT INTO affected
+            (vuln_id, ecosystem, package_name, introduced, fixed, last_affected, limit_version)
+        SELECT a.vuln_id, a.ecosystem, a.package_name, a.introduced, a.fixed, a.last_affected,
+            CASE WHEN v.source = 'osv' OR a.ecosystem IN ('go', 'golang', 'maven') THEN NULL ELSE '' END
+        FROM affected_v7 a JOIN vulns v ON v.id = a.vuln_id;
+        DROP TABLE affected_v7;
+        CREATE INDEX IF NOT EXISTS idx_affected_pkg ON affected(ecosystem, package_name);
+        DELETE FROM sync_meta WHERE source IN ('osv', 'ghsa');
+        """,
+    ),
+    # Backfill the reverse alias projection atomically with its readiness marker.
+    (8, 9, ALIAS_SCHEMA + ALIAS_BACKFILL),
 ]
 
-_DDL = """
+_DDL = (
+    """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
@@ -122,6 +187,7 @@ CREATE TABLE IF NOT EXISTS vulns (
     fixed_version   TEXT,
     cwe_ids         TEXT DEFAULT '',    -- comma-separated CWE IDs (e.g. "CWE-79,CWE-89")
     aliases         TEXT DEFAULT '',    -- comma-separated advisory aliases (e.g. "CVE-2023-1234,PYSEC-2023-56")
+    upstream_ids    TEXT DEFAULT '',    -- upstream relationships, not identity aliases
     published       TEXT,               -- ISO-8601
     modified        TEXT,               -- ISO-8601
     source          TEXT NOT NULL       -- osv | nvd | ghsa | nvidia
@@ -134,11 +200,12 @@ CREATE TABLE IF NOT EXISTS affected (
     introduced      TEXT,               -- semver or "" (means all)
     fixed           TEXT,               -- semver or "" (means no fix)
     last_affected   TEXT,
+    limit_version   TEXT DEFAULT '',   -- exclusive range limit; never a fix
     -- One row per vulnerable window. Advisories that fix several release
     -- branches emit multiple windows for the same package, and those windows
     -- routinely share an ``introduced`` bound (commonly "0"), so the bound
     -- alone cannot identify a row without silently overwriting siblings.
-    PRIMARY KEY (vuln_id, ecosystem, package_name, introduced, fixed, last_affected)
+    PRIMARY KEY (vuln_id, ecosystem, package_name, introduced, fixed, last_affected, limit_version)
 );
 CREATE INDEX IF NOT EXISTS idx_affected_pkg ON affected(ecosystem, package_name);
 
@@ -183,6 +250,8 @@ CREATE TABLE IF NOT EXISTS sync_meta (
     metadata_json   TEXT DEFAULT ''     -- source-specific coverage/freshness details
 );
 """
+    + ALIAS_SCHEMA
+)
 
 
 def _set_db_permissions(db_path: Path) -> None:
@@ -291,12 +360,13 @@ def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
         if current == src:
             _logger.info("Migrating local vuln DB schema v%d → v%d", src, dst)
             try:
-                conn.executescript(sql)
-                conn.execute("UPDATE schema_version SET version = ?", (dst,))
-                conn.commit()
+                # Only checked-in migration SQL and an integer version enter this transaction.
+                migration_sql = f"BEGIN IMMEDIATE;\n{sql}\nUPDATE schema_version SET version = {int(dst)};\nCOMMIT;"  # nosec B608
+                conn.executescript(migration_sql)
                 current = dst
                 _logger.info("Migration v%d → v%d complete", src, dst)
             except Exception as exc:
+                conn.rollback()
                 _logger.error(
                     "Migration v%d → v%d failed: %s — DB may be in a partial state. "
                     "Delete the DB and re-run 'agent-bom db update' to rebuild.",
@@ -375,3 +445,12 @@ def db_stats(conn: sqlite3.Connection) -> dict:
         for r in rows
     }
     return stats
+
+
+def sync_meta_run_status(run: dict[str, object], metadata: dict[str, object]) -> dict[str, str | None]:
+    """Feed-run status from a ``sync_meta`` row: a capped, rate-limited or timed-out sync is ``partial``, never ``synced``."""
+    if not run.get("last_synced"):
+        return {"status": "freshness_unknown", "partial_reason": None}
+    if metadata.get("status") == "partial":
+        return {"status": "partial", "partial_reason": str(metadata.get("partial_reason") or "unknown")}
+    return {"status": "synced", "partial_reason": None}

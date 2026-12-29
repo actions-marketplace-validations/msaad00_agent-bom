@@ -132,10 +132,10 @@ agent-bom proxy-bootstrap \
 
 Shipped templates:
 
-- [agent-bom-fleet-sync.sh](https://github.com/msaad00/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.sh)
-- [agent-bom-fleet-sync.service](https://github.com/msaad00/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.service)
-- [agent-bom-fleet-sync.timer](https://github.com/msaad00/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.timer)
-- [com.agentbom.fleet-sync.plist](https://github.com/msaad00/agent-bom/blob/main/deploy/endpoints/com.agentbom.fleet-sync.plist)
+- [agent-bom-fleet-sync.sh](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.sh)
+- [agent-bom-fleet-sync.service](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.service)
+- [agent-bom-fleet-sync.timer](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/endpoints/agent-bom-fleet-sync.timer)
+- [com.agentbom.fleet-sync.plist](https://github.com/koda-ai-studio/agent-bom/blob/main/deploy/endpoints/com.agentbom.fleet-sync.plist)
 
 The wrapper script expects:
 
@@ -193,9 +193,9 @@ For laptops, the proxy runs locally as a stdio wrapper around the editor's MCP
 command:
 
 ```bash
+# Reads AGENT_BOM_API_TOKEN from the environment; tokens never go on the command line.
 agent-bom proxy \
   --control-plane-url https://agent-bom.internal.example.com \
-  --control-plane-token "$AGENT_BOM_API_TOKEN" \
   --detect-credentials \
   --block-undeclared \
   -- npx @modelcontextprotocol/server-filesystem ~/workspace

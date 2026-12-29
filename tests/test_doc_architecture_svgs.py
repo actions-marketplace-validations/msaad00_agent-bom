@@ -25,21 +25,12 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ROOT / "docs" / "images"
 
 
-def _readme_persona_rows() -> list[list[str]]:
-    """Return the ``## Who it is for`` table body rows as trimmed cell lists."""
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Who it is for", 1)[1].split("\n## ", 1)[0]
-    table_lines: list[str] = []
-    in_table = False
-    for line in section.splitlines():
-        if line.strip().startswith("|"):
-            in_table = True
-            table_lines.append(line)
-        elif in_table:
-            break
-    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table_lines]
-    # Drop the header row and the |---|---|---| separator.
-    return rows[2:]
+def _tour_persona_rows() -> list[list[str]]:
+    """Return the team/value table without its header or separator."""
+    readme = (ROOT / "docs/GALLERY.md").read_text(encoding="utf-8")
+    section = readme.split("## Built for the teams", 1)[1].split("## Product tour", 1)[0]
+    lines = [line for line in section.splitlines() if line.startswith("|")]
+    return [[cell.strip().strip("*") for cell in line.strip("|").split("|")] for line in lines[2:]]
 
 
 def test_how_it_works_includes_pipeline_steps() -> None:
@@ -190,51 +181,62 @@ def test_persona_value_renders_buyer_lanes() -> None:
 
 
 def test_readme_persona_table_covers_each_operating_lane() -> None:
-    """Public onboarding routes each audience to its actual first action."""
-    titles = [row[0] for row in _readme_persona_rows()]
+    titles = [row[0] for row in _tour_persona_rows()]
     assert titles == [
-        "AppSec / product security",
-        "AI / ML engineer",
-        "Cloud security",
-        "Platform / DevOps",
-        "GRC / audit",
-        "Leadership / CISO",
+        "Developers & AI engineers",
+        "AppSec & cloud security",
+        "Platform & DevOps",
+        "GRC & audit",
+        "Security & engineering leaders",
+        "AI assistants & automation",
     ]
+    assert all(len(row) == 2 and row[1] for row in _tour_persona_rows())
 
+
+def test_readme_links_end_to_end_workflow_from_product_tour() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    who_it_is_for = readme.index("## Who it is for")
-    role_table = readme.index("| Role | Start here | Primary outcome |", who_it_is_for)
-    assert who_it_is_for < role_table
-    assert "persona-value-dark.svg" not in readme
+    assert "docs/GALLERY.md" in readme
+    workflow = (ROOT / "docs/GALLERY.md").read_text()
+    assert workflow.index("## Built for the teams") < workflow.index("## Product tour")
+    assert "[Evidence workflow](ARCHITECTURE.md)" in workflow
+    assert "[Control-plane architecture](ARCHITECTURE.md)" in workflow
+    assert "correlation-graph-live.png" in workflow
+    assert "modeled infrastructure" in workflow
+    assert "CVE-2023-4863" in workflow
 
 
-def test_readme_links_end_to_end_workflow_before_persona_detail() -> None:
+def test_readme_embeds_cli_and_investigation_and_links_workflow_detail() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    workflow_heading = readme.index("## Discover → Scan → Correlate → Act")
-    workflow_link = readme.index("[Evidence workflow](docs/HOW_IT_WORKS.md)", workflow_heading)
-    persona_heading = readme.index("## Who it is for")
-    assert workflow_heading < workflow_link < persona_heading
-    assert "[Control-plane architecture](docs/ARCHITECTURE.md)" in readme[workflow_heading:persona_heading]
-    assert (
-        "raw source and credentials stay inside the customer-controlled execution boundary"
-        in readme[workflow_heading:persona_heading].lower()
-    )
-    assert "### From source to verified action" not in readme
-
-
-def test_readme_moves_dense_workflow_and_architecture_art_to_full_size_docs() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert readme.count("docs/images/demo-latest.gif") == 1
+    assert readme.count('<img src="docs/images/graph-relationship-dark-live.png"') == 1
     for diagram in ("workflow-dark.svg", "architecture-dark.svg", "persona-value-dark.svg"):
         assert diagram not in readme
-    assert "[Evidence workflow](docs/HOW_IT_WORKS.md)" in readme
-    assert "[Control-plane architecture](docs/ARCHITECTURE.md)" in readme
+    assert "docs/GALLERY.md" in readme
+    # The environment graph stays off the front page until its rework passes review; its caveats stay in the gallery.
+    assert "graph-environment-dark-live.png" not in readme
+    gallery = (ROOT / "docs" / "GALLERY.md").read_text(encoding="utf-8")
+    sample = gallery.split("## What the README graph shows", 1)[1].split("\n## ", 1)[0]
+    for caveat in (
+        "reference evidence lab",
+        "not exercised",
+        "collected snapshots",
+        "display context, not a traversable step",
+        "not an exploit",
+    ):
+        assert caveat in " ".join(sample.split())
 
 
-def test_persona_table_rows_all_carry_a_runnable_command() -> None:
-    """Every persona row gives a literal first command, not a noun phrase."""
-    for row in _readme_persona_rows():
-        start_here = row[1]
-        assert "`agent-bom " in start_here or "`pip install " in start_here, row
+def test_persona_table_rows_all_carry_a_concrete_first_action() -> None:
+    rows = dict(_tour_persona_rows())
+    for role, action in (
+        ("Developers & AI engineers", "Inspect repositories"),
+        ("AppSec & cloud security", "Connect cloud accounts"),
+        ("Platform & DevOps", "Run a shared control plane"),
+        ("GRC & audit", "Open **Compliance**"),
+        ("Security & engineering leaders", "Open **Overview**"),
+        ("AI assistants & automation", "MCP_SERVER.md"),
+    ):
+        assert action in rows[role]
 
 
 def test_persona_card_copy_fits_inside_its_card() -> None:

@@ -100,3 +100,10 @@ def test_persist_phase_rebuilds_with_no_prior_current_graph_alive(tmp_path, monk
     )
     # The scan actually persisted its snapshot.
     assert store.latest_snapshot_id(tenant_id="default") == job.job_id
+
+    # Consumers resolve the builder through its module, so a wrapper installed
+    # by any test (this one included) can never be captured by a late import.
+    from agent_bom.graph import blast_reach
+
+    assert not hasattr(blast_reach, "build_unified_graph_from_report")
+    assert blast_reach._builder is builder

@@ -20,14 +20,31 @@ failure must never fail the scan job.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from agent_bom.cloud.gpu_posture import attach_gpu_posture_findings
+from agent_bom.core.severity import SEVERITY_RANK
+from agent_bom.coverage import GRAPH_GAP_REASON
+from agent_bom.graph.analysis import GraphAnalysisState
+from agent_bom.graph.credential_findings import project_credential_findings
+from agent_bom.parsers.oci_model_artifacts import attach_image_model_findings
+
 if TYPE_CHECKING:
-    from agent_bom.graph.container import UnifiedGraph
+    from agent_bom.finding import Finding
+    from agent_bom.graph.container import AttackPath, UnifiedGraph
     from agent_bom.graph.dependency_reach import ReachabilityReport
     from agent_bom.models import AIBOMReport
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class ScanGraphSurface:
+    """Graph outputs a scan surface reuses after the shared build."""
+
+    dependency_reachability: "ReachabilityReport | None" = None
+    attack_paths: list["AttackPath"] = field(default_factory=list)
 
 
 def attach_graph_derived_findings(report: "AIBOMReport", graph: "UnifiedGraph") -> None:
@@ -58,6 +75,8 @@ def attach_graph_derived_findings(report: "AIBOMReport", graph: "UnifiedGraph") 
         toxic = build_toxic_combination_findings_data(graph)
         if toxic:
             report.toxic_combination_findings_data = toxic
+            project_credential_findings(graph, toxic)
+        _record_limited_graph_analysis(report, graph, ("credential_reach",))
     except Exception as exc:  # noqa: BLE001
         _logger.debug("Toxic-combination findings surfacing skipped: %s", exc)
 
@@ -65,11 +84,14 @@ def attach_graph_derived_findings(report: "AIBOMReport", graph: "UnifiedGraph") 
     # Usage-evidence right-sizing findings; serialized like toxic combinations
     # and rehydrated by to_findings().
     try:
-        from agent_bom.graph.nhi_governance import build_ciem_over_privilege_findings_data
+        from agent_bom.graph.nhi_governance import build_ciem_over_privilege_findings
 
-        ciem = build_ciem_over_privilege_findings_data(graph)
+        nhi_kept, ciem = merge_over_privilege_findings(
+            list(report.nhi_governance_findings or []), build_ciem_over_privilege_findings(graph)
+        )
+        report.nhi_governance_findings = nhi_kept
         if ciem:
-            report.ciem_over_privilege_findings_data = ciem
+            report.ciem_over_privilege_findings_data = [finding.to_dict() for finding in ciem]
     except Exception as exc:  # noqa: BLE001
         _logger.debug("CIEM over-privilege findings surfacing skipped: %s", exc)
 
@@ -106,8 +128,68 @@ def attach_graph_derived_findings(report: "AIBOMReport", graph: "UnifiedGraph") 
         _logger.debug("finding↔node linking skipped: %s", exc)
 
 
+def merge_over_privilege_findings(nhi: list[Finding], ciem: list[Finding]) -> tuple[list[Finding], list[Finding]]:
+    """One over-privilege finding per identity: fold NHI right-sizing into the CIEM finding.
+
+    The NHI path right-sizes grants Access Advisor does not cover; when the same
+    identity also has an Access-Advisor CIEM finding, two rows with different
+    unused counts would contradict each other. The CIEM finding keeps its id and
+    absorbs the NHI targets; the NHI over-grant row is dropped.
+    """
+    by_node: dict[str | None, Finding] = {finding.node_id: finding for finding in ciem if finding.node_id}
+    kept: list[Finding] = []
+    for finding in nhi:
+        target = by_node.get(finding.node_id) if finding.evidence.get("nhi_governance") == "over_grant" else None
+        if target is None:
+            kept.append(finding)
+            continue
+        extra = [label for label in finding.evidence.get("unused_targets") or [] if label not in target.evidence["unused_permissions"]]
+        unused = [*target.evidence["unused_permissions"], *extra]
+        count = int(target.evidence.get("unused_permission_count") or 0) + len(extra)
+        target.evidence.update(
+            unused_permissions=unused[:20],
+            unused_permission_count=count,
+            sources=["access_advisor", "nhi_governance"],
+        )
+        target.title = f"Over-privileged identity: {target.asset.name} has {count} unused permission(s)"
+        target.description += f" Entitlement analysis also finds unused grants: {', '.join(extra)}." if extra else ""
+        if SEVERITY_RANK.get(finding.severity, 0) > SEVERITY_RANK.get(target.severity, 0):
+            target.severity = finding.severity
+    return kept, ciem
+
+
+def _record_limited_graph_analysis(report: "AIBOMReport", graph: "UnifiedGraph", analyzers: tuple[str, ...]) -> None:
+    """A finding evaluator that stopped at a safety bound is a coverage gap.
+
+    Recorded through ``coverage_warnings`` so the scan run turns partial and
+    the severity gate cannot read a truncated evaluation as clean.
+    """
+    warnings = report.coverage_warnings
+    for analyzer in analyzers:
+        status = graph.analysis_status.get(analyzer)
+        if status is None or status.status is not GraphAnalysisState.LIMITED:
+            continue
+        source = f"graph-{analyzer}"
+        if any(isinstance(w, dict) and w.get("ecosystem") == source and w.get("reason") == GRAPH_GAP_REASON for w in warnings):
+            continue
+        limits = ", ".join(f"{key}={value}" for key, value in sorted(status.limits.items()))
+        warnings.append(
+            {
+                "kind": GRAPH_GAP_REASON,
+                "ecosystem": source,
+                "release": "graph analysis",
+                "reason": GRAPH_GAP_REASON,
+                "reason_codes": list(status.reason_codes),
+                "detail": f"{analyzer} stopped at a safety bound ({', '.join(status.reason_codes)}; {limits}); "
+                "findings from this evaluator may be incomplete",
+            }
+        )
+
+
 def _rewrite_side_block_findings(report: "AIBOMReport", findings: list[Any]) -> None:
-    """Write stamped FKs back into toxic/CIEM side-block dicts."""
+    """Retain linked audit findings and write toxic/CIEM side-block FKs."""
+    existing = {f.id for f in report.findings}
+    report.findings.extend(f for f in findings if f.id not in existing and f.finding_node_id and f.source.value == "MCP_SCAN")
     by_id = {str(getattr(f, "id", "")): f for f in findings if getattr(f, "id", None)}
 
     def _merge(rows: list[Any] | None) -> list[Any] | None:
@@ -147,39 +229,48 @@ def surface_graph_derived_findings(
     scan_id: str,
     tenant_id: str,
     include_dependency_reachability: bool = False,
-) -> "ReachabilityReport | None":
+) -> ScanGraphSurface | None:
     """Build the unified graph from ``report`` and attach graph-derived findings.
 
     The single build+attach entry point shared by the CLI (default path), the API
     scan pipeline, and the MCP scan tool, so every scan surface emits the same
     graph-derived categories (``COMBINATION`` / ``CIEM_OVER_PRIVILEGE`` / ``NHI``).
 
-    When ``include_dependency_reachability`` is true, compute and return the
-    structural reachability report from this same graph so callers do not
-    serialize and project the scan a second time. The interim JSON and graph are
-    released when this returns. Best-effort: failures are logged and swallowed.
+    Returns the graph's attack paths so callers can project evidence-bearing
+    paths onto rows, and, when ``include_dependency_reachability`` is true, the
+    structural reachability report from this same graph, so callers do not
+    project the scan a second time. The graph input carries only the report
+    sections the builder consumes (see
+    :func:`agent_bom.output.graph_evidence.graph_evidence_sections`), not the
+    full serialized report. The input and graph are released when this returns;
+    ``None`` when the graph build fails.
+    Best-effort: failures are logged and swallowed. GPU posture and image
+    model findings are inventory-derived, so they are attached first and reach
+    the graph as finding rows.
     """
+    attach_gpu_posture_findings(report)
+    attach_image_model_findings(report)
     try:
         from agent_bom.graph.builder import build_unified_graph_from_report
-        from agent_bom.output import to_json
+        from agent_bom.output.graph_evidence import graph_evidence_sections
 
-        interim_json = to_json(report)
-        graph = build_unified_graph_from_report(interim_json, scan_id=scan_id, tenant_id=tenant_id)
+        graph = build_unified_graph_from_report(graph_evidence_sections(report), scan_id=scan_id, tenant_id=tenant_id)
     except Exception as exc:  # noqa: BLE001 — never fail the scan on findings surfacing
         _logger.debug("graph-derived findings surfacing skipped: %s", exc)
         return None
 
     attach_graph_derived_findings(report, graph)
+    surface = ScanGraphSurface(attack_paths=list(graph.attack_paths))
     if not include_dependency_reachability:
-        return None
+        return surface
 
     try:
         from agent_bom.graph.dependency_reach import compute_dependency_reach
 
-        return compute_dependency_reach(graph)
+        surface.dependency_reachability = compute_dependency_reach(graph)
     except Exception as exc:  # noqa: BLE001 — best-effort enrichment
         _logger.debug("dependency reachability reuse skipped: %s", exc)
-        return None
+    return surface
 
 
-__all__ = ["attach_graph_derived_findings", "surface_graph_derived_findings"]
+__all__ = ["ScanGraphSurface", "attach_graph_derived_findings", "surface_graph_derived_findings"]

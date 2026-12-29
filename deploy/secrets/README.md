@@ -1,13 +1,15 @@
 # Compose secrets directory
 
-Used by `deploy/docker-compose.platform.yml`, `docker-compose.fullstack.yml`,
-and `docker-compose.yml` to mount credentials as files instead of env vars.
+Used by `deploy/docker-compose.platform.yml` and
+`deploy/docker-compose.fullstack.yml` to mount credentials as files instead of
+env vars.
 Secrets must never live in `.env`, compose interpolation, or git.
 
 Populate before `docker compose up` (or run
 `python scripts/deploy/hosted_poc_preflight.py --write-secret --skip-compose`):
 
 ```bash
+umask 077
 mkdir -p deploy/secrets
 
 # Postgres: bootstrap/admin (init+migrations), app (tenant-bound runtime), and
@@ -28,17 +30,35 @@ printf %s "$(python -c 'from cryptography.fernet import Fernet; print(Fernet.gen
 # printf %s "$(openssl rand -hex 32)" > deploy/secrets/trust_proxy_auth_secret
 # printf %s "$(openssl rand -hex 32)" > deploy/secrets/scim_bearer_token
 
-# 0644 (world-readable), NOT 0400: compose bind-mounts these host files into
-# /run/secrets/* preserving host perms (the mode/uid/gid long-syntax fields are
-# swarm-only, ignored by compose), and the non-root container users — postgres
-# UID 70 running initdb, the API app user — must read them. On a single-tenant
-# self-host VM the host filesystem is the trust boundary; swarm/k8s use
-# per-container secret perms instead.
-chmod 0644 deploy/secrets/postgres_password deploy/secrets/postgres_app_password \
+# Optional confidential OIDC client: provision this value from the IdP or
+# secret manager. Compose mounts only this dedicated directory read-only.
+# install -m 0600 /secure/path/to/oidc-client-secret \
+#   deploy/secrets/oidc/client_secret
+
+# Owner and your primary group only. Never world-readable.
+chgrp "$(id -g)" deploy/secrets/*
+chmod 0640 deploy/secrets/postgres_password deploy/secrets/postgres_app_password \
   deploy/secrets/postgres_maintenance_password \
   deploy/secrets/api_key deploy/secrets/audit_hmac_key \
   deploy/secrets/browser_session_signing_key deploy/secrets/connections_key
 ```
+
+`make secrets` creates files with mode 0640, owner plus your primary group, and
+repairs existing files without replacing their contents. It refuses symlink
+destinations.
+
+Compose bind-mounts a secret file with its host owner and mode; the long-syntax
+`uid`, `gid` and `mode` fields do not apply. The containers run as other non-root
+users (postgres is UID 70), so on Linux a 0600 file is unreadable inside them. Each
+service that reads secrets joins your group through `group_add`, and Postgres starts
+directly as its own user because the image's privilege drop discards extra groups.
+`make platform-up` and `make fullstack-up` set `AGENT_BOM_SECRETS_GID`; for a direct
+`docker compose up`, run `export AGENT_BOM_SECRETS_GID=$(id -g)` first, or those
+services cannot read the files and fail to start.
+
+Anyone else in your primary group can read these files, so run this under an account
+whose primary group is private to it. Rootless Docker maps group IDs differently and
+has not been verified; provision per-service secret mounts there instead.
 
 `*.example` files are non-secret documentation placeholders only.
 Compose defaults to the real `deploy/secrets/*` paths so a shared stack fails

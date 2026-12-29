@@ -1,6 +1,6 @@
 # agent-bom
 
-Open security scanner and self-hosted control plane for agentic infrastructure — discover agents and MCP, map blast radius, and inspect selected runtime paths.
+AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach. Discover agents and MCP, map blast radius, and inspect selected runtime paths.
 
 Discovers AI agents and MCP servers, scans packages, images, filesystems, IaC, and cloud AI infrastructure, maps blast radius showing which credential names and tools each CVE reaches, applies optional proxy/gateway policy to selected MCP traffic, and generates compliance evidence.
 
@@ -24,7 +24,7 @@ docker run --rm -v "$(pwd):/workspace" agentbom/agent-bom scan -p /workspace -f 
 - **29 first-class MCP client types** — Claude Desktop, Cursor, Windsurf, VS Code Copilot, and more
 - **Packages** — npm, pip, cargo, go modules, OS packages via OSV, NVD, EPSS, CISA KEV
 - **Containers** — Docker images with native OCI package discovery
-- **IaC** — Dockerfile, Kubernetes, Terraform, CloudFormation, Helm (138+ rules)
+- **IaC** — Dockerfile, Kubernetes, Terraform (AWS, Azure, GCP), CloudFormation, Helm (200+ rules)
 - **Cloud AI** — 12 providers including AWS Bedrock, Azure OpenAI, GCP Vertex AI
 
 ## Key features
@@ -32,10 +32,11 @@ docker run --rm -v "$(pwd):/workspace" agentbom/agent-bom scan -p /workspace -f 
 - **Blast radius mapping** — package → server → agent → credentials → tools
 - **Runtime MCP proxy** — 7 inline detectors for drift, injection, credential leak, cloaking, rate limiting, vector DB injection, and cross-agent correlation
 - **Framework-aware evidence** — OWASP, MITRE, NIST, EU AI Act, ISO 27001, SOC 2, CIS, CMMC, and more
-- **MCP tools** — available to any MCP-compatible AI assistant
+- **MCP tools** — available to assistants that negotiate the verified
+  `2025-11-25` handshake or retain that fallback
 
 ## Source
 
-- GitHub: https://github.com/msaad00/agent-bom
+- GitHub: https://github.com/koda-ai-studio/agent-bom
 - PyPI: https://pypi.org/project/agent-bom/
 - License: Apache 2.0

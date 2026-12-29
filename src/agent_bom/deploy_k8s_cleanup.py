@@ -86,7 +86,8 @@ def _incluster_api_server() -> str:
 
 
 def _read_serviceaccount_file(path: str) -> str:
-    return open(path, encoding="utf-8").read().strip()
+    with open(path, encoding="utf-8") as stream:
+        return stream.read().strip()
 
 
 def _request(
@@ -122,7 +123,10 @@ def execute_cleanup(operations: list[CleanupOperation]) -> int:
 
     failed = 0
     for operation in operations:
-        query = {"labelSelector": operation.label_selector} if operation.target == "collection" and operation.label_selector else None
+        query = None
+        if operation.target == "collection" and operation.label_selector:
+            # batch/v1 Jobs orphan their pods unless the delete asks for propagation.
+            query = {"labelSelector": operation.label_selector, "propagationPolicy": "Background"}
         status, body = _request("DELETE", operation.api_path, query=query)
         if status in {200, 202, 404}:
             suffix = operation.name or operation.label_selector or ""
@@ -134,7 +138,7 @@ def execute_cleanup(operations: list[CleanupOperation]) -> int:
             payload = json.loads(body)
             detail = payload.get("message") or payload.get("details") or body
         except json.JSONDecodeError:
-            pass
+            pass  # unparseable input: fall back to the default below
         suffix = operation.name or operation.label_selector or ""
         sys.stderr.write(f"{operation.kind}: failed {suffix} ({status}) {detail}\n")
     return failed

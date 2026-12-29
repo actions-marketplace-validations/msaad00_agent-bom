@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
-import os
 import random
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, TypeVar
+
+import anyio.to_thread
+
+from agent_bom.core.settings import env_bool, env_int, env_raw
+
+T = TypeVar("T")
 
 
 class BackpressureRejectedError(RuntimeError):
@@ -29,6 +36,106 @@ class BackpressureRejectedError(RuntimeError):
             "reason": self.reason,
             "retry_after_seconds": self.retry_after_seconds,
         }
+
+
+class ProviderExecutionTimeoutError(TimeoutError):
+    """The caller's wall-clock cloud-provider budget expired."""
+
+
+class ProviderExecutionCapacityError(RuntimeError):
+    """All supervised cloud-provider execution slots are occupied."""
+
+
+_PROVIDER_STATE_LOCK = Lock()
+_ACTIVE_PROVIDER_CALLS = 0
+_PROVIDER_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _provider_execution_capacity() -> int:
+    from agent_bom.config import WORKER_THREAD_LIMIT
+
+    return max(1, int(WORKER_THREAD_LIMIT))
+
+
+def _reserve_provider_capacity() -> None:
+    global _ACTIVE_PROVIDER_CALLS
+    with _PROVIDER_STATE_LOCK:
+        if _ACTIVE_PROVIDER_CALLS >= _provider_execution_capacity():
+            raise ProviderExecutionCapacityError("Cloud provider execution capacity is exhausted; retry later.")
+        _ACTIVE_PROVIDER_CALLS += 1
+
+
+def _release_provider_capacity() -> None:
+    global _ACTIVE_PROVIDER_CALLS
+    with _PROVIDER_STATE_LOCK:
+        _ACTIVE_PROVIDER_CALLS = max(0, _ACTIVE_PROVIDER_CALLS - 1)
+
+
+def _observe_provider_completion(task: asyncio.Task[Any]) -> None:
+    _PROVIDER_TASKS.discard(task)
+    if task.cancelled():
+        return
+    # Retrieve a background exception so a timed-out call never emits an
+    # unhandled-task warning after its synchronous SDK worker eventually exits.
+    task.exception()
+
+
+async def run_provider_call(
+    fn: Callable[..., T],
+    /,
+    *args: Any,
+    timeout_seconds: float,
+    **kwargs: Any,
+) -> T:
+    """Run synchronous provider work off-loop under retained capacity.
+
+    Provider SDK work cannot be safely force-cancelled. A caller receives its
+    wall-clock timeout while this bridge retains the capacity slot until the
+    underlying thread actually exits, preventing timed-out workers from
+    escaping admission control and exhausting the shared AnyIO pool.
+    """
+    _reserve_provider_capacity()
+
+    async def _invoke() -> T:
+        try:
+            if kwargs:
+                return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+            return await anyio.to_thread.run_sync(fn, *args)
+        finally:
+            _release_provider_capacity()
+
+    task = asyncio.create_task(_invoke(), name=f"cloud-provider:{getattr(fn, '__name__', 'call')}")
+    _PROVIDER_TASKS.add(task)
+    task.add_done_callback(_observe_provider_completion)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=max(float(timeout_seconds), 0.001))
+    except TimeoutError as exc:
+        raise ProviderExecutionTimeoutError("Cloud provider execution timed out.") from exc
+
+
+def provider_execution_status() -> dict[str, int]:
+    """Return non-secret process-local cloud-provider capacity posture."""
+    with _PROVIDER_STATE_LOCK:
+        return {"active": _ACTIVE_PROVIDER_CALLS, "capacity": _provider_execution_capacity()}
+
+
+def reset_provider_execution_for_tests() -> None:
+    """Reset provider counters when no worker is active."""
+    global _ACTIVE_PROVIDER_CALLS
+    with _PROVIDER_STATE_LOCK:
+        if _ACTIVE_PROVIDER_CALLS:
+            raise RuntimeError("Cannot reset provider execution while workers are active.")
+        _ACTIVE_PROVIDER_CALLS = 0
+    _PROVIDER_TASKS.clear()
+
+
+async def wait_for_provider_execution_idle_for_tests(timeout_seconds: float = 2.0) -> None:
+    """Wait for supervised background provider workers in focused tests."""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while provider_execution_status()["active"]:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("Provider execution did not become idle.")
+        await asyncio.sleep(0.005)
 
 
 @dataclass
@@ -71,9 +178,24 @@ class BackpressureController:
             self._latencies_ms.append(latency_ms)
             while len(self._latencies_ms) > self.window_size:
                 self._latencies_ms.popleft()
-            if len(self._latencies_ms) >= self.min_samples and self.p99_ms > self.p99_threshold_ms:
+            if self._tail_exceeds_threshold():
                 self.open_until_monotonic = time.monotonic() + self.cooldown_seconds
                 self.last_trigger_reason = "p99_latency_threshold"
+
+    def _tail_exceeds_threshold(self) -> bool:
+        """Whether more than the p99 tail (and more than one outlier) is over budget.
+
+        Below ~50 samples the nearest-rank p99 is the maximum, so one cold read
+        (first build after a seed) would open the breaker for every reader. A
+        sustained tail needs more slow samples than 1% of the window allows; an
+        operator who sets ``MIN_SAMPLES=1`` still opts in to single-sample trips.
+        """
+        samples = len(self._latencies_ms)
+        if samples < self.min_samples:
+            return False
+        slow = sum(1 for latency in self._latencies_ms if latency > self.p99_threshold_ms)
+        tolerated = min(self.min_samples - 1, max(1, samples // 100))
+        return slow > tolerated
 
     def retry_after_seconds(self, now: float | None = None) -> int:
         # Multiplicative jitter in [-15%, +35%]. The previous additive form
@@ -139,7 +261,17 @@ _CONTROLLERS_LOCK = Lock()
 # request. Give the findings path measured headroom while the concurrency limit
 # still sheds a genuine pile-up of deep reads (the event-loop-starvation case
 # this guard exists to prevent).
-_DEFAULT_P99_THRESHOLD_MS: dict[str, int] = {"graph": 12_000, "findings": 30_000}
+# Overview and posture counts share an aggregation controller. A measured cold
+# 10,000-finding Postgres read took 16 seconds; use the same headroom as findings
+# so later cached browsing is not rejected solely by that cold sample.
+#
+# ``discovery`` guards uncached ``/v1/agents`` builds. An honest 5,000-agent
+# scanned-estate build measured median 807 ms and max 2.3 s on a laptop, and
+# slower shared runners go past the generic 2500ms budget, so a few honest
+# builds opened the process-wide breaker and 429'd every tenant. Ten seconds is
+# about three times a slow runner's worst build; the concurrency limit still
+# sheds a pile-up of builds.
+_DEFAULT_P99_THRESHOLD_MS: dict[str, int] = {"graph": 12_000, "findings": 30_000, "overview": 30_000, "discovery": 10_000}
 _GENERIC_P99_THRESHOLD_MS = 2500
 
 
@@ -169,21 +301,13 @@ def _percentile(values: list[float], percentile: float) -> float:
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    # Historically an explicitly blank/invalid opt-in flag disables it.
+    return default if env_raw(name) is None else env_bool(name, False, on_invalid="default")
 
 
 def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return min(max(value, minimum), maximum)
+    value = env_int(name, None, on_invalid="default")
+    return default if value is None else min(max(value, minimum), maximum)
 
 
 def _path_env_key(path: str, suffix: str) -> str:

@@ -1,7 +1,7 @@
 # Enterprise Security Playbook
 
-> Part of the **[enterprise doc set](ENTERPRISE.md#enterprise-doc-set)**. Start
-> at [`ENTERPRISE.md`](ENTERPRISE.md) for the controls-to-code map and the full
+> Part of the **[enterprise doc set](TRUST.md#operator-references)**. Start
+> at [`TRUST.md`](TRUST.md) for the controls-to-code map and the full
 > index of enterprise docs.
 
 > **Who this is for:** a security or platform team preparing to pilot
@@ -86,7 +86,7 @@ Every enforcement point calls the same [`check_policy`](../src/agent_bom/proxy_p
 
 ### 2.1 Discovery: "Will agent-bom see every MCP my employees use?"
 
-agent-bom scans laptop editor configs for the code-backed client matrix exposed by `agent-bom where --json`: 29 first-class client types today, plus project-level, Docker Compose, Docker MCP Toolkit, dynamic filesystem, process, container, and Kubernetes discovery. The matrix is generated from [`src/agent_bom/discovery/coverage.py`](../src/agent_bom/discovery/coverage.py) and the concrete paths in [`src/agent_bom/discovery/__init__.py`](../src/agent_bom/discovery/__init__.py), so product claims stay tied to tested code. `agent-bom where --json` and `agent-bom inventory --json` also expose non-secret completeness telemetry: source paths checked, present/missing sources, parse errors, expected MCP server counts where the config shape is known, and actual discovered server counts. Each discovered MCP server is serialised with its transport + URL ([`models.py:509 MCPServer`](../src/agent_bom/models.py)) and pushed to the control plane via `agent-bom agents --push-url`.
+agent-bom scans laptop editor configs for the code-backed client matrix exposed by `agent-bom where --json`: 29 first-class client types today, plus project-level, Docker Compose, Docker MCP Toolkit, dynamic filesystem, process, container, and Kubernetes discovery. The matrix is generated from [`src/agent_bom/discovery/coverage.py`](../src/agent_bom/discovery/coverage.py) and the concrete paths in [`src/agent_bom/discovery/__init__.py`](../src/agent_bom/discovery/__init__.py), so product claims stay tied to tested code. `agent-bom where --json` and `agent-bom mcp inventory --json` also expose non-secret completeness telemetry: source paths checked, present/missing sources, parse errors, expected MCP server counts where the config shape is known, and actual discovered server counts. Each discovered MCP server is serialised with its transport + URL ([`models.py:509 MCPServer`](../src/agent_bom/models.py)) and pushed to the control plane via `agent-bom agents --push-url`.
 
 Source scanning also emits first-class non-MCP framework relationships for
 LangGraph/LangChain, AutoGen, CrewAI, OpenAI Assistants/Agents patterns, and
@@ -133,14 +133,14 @@ Two signals, both explicit:
 | OpenSSF `MAL-` IDs in OSV results | [`malicious.py:is_malicious_vuln`](../src/agent_bom/malicious.py) | OSV.dev (already batch-queried by the scanner) |
 | Typosquat heuristic against popular-package list | [`malicious.py flag_typosquats`](../src/agent_bom/malicious.py) | `difflib.SequenceMatcher` distance to curated top-N |
 
-Every scan emits `package.is_malicious` + `package.malicious_reason` on the `Package` model ([`models.py`](../src/agent_bom/models.py)). Flagged in CLI output as `!! MALICIOUS` and surfaced in the dashboard `/findings` view.
+Every scan emits `package.is_malicious` + `package.malicious_reason` on the `Package` model ([`models.py`](../src/agent_bom/models.py)). `malicious_basis` separates a known-malicious advisory from a name match, which blocks the same way but reads as suspected. Flagged in CLI output as `MALICIOUS` or `SUSPECTED MALICIOUS` and surfaced in the dashboard `/findings` view.
 
 ### 2.4 Malicious / misconfigured MCP servers: "What if a vendor ships a compromised MCP?"
 
 - **Package-level:** the MCP server's implementing package goes through the same OSV + KEV + EPSS pipeline as every other dependency ([`enrichment.py`](../src/agent_bom/enrichment.py)).
 - **Registry verification:** MCPServer.registry_verified / .registry_id ([`models.py:524`](../src/agent_bom/models.py)) — servers found in the curated MCP registry get a trust boost; unknowns don't.
 - **Registry freshness:** `agent-bom registry status --format json` reports the bundled MCP catalog's source list, server count, last sync timestamp, age, stale threshold, and airgapped posture. Treat stale registry posture as reduced confidence in registry-derived trust and refresh with `agent-bom registry sync-all` when network policy allows it.
-- **Cloud provider API resilience:** `agent-bom cloud resilience --format json` reports the provider pagination, retry/backoff, partial-failure, and 10k-resource synthetic evidence posture for AWS, Azure, GCP, Snowflake, Databricks, Hugging Face, OpenAI, W&B, MLflow, Nebius, CoreWeave, and Ollama. The command is credential-free and intended as release/procurement evidence; provider entries marked `partial` mean live provider-scale evidence is still outstanding, not that inventory is silently trusted.
+- **Cloud provider API resilience:** `agent-bom cloud resilience --format json` reports the declared provider pagination, retry/backoff, partial-failure, and 10k-resource validation target for AWS, Azure, GCP, Snowflake, Databricks, Hugging Face, OpenAI, W&B, MLflow, Nebius, CoreWeave, and Ollama. The command is credential-free posture metadata, not proof that the target was achieved; provider entries marked `partial` mean executable provider-scale evidence is still outstanding, not that inventory is silently trusted.
 
 ### Cloud benchmark coverage evidence
 
@@ -211,7 +211,7 @@ egress are rendered as warnings. Operators can render the same pack with
 - **HMAC-chained audit log** — [`api/audit_log.py`](../src/agent_bom/api/audit_log.py). Every entry signs the previous entry's signature; tampering with any row invalidates the chain from that point forward.
 - **Ed25519-signed evidence bundles** — [`api/compliance_signing.py`](../src/agent_bom/api/compliance_signing.py). Auditor fetches the public key from [`/v1/compliance/verification-key`](../src/agent_bom/api/routes/compliance.py) once, pins it, verifies every bundle offline. Cookbook: [COMPLIANCE_SIGNING.md](COMPLIANCE_SIGNING.md).
 - **Curated compliance mappings plus AISVS** — OWASP LLM Top 10, OWASP MCP Top 10, OWASP Agentic Top 10, MITRE ATLAS, MITRE ATT&CK Enterprise, NIST AI RMF, NIST CSF 2.0, NIST 800-53, FedRAMP, ISO 27001, SOC 2, CIS Controls v8, CMMC, EU AI Act, and PCI DSS are mapped to findings inline. OWASP AISVS is exposed as a benchmark result with per-check evidence.
-- **Tenant isolation on every export** — evidence bundle only carries scans + audit events from the authed tenant. Cross-tenant tests: [`tests/test_api_cross_tenant_matrix.py`](../tests/test_api_cross_tenant_matrix.py), [`tests/test_cross_tenant_leakage.py`](../tests/test_cross_tenant_leakage.py).
+- **Tenant isolation on every export** — evidence bundle only carries scans + audit events from the authed tenant. Cross-tenant tests: [`tests/api/test_api_cross_tenant_matrix.py`](../tests/api/test_api_cross_tenant_matrix.py), [`tests/test_cross_tenant_leakage.py`](../tests/test_cross_tenant_leakage.py).
 
 ### 2.8 Scale: "Will this hold up at 50k packages and a 5k-agent fleet?"
 
@@ -230,7 +230,7 @@ Horizontal scale via Helm HPA on both control plane and gateway. ClickHouse is t
 
 - Row level — every ClickHouse insert carries `tenant_id`; every query emits `tenant_id = '<scope>'`. Contract: [`tests/test_clickhouse_tenant_isolation.py`](../tests/test_clickhouse_tenant_isolation.py).
 - Concurrent-write race — [`tests/test_cross_tenant_leakage.py`](../tests/test_cross_tenant_leakage.py) (2 tenants, 100 rows each, no mixing).
-- API level — [`tests/test_api_cross_tenant_matrix.py`](../tests/test_api_cross_tenant_matrix.py) (TestClient, every RBAC-guarded endpoint, zero cross-visibility).
+- API level — [`tests/api/test_api_cross_tenant_matrix.py`](../tests/api/test_api_cross_tenant_matrix.py) (TestClient, every RBAC-guarded endpoint, zero cross-visibility).
 
 ### 2.10 Auth: "What identity surfaces work?"
 
@@ -279,9 +279,9 @@ Windows + macOS behave identically — the scan, the config parsers, and the pus
 
 ```bash
 # Fleet-driven: pulls the live inventory of remote MCPs from the control plane
+# Reads AGENT_BOM_CONTROL_PLANE_TOKEN from the environment; tokens never go on the command line.
 agent-bom gateway serve \
   --from-control-plane https://agent-bom.example.com \
-  --control-plane-token "$CP_TOKEN" \
   --policy /etc/agent-bom/gateway/gateway-baseline-policy.json \
   --upstreams /etc/agent-bom/gateway/overlay.yaml  # operator overlay for auth
 ```
@@ -431,10 +431,13 @@ cp deploy/helm/agent-bom/examples/gateway-upstreams.example.yaml my-upstreams.ya
 # edit my-upstreams.yaml — replace hostnames + token_env names with yours.
 
 # ─── 2. Helm install: control plane + gateway + scanner CronJob in one go
-helm install agent-bom deploy/helm/agent-bom \
+helm install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version 0.116.0 \
   -n agent-bom --create-namespace \
   -f deploy/helm/agent-bom/examples/eks-mcp-pilot-values.yaml \
   --set gateway.enabled=true \
+  --set gateway.persistence.enabled=true \
+  --set gateway.persistence.existingClaim=agent-bom-gateway-state \
+  --set gateway.replicas=1 \
   --set-file gateway.upstreamsYaml=./my-upstreams.yaml
 
 # ─── 3. Smoke-test the control plane (6 checks; fails fast)

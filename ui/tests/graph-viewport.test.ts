@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { graphFitViewOptions, shouldShowGraphMiniMap } from "@/lib/graph-viewport";
+import { graphFitViewOptions, graphInitialFitViewOptions, graphReadableFitViewOptions, shouldShowGraphMiniMap } from "@/lib/graph-viewport";
 
 describe("graph viewport framing", () => {
   it("zooms small operator-scoped graphs instead of leaving empty canvas", () => {
     const small = graphFitViewOptions({ nodeCount: 6, edgeCount: 5, mode: "lineage" });
     const dense = graphFitViewOptions({ nodeCount: 120, edgeCount: 520, mode: "lineage" });
 
-    expect(small.maxZoom).toBeGreaterThan(1.6);
+    expect(small.maxZoom).toBeGreaterThan(dense.maxZoom);
+    // A few cards never blow up past a modest zoom to fill the canvas.
+    expect(small.maxZoom).toBeLessThanOrEqual(1.5);
     expect(small.padding).toBeLessThan(0.1);
     expect(dense.maxZoom).toBeLessThan(1);
     expect(dense.padding).toBeGreaterThan(0.18);
@@ -56,4 +58,52 @@ describe("graph viewport framing", () => {
     expect(capture.padding).toBeGreaterThan(interactive.padding);
     expect(capture.duration).toBe(0);
   });
+});
+
+
+describe("readable initial graph focus", () => {
+  const nodes = Array.from({ length: 30 }, (_, index) => ({ id: `node:${index}`, data: { nodeType: index === 20 ? "agent" : "package" } }));
+  const options = graphFitViewOptions({ nodeCount: nodes.length });
+  it("uses deterministic context without mutating the complete graph", () => {
+    const before = structuredClone(nodes);
+    const fit = graphInitialFitViewOptions(nodes, options);
+    expect(fit.nodes).toEqual([{ id: "node:20" }]);
+    expect(fit.minZoom! * 11).toBeGreaterThanOrEqual(12);
+    expect(graphInitialFitViewOptions([...nodes].reverse(), options)).toEqual(fit);
+    expect(nodes).toEqual(before);
+    expect(options).not.toHaveProperty("nodes"); // Explicit Fit all is unchanged.
+  });
+  it("prefers selection, then existing proposed changes, and ignores absent IDs", () => {
+    expect(graphInitialFitViewOptions(nodes, options, "node:4", ["node:3"]).nodes).toEqual([{ id: "node:4" }]);
+    expect(graphInitialFitViewOptions(nodes, options, "absent", ["absent", "node:3"]).nodes).toEqual([{ id: "node:3" }]);
+  });
+  it("retains full-fit framing for compact unselected graphs", () => {
+    expect(graphInitialFitViewOptions(nodes.slice(0, 3), options)).toBe(options);
+    expect(graphInitialFitViewOptions([], options)).toBe(options);
+  });
+});
+
+
+describe("explicit readable view", () => {
+  const nodes = [{ id: "b", data: {} }, { id: "a", data: {} }];
+  const options = graphFitViewOptions({ nodeCount: 2 });
+  it("uses a stable anchor without requiring a selected node", () => {
+    const fit = graphReadableFitViewOptions(nodes, options);
+    expect(fit.nodes).toEqual([{ id: "a" }]);
+    expect(fit.minZoom).toBeGreaterThanOrEqual(1);
+    expect(graphReadableFitViewOptions([...nodes].reverse(), options)).toEqual(fit);
+    expect(options).not.toHaveProperty("nodes");
+  });
+  it("keeps the selected asset and recovers from a stale selection", () => {
+    expect(graphReadableFitViewOptions(nodes, options, "b").nodes).toEqual([{ id: "b" }]);
+    expect(graphReadableFitViewOptions(nodes, options, "missing").nodes).toEqual([{ id: "a" }]);
+    expect(graphReadableFitViewOptions([], options)).toBe(options);
+  });
+});
+
+it("fits every node of an already arranged portrait graph at the glyph floor", () => {
+  const nodes = [{ id: "a", data: { phoneLayout: true } }, { id: "b", data: { phoneLayout: true } }];
+  const fit = graphReadableFitViewOptions(nodes, graphFitViewOptions({ nodeCount: 2 }), "b");
+  expect(fit.nodes).toEqual([{ id: "a" }, { id: "b" }]);
+  expect(fit.minZoom).toBe(48 / 56);
 });

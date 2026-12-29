@@ -3,6 +3,10 @@
  * Background styling used across all graph views (Lineage, Mesh, Context, Attack Flow).
  */
 
+import { agentRelationshipMetadataLabel } from "@/lib/graph-agent-context";
+import { accessEvidenceLegendItems, accessEvidenceQualifier } from "@/lib/graph-access-evidence";
+import { GRAPH_LAYER_ENTITY_TYPES, graphKindForNode, graphMetadataForNode } from "@/lib/graph-entity-mapping";
+import { badgeLegendItems, type NodeBadgeKind, type RingSeverity } from "@/lib/graph-node-badges";
 import type {
   LineageNodeData,
   LineageNodeType,
@@ -26,7 +30,7 @@ export const MINIMAP_CLASS = "graph-flow-minimap";
 // light/dark toggle without any runtime JS (was a hardcoded near-black #09090b
 // that rendered as a black panel on the light canvas).
 export const MINIMAP_BG = "var(--surface)";
-export const MINIMAP_MASK = "rgba(24,24,27,0.82)";
+export const MINIMAP_MASK = "var(--graph-minimap-mask)";
 
 // Dot-grid tint. #1c1c1e sat one step off the page background, so the canvas
 // read flat/dark; a lighter neutral makes the grid legible on both the dark
@@ -36,50 +40,9 @@ export const BACKGROUND_GAP = 24;
 
 const SHARED_SERVER_COLOR = "#22d3ee";
 
-export const LINEAGE_NODE_GRAPH_KIND: Record<
-  LineageNodeType,
-  GraphNodeKindKey | null
-> = {
-  provider: "provider",
-  agent: "agent",
-  server: "server",
-  sharedServer: "server",
-  package: "package",
-  vulnerability: "vulnerability",
-  misconfiguration: "misconfiguration",
-  credential: "credential",
-  tool: "tool",
-  model: "model",
-  framework: "framework",
-  dataset: "dataset",
-  container: "container",
-  cloudResource: "cloud_resource",
-  org: "org",
-  account: "account",
-  user: "user",
-  group: "group",
-  role: "role",
-  policy: "policy",
-  serviceAccount: "service_account",
-  servicePrincipal: "service_principal",
-  federatedIdentity: "federated_identity",
-  environment: "environment",
-  fleet: "fleet",
-  cluster: "cluster",
-  managedIdentity: "managed_identity",
-  accessGrant: "access_grant",
-  accessPolicy: "access_policy",
-  driftIncident: "drift_incident",
-  dataStore: "data_store",
-  directory: "directory",
-  sourceFile: "source_file",
-  configFile: "config_file",
-  codeModule: "code_module",
-  ciJob: "ci_job",
-  apiGateway: "api_gateway",
-  toolCall: "tool_call",
-  blueprint: "blueprint",
-};
+export const LINEAGE_NODE_GRAPH_KIND = Object.fromEntries(
+  Object.entries(GRAPH_LAYER_ENTITY_TYPES).map(([type, kinds]) => [type, kinds[0]]),
+) as Record<LineageNodeType, GraphNodeKindKey | null>;
 
 function generatedMetaForNodeType(nodeType: LineageNodeType) {
   const kind = LINEAGE_NODE_GRAPH_KIND[nodeType];
@@ -172,12 +135,16 @@ export const EDGE_COLORS = {
 // ─── Legend Items ─────────────────────────────────────────────────────────────
 
 export interface LegendItem {
+  relationship?: string;
   label: string;
   color: string;
   layer?: string | undefined;
   description?: string | undefined;
   dashed?: boolean | undefined;
-  kind?: "node" | "edge" | undefined;
+  kind?: "node" | "edge" | "badge" | undefined;
+  /** Badge rows render the same chip or ring the node renderer shows. */
+  badge?: { kind: NodeBadgeKind; value: string; label: string } | undefined;
+  ring?: RingSeverity | undefined;
   lineStyle?: "solid" | "dashed" | undefined;
   shape?: "dot" | "square" | "diamond" | "pill" | undefined;
   // Entity type drives the legend glyph from the same ENTITY_ICONS map the
@@ -213,6 +180,7 @@ export const NODE_TYPE_LEGEND_ORDER: LineageNodeType[] = [
   "model",
   "framework",
   "dataset",
+  "evalSuite",
   "container",
   "cloudResource",
   "apiGateway",
@@ -284,7 +252,9 @@ const NODE_TYPE_LEGEND_ITEMS: Record<LineageNodeType, LegendItem> =
  */
 export const RELATIONSHIP_LEGEND_ORDER = [
   // Static inventory
+  "platform_for",
   "hosts",
+  "hosted_on",
   "uses",
   "uses_framework",
   "depends_on",
@@ -313,6 +283,7 @@ export const RELATIONSHIP_LEGEND_ORDER = [
   "authenticates_as",
   "scoped_to",
   "governs",
+  "evaluates",
   "exhibits_drift",
   // Ownership and governance
   "manages",
@@ -331,10 +302,13 @@ export const RELATIONSHIP_LEGEND_ORDER = [
   "protects",
   "stores",
   "has_permission",
+  "role_binding",
   // Runtime evidence
   "invoked",
   "called",
   "accessed",
+  "trace_step",
+  "recorded_activity",
   "used_credential",
   "delegated_to",
   "acted_as",
@@ -355,6 +329,8 @@ const DASHED_LEGEND_RELATIONSHIPS = new Set<string>([
   "invoked",
   "called",
   "accessed",
+  "trace_step",
+  "recorded_activity",
   "used_credential",
   "delegated_to",
 ]);
@@ -362,7 +338,7 @@ const DASHED_LEGEND_RELATIONSHIPS = new Set<string>([
 const RELATIONSHIP_LABEL_OVERRIDES: Record<string, string> = {
   exposes_cred: "Exposes Credential",
   reaches_tool: "Credential Reaches Tool",
-  vulnerable_to: "Has CVE",
+  vulnerable_to: "Has finding",
   exploitable_via: "Exploitable Via",
   shares_cred: "Shares Credential",
   lateral_path: "Lateral Movement",
@@ -373,6 +349,10 @@ const RELATIONSHIP_LABEL_OVERRIDES: Record<string, string> = {
   cross_account_trust: "Cross-account Trust",
   exposed_to: "Exposed To",
   has_permission: "Has Permission",
+  acted_as: "Acted As",
+  called: "Called",
+  invoked: "Invoked",
+  accessed: "Accessed",
   used_credential: "Used Credential",
   delegated_to: "Delegated To",
 };
@@ -382,7 +362,7 @@ const RELATIONSHIP_DESCRIPTION_OVERRIDES: Record<string, string> = {
     "Static evidence that a server can surface a credential or secret reference.",
   reaches_tool:
     "Credential or identity can reach a tool-capable execution boundary.",
-  vulnerable_to: "Package or component is linked to a vulnerability finding.",
+  vulnerable_to: "The source is linked to a vulnerability or configuration finding.",
   exploitable_via:
     "Finding has a reachable exploit path through agent, MCP, tool, or identity context.",
   shares_server:
@@ -396,29 +376,34 @@ const RELATIONSHIP_DESCRIPTION_OVERRIDES: Record<string, string> = {
     "Access grant is constrained to a resource, tool, or environment scope.",
   governs:
     "Policy or control applies to the connected identity, tool, or environment.",
+  evaluates: "Eval suite tests this agent or model. Static evidence; the suite was not run.",
   exhibits_drift:
     "Observed behavior or posture differs from expected governance state.",
-  exposed_to: "Internet, account, or environment exposure reaches this asset.",
+  exposed_to: "Recorded exposure relationship. Inspect configuration, scope and reachability evidence.",
   stores: "Asset stores or indexes data that may be reachable from the path.",
   has_permission:
-    "Identity has an effective permission on the connected resource.",
-  invoked: "Runtime evidence that an agent invoked a server or tool.",
-  called: "Runtime evidence of a concrete tool call.",
-  accessed: "Runtime evidence that a tool or call accessed an asset.",
-  used_credential: "Runtime evidence that credential material was used.",
+    "Recorded permission relationship. Effective permission depends on policy and runtime context.",
+  acted_as: "Recorded actor-to-identity relationship. Inspect the receipt to determine whether it was observed.",
+  invoked: "Recorded invocation relationship. Inspect the receipt for observation and outcome.",
+  called: "Recorded tool-call relationship. Inspect the receipt for observation and outcome.",
+  accessed: "Recorded access relationship. Inspect the receipt for observation and outcome.",
+  used_credential: "Recorded credential-use relationship. Inspect the receipt for observation and outcome.",
   delegated_to:
-    "Runtime delegation from one actor or tool boundary to another.",
+    "Recorded delegation relationship. Inspect the receipt for configuration, observation and outcome.",
   protects:
-    "A WAF, gateway, or edge control fronts the asset and refines its exposure verdict.",
+    "A security control is associated with the asset; effectiveness and vulnerability mitigation require separate evidence.",
   observes:
     "Inventory evidence that an agent or framework watches the connected asset.",
   belongs_to: "Asset is part of the connected application or service.",
-  acted_as:
-    "Runtime evidence that an actor operated under another identity.",
   correlates_with:
     "The same real-world asset was matched across environments or sources.",
   possibly_correlates_with:
     "Low-confidence cross-environment match — treat as a lead, not a fact.",
+  role_binding: "A provider recorded a role at this scope. Conditions and policies may restrict access.",
+  recorded_activity:
+    "Recorded runtime metadata; execution and permissions are unconfirmed. Excluded from attack-path traversal.",
+  trace_step:
+    "Consecutive assets one correlated trace touched in recorded audit evidence.",
 };
 
 function fallbackRelationshipLabel(relationship: string): string {
@@ -433,13 +418,14 @@ export function relationshipLegendItem(relationship: string): LegendItem {
   const meta = GRAPH_EDGE_KIND_META[relationship as GraphEdgeKindKey];
   const dashed = DASHED_LEGEND_RELATIONSHIPS.has(relationship);
   return {
+    relationship,
     label:
-      RELATIONSHIP_LABEL_OVERRIDES[relationship] ??
+      (Object.hasOwn(RELATIONSHIP_LABEL_OVERRIDES, relationship) ? RELATIONSHIP_LABEL_OVERRIDES[relationship] : undefined) ??
       meta?.label ??
       fallbackRelationshipLabel(relationship),
     color: meta?.color ?? "#52525b",
     layer: meta?.category,
-    description: RELATIONSHIP_DESCRIPTION_OVERRIDES[relationship],
+    description: Object.hasOwn(RELATIONSHIP_DESCRIPTION_OVERRIDES, relationship) ? RELATIONSHIP_DESCRIPTION_OVERRIDES[relationship] : undefined,
     kind: "edge",
     dashed,
     lineStyle: dashed ? "dashed" : "solid",
@@ -450,8 +436,15 @@ export function relationshipEdgeLabelText(
   relationship: string,
   metadata?: Record<string, unknown>,
 ): string {
-  void metadata;
-  return relationshipLegendItem(relationship).label;
+  const contextLabel = agentRelationshipMetadataLabel(relationship, metadata);
+  if (contextLabel) return contextLabel;
+  if (relationship === "delegated_to") {
+    if (metadata?.evidenceMode === "static") return "Configured delegation";
+    if (metadata?.evidenceMode === "unknown") return "Delegation (unverified)";
+  }
+  const qualifier = accessEvidenceQualifier(relationship, metadata);
+  const label = relationshipLegendItem(relationship).label;
+  return qualifier ? `${label} · ${qualifier}` : label;
 }
 
 export function relationshipEdgeLabelPresentation(options?: {
@@ -465,19 +458,20 @@ export function relationshipEdgeLabelPresentation(options?: {
   | "labelBgStyle"
   | "labelStyle"
 > {
-  const captureMode = options?.captureMode ?? false;
   const zoom = Math.max(0.2, Math.min(options?.zoom ?? 1, 2.5));
   return {
     labelShowBg: true,
     labelBgPadding: [8, 4],
     labelBgBorderRadius: 6,
     labelBgStyle: {
-      fill: captureMode ? "#0a0a0a" : "rgba(24,24,27,0.92)",
-      fillOpacity: 0.94,
+      fill: "var(--surface-metric)",
+      fillOpacity: 1,
+      stroke: "var(--border-strong)",
+      strokeWidth: 1,
     },
     labelStyle: {
-      fill: "#f4f4f5",
-      fontSize: Math.max(10, Math.min(24, 12 / zoom)),
+      fill: "var(--foreground)",
+      fontSize: Math.max(10, Math.min(32, 12 / zoom)),
       fontWeight: 650,
     },
   };
@@ -501,18 +495,22 @@ export function legendItemsForVisibleNodes(
   nodes: Array<{ data?: unknown }>,
   extras: LegendItem[] = [],
 ): LegendItem[] {
-  const visibleTypes = new Set<LineageNodeType>();
+  const byKind = new Map<string, LegendItem>();
   for (const node of nodes) {
-    const nodeType = (node.data as Partial<LineageNodeData> | undefined)
-      ?.nodeType;
-    if (isLineageNodeType(nodeType)) {
-      visibleTypes.add(nodeType);
-    }
+    const data = node.data as Partial<LineageNodeData> | undefined;
+    if (!data || !isLineageNodeType(data.nodeType)) continue;
+    const meta = graphMetadataForNode(data);
+    const kind = graphKindForNode(data);
+    const item = data.entityType && meta ? {
+      label: meta.label, color: NODE_COLOR_MAP[data.nodeType], layer: meta.layer, kind: "node" as const,
+      shape: legendShapeForGraphShape(meta.shape), nodeType: data.nodeType,
+    } : data.entityType ? { label: "Unknown entity type", color: "#52525b", kind: "node" as const, shape: "pill" as const }
+      : NODE_TYPE_LEGEND_ITEMS[data.nodeType];
+    const iac = data.nodeType === "misconfiguration" && data.attributes?.finding_kind === "iac";
+    byKind.set(`${data.entityType ?? kind ?? data.nodeType}${iac ? ":iac" : ""}`, iac ? { ...item, label: "IaC finding" } : item);
   }
-
-  const items = NODE_TYPE_LEGEND_ORDER.filter((nodeType) =>
-    visibleTypes.has(nodeType),
-  ).map((nodeType) => NODE_TYPE_LEGEND_ITEMS[nodeType]);
+  const items = [...byKind.values()].sort((a, b) =>
+    NODE_TYPE_LEGEND_ORDER.indexOf(a.nodeType!) - NODE_TYPE_LEGEND_ORDER.indexOf(b.nodeType!) || a.label.localeCompare(b.label));
 
   for (const extra of extras) {
     if (!items.some((item) => item.label === extra.label)) {
@@ -550,6 +548,8 @@ export function legendItemsForVisibleGraph(
 ): LegendItem[] {
   return legendItemsForVisibleNodes(nodes, [
     ...relationshipLegendItemsForVisibleEdges(edges),
+    ...accessEvidenceLegendItems(edges),
+    ...badgeLegendItems(nodes),
     ...extras,
   ]);
 }
@@ -570,6 +570,7 @@ const HIGH_SIGNAL_RELATIONSHIPS = new Set([
   "lateral_path",
   "exploitable_via",
   "accessed",
+  "trace_step",
   "invoked",
 ]);
 
@@ -588,10 +589,11 @@ export function graphNodeDisplayLabels(
   nodes: Array<Pick<Node, "id" | "data">>,
 ): ReadonlyMap<string, string> {
   return new Map(nodes.map((node) => {
-    const data = node.data as { label?: unknown; name?: unknown; title?: unknown };
+    const data = node.data as { label?: unknown; name?: unknown; title?: unknown; identityContext?: unknown };
     const label = [data.label, data.name, data.title]
       .find((value): value is string => typeof value === "string" && value.trim().length > 0);
-    return [node.id, label ?? "graph node"];
+    const context = typeof data.identityContext === "string" ? data.identityContext : "";
+    return [node.id, context ? `${label ?? "graph node"} · ${context}` : label ?? "graph node"];
   }));
 }
 
@@ -634,6 +636,7 @@ export function readableGraphEdges(
   // budget the labels ride the selection instead: hover or focus a path and its
   // relationships name themselves, the rest stay quiet.
   const labelsAreDense = edges.length > maxLabeledEdges;
+  const activeLinksAreDense = activeNodeIds ? edges.filter(edge => activeNodeIds.has(edge.source) && activeNodeIds.has(edge.target)).length > 12 : false;
 
   return edges.map((edge): Edge => {
     const relationship = edgeRelationship(edge);
@@ -641,6 +644,7 @@ export function readableGraphEdges(
     const active = activeNodeIds
       ? activeNodeIds.has(edge.source) && activeNodeIds.has(edge.target)
       : false;
+    const emphasizeActive = active && !activeLinksAreDense;
     const captureBaseOpacity = captureMode
       ? Math.max(baseOpacity, 0.42)
       : baseOpacity;
@@ -662,24 +666,42 @@ export function readableGraphEdges(
       : computedOpacity;
     const width = numericStrokeWidth(edge);
     const safeSharedLabel = relationship.startsWith("shares_") || relationship === "shares_cred";
-    const mayLabel = !labelsAreDense || active;
+    const mayLabel = (!edge.data?.quietLabel && !labelsAreDense) || emphasizeActive;
     const label = preserveLabelState
       ? edge.label
       : mayLabel
         ? ((safeSharedLabel ? undefined : edge.label) ??
-          (relationship && (active || highSignal)
+          (relationship && (emphasizeActive || highSignal || edges.length <= 24)
             ? relationshipEdgeLabelText(relationship, edge.data as Record<string, unknown>)
             : undefined))
         : undefined;
-    const labelPresentation = label
+    const defaultLabelPresentation = label
       ? relationshipEdgeLabelPresentation({ captureMode, zoom })
       : {};
+    const labelPresentation = label && preserveVisualStyle
+      ? {
+          ...defaultLabelPresentation,
+          ...(edge.labelShowBg !== undefined ? { labelShowBg: edge.labelShowBg } : {}),
+          ...(edge.labelBgPadding !== undefined ? { labelBgPadding: edge.labelBgPadding } : {}),
+          ...(edge.labelBgBorderRadius !== undefined ? { labelBgBorderRadius: edge.labelBgBorderRadius } : {}),
+          ...(edge.labelBgStyle !== undefined ? { labelBgStyle: edge.labelBgStyle } : {}),
+          ...(edge.labelStyle !== undefined ? { labelStyle: edge.labelStyle } : {}),
+        }
+      : defaultLabelPresentation;
 
+    // React Flow's arrow occupies one quarter of its marker viewport. Keep
+    // its triangle about six screen pixels wide, independent of zoom/stroke.
+    const readableMarker = (marker: NonNullable<Edge["markerEnd"]>) => typeof marker === "object"
+      ? { ...marker, width: 24 / Math.max(zoom, 0.16), height: 20 / Math.max(zoom, 0.16), markerUnits: "userSpaceOnUse" }
+      : marker;
     return {
       ...edge,
+      data: { ...edge.data, directionEmphasis: emphasizeActive || edge.data?.directionEmphasis === true },
+      ...(edge.markerEnd ? { markerEnd: readableMarker(edge.markerEnd) } : {}),
+      ...(edge.markerStart ? { markerStart: readableMarker(edge.markerStart) } : {}),
       label,
       ariaLabel: relationship
-        ? `${relationshipEdgeLabelText(relationship)} relationship from ${nodeLabels?.get(edge.source) ?? "source node"} to ${nodeLabels?.get(edge.target) ?? "target node"}`
+        ? `${relationshipEdgeLabelText(relationship, edge.data as Record<string, unknown>)} relationship from ${nodeLabels?.get(edge.source) ?? "source node"} to ${nodeLabels?.get(edge.target) ?? "target node"}`
         : `Relationship from ${nodeLabels?.get(edge.source) ?? "source node"} to ${nodeLabels?.get(edge.target) ?? "target node"}`,
       ...labelPresentation,
       animated: preserveVisualStyle && !captureMode
@@ -687,14 +709,14 @@ export function readableGraphEdges(
         : captureMode
         ? false
         : quietAnimation
-          ? Boolean(activeNodeIds && active && edge.animated)
+          ? Boolean(activeNodeIds && emphasizeActive && edge.animated)
           : Boolean(edge.animated),
       style: {
         ...edge.style,
         opacity,
         strokeWidth: preserveVisualStyle
           ? width
-          : active
+          : emphasizeActive
           ? Math.max(width, captureMode ? 3 : 2.6)
           : captureMode
             ? Math.max(Math.min(width, highSignal ? 2.2 : 1.6), 1.25)
@@ -771,6 +793,31 @@ export function edgeChangeKey(
   relationship: string,
 ): string {
   return `${source}|${target}|${relationship}`;
+}
+
+export interface DiffChangeCounts {
+  nodesAdded: number;
+  nodesRemoved: number;
+  nodesChanged: number;
+  edgesAdded: number;
+  edgesRemoved: number;
+  /** The node/edge lists (and drift lens) cover only part of the diff. */
+  truncated: boolean;
+}
+
+/** Exact diff counts from the server summary, falling back to list lengths. */
+export function diffChangeCounts(
+  diff: GraphDiffResponse | null | undefined,
+): DiffChangeCounts {
+  const totals = diff?.summary?.totals;
+  return {
+    nodesAdded: totals?.nodes.added ?? diff?.nodes_added.length ?? 0,
+    nodesRemoved: totals?.nodes.removed ?? diff?.nodes_removed.length ?? 0,
+    nodesChanged: totals?.nodes.changed ?? diff?.nodes_changed.length ?? 0,
+    edgesAdded: totals?.edges.added ?? diff?.edges_added.length ?? 0,
+    edgesRemoved: totals?.edges.removed ?? diff?.edges_removed.length ?? 0,
+    truncated: Boolean(diff?.truncated),
+  };
 }
 
 export interface DriftIndex {

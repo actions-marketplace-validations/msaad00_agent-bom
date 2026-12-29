@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./helpers/playwright-test";
 
 const finding = {
   id: "finding-workspace-e2e",
@@ -41,7 +42,7 @@ const finding = {
   },
 };
 
-async function routeFindings(page: Page) {
+async function routeFindings(page: Page, sample = finding) {
   await page.route("**/v1/**", (route) =>
     route.fulfill({ status: 503, json: { detail: "Unavailable outside focused fixture" } }),
   );
@@ -124,11 +125,20 @@ async function routeFindings(page: Page) {
       },
     }),
   );
-  await page.route("**/v1/findings?**", (route) =>
-    route.fulfill({
+  await page.route("**/v1/findings?**", (route) => {
+    if (new URL(route.request().url()).searchParams.get("q") === "no-match") {
+      return route.fulfill({
+        json: {
+          schema_version: "v1", findings: [], count: 0, total: 0,
+          total_approximate: false, limit: 25, offset: 0,
+          has_more: false, warnings: [],
+        },
+      });
+    }
+    return route.fulfill({
       json: {
         schema_version: "v1",
-        findings: [finding],
+        findings: [sample],
         count: 1,
         total: 1,
         total_approximate: false,
@@ -171,31 +181,159 @@ async function routeFindings(page: Page) {
         },
         facets_approximate: false,
       },
-    }),
-  );
+    });
+  });
 }
 
-test("engineering and compliance findings expose different task workflows", async ({ page }) => {
-  await routeFindings(page);
-  await page.goto("/findings?scope=all");
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [1440, 390]) {
+    test(`single findings queue and evidence preferences ${theme} ${width}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+      await routeFindings(page);
+      await page.goto("/findings?q=no-match&severity=high&owner=team");
+      await expect(page.getByText("No findings match the selected filters.")).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Search findings" })).toHaveValue("no-match");
+      await expect(page.getByRole("region", { name: "Findings controls" }).getByRole("button", { name: "Columns" })).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath(`findings-empty-${theme}-${width}.png`), fullPage: true });
+      const clearFilters = page.getByRole("button", { name: "Clear filters", exact: true });
+      await clearFilters.focus();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => {
+        const params = new URL(page.url()).searchParams;
+        return ["q", "severity", "owner"].some((name) => params.has(name));
+      }).toBe(false);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await expect(page.getByRole("heading", { name: "Findings", exact: true })).toBeVisible();
+      await expect(page.getByTestId("findings-workspace-summary")).toHaveCount(0);
+      await expect(page.getByRole("group", { name: "Findings altitude" })).toHaveCount(0);
+      await expect(page.getByText("Source: osv", { exact: true })).toBeVisible();
+      if (width > 767) {
+        await expect(page.getByRole("columnheader", { name: "Remediation" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Finding", exact: true })).toHaveCount(0);
+        const columns = page.getByText("Columns", { exact: true });
+        const tableTop = (await page.getByRole("table").boundingBox())!.y;
+        await columns.focus(); await page.keyboard.press("Enter");
+        await expect(page.getByRole("dialog", { name: "Column preferences" })).toBeVisible();
+        expect((await page.getByRole("table").boundingBox())!.y).toBe(tableTop);
+        await page.getByRole("checkbox", { name: "Control mapping" }).check();
+        await page.getByRole("checkbox", { name: "Disposition / attestation" }).check();
+        const move = page.getByRole("button", { name: "Move Observed up" });
+        await move.focus();
+        // Preference updates must not schedule a later drawer focus reset.
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        await expect(move).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(move).toBeFocused();
+        const order = await page.getByRole("columnheader").allTextContents();
+        await page.reload();
+        await expect.poll(() => page.getByRole("columnheader").allTextContents()).toEqual(order);
+        await columns.click();
+        await page.getByRole("button", { name: "Reset view" }).click();
+        await page.screenshot({ path: testInfo.outputPath(`columns-${theme}-${width}.png`) });
+        await page.keyboard.press("Escape");
+        await expect(columns).toBeFocused();
+        await expect(page.getByRole("columnheader", { name: "Control mapping" })).toHaveCount(0);
+      } else {
+        const article = page.getByRole("article");
+        const columns = page.getByText("Columns", { exact: true });
+        await columns.click();
+        await page.getByRole("checkbox", { name: "Detection" }).uncheck();
+        await expect(article.getByText("Source: osv", { exact: true })).toHaveCount(0);
+        await page.getByRole("checkbox", { name: "Detection" }).check();
+        const move = page.getByRole("button", { name: "Move Observed up" });
+        await move.focus();
+        // Preference updates must not schedule a later drawer focus reset.
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        await expect(move).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(move).toBeFocused();
+        await expect.poll(() => article.locator("dt").allTextContents()).toEqual(["Priority", "Affected asset", "Observed", "Detection", "Remediation"]);
+        await page.getByRole("button", { name: "Reset view" }).click();
+        await page.screenshot({ path: testInfo.outputPath(`columns-${theme}-${width}.png`) });
+        await page.keyboard.press("Escape");
+        await expect(columns).toBeFocused();
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: testInfo.outputPath(`findings-${theme}-${width}.png`), fullPage: true });
+      await page.getByRole("button", { name: "Open details for CVE-2026-4242" }).click();
+      const drawer = page.getByRole("dialog", { name: "Finding details for CVE-2026-4242" });
+      await drawer.getByRole("button", { name: "Remediate" }).click();
+      await expect(drawer.getByRole("tab", { name: "Remediation" })).toHaveAttribute("aria-selected", "true");
+      await expect(drawer.getByRole("link", { name: "Review remediation" })).toHaveAttribute("href", "/remediation?q=CVE-2026-4242");
+      await drawer.getByRole("tab", { name: "Evidence" }).click();
+      await expect(drawer.getByRole("tab", { name: "Evidence" })).toHaveAttribute("aria-selected", "true");
+      await expect(drawer.getByText("Compliance controls", { exact: true })).toBeVisible();
+    });
+  }
+}
 
-  await expect(page.getByRole("heading", { name: "Findings", exact: true })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Engineering findings summary" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Reach / exploit" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Fix & verify" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Control mapping" })).toHaveCount(0);
+for (const theme of ["light", "dark"] as const) {
+  test(`long findings keep actions and observation dates in view ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+    const title = "Policy document grants unrestricted administrative access to a workload identity across every resource in the account";
+    await routeFindings(page, { ...finding, cve_id: "", title, asset: { ...finding.asset, name: "cloud:role:synthetic-account:clinical-analytics-reader-development-workload-identity" } });
+    await page.goto("/findings?lane=all");
+    const action = page.getByRole("button", { name: /^Actions for / }).first();
+    await expect(action).toBeVisible();
+    expect((await action.boundingBox())!.x + (await action.boundingBox())!.width).toBeLessThanOrEqual(1440);
+    const table = page.getByRole("table", { name: "Findings and supporting evidence" });
+    expect(await table.evaluate((node) => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth)).toBe(true);
+    expect((await table.locator("tbody > tr").first().boundingBox())!.height).toBeLessThanOrEqual(64);
+    await expect(page.locator('time[datetime="2026-07-01T12:00:00Z"]')).toHaveAttribute("title", /2026/);
+  });
 
-  await page.getByRole("button", { name: "Compliance", exact: true }).click();
-  await expect.poll(() => new URL(page.url()).searchParams.get("lens")).toBe("trust");
-  await expect(page.getByRole("region", { name: "Compliance findings summary" })).toBeVisible();
-  await expect(page.getByText("Disposition queue", { exact: true })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Control mapping" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Evidence freshness" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Disposition / attestation" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "Reach / exploit" })).toHaveCount(0);
+  test(`vulnerability rows stay one dense line with a +N asset chip ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1512, height: 841 });
+    await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+    await routeFindings(page, { ...finding, affected_agents: ["review-agent", "project:release-pipeline", "billing-agent"] });
+    await page.goto("/findings?lane=vulnerabilities");
+    const row = page.getByRole("table", { name: "Findings and supporting evidence" }).locator("tbody > tr").first();
+    const chip = row.getByRole("button", { name: /^3 more affected: review-agent, project:release-pipeline, billing-agent$/ });
+    await expect(chip).toHaveText("+3");
+    expect((await row.boundingBox())!.height).toBeLessThanOrEqual(60);
+    await expect(row.getByTestId("finding-asset-name")).toHaveText("pyyaml@5.3");
+    for (const id of ["finding-asset-cell", "finding-reach-line", "finding-remediation-line"]) {
+      const height = await row.getByTestId(id).evaluate((node) => node.getBoundingClientRect().height);
+      expect(height, id).toBeLessThanOrEqual(24);
+    }
+    await chip.click();
+    const drawer = page.getByRole("dialog");
+    await expect(drawer.getByRole("link", { name: "billing-agent" })).toBeVisible();
+  });
+}
 
-  await page.getByRole("button", { name: "Open details for CVE-2026-4242" }).click();
-  const drawer = page.getByRole("dialog", { name: "Finding details for CVE-2026-4242" });
-  await expect(drawer.getByText("Evidence & disposition")).toBeVisible();
-  await expect(drawer.getByRole("tab", { name: "Evidence" })).toHaveAttribute("aria-selected", "true");
-});
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [1440, 390]) {
+    test(`incomplete collection retains readable finding evidence ${theme} ${width}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+      const sample = { ...finding, observation_status: "unreconfirmed", reconfirmation: {
+        scan_id: "permission-denied-candidate", attempted_at: "2026-09-20T12:00:00Z",
+        reason_codes: ["scan_partial", "scope_permission_denied"],
+      } };
+      await routeFindings(page, sample);
+      await page.goto("/findings");
+      await expect(page.getByText("Unreconfirmed", { exact: true }).filter({ visible: true })).toBeVisible();
+      await page.getByRole("button", { name: /^Open details for / }).filter({ visible: true }).first().click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toHaveCSS("opacity", "1");
+      await expect.poll(() => drawer.locator("aside").evaluate((node) => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= window.innerWidth + 1;
+      })).toBe(true);
+      const qualifier = drawer.getByRole("note", { name: "Unreconfirmed collection evidence" });
+      await expect(qualifier).toContainText("Current presence unconfirmed");
+      await expect(qualifier).toContainText("permission-denied-candidate");
+      await expect(qualifier).toContainText("Collection permission denied");
+      await expect.poll(() => qualifier.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+      await page.screenshot({ path: testInfo.outputPath(`unreconfirmed-${theme}-${width}.png`), fullPage: true });
+      await drawer.getByRole("tab", { name: "Evidence" }).click();
+      await expect(drawer.getByText("scan-workspace-e2e", { exact: true })).toBeVisible();
+      await expect(qualifier).toContainText("2026-09-20T12:00:00Z");
+      await drawer.getByRole("tab", { name: "History" }).click();
+      await expect(drawer.getByLabel(/Last observed:/)).toHaveAttribute("aria-label", /Jul 26, 2026/);
+    });
+  }
+}

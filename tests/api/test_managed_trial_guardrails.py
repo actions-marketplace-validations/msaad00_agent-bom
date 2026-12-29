@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -47,7 +48,7 @@ def _isolated_stores(monkeypatch: pytest.MonkeyPatch):
     set_tenant_quota_store(InMemoryTenantQuotaStore())
     reset_managed_trial_scan_credit_store()
     monkeypatch.setattr(cloud_connections, "connections_key_configured", lambda: True)
-    monkeypatch.setattr(cloud_connections, "encrypt_secret", lambda value: f"encrypted:{value}")
+    monkeypatch.setattr(cloud_connections, "encrypt_secret", lambda value, **_context: f"encrypted:{value}")
     monkeypatch.setattr(cloud_connections, "log_action", lambda *args, **kwargs: None)
     monkeypatch.setattr(cloud_connections, "_tenant", lambda request: "tenant-trial")
     monkeypatch.setattr(cloud_connections, "_actor", lambda request: "trial-user")
@@ -121,6 +122,7 @@ def test_managed_trial_defaults_are_bounded() -> None:
         ("GET", "/v1/findings"),
         ("GET", "/v1/graph/node/node-one"),
         ("POST", "/v1/graph/query"),
+        ("POST", "/v1/graph/compromise"),
     ],
 )
 def test_managed_trial_route_allowlist_is_explicit(method: str, path: str) -> None:
@@ -163,7 +165,15 @@ def test_managed_trial_route_denial_precedes_every_principal_resolver() -> None:
     for attempt in attempts:
         response = client.get("/v1/auth/keys", **attempt)
         assert response.status_code == 403
-        assert response.json() == {"detail": "This API route is disabled in managed trial mode."}
+        body = response.json()
+        assert body["detail"] == "This API route is disabled in managed trial mode."
+        assert body["error"] == {
+            "code": "FORBIDDEN",
+            "message": body["detail"],
+            "details": body["detail"],
+            "correlation_id": body["error"]["correlation_id"],
+        }
+        assert body["error"]["correlation_id"]
 
 
 def test_managed_trial_disables_connection_scheduler_even_when_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,22 +195,28 @@ def test_managed_trial_disables_connection_scheduler_even_when_flagged(monkeypat
 )
 def test_managed_trial_rejects_out_of_envelope_connection(updates: dict[str, object], detail: str) -> None:
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(cloud_connections.create_connection(request=object(), body=_body(**updates)))
+        cloud_connections.create_connection(request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), body=_body(**updates))
 
     assert exc_info.value.status_code == 403
     assert detail.lower() in str(exc_info.value.detail).lower()
 
 
 def test_managed_trial_forces_manual_scan_and_atomically_caps_connections() -> None:
-    first = asyncio.run(cloud_connections.create_connection(request=object(), body=_body(display_name="one")))
-    second = asyncio.run(cloud_connections.create_connection(request=object(), body=_body(display_name="two")))
+    first = cloud_connections.create_connection(
+        request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), body=_body(display_name="one")
+    )
+    second = cloud_connections.create_connection(
+        request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), body=_body(display_name="two")
+    )
 
     assert first["auto_scan_on_create"] is False
     assert second["auto_scan_on_create"] is False
     assert first["last_scan_id"] is None
 
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(cloud_connections.create_connection(request=object(), body=_body(display_name="three")))
+        cloud_connections.create_connection(
+            request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), body=_body(display_name="three")
+        )
     assert exc_info.value.status_code == 429
     assert "cloud_connections" in str(exc_info.value.detail)
 
@@ -237,12 +253,11 @@ def test_concurrent_idempotent_connection_scan_reserves_one_job_and_one_credit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_bom.api.idempotency_store import InMemoryIdempotencyStore
-    from agent_bom.api.routes import scan as scan_routes
     from agent_bom.api.stores import set_idempotency_store
 
     record = _stored_connection(id="connection-idempotent")
     set_idempotency_store(InMemoryIdempotencyStore())
-    monkeypatch.setattr(scan_routes, "dispatch_scan_job", lambda job: None)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.dispatch_scan_job", lambda job: None)
 
     def _scan() -> str:
         request = Request(
@@ -254,6 +269,7 @@ def test_concurrent_idempotent_connection_scan_reserves_one_job_and_one_credit(
                 "query_string": b"",
             }
         )
+        request.state.tenant_id = "tenant-trial"
         accepted = asyncio.run(cloud_connections.scan_connection(request, record.id))
         return accepted.job_id
 
@@ -303,17 +319,28 @@ def test_connection_test_and_scan_revalidate_stale_trial_records_before_executio
     record = _stored_connection(**updates)
     broker_calls: list[str] = []
     scan_calls: list[str] = []
-    monkeypatch.setattr(cloud_connections, "_test_connection_broker", lambda _record: broker_calls.append("test"))
     monkeypatch.setattr(
         cloud_connections,
-        "_run_connection_scan",
+        "_test_connection_broker",
+        lambda _record: broker_calls.append("test") or SimpleNamespace(capabilities=("bedrock:list-agents",)),
+    )
+    monkeypatch.setattr(
+        "agent_bom.api.connection_scan_worker._run_connection_scan",
         lambda _record, _tenant_id: scan_calls.append("scan"),
     )
 
     with pytest.raises(HTTPException) as test_exc:
-        asyncio.run(cloud_connections.test_connection(request=object(), connection_id=record.id))
+        asyncio.run(
+            cloud_connections.test_connection(
+                request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), connection_id=record.id
+            )
+        )
     with pytest.raises(HTTPException) as scan_exc:
-        asyncio.run(cloud_connections.scan_connection(request=object(), connection_id=record.id))
+        asyncio.run(
+            cloud_connections.scan_connection(
+                request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")), connection_id=record.id
+            )
+        )
 
     assert test_exc.value.status_code == 403
     assert scan_exc.value.status_code == 403
@@ -340,21 +367,23 @@ def test_self_hosted_provider_quota_is_configurable_without_trial_restrictions(m
     )
 
     for name in ("aws-one", "aws-two"):
-        created = asyncio.run(
-            cloud_connections.create_connection(request=object(), body=_body(display_name=name, auto_scan_on_create=False))
+        created = cloud_connections.create_connection(
+            request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")),
+            body=_body(display_name=name, auto_scan_on_create=False),
         )
         assert created["provider"] == "aws"
 
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(cloud_connections.create_connection(request=object(), body=_body(display_name="aws-three", auto_scan_on_create=False)))
+        cloud_connections.create_connection(
+            request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")),
+            body=_body(display_name="aws-three", auto_scan_on_create=False),
+        )
     assert exc_info.value.status_code == 429
     assert "cloud_connections_per_provider" in str(exc_info.value.detail)
 
-    azure = asyncio.run(
-        cloud_connections.create_connection(
-            request=object(),
-            body=_body(provider="azure", display_name="azure-one", regions=[], auto_scan_on_create=False),
-        )
+    azure = cloud_connections.create_connection(
+        request=SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-trial")),
+        body=_body(provider="azure", display_name="azure-one", regions=[], auto_scan_on_create=False),
     )
     assert azure["provider"] == "azure"
 

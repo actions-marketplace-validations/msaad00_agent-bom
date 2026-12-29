@@ -16,7 +16,7 @@
         "resolved_version": { "type": "string" },
         "version_source": {
           "type": "string",
-          "enum": ["runtime_process", "image_sbom", "installed_package", "tool_cache", "lockfile", "command_pin", "registry_latest", "unknown"]
+          "enum": ["runtime_process", "image_sbom", "installed_package", "installed_environment", "tool_cache", "lockfile", "command_pin", "resolved_at_scan", "registry_latest", "unknown"]
         },
         "confidence": {
           "type": "string",
@@ -27,6 +27,8 @@
         "resolved_from_registry": { "type": "boolean" },
         "floating_reference": { "type": "boolean" },
         "floating_reference_reason": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "pinned_version": { "type": "string" },
         "evidence": {
           "type": "array",
           "items": {
@@ -345,6 +347,16 @@
         "source": {
           "type": "string",
           "description": "Where this inventory entry came from (e.g. 'local', 'snowflake', 'aws-bedrock', 'gcp-vertex', 'openai'). Used for traceability in reports."
+        },
+
+        "source_id": {
+          "type": "string",
+          "description": "Stable endpoint/provider scope for this agent. Unlike source provenance, this value participates in canonical identity together with the agent name and survives config-location changes."
+        },
+
+        "device_fingerprint": {
+          "type": "string",
+          "description": "Hardware-backed device identity when available. Takes precedence over source_id and config location."
         },
 
         "metadata": {

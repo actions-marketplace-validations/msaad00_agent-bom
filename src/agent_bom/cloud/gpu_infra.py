@@ -24,19 +24,21 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_bom.cloud.normalization import build_package_purl
+from agent_bom.cloud.gpu_infra_agents import gpu_infra_to_agents as gpu_infra_to_agents
+from agent_bom.cloud.gpu_k8s_inventory import K8sGpuInventory, collect_k8s_gpu_inventory
+from agent_bom.cloud.gpu_k8s_workloads import gfd_driver_version
+from agent_bom.cloud.gpu_posture import gpu_posture_from_report
 from agent_bom.http_client import create_client, request_with_retry
-from agent_bom.models import Agent, AgentType, MCPServer, Package, TransportType
 from agent_bom.scanners.firmware_advisory import check_firmware_advisories
 from agent_bom.security import sanitize_text
 
 logger = logging.getLogger(__name__)
+__all__ = ["gpu_infra_to_agents"]  # fmt: skip
 
 # ─── Vendor detection constants ──────────────────────────────────────────────
 
@@ -61,14 +63,6 @@ _AMD_IMAGE_PREFIXES = (
     "rocm/rocm-terminal",
 )
 
-# Docker label keys that indicate CUDA/cuDNN version
-_CUDA_LABEL_KEYS = (
-    "com.nvidia.cuda.version",
-    "com.nvidia.cudnn.version",
-    "com.nvidia.cuda_version",
-    "cuda_version",
-    "nvidia_cuda_version",
-)
 
 # AMD ROCm env vars that indicate GPU usage
 _AMD_ENV_VARS = ("ROCR_VISIBLE_DEVICES", "AMD_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION")
@@ -91,8 +85,6 @@ _K8S_GPU_RESOURCES = {
     "gpu.intel.com/xe": "intel",
 }
 
-# Legacy single-vendor constant kept for backward compatibility
-_K8S_GPU_RESOURCE = "nvidia.com/gpu"
 
 # DCGM exporter default port
 _DCGM_PORT = 9400
@@ -154,8 +146,8 @@ class GpuInfraReport:
     dcgm_endpoints: list[DcgmEndpoint]
     gpu_nodes: list[GpuNode]
     warnings: list[str]
-    driver_findings: list[dict] = field(default_factory=list)
     firmware_findings: list[dict] = field(default_factory=list)
+    k8s: K8sGpuInventory | None = None
 
     @property
     def total_gpu_containers(self) -> int:
@@ -192,9 +184,19 @@ class GpuInfraReport:
             "dcgm_endpoints": len(self.dcgm_endpoints),
             "unauthenticated_dcgm": self.unauthenticated_dcgm_count,
             "gpu_k8s_nodes": len(self.gpu_nodes),
-            "driver_cve_count": len(self.driver_findings),
             "firmware_cve_count": len(self.firmware_findings),
+            "gpu_k8s_workloads": len(self.k8s.workloads) if self.k8s else 0,
         }
+
+    @property
+    def posture_findings(self) -> list[dict[str, Any]]:
+        """GPU posture for the discovered Kubernetes workloads (the report-wide judgement, scoped here)."""
+        return gpu_posture_from_report({"gpu_infra": self.report_data})
+
+    @property
+    def report_data(self) -> dict[str, Any]:
+        """``gpu_infra`` report block: the risk summary plus the Kubernetes GPU workload inventory."""
+        return {**self.risk_summary, **({"k8s": self.k8s.to_dict()} if self.k8s else {})}
 
 
 # ─── Docker discovery ─────────────────────────────────────────────────────────
@@ -249,6 +251,110 @@ def _extract_cuda_versions(labels: dict[str, str]) -> tuple[str | None, str | No
     return cuda_version, cudnn_version
 
 
+def _cuda_versions_from(labels: dict[str, str], env_list: list[str]) -> tuple[str | None, str | None]:
+    """CUDA/cuDNN versions from labels, falling back to ``CUDA_VERSION``/``CUDNN_VERSION`` env."""
+    cuda_version, cudnn_version = _extract_cuda_versions(labels)
+    if not cuda_version:
+        for env in env_list:
+            if env.startswith("CUDA_VERSION="):
+                cuda_version = env.split("=", 1)[1].strip()
+            elif env.startswith("CUDNN_VERSION="):
+                cudnn_version = env.split("=", 1)[1].strip()
+    return cuda_version, cudnn_version
+
+
+def _container_gpu_requested(host_config: dict) -> bool:
+    """True when DeviceRequests or the container runtime explicitly assign a GPU."""
+    device_requests = host_config.get("DeviceRequests") or []
+    gpu_requested = any(
+        dr.get("Driver") in ("nvidia", "gpu")
+        or dr.get("Capabilities")
+        and any("gpu" in cap_list for cap_list in (dr.get("Capabilities") or []))
+        for dr in device_requests
+    )
+    runtime = host_config.get("Runtime", "")
+    if runtime in ("nvidia", "nvidia-container-runtime"):
+        gpu_requested = True
+    return gpu_requested
+
+
+def _classify_gpu_vendor(
+    image: str, env_name_set: set[str], host_config: dict, gpu_requested: bool, cuda_version: str | None
+) -> tuple[str, bool, bool]:
+    """Return ``(gpu_vendor, is_gpu, is_nvidia_base)`` from image, env names and device mounts."""
+    is_nvidia = _is_nvidia_image(image)
+    is_amd = _is_amd_image(image)
+
+    # Device mounts (AMD ROCm = /dev/kfd, Intel/AMD = /dev/dri)
+    devices = host_config.get("Devices") or []
+    device_paths = [d.get("PathOnHost", "") for d in devices if isinstance(d, dict)]
+
+    has_kfd = any("/dev/kfd" in p for p in device_paths)
+    has_dri = any("/dev/dri" in p for p in device_paths)
+    has_amd_env = bool(env_name_set & set(_AMD_ENV_VARS))
+    has_intel_env = bool(env_name_set & set(_INTEL_ENV_VARS))
+    has_nvidia_env = bool(env_name_set & set(_NVIDIA_ENV_VARS))
+
+    # Windows GPU: device class GUID + process isolation
+    # https://learn.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/gpu-acceleration
+    is_windows_gpu = any(_WINDOWS_GPU_DEVICE_CLASS.lower() in p.lower() for p in device_paths)
+
+    gpu_vendor = "unknown"
+    if is_nvidia or gpu_requested or has_nvidia_env or cuda_version:
+        gpu_vendor = "nvidia"
+    elif has_kfd or is_amd or has_amd_env:
+        gpu_vendor = "amd"
+    elif is_windows_gpu:
+        gpu_vendor = "windows"
+    elif has_intel_env or (has_dri and not has_kfd and not is_nvidia):
+        gpu_vendor = "intel"
+
+    is_gpu = (
+        is_nvidia or is_amd or gpu_requested or cuda_version or has_kfd or has_amd_env or has_intel_env or has_nvidia_env or is_windows_gpu
+    )
+    return gpu_vendor, bool(is_gpu), is_nvidia
+
+
+def _parse_gpu_container(info: dict) -> GpuContainer | None:
+    """Build a GpuContainer from one ``docker inspect`` record, or None if it has no GPU."""
+    cid = info.get("Id", "")[:12]
+    name = (info.get("Name") or "").lstrip("/")
+    image = (info.get("Config", {}) or {}).get("Image", "")
+    status = (info.get("State", {}) or {}).get("Status", "unknown")
+
+    labels: dict[str, str] = (info.get("Config", {}) or {}).get("Labels") or {}
+    env_list: list[str] = (info.get("Config", {}) or {}).get("Env") or []
+
+    # Extract env var names (never values — security)
+    env_names = [e.split("=", 1)[0] for e in env_list if "=" in e]
+    cuda_version, cudnn_version = _cuda_versions_from(labels, env_list)
+
+    host_config = info.get("HostConfig", {}) or {}
+    gpu_requested = _container_gpu_requested(host_config)
+    gpu_vendor, is_gpu, is_nvidia = _classify_gpu_vendor(image, set(env_names), host_config, gpu_requested, cuda_version)
+
+    # Port bindings
+    port_bindings = info.get("HostConfig", {}).get("PortBindings") or {}
+    ports = list(port_bindings.keys())
+
+    if not is_gpu:
+        return None
+    return GpuContainer(
+        container_id=cid,
+        name=name,
+        image=image,
+        status=status,
+        gpu_vendor=gpu_vendor,
+        is_nvidia_base=is_nvidia,
+        cuda_version=cuda_version,
+        cudnn_version=cudnn_version,
+        gpu_requested=gpu_requested,
+        labels=labels,
+        env_vars=env_names,
+        ports=ports,
+    )
+
+
 def discover_docker_gpu_containers() -> tuple[list[GpuContainer], list[str]]:
     """Discover GPU-enabled containers from the local Docker daemon.
 
@@ -291,108 +397,12 @@ def discover_docker_gpu_containers() -> tuple[list[GpuContainer], list[str]]:
 
     for info in inspect_result:
         try:
-            cid = info.get("Id", "")[:12]
-            name = (info.get("Name") or "").lstrip("/")
-            image = (info.get("Config", {}) or {}).get("Image", "")
-            status = (info.get("State", {}) or {}).get("Status", "unknown")
-
-            labels: dict[str, str] = (info.get("Config", {}) or {}).get("Labels") or {}
-            env_list: list[str] = (info.get("Config", {}) or {}).get("Env") or []
-
-            # Extract env var names (never values — security)
-            env_names = [e.split("=", 1)[0] for e in env_list if "=" in e]
-            env_name_set = set(env_names)
-
-            cuda_version, cudnn_version = _extract_cuda_versions(labels)
-
-            # Also check env vars for CUDA hints
-            if not cuda_version:
-                for env in env_list:
-                    if env.startswith("CUDA_VERSION="):
-                        cuda_version = env.split("=", 1)[1].strip()
-                    elif env.startswith("CUDNN_VERSION="):
-                        cudnn_version = env.split("=", 1)[1].strip()
-
-            # Check if GPU is explicitly assigned
-            host_config = info.get("HostConfig", {}) or {}
-            device_requests = host_config.get("DeviceRequests") or []
-            gpu_requested = any(
-                dr.get("Driver") in ("nvidia", "gpu")
-                or dr.get("Capabilities")
-                and any("gpu" in cap_list for cap_list in (dr.get("Capabilities") or []))
-                for dr in device_requests
-            )
-
-            # Also check runtime
-            runtime = host_config.get("Runtime", "")
-            if runtime in ("nvidia", "nvidia-container-runtime"):
-                gpu_requested = True
-
-            # ─── Vendor detection ────────────────────────────────────────
-            is_nvidia = _is_nvidia_image(image)
-            is_amd = _is_amd_image(image)
-
-            # Device mounts (AMD ROCm = /dev/kfd, Intel/AMD = /dev/dri)
-            devices = host_config.get("Devices") or []
-            device_paths = [d.get("PathOnHost", "") for d in devices if isinstance(d, dict)]
-
-            has_kfd = any("/dev/kfd" in p for p in device_paths)
-            has_dri = any("/dev/dri" in p for p in device_paths)
-            has_amd_env = bool(env_name_set & set(_AMD_ENV_VARS))
-            has_intel_env = bool(env_name_set & set(_INTEL_ENV_VARS))
-            has_nvidia_env = bool(env_name_set & set(_NVIDIA_ENV_VARS))
-
-            # Windows GPU: device class GUID + process isolation
-            # https://learn.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/gpu-acceleration
-            is_windows_gpu = any(_WINDOWS_GPU_DEVICE_CLASS.lower() in p.lower() for p in device_paths)
-
-            # Determine vendor
-            gpu_vendor = "unknown"
-            if is_nvidia or gpu_requested or has_nvidia_env or cuda_version:
-                gpu_vendor = "nvidia"
-            elif has_kfd or is_amd or has_amd_env:
-                gpu_vendor = "amd"
-            elif is_windows_gpu:
-                gpu_vendor = "windows"
-            elif has_intel_env or (has_dri and not has_kfd and not is_nvidia):
-                gpu_vendor = "intel"
-
-            is_gpu = (
-                is_nvidia
-                or is_amd
-                or gpu_requested
-                or cuda_version
-                or has_kfd
-                or has_amd_env
-                or has_intel_env
-                or has_nvidia_env
-                or is_windows_gpu
-            )
-
-            # Port bindings
-            port_bindings = info.get("HostConfig", {}).get("PortBindings") or {}
-            ports = list(port_bindings.keys())
-
-            if is_gpu:
-                containers.append(
-                    GpuContainer(
-                        container_id=cid,
-                        name=name,
-                        image=image,
-                        status=status,
-                        gpu_vendor=gpu_vendor,
-                        is_nvidia_base=is_nvidia,
-                        cuda_version=cuda_version,
-                        cudnn_version=cudnn_version,
-                        gpu_requested=gpu_requested,
-                        labels=labels,
-                        env_vars=env_names,
-                        ports=ports,
-                    )
-                )
+            container = _parse_gpu_container(info)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Error parsing container info: %s", sanitize_text(exc))
             continue
+        if container is not None:
+            containers.append(container)
 
     return containers, warnings
 
@@ -415,213 +425,6 @@ def _run_kubectl(args: list[str], context: str | None = None, timeout: int = 60)
         return json.loads(result.stdout)
     except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
         return None
-
-
-# NVIDIA driver CVEs that are undetectable without runtime queries.
-# CVE-2024-0090/0091/0092: privilege escalation in drivers < 555.52 (CVSS 8.8)
-_NVIDIA_DRIVER_CVES = [
-    ("CVE-2024-0090", "NVIDIA GPU Display Driver privilege escalation (CVSS 8.8)", "555.52"),
-    ("CVE-2024-0091", "NVIDIA GPU Display Driver privilege escalation (CVSS 8.8)", "555.52"),
-    ("CVE-2024-0092", "NVIDIA GPU Display Driver privilege escalation (CVSS 8.8)", "555.52"),
-]
-
-
-def _query_nvidia_driver_version(node_name: str, kubectl_context: str | None) -> str | None:
-    if not shutil.which("kubectl"):
-        return None
-    try:
-        cmd = ["kubectl"]
-        if kubectl_context:
-            cmd.extend(["--context", kubectl_context])
-        cmd.extend(
-            [
-                "exec",
-                "-n",
-                "default",
-                "--",
-                "sh",
-                "-c",
-                "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1",
-            ]
-        )
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        if result.returncode == 0:
-            version = result.stdout.strip()
-            if version and re.match(r"^\d+\.\d+", version):
-                return version
-    except Exception:  # noqa: BLE001
-        pass
-    logger.debug("Could not query nvidia-smi driver version on node %s", node_name)
-    return None
-
-
-def _driver_lt(version: str, threshold: str) -> bool:
-    """Return True when version < threshold using simple dot-split integer comparison."""
-    try:
-        v_parts = [int(x) for x in version.split(".")[:3]]
-        t_parts = [int(x) for x in threshold.split(".")[:3]]
-        while len(v_parts) < 3:
-            v_parts.append(0)
-        while len(t_parts) < 3:
-            t_parts.append(0)
-        return v_parts < t_parts
-    except (ValueError, TypeError):
-        return False
-
-
-def check_nvidia_driver_cves(node: GpuNode) -> list[dict]:
-    """Return a list of CVE finding dicts for the node when driver version is vulnerable."""
-    driver = node.cuda_driver_version
-    if not driver:
-        return []
-    findings = []
-    for cve_id, summary, fixed in _NVIDIA_DRIVER_CVES:
-        if _driver_lt(driver, fixed):
-            findings.append(
-                {
-                    "cve_id": cve_id,
-                    "summary": summary,
-                    "severity": "high",
-                    "cvss_score": 8.8,
-                    "driver_version": driver,
-                    "fixed_version": fixed,
-                    "node": node.name,
-                }
-            )
-    return findings
-
-
-# AMD ROCm driver CVEs requiring runtime driver version check.
-_AMD_DRIVER_CVES = [
-    ("CVE-2023-31315", "AMD ROCm kernel driver MSR validation bypass allowing SMM config modification (CVSS 7.5)", "6.0"),
-    ("CVE-2024-21944", "AMD ROCm runtime out-of-bounds write via malformed UApp/ABL command (CVSS 7.8)", "6.1"),
-]
-
-
-def _query_amd_driver_version(node_name: str, kubectl_context: str | None) -> str | None:
-    if not shutil.which("kubectl"):
-        return None
-    try:
-        cmd = ["kubectl"]
-        if kubectl_context:
-            cmd.extend(["--context", kubectl_context])
-        cmd.extend(
-            [
-                "exec",
-                "-n",
-                "default",
-                "--",
-                "sh",
-                "-c",
-                "cat /sys/module/amdgpu/version 2>/dev/null "
-                "|| rocm-smi --showdriverversion 2>/dev/null "
-                "| grep -oE '[0-9]+\\.[0-9]+(\\.[0-9]+)?' | head -1",
-            ]
-        )
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        if result.returncode == 0:
-            version = result.stdout.strip()
-            if version and re.match(r"^\d+\.\d+", version):
-                return version
-    except Exception:  # noqa: BLE001
-        pass
-    logger.debug("Could not query AMD driver version on node %s", node_name)
-    return None
-
-
-def check_amd_driver_cves(node: GpuNode) -> list[dict]:
-    """Return CVE finding dicts for the node when AMD ROCm driver version is vulnerable."""
-    driver = node.cuda_driver_version
-    if not driver:
-        return []
-    findings = []
-    for cve_id, summary, fixed in _AMD_DRIVER_CVES:
-        if _driver_lt(driver, fixed):
-            findings.append(
-                {
-                    "cve_id": cve_id,
-                    "summary": summary,
-                    "severity": "high",
-                    "cvss_score": 7.5,
-                    "driver_version": driver,
-                    "fixed_version": fixed,
-                    "node": node.name,
-                }
-            )
-    return findings
-
-
-# Intel i915/xe GPU kernel module CVEs requiring runtime driver version check.
-# Fixed version is a kernel version (major.minor) — checked against the module
-# version string from /sys/module/i915/version or /sys/module/xe/version.
-_INTEL_DRIVER_CVES = [
-    (
-        "CVE-2023-22655",
-        "Intel Graphics i915/xe driver protection mechanism failure — local privilege escalation (CVSS 7.9)",
-        7.9,
-        "6.3",
-    ),
-    (
-        "CVE-2023-25546",
-        "Intel Graphics i915/xe driver out-of-bounds write — local denial of service (CVSS 7.5)",
-        7.5,
-        "6.2",
-    ),
-]
-
-
-def _query_intel_driver_version(node_name: str, kubectl_context: str | None) -> str | None:
-    """Query Intel GPU kernel module version via i915/xe sysfs or uname on a K8s node."""
-    if not shutil.which("kubectl"):
-        return None
-    try:
-        cmd = ["kubectl"]
-        if kubectl_context:
-            cmd.extend(["--context", kubectl_context])
-        cmd.extend(
-            [
-                "exec",
-                "-n",
-                "default",
-                "--",
-                "sh",
-                "-c",
-                "cat /sys/module/i915/version 2>/dev/null "
-                "|| cat /sys/module/xe/version 2>/dev/null "
-                "|| uname -r 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+' | head -1",
-            ]
-        )
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        if result.returncode == 0:
-            version = result.stdout.strip()
-            if version and re.match(r"^\d+\.\d+", version):
-                return version
-    except Exception:  # noqa: BLE001
-        pass
-    logger.debug("Could not query Intel driver version on node %s", node_name)
-    return None
-
-
-def check_intel_driver_cves(node: GpuNode) -> list[dict]:
-    """Return CVE finding dicts for the node when Intel GPU driver version is vulnerable."""
-    driver = node.cuda_driver_version
-    if not driver:
-        return []
-    findings = []
-    for cve_id, summary, cvss_score, fixed in _INTEL_DRIVER_CVES:
-        if _driver_lt(driver, fixed):
-            findings.append(
-                {
-                    "cve_id": cve_id,
-                    "summary": summary,
-                    "severity": "high",
-                    "cvss_score": cvss_score,
-                    "driver_version": driver,
-                    "fixed_version": fixed,
-                    "node": node.name,
-                }
-            )
-    return findings
 
 
 def discover_k8s_gpu_nodes(
@@ -667,21 +470,8 @@ def discover_k8s_gpu_nodes(
             if gpu_cap == 0:
                 continue  # not a GPU node
 
-            # CUDA driver version from labels (NVIDIA-specific)
-            cuda_driver = labels.get("nvidia.com/cuda.driver.major")
-            cuda_minor = labels.get("nvidia.com/cuda.driver.minor")
-            if cuda_driver and cuda_minor:
-                cuda_driver = f"{cuda_driver}.{cuda_minor}"
-            else:
-                cuda_driver = labels.get("nvidia.com/cuda.driver-version")
-
-            # If label-based version is unavailable, attempt runtime query via nvidia-smi / rocm-smi / i915
-            if not cuda_driver and gpu_vendor == "nvidia":
-                cuda_driver = _query_nvidia_driver_version(name, context)
-            if not cuda_driver and gpu_vendor == "amd":
-                cuda_driver = _query_amd_driver_version(name, context)
-            if not cuda_driver and gpu_vendor == "intel":
-                cuda_driver = _query_intel_driver_version(name, context)
+            # Driver version only from GPU Feature Discovery labels: collectors never exec into the cluster.
+            cuda_driver: str | None = gfd_driver_version(labels) or None
 
             # Collect vendor-relevant labels
             gpu_label_keywords = ("nvidia", "amd", "gpu", "intel", "rocm")
@@ -739,7 +529,7 @@ async def probe_dcgm_endpoint(host: str, port: int = _DCGM_PORT) -> DcgmEndpoint
                 gpu_count = int(line.split()[-1])
                 break
             except (ValueError, IndexError):
-                pass
+                pass  # unparseable input: fall back to the default below
 
     # Extract some metric key names for inventory
     metric_keys = [line.split("{")[0].strip() for line in content.splitlines() if line.startswith("DCGM_FI_") and not line.startswith("#")][
@@ -813,130 +603,17 @@ async def scan_gpu_infra(
             logger.debug("DCGM probe error: %s", sanitize_text(exc))
             all_warnings.append(f"DCGM probe skipped: {exc}")
 
-    # Driver CVE checks — runs against every K8s GPU node by vendor
-    all_driver_findings: list[dict] = []
-    for node in k8s_nodes:
-        if node.gpu_vendor == "nvidia":
-            all_driver_findings.extend(check_nvidia_driver_cves(node))
-        elif node.gpu_vendor == "amd":
-            all_driver_findings.extend(check_amd_driver_cves(node))
-        elif node.gpu_vendor == "intel":
-            all_driver_findings.extend(check_intel_driver_cves(node))
-
     # Firmware/BMC advisory scan — matches GPU model labels against CVE seed
     all_firmware_findings = [f.to_dict() for f in check_firmware_advisories(k8s_nodes)]
+
+    k8s_inventory = collect_k8s_gpu_inventory(_run_kubectl, k8s_context)
+    all_warnings.extend(w for w in k8s_inventory.warnings if not w.startswith("kubectl not available"))
 
     return GpuInfraReport(
         gpu_containers=docker_containers,
         dcgm_endpoints=dcgm_endpoints,
         gpu_nodes=k8s_nodes,
         warnings=all_warnings,
-        driver_findings=all_driver_findings,
         firmware_findings=all_firmware_findings,
+        k8s=k8s_inventory if k8s_inventory.cluster_key else None,
     )
-
-
-# ─── Agent conversion (for scan output) ──────────────────────────────────────
-
-
-def gpu_infra_to_agents(report: GpuInfraReport) -> list[Agent]:
-    """Convert GpuInfraReport to Agent objects for inclusion in AIBOMReport.
-
-    Each GPU container becomes an Agent with its image name as the MCP server.
-    K8s GPU nodes appear as a synthetic "k8s-gpu-cluster" agent. Both shapes
-    populate ``Agent.metadata["cloud_origin"]`` so the unified-graph builder
-    can promote the underlying GPU asset (vendor, runtime, container/node id)
-    into ``cloud_resource`` lineage nodes via the existing promoter in
-    ``src/agent_bom/graph/builder.py``.
-    """
-    agents: list[Agent] = []
-
-    for c in report.gpu_containers:
-        # Build package list from CUDA/cuDNN versions
-        packages: list[Package] = []
-        if c.cuda_version:
-            packages.append(
-                Package(
-                    name="cuda-toolkit",
-                    version=c.cuda_version,
-                    ecosystem="container",
-                    purl=build_package_purl(ecosystem="container", name="cuda-toolkit", version=c.cuda_version),
-                )
-            )
-        if c.cudnn_version:
-            packages.append(
-                Package(
-                    name="cudnn",
-                    version=c.cudnn_version,
-                    ecosystem="container",
-                    purl=build_package_purl(ecosystem="container", name="cudnn", version=c.cudnn_version),
-                )
-            )
-
-        server = MCPServer(
-            name=c.image,
-            command="",
-            transport=TransportType.STDIO,
-            packages=packages,
-        )
-        cloud_origin = {
-            "provider": "gpu",
-            "service": "container_runtime",
-            "resource_type": c.gpu_vendor or "unknown",
-            "resource_id": c.container_id,
-            "resource_name": c.name or c.container_id,
-            "scope": {
-                "image": c.image,
-                "gpu_requested": c.gpu_requested,
-                "cuda_version": c.cuda_version,
-                "cudnn_version": c.cudnn_version,
-            },
-        }
-        agent = Agent(
-            name=c.name or c.container_id,
-            agent_type=AgentType.CUSTOM,
-            config_path=f"docker://{c.container_id}",
-            source="gpu_infra",
-            mcp_servers=[server],
-            metadata={"cloud_origin": cloud_origin},
-        )
-        agents.append(agent)
-
-    # Aggregate K8s GPU nodes as a single agent. Lineage promotion happens at
-    # the cluster level so dashboards see one cloud_resource per cluster, not
-    # one per GPU node — node-level facts live in the scope envelope.
-    if report.gpu_nodes:
-        total_gpus = sum(n.gpu_capacity for n in report.gpu_nodes)
-        vendors = sorted({n.gpu_vendor for n in report.gpu_nodes if n.gpu_vendor})
-        node_server = MCPServer(
-            name=f"k8s-gpu-cluster ({len(report.gpu_nodes)} nodes, {total_gpus} GPUs)",
-            command="",
-            transport=TransportType.STDIO,
-            packages=[],
-        )
-        cloud_origin = {
-            "provider": "gpu",
-            "service": "kubernetes",
-            "resource_type": vendors[0] if len(vendors) == 1 else "mixed" if vendors else "unknown",
-            "resource_id": "k8s-gpu-cluster",
-            "resource_name": "k8s-gpu-cluster",
-            "scope": {
-                "node_count": len(report.gpu_nodes),
-                "gpu_capacity_total": total_gpus,
-                "vendors": vendors,
-                "driver_cve_count": len(report.driver_findings),
-                "firmware_cve_count": len(report.firmware_findings),
-            },
-        }
-        agents.append(
-            Agent(
-                name="k8s-gpu-cluster",
-                agent_type=AgentType.CUSTOM,
-                config_path="k8s://gpu-nodes",
-                source="gpu_infra",
-                mcp_servers=[node_server],
-                metadata={"cloud_origin": cloud_origin},
-            )
-        )
-
-    return agents

@@ -83,7 +83,10 @@ def test_sign_emits_versioned_dsse_without_embedded_trust_material(tmp_path: Pat
     assert result.attestation_path.endswith(_ATTESTATION_SUFFIX)
     envelope = json.loads(Path(result.attestation_path).read_text())
     assert envelope["payloadType"] == _DSSE_PAYLOAD_TYPE
-    assert envelope["_agentBom"] == {"schemaVersion": _DSSE_SCHEMA_VERSION}
+    assert envelope["_agentBom"] == {
+        "schemaVersion": _DSSE_SCHEMA_VERSION,
+        "signers": [{"keyid": result.key_id, "algorithm": "Ed25519"}],
+    }
     assert "publicKeyPem" not in json.dumps(envelope)
     assert len(envelope["signatures"]) == 1
     assert len(base64.b64decode(envelope["signatures"][0]["sig"], validate=True)) == 64
@@ -281,7 +284,7 @@ def test_legacy_self_consistent_envelope_is_reported_but_never_verified(tmp_path
 
 
 def test_malformed_and_oversized_envelopes_are_bounded(tmp_path: Path, signing_key, monkeypatch) -> None:
-    import agent_bom.sbom_attestation as module
+    from agent_bom import sbom_attestation as module
 
     path = _write_sbom(tmp_path)
     attestation_path = Path(str(path) + _ATTESTATION_SUFFIX)

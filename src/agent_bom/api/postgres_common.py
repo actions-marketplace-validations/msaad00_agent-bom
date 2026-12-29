@@ -8,19 +8,25 @@ session and row-level-security setup.
 
 from __future__ import annotations
 
+import atexit
 import inspect
 import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from threading import RLock
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
+from agent_bom.api.postgres_session_pipeline import checkout_options, session_pipeline
+from agent_bom.api.postgres_transport import connection_options, prepared_connection
 from agent_bom.config import (
     ALLOW_SUPERUSER_DB,
     POSTGRES_CONNECT_TIMEOUT_SECONDS,
     POSTGRES_POOL_MAX_SIZE,
     POSTGRES_POOL_MIN_SIZE,
+    POSTGRES_POOL_TIMEOUT_SECONDS,
     POSTGRES_STATEMENT_TIMEOUT_MS,
 )
 
@@ -39,13 +45,16 @@ else:
 logger = logging.getLogger(__name__)
 
 _pool = None
+_idempotency_fence_pool = None
 _maintenance_pool = None
-_rls_role_checked = False
+_validated_role_pools: WeakKeyDictionary[ConnectionPool, bool] = WeakKeyDictionary()
+_pool_lock = RLock()
 _maintenance_roles_checked = False
 _current_tenant: ContextVar[str] = ContextVar("agent_bom_postgres_tenant", default="default")
 _bypass_tenant_rls: ContextVar[bool] = ContextVar("agent_bom_postgres_bypass_rls", default=False)
 
 _RLS_MAINTENANCE_MARKER_ROLE = "agent_bom_rls_maintenance"
+_IDEMPOTENCY_FENCE_POOL_MAX_SIZE = 4
 _MAINTENANCE_POOL_MAX_SIZE = 4
 
 
@@ -307,65 +316,72 @@ def resolve_postgres_maintenance_secret() -> str | None:
     return unquote(parsed.password)
 
 
+def _new_application_pool(*, min_size: int, max_size: int, autocommit: bool = False) -> ConnectionPool:
+    """Build a bounded app-role pool with the shared password/IAM contract."""
+    try:
+        import psycopg_pool
+    except ImportError as exc:
+        raise ImportError("PostgreSQL support requires psycopg. Install with: pip install 'agent-bom[postgres]'") from exc
+
+    from agent_bom.api.postgres_auth import AUTH_MODE_IAM, postgres_auth_mode
+
+    url = resolve_postgres_url()
+    auth_mode = postgres_auth_mode()
+    password = resolve_postgres_secret() if auth_mode != AUTH_MODE_IAM else None
+    kwargs = connection_options(url, POSTGRES_CONNECT_TIMEOUT_SECONDS, password)
+    if autocommit:
+        kwargs["autocommit"] = True
+    pool_options = checkout_options(psycopg_pool.ConnectionPool)
+    if auth_mode == AUTH_MODE_IAM:
+        import psycopg
+
+        base_connect: Callable[..., object] = getattr(psycopg.Connection.connect, "__func__", psycopg.Connection.connect)
+
+        def connect_with_iam_token(cls: type[object], conninfo: str = "", **connect_kwargs: object) -> object:
+            """Resolve a fresh short-lived IAM token for every connection."""
+            connect_kwargs["password"] = resolve_postgres_secret()
+            return base_connect(cls, conninfo, **connect_kwargs)
+
+        # Construct the optional psycopg subclass dynamically so importing
+        # this module remains dependency-free in non-Postgres installs.
+        pool_options["connection_class"] = type(
+            "IamAuthConnection",
+            (psycopg.Connection,),
+            {"connect": classmethod(connect_with_iam_token)},
+        )
+    return psycopg_pool.ConnectionPool(
+        conninfo=url,
+        min_size=min_size,
+        max_size=max_size,
+        kwargs=kwargs,
+        timeout=POSTGRES_POOL_TIMEOUT_SECONDS,
+        open=True,
+        **pool_options,
+    )
+
+
 def _get_pool() -> ConnectionPool:
-    """Lazy-create a connection pool (singleton)."""
-    global _pool
-    if _pool is None:
-        try:
-            import psycopg_pool
-        except ImportError as exc:
-            raise ImportError("PostgreSQL support requires psycopg. Install with: pip install 'agent-bom[postgres]'") from exc
+    """Lazy-create the shared application connection pool."""
+    with _pool_lock:
+        global _pool
+        if _pool is None:
+            max_size = max(1, POSTGRES_POOL_MAX_SIZE)
+            min_size = min(max_size, max(1, POSTGRES_POOL_MIN_SIZE))
+            _pool = _new_application_pool(min_size=min_size, max_size=max_size)
+        _guard_rls_capable_role(_pool)
+        return _pool
 
-        from agent_bom.api.postgres_auth import AUTH_MODE_IAM, postgres_auth_mode
 
-        url = resolve_postgres_url()
-        auth_mode = postgres_auth_mode()
-        password = resolve_postgres_secret() if auth_mode != AUTH_MODE_IAM else None
-        min_size = max(1, POSTGRES_POOL_MIN_SIZE)
-        max_size = max(min_size, POSTGRES_POOL_MAX_SIZE)
-        kwargs: dict[str, object] = {}
-        if POSTGRES_CONNECT_TIMEOUT_SECONDS > 0:
-            kwargs["connect_timeout"] = POSTGRES_CONNECT_TIMEOUT_SECONDS
-        if password is not None:
-            # Keep the secret out of the conninfo/DSN; psycopg forwards these
-            # per-connection kwargs to libpq for every new connection.
-            kwargs["password"] = password
-        if auth_mode == AUTH_MODE_IAM:
-            import psycopg
+def _get_idempotency_fence_pool() -> ConnectionPool:
+    """Return a small app-role pool reserved for durable commit row locks."""
 
-            base_connect: Callable[..., object] = getattr(psycopg.Connection.connect, "__func__", psycopg.Connection.connect)
-
-            def connect_with_iam_token(cls: type[object], conninfo: str = "", **connect_kwargs: object) -> object:
-                """Resolve a fresh short-lived IAM token for every connection."""
-                connect_kwargs["password"] = resolve_postgres_secret()
-                return base_connect(cls, conninfo, **connect_kwargs)
-
-            # Construct the optional psycopg subclass dynamically so importing
-            # this module remains dependency-free in non-Postgres installs.
-            iam_auth_connection_class = type(
-                "IamAuthConnection",
-                (psycopg.Connection,),
-                {"connect": classmethod(connect_with_iam_token)},
-            )
-
-            _pool = psycopg_pool.ConnectionPool(
-                conninfo=url,
-                min_size=min_size,
-                max_size=max_size,
-                kwargs=kwargs,
-                connection_class=iam_auth_connection_class,
-                open=True,
-            )
-        else:
-            _pool = psycopg_pool.ConnectionPool(
-                conninfo=url,
-                min_size=min_size,
-                max_size=max_size,
-                kwargs=kwargs,
-                open=True,
-            )
-    _guard_rls_capable_role(_pool)
-    return _pool
+    with _pool_lock:
+        global _idempotency_fence_pool
+        if _idempotency_fence_pool is None:
+            max_size = max(1, min(_IDEMPOTENCY_FENCE_POOL_MAX_SIZE, POSTGRES_POOL_MAX_SIZE))
+            _idempotency_fence_pool = _new_application_pool(min_size=1, max_size=max_size)
+        _guard_rls_capable_role(_idempotency_fence_pool)
+        return _idempotency_fence_pool
 
 
 def _guard_maintenance_role_separation(app_pool: ConnectionPool, maintenance_pool: ConnectionPool) -> None:
@@ -444,19 +460,17 @@ def _get_maintenance_pool() -> ConnectionPool:
         except ImportError as exc:
             raise ImportError("PostgreSQL support requires psycopg. Install with: pip install 'agent-bom[postgres]'") from exc
 
-        kwargs: dict[str, object] = {}
-        if POSTGRES_CONNECT_TIMEOUT_SECONDS > 0:
-            kwargs["connect_timeout"] = POSTGRES_CONNECT_TIMEOUT_SECONDS
-        password = resolve_postgres_maintenance_secret()
-        if password is not None:
-            kwargs["password"] = password
+        url = resolve_postgres_maintenance_url()
+        kwargs = connection_options(url, POSTGRES_CONNECT_TIMEOUT_SECONDS, resolve_postgres_maintenance_secret())
         max_size = max(1, min(_MAINTENANCE_POOL_MAX_SIZE, POSTGRES_POOL_MAX_SIZE))
         _maintenance_pool = psycopg_pool.ConnectionPool(
-            conninfo=resolve_postgres_maintenance_url(),
+            conninfo=url,
             min_size=1,
             max_size=max_size,
             kwargs=kwargs,
+            timeout=POSTGRES_POOL_TIMEOUT_SECONDS,
             open=True,
+            **checkout_options(psycopg_pool.ConnectionPool),
         )
         try:
             _guard_maintenance_role_separation(_get_pool(), _maintenance_pool)
@@ -480,35 +494,34 @@ def _guard_rls_capable_role(pool: ConnectionPool) -> None:
     operator has explicitly opted into a single-tenant / dev setup via
     ``AGENT_BOM_ALLOW_SUPERUSER_DB`` (#3665).
     """
-    global _rls_role_checked
-    if _rls_role_checked:
-        return
+    with _pool_lock:
+        accepted_override = _validated_role_pools.get(pool)
+        if accepted_override is not None and (not accepted_override or ALLOW_SUPERUSER_DB):
+            return
+        _inspect_rls_capable_role(pool)
+        _validated_role_pools[pool] = ALLOW_SUPERUSER_DB
+
+
+def _inspect_rls_capable_role(pool: ConnectionPool) -> None:
+    """An unavailable role inspection never authorizes database access."""
     try:
         with pool.connection() as conn:
             cursor = conn.execute("SELECT rolsuper, rolbypassrls, rolname FROM pg_roles WHERE rolname = current_user")
             row = cursor.fetchone() if cursor is not None else None
     except Exception:
-        # Best-effort probe: a transient connect error or a store mock without a
-        # real role table must not mask the primary failure. A genuinely
-        # RLS-bypassing role is still caught on the next successful pool use.
-        logger.debug("Postgres RLS role guard could not inspect role attributes", exc_info=False)
-        return
+        raise RlsRolePrivilegeError("Cannot inspect Postgres role attributes; database access is blocked.") from None
 
-    _rls_role_checked = True
-    if not row:
-        return
-    rolsuper, rolbypassrls = bool(row[0]), bool(row[1])
-    role_name = row[2] if len(row) > 2 and row[2] else "current_user"
+    if not isinstance(row, (tuple, list)) or len(row) < 2 or any(type(value) is not bool for value in row[:2]):
+        raise RlsRolePrivilegeError("Cannot inspect Postgres role attributes; database access is blocked.")
+    rolsuper, rolbypassrls = row[0], row[1]
     if not (rolsuper or rolbypassrls):
         return
 
     attrs = " and ".join(label for label, present in (("SUPERUSER", rolsuper), ("BYPASSRLS", rolbypassrls)) if present)
     message = (
-        f"Postgres role {role_name!r} has {attrs}, which bypasses FORCE ROW LEVEL SECURITY "
-        "and silently disables agent-bom tenant isolation — cross-tenant reads/writes would "
-        "succeed. Connect as a NOSUPERUSER NOBYPASSRLS role (e.g. run "
-        f"'ALTER ROLE {role_name} NOSUPERUSER NOBYPASSRLS;' or point AGENT_BOM_POSTGRES_URL at the "
-        "dedicated agent_bom_app role). For a single-tenant or local dev deployment, set "
+        f"Postgres application role has {attrs}, which bypasses FORCE ROW LEVEL SECURITY "
+        "and disables agent-bom tenant isolation. Connect as a NOSUPERUSER NOBYPASSRLS role "
+        "using AGENT_BOM_POSTGRES_URL. For a single-tenant or local dev deployment, set "
         "AGENT_BOM_ALLOW_SUPERUSER_DB=1 to acknowledge this and downgrade to a warning."
     )
     if ALLOW_SUPERUSER_DB:
@@ -530,31 +543,42 @@ def preflight_rls_capable_role() -> None:
     acknowledgement — is surfaced before uvicorn accepts traffic (epic #4274).
     """
     _get_pool()
+    _get_idempotency_fence_pool()
     _get_maintenance_pool()
 
 
 def reset_pool() -> None:
-    """Close and reset the application and maintenance pools."""
-    global _pool, _maintenance_pool, _rls_role_checked, _maintenance_roles_checked
-    for pool in (_pool, _maintenance_pool):
-        close = getattr(pool, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                logger.debug("Postgres pool close skipped during reset", exc_info=False)
-    _pool = None
-    _maintenance_pool = None
-    _rls_role_checked = False
-    _maintenance_roles_checked = False
+    """Close and reset application, idempotency-fence, and maintenance pools."""
+    with _pool_lock:
+        global _pool, _idempotency_fence_pool, _maintenance_pool, _maintenance_roles_checked
+        for pool in (_pool, _idempotency_fence_pool, _maintenance_pool):
+            close = getattr(pool, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("Postgres pool close skipped during reset", exc_info=False)
+        _pool = None
+        _idempotency_fence_pool = None
+        _maintenance_pool = None
+        _validated_role_pools.clear()
+        _maintenance_roles_checked = False
 
 
-def _apply_tenant_session(conn: Connection) -> None:
-    """Attach tenant session settings used by Postgres RLS policies."""
-    conn.execute("SELECT set_config('app.tenant_id', %s, true)", (_current_tenant.get(),))
-    conn.execute("SELECT set_config('app.bypass_rls', %s, true)", ("1" if _bypass_tenant_rls.get() else "0",))
-    if POSTGRES_STATEMENT_TIMEOUT_MS > 0:
-        conn.execute("SELECT set_config('statement_timeout', %s, false)", (str(POSTGRES_STATEMENT_TIMEOUT_MS),))
+# CLI commands can initialize stores without entering the API lifespan. Close
+# their worker pools before Python finalization makes thread joins unavailable.
+atexit.register(reset_pool)
+
+
+def _apply_tenant_session(conn: Connection, *, repeatable_read: bool = False) -> None:
+    """Attach RLS tenant settings in one pipeline; isolation precedes the SELECT that takes the read snapshot."""
+    with session_pipeline(conn):
+        if repeatable_read:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (_current_tenant.get(),))
+        conn.execute("SELECT set_config('app.bypass_rls', %s, true)", ("1" if _bypass_tenant_rls.get() else "0",))
+        if POSTGRES_STATEMENT_TIMEOUT_MS > 0:
+            conn.execute("SELECT set_config('statement_timeout', %s, false)", (str(POSTGRES_STATEMENT_TIMEOUT_MS),))
 
 
 def _ensure_rls_helpers(conn: Connection) -> None:
@@ -608,25 +632,23 @@ def _ensure_tenant_rls(conn: Connection, table: str, column: str) -> None:
 
 
 @contextmanager
-def _tenant_connection(pool: ConnectionPool) -> Iterator[Connection]:
+def _tenant_connection(pool: ConnectionPool, *, repeatable_read: bool = False) -> Iterator[Connection]:
     """Open a tenant-bound app connection; never activate maintenance bypass."""
     if _bypass_tenant_rls.get():
         raise MaintenanceRoleConfigurationError(
             "Tenant RLS bypass requires an explicit _maintenance_connection(); the application pool cannot self-authorize maintenance."
         )
-    with pool.connection() as conn:
-        _apply_tenant_session(conn)
+    with prepared_connection(pool, _apply_tenant_session, repeatable_read=repeatable_read) as conn:
         yield conn
 
 
 @contextmanager
-def _maintenance_connection(pool: ConnectionPool | None = None) -> Iterator[Connection]:
+def _maintenance_connection(pool: ConnectionPool | None = None, *, repeatable_read: bool = False) -> Iterator[Connection]:
     """Open the dedicated maintenance connection inside a scoped bypass context."""
     if not _bypass_tenant_rls.get():
         raise MaintenanceRoleConfigurationError("A Postgres maintenance connection is valid only inside bypass_tenant_rls().")
     maintenance_pool = pool if pool is not None else _get_maintenance_pool()
     if pool is not None and pool is _pool:
         raise MaintenanceRoleConfigurationError("The application pool cannot be used as a maintenance pool.")
-    with maintenance_pool.connection() as conn:
-        _apply_tenant_session(conn)
+    with prepared_connection(maintenance_pool, _apply_tenant_session, repeatable_read=repeatable_read) as conn:
         yield conn

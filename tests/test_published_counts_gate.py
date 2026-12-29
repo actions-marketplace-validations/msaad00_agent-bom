@@ -8,10 +8,13 @@ like a count (a scan result, a ring-buffer size) is left alone.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "check_published_counts.py"
@@ -30,6 +33,13 @@ gate = _load()
 
 
 class TestCountsAreDerivedNotStored:
+    def test_server_module_resource_inventory_matches_its_card(self):
+        source = (ROOT / "src" / "agent_bom" / "mcp_server.py").read_text(encoding="utf-8")
+        doc = ast.get_docstring(ast.parse(source))
+        resources = gate._server_card_list("_SERVER_CARD_RESOURCES")
+        assert f"Resources ({len(resources)}):" in doc
+        assert all(resource["uri"] in doc for resource in resources)
+
     def test_registry_entry_count_comes_from_the_bundled_registry(self):
         registry = json.loads((ROOT / "src" / "agent_bom" / "mcp_registry.json").read_text(encoding="utf-8"))
         assert gate.derive_counts()["registry entries"] == len(registry["servers"])
@@ -66,6 +76,10 @@ class TestStaleClaimsAreCaught:
         problems = self._sweep(tmp_path, monkeypatch, "Look it up in the curated registry (999 servers, 3 verified).\n")
         assert any("999" in p for p in problems)
 
+    def test_registry_architecture_table_count_is_reported(self, tmp_path, monkeypatch):
+        problems = self._sweep(tmp_path, monkeypatch, "| Registry | `registry.py` | 999 server security metadata entries |\n")
+        assert any("999" in p and "registry entries" in p for p in problems)
+
     def test_stale_verified_claim_is_reported(self, tmp_path, monkeypatch):
         counts = gate.derive_counts()
         text = f"agent-bom's curated registry ({counts['registry entries']} servers, 3 verified)\n"
@@ -76,6 +90,20 @@ class TestStaleClaimsAreCaught:
         counts = gate.derive_counts()
         text = f"registry ({counts['registry entries']} servers, {counts['registry verified entries']} verified)\n"
         assert self._sweep(tmp_path, monkeypatch, text) == []
+
+    @pytest.mark.parametrize("separator", [" and ", ", and ", ",\nand "])
+    @pytest.mark.parametrize("stale_kind", ["MCP resources", "MCP prompts", None])
+    def test_resource_and_prompt_lists_allow_serial_commas(self, tmp_path, monkeypatch, separator, stale_kind):
+        counts = gate.derive_counts()
+        resources = counts["MCP resources"] + (stale_kind == "MCP resources")
+        prompts = counts["MCP prompts"] + (stale_kind == "MCP prompts")
+        text = f"{counts['MCP tools']} MCP tools, {resources} resources{separator}{prompts} workflow prompts.\n"
+        problems = self._sweep(tmp_path, monkeypatch, text)
+        if stale_kind is None:
+            assert problems == []
+        else:
+            assert len(problems) == 1
+            assert stale_kind in problems[0]
 
     def test_svg_diagram_label_is_swept(self, tmp_path, monkeypatch):
         """check_release_consistency skips every image suffix; a stale count hid there."""
@@ -112,6 +140,60 @@ class TestNumbersThatAreNotClaims:
     def test_registry_bundle_itself_is_not_swept(self):
         """Each of its entries records that server's own tool count."""
         assert gate.REGISTRY not in gate._files()
+
+
+class TestRegistryCountRefresh:
+    def test_registry_growth_does_not_require_python_source_edits(self, monkeypatch):
+        """Weekly data refreshes must not manufacture source-only changes."""
+        monkeypatch.setattr(gate, "SEARCH_ROOTS", (ROOT / "src" / "agent_bom",))
+        counts = gate.derive_counts()
+        counts["registry entries"] += 1
+        counts["registry verified entries"] += 1
+        assert gate.find_stale_claims(counts) == []
+
+    def test_refresh_updates_only_contextual_registry_numbers_and_is_idempotent(self, tmp_path, monkeypatch):
+        published = tmp_path / "surface.md"
+        published.write_text(
+            "The curated registry (9,999 servers, 3 verified).\n"
+            "| Registry | `registry.py` | 999 server security metadata entries |\n"
+            "A scan found 4 MCP servers on my laptop.\n"
+            "Evicted from a 1000-entry ring buffer.\n"
+            "999 MCP tools.\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(gate, "SEARCH_ROOTS", (published,))
+        monkeypatch.setattr(gate, "ROOT", tmp_path)
+        counts = gate.derive_counts()
+        assert gate.refresh_registry_counts(counts) == [published]
+        text = published.read_text(encoding="utf-8")
+        assert f"registry ({counts['registry entries']:,} servers, {counts['registry verified entries']} verified)" in text
+        assert f"{counts['registry entries']} server security metadata entries" in text
+        assert "4 MCP servers on my laptop" in text
+        assert "1000-entry ring buffer" in text
+        assert "999 MCP tools" in text
+        assert gate.refresh_registry_counts(counts) == []
+        problems = gate.find_stale_claims(counts)
+        assert len(problems) == 1 and "MCP tools" in problems[0]
+
+    def test_sync_refreshes_and_stages_count_claims_before_committing(self):
+        workflow = (ROOT / ".github/workflows/mcp-registry-sync.yml").read_text(encoding="utf-8")
+        refresh = workflow.index("--write-registry-counts --changed-paths-file /tmp/registry-count-paths.json")
+        catalog = workflow.index("uv run python scripts/render_mcp_server_catalog.py")
+        stage = workflow.index('["git", "add", "--", "src/agent_bom/mcp_registry.json", "site-docs/mcp-servers/index.md", *paths]')
+        commit = workflow.index("git commit -S")
+        assert refresh < catalog < stage < commit
+
+    def test_refresh_manifest_lists_only_changed_authored_paths(self, tmp_path, monkeypatch):
+        published = tmp_path / "surface.md"
+        published.write_text("Bundled registry: 999 MCP servers.\n", encoding="utf-8")
+        unrelated = tmp_path / "uv.lock"
+        unrelated.write_text("untouched", encoding="utf-8")
+        manifest = tmp_path / "changed.json"
+        monkeypatch.setattr(gate, "SEARCH_ROOTS", (published,))
+        monkeypatch.setattr(gate, "ROOT", tmp_path)
+        assert gate.main(["--write-registry-counts", "--changed-paths-file", str(manifest)]) == 0
+        assert json.loads(manifest.read_text()) == ["surface.md"]
+        assert unrelated.read_text() == "untouched"
 
 
 class TestTheRepositoryItself:

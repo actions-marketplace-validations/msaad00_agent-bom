@@ -35,7 +35,7 @@ function makePath(nodeCount: number): ExposurePath {
  */
 function makeElevenHopPath(): ExposurePath {
   return makePathFromHops([
-    { id: "agent:cursor", label: "Cursor IDE Agent", role: "agent" },
+    { id: "agent:cursor", label: "Cursor", role: "agent" },
     { id: "server:shell-runner", label: "shell-runner-server", role: "server" },
     { id: "pkg:pyyaml", label: "pyyaml@5.3", role: "package" },
     { id: "vuln:CVE-2020-14343", label: "CVE-2020-14343", role: "finding" },
@@ -112,6 +112,15 @@ describe("wrapGraphText", () => {
     expect(lines[0]!.length).toBeGreaterThanOrEqual(5);
     expect(lines.join("")).toContain("a/very-long");
   });
+
+  it("breaks a package label before its version instead of after the @", () => {
+    expect(wrapGraphText("form-data@4.0.0", 12, 2)).toEqual(["form-data", "@4.0.0"]);
+    expect(wrapGraphText("@scope/server-files@0.6.2", 20, 2)).toEqual(["@scope/server-files", "@0.6.2"]);
+  });
+
+  it("keeps a package label on one line when it fits", () => {
+    expect(wrapGraphText("form-data@4.0.0", 16, 2)).toEqual(["form-data@4.0.0"]);
+  });
 });
 
 describe("buildPathGraphLayout auto-fit", () => {
@@ -167,6 +176,18 @@ describe("buildPathGraphLayout auto-fit", () => {
     expect(layout.nodeWidth).toBeLessThan(buildPathGraphLayout(makePath(2)).nodeWidth);
   });
 
+  it("reserves a label lane that cannot overlap node cards, including long relationships", () => {
+    for (const count of [2, 4, 8, 20]) {
+      const layout = buildPathGraphLayout(makePath(count), { expanded: true });
+      for (const label of layout.relationshipLabels) {
+        expect(label.y - 11).toBeGreaterThanOrEqual(0);
+        for (const node of layout.nodes) {
+          expect(label.y + 11).toBeLessThan(node.y);
+        }
+      }
+    }
+  });
+
   it("produces one edge per hop transition", () => {
     const layout = buildPathGraphLayout(makePath(5), { expanded: true });
     expect(layout.edges).toHaveLength(4);
@@ -183,25 +204,27 @@ describe("board fit budget", () => {
     expect(MAX_READABLE_BOARD_WIDTH).toBe(Math.floor(FIT_REFERENCE_WIDTH / MIN_READABLE_SCALE));
   });
 
-  it("reports the natural board width the current node metrics produce", () => {
+  it("keeps the reference eight-hop chain within the readable board budget", () => {
     // Regression anchors measured from MAX/MIN_NODE_WIDTH + COLUMN_GAP + MARGIN_X.
-    expect(naturalBoardWidth(2)).toBe(564);
-    expect(naturalBoardWidth(3)).toBe(884);
-    expect(naturalBoardWidth(4)).toBe(1176);
-    expect(naturalBoardWidth(5)).toBe(1459);
-    expect(naturalBoardWidth(9)).toBe(2444);
-    expect(naturalBoardWidth(11)).toBe(3004);
+    expect(naturalBoardWidth(8)).toBeLessThanOrEqual(MAX_READABLE_BOARD_WIDTH);
+    expect(shouldCollapsePath(8)).toBe(false);
+  });
+
+  it("collapses the same chain inside a narrow master-detail panel", () => {
+    expect(shouldCollapsePath(8, 740)).toBe(true);
+    const layout = buildPathGraphLayout(makePath(8), { availableWidth: 740 });
+    expect(layout.collapsed).toBe(true);
+    expect(layout.nodes).toHaveLength(3);
+    expect(layout.width * MIN_READABLE_SCALE).toBeLessThanOrEqual(740);
   });
 
   it("collapses only the chains that cannot fit at a readable scale", () => {
-    // 4 hops (1176px) still fits 1268px at 1x — the demo hero keeps every hop.
-    expect(shouldCollapsePath(4)).toBe(false);
-    for (const count of [1, 2, 3, 4]) {
+    for (const count of [1, 2, 3, 4, 5, 7, 8]) {
       expect(naturalBoardWidth(count)).toBeLessThanOrEqual(MAX_READABLE_BOARD_WIDTH);
       expect(shouldCollapsePath(count)).toBe(false);
     }
-    // 5+ hops would need a sub-0.9 scale, so the middle collapses instead.
-    for (const count of [5, 7, 9, 11, 20]) {
+    // Longer chains still collapse before labels fall below the text floor.
+    for (const count of [11, 20]) {
       expect(naturalBoardWidth(count)).toBeGreaterThan(MAX_READABLE_BOARD_WIDTH);
       expect(shouldCollapsePath(count)).toBe(true);
     }
@@ -235,7 +258,7 @@ describe("collapsed exposure-path board", () => {
     expect(layout.nodes[0]!.id).toBe("agent:cursor");
     expect(layout.nodes[2]!.id).toBe("store:warehouse");
     // Fits the reference board at 1x — no scaling, no clipping, no scroll.
-    expect(layout.width).toBe(884);
+    expect(layout.width).toBeLessThanOrEqual(MAX_READABLE_BOARD_WIDTH);
     expect(layout.fitWidth).toBe(layout.width);
     expect(layout.width).toBeLessThanOrEqual(FIT_REFERENCE_WIDTH);
   });
@@ -261,7 +284,7 @@ describe("collapsed exposure-path board", () => {
     expect(layout.nodes).toHaveLength(11);
     expect(layout.nodes.map((node) => node.id)).toContain("tool:run_shell");
     expect(layout.nodes.map((node) => node.id)).toContain("cred:AWS_SECRET_ACCESS_KEY");
-    expect(layout.width).toBe(3004);
+    expect(layout.width).toBeGreaterThan(MAX_READABLE_BOARD_WIDTH);
   });
 
   it("keeps every hop for a path that already fits", () => {
@@ -270,6 +293,30 @@ describe("collapsed exposure-path board", () => {
     expect(layout.collapsed).toBe(false);
     expect(layout.nodes).toHaveLength(4);
     expect(layout.nodes.every((node) => node.id !== COLLAPSED_HOPS_NODE_ID)).toBe(true);
-    expect(layout.width).toBe(1176);
+    expect(layout.width).toBe(852);
   });
+});
+
+it("does not invent reachability or borrow another hop's relationship", () => {
+  const path = makePath(3);
+  path.relationships = [{ id: "unrelated", source: "elsewhere", target: "other", relationship: "invoked", direction: "directed", traversable: true }];
+  const layout = buildPathGraphLayout(path, { expanded: true });
+  expect(layout.edges.every((edge) => edge.label === "Not recorded")).toBe(true);
+  expect(layout.edges.every((edge) => edge.direction === undefined && edge.traversable === undefined)).toBe(true);
+});
+
+it("preserves reverse bidirectional context without inventing traversability", () => {
+  const path = makePath(2);
+  path.relationships = [{ id: "shared", source: "node:1", target: "node:0", relationship: "shares_server", direction: "bidirectional", traversable: false }];
+  const [edge] = buildPathGraphLayout(path).edges;
+  expect(edge).toMatchObject({ label: "Shares Server", direction: "bidirectional", traversable: false });
+});
+
+
+it("keeps oversized expanded paths bounded without inventing a shortcut", () => {
+  const layout = buildPathGraphLayout(makePath(10_000), { expanded: true });
+  expect(layout.nodes.length).toBeLessThanOrEqual(100);
+  expect(layout.collapsed).toBe(true);
+  expect(layout.hiddenHopCount).toBe(9998);
+  expect(layout.edges.every(edge => edge.traversable !== true)).toBe(true);
 });

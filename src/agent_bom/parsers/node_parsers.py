@@ -16,13 +16,25 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import quote
 
-from agent_bom.checksums import parse_sri
+from agent_bom.checksums import parse_sri, public_registry_download_url
 from agent_bom.coverage import record_manifest_parse_warning
 from agent_bom.models import MCPServer, Package
 from agent_bom.parsers.file_limits import read_json_limited, read_text_limited
+from agent_bom.parsers.lockfile_topology import pnpm_topology, yarn_topology
+from agent_bom.parsers.node_lockfiles import has_node_lock, npm_alias, parse_bun_packages, yarn_descriptor_name
+from agent_bom.parsers.npm_lock_paths import (
+    _npm_entry_edges,
+    _npm_introducing_paths,
+    _npm_lock_entry_name,
+    _npm_v1_introducing_paths,
+    _npm_workspace_edges,
+)
+from agent_bom.parsers.npm_semver import npm_exact_version
+from agent_bom.parsers.pnpm_keys import lockfile_major, parse_pnpm_key
 from agent_bom.traversal import iter_discovery_files
 
 logger = logging.getLogger(__name__)
+__all__ = ["parse_bun_packages"]  # fmt: skip
 
 _WORKSPACE_PROTOCOL_PREFIXES = ("workspace:", "file:", "link:", "portal:")
 _MAX_WORKSPACE_PACKAGE_JSONS = 500
@@ -221,115 +233,74 @@ def _resolve_workspace_dependency(directory: Path, name: str, version_spec: obje
     return None
 
 
-_DEPENDENCY_SECTION_SCOPES: tuple[tuple[str, str], ...] = (
-    ("dependencies", "runtime"),
-    ("optionalDependencies", "optional"),
-    ("peerDependencies", "peer"),
-    ("devDependencies", "dev"),
-)
+def _manifest_identity_evidence(path: Path, text: str, section: str, installed: str, canonical: str, spec: str) -> list[dict]:
+    evidence: list[dict] = []
+    if installed != canonical:
+        evidence.append({"type": "npm_alias", "installed_name": installed, "declared_version": spec})
+    line = _json_object_property_line(text, section, installed)
+    if line is not None:
+        evidence.append({"type": "manifest", "source_file": str(path), "line": line})
+    return evidence
 
 
-def _npm_lock_entry_name(lock_path: str) -> str:
-    """Package name for a lockfile install path.
+def _parse_npm_lock_entries(directory: Path, lock_file: Path) -> list[Package]:
+    """Packages installed by ``package-lock.json`` with the edge that introduced each."""
+    packages: list[Package] = []
+    lock_data = read_json_limited(lock_file)
+    has_packages_map = isinstance(lock_data.get("packages"), dict)
+    lock_packages = lock_data.get("packages", lock_data.get("dependencies", {}))
 
-    ``node_modules/b/node_modules/shared`` installs *shared*, not
-    ``b/shared`` — a blanket ``replace("node_modules/", "")`` mangled every
-    nested (version-conflicting) install into a name no advisory feed knows.
-    """
-    marker = "node_modules/"
-    idx = lock_path.rfind(marker)
-    if idx >= 0:
-        return lock_path[idx + len(marker) :]
-    return lock_path.lstrip("/")
+    # Get direct dependencies from package.json
+    pkg_json = directory / "package.json"
+    direct_deps = set()
+    manifest_edges: list[tuple[str, str]] = []
+    if pkg_json.exists():
+        pkg_data = read_json_limited(pkg_json)
+        direct_deps = set(pkg_data.get("dependencies", {}).keys())
+        direct_deps.update(pkg_data.get("devDependencies", {}).keys())
+        manifest_edges = _npm_entry_edges(pkg_data)
 
+    # Reconstruct which dependency introduced each transitive package.
+    # Without it a lockfile finding reads "qs is vulnerable" and cannot
+    # say "because express depends on it" — the actionable half.
+    if has_packages_map:
+        root_edges = (_npm_entry_edges(lock_packages.get("", {}) or {}) or manifest_edges) + _npm_workspace_edges(lock_packages)
+        introduced_by = _npm_introducing_paths(lock_packages, root_edges)
+    else:
+        introduced_by = _npm_v1_introducing_paths(lock_packages, manifest_edges)
 
-def _npm_resolve_install_path(entries: dict, from_path: str, dep_name: str) -> str | None:
-    """Resolve ``dep_name`` from ``from_path`` the way node does.
-
-    Node walks up the enclosing ``node_modules`` directories and takes the first
-    copy it finds, so a nested install shadows the hoisted one for its own
-    subtree. Reproducing that is what makes the introducing path correct rather
-    than merely plausible.
-    """
-    prefix = from_path
-    while True:
-        candidate = f"{prefix}/node_modules/{dep_name}" if prefix else f"node_modules/{dep_name}"
-        if candidate in entries:
-            return candidate
-        if not prefix:
-            return None
-        idx = prefix.rfind("/node_modules/")
-        prefix = prefix[:idx] if idx >= 0 else ""
-
-
-def _npm_entry_edges(info: dict) -> list[tuple[str, str]]:
-    edges: list[tuple[str, str]] = []
-    for section, scope in _DEPENDENCY_SECTION_SCOPES:
-        declared = info.get(section)
-        if not isinstance(declared, dict):
+    for name, info in lock_packages.items():
+        if not isinstance(info, dict):
             continue
-        edges.extend((str(dep_name), scope) for dep_name in declared)
-    return edges
-
-
-def _npm_introducing_paths(entries: dict, root_edges: list[tuple[str, str]]) -> dict[str, tuple[int, str | None, str]]:
-    """Walk the lockfile's dependency edges from the root.
-
-    Returns ``{install_path: (depth, parent_name, scope)}``. Breadth-first, so
-    the first (shortest) path to a package wins — that is the one an engineer
-    would act on. Runtime edges are enumerated before dev edges at every node,
-    so a package reachable both ways is reported as runtime.
-    """
-    resolved: dict[str, tuple[int, str | None, str]] = {}
-    queue: list[tuple[str, int, str | None, str]] = []
-
-    for dep_name, scope in root_edges:
-        target = _npm_resolve_install_path(entries, "", dep_name)
-        if target is not None and target not in resolved:
-            resolved[target] = (0, None, scope)
-            queue.append((target, 0, None, scope))
-
-    head = 0
-    while head < len(queue):
-        path, depth, _parent, scope = queue[head]
-        head += 1
-        info = entries.get(path) or {}
-        if info.get("link") and isinstance(info.get("resolved"), str):
-            # Workspace symlink: the real dependency edges live at the target.
-            info = entries.get(info["resolved"]) or info
-        parent_name = _npm_lock_entry_name(path)
-        for dep_name, edge_scope in _npm_entry_edges(info):
-            target = _npm_resolve_install_path(entries, path, dep_name)
-            if target is None or target in resolved:
-                continue  # already reached by a shorter path, or not installed
-            child_scope = "dev" if scope == "dev" else edge_scope
-            resolved[target] = (depth + 1, parent_name, child_scope)
-            queue.append((target, depth + 1, parent_name, child_scope))
-    return resolved
-
-
-def _npm_v1_introducing_paths(entries: dict, root_names: list[tuple[str, str]]) -> dict[str, tuple[int, str | None, str]]:
-    """Same walk for a lockfileVersion 1 tree, whose edges live in ``requires``."""
-    resolved: dict[str, tuple[int, str | None, str]] = {}
-    queue: list[tuple[str, int, str | None, str]] = []
-    for name, scope in root_names:
-        if name in entries and name not in resolved:
-            resolved[name] = (0, None, scope)
-            queue.append((name, 0, None, scope))
-
-    head = 0
-    while head < len(queue):
-        name, depth, _parent, scope = queue[head]
-        head += 1
-        requires = (entries.get(name) or {}).get("requires")
-        if not isinstance(requires, dict):
+        clean_name = _npm_lock_entry_name(name)
+        if not clean_name:
             continue
-        for dep_name in requires:
-            if dep_name not in entries or dep_name in resolved:
-                continue
-            resolved[dep_name] = (depth + 1, name, scope)
-            queue.append((dep_name, depth + 1, name, scope))
-    return resolved
+        # A workspace member appears at its directory path (``server``)
+        # and again as a ``node_modules/server`` symlink with no version.
+        # Both are first-party: not registry dependencies, never
+        # registry-resolved, never typosquat candidates. Their own
+        # dependency edges are still walked above.
+        if info.get("link") or (has_packages_map and "node_modules/" not in name):
+            continue
+
+        clean_name, version = npm_alias(str(info.get("name") or clean_name), str(info.get("version", "unknown")))
+        depth, parent_package, scope = introduced_by.get(name, (0, None, "runtime"))
+        packages.append(
+            Package(
+                name=clean_name,
+                version=version,
+                ecosystem="npm",
+                purl=_npm_purl(clean_name, version),
+                is_direct=(depth == 0 and name in introduced_by) or clean_name in direct_deps,
+                parent_package=parent_package,
+                dependency_depth=depth,
+                dependency_scope=scope,
+                checksums=parse_sri(str(info.get("integrity") or "")),
+                download_url=public_registry_download_url(info.get("resolved"), "npm"),
+                version_evidence=[{"type": "lockfile", "source_file": str(lock_file), "installed_name": _npm_lock_entry_name(name)}],
+            )
+        )
+    return packages
 
 
 def parse_npm_packages(directory: Path) -> list[Package]:
@@ -340,52 +311,7 @@ def parse_npm_packages(directory: Path) -> list[Package]:
     lock_file = directory / "package-lock.json"
     if lock_file.exists():
         try:
-            lock_data = read_json_limited(lock_file)
-            has_packages_map = isinstance(lock_data.get("packages"), dict)
-            lock_packages = lock_data.get("packages", lock_data.get("dependencies", {}))
-
-            # Get direct dependencies from package.json
-            pkg_json = directory / "package.json"
-            direct_deps = set()
-            manifest_edges: list[tuple[str, str]] = []
-            if pkg_json.exists():
-                pkg_data = read_json_limited(pkg_json)
-                direct_deps = set(pkg_data.get("dependencies", {}).keys())
-                direct_deps.update(pkg_data.get("devDependencies", {}).keys())
-                manifest_edges = _npm_entry_edges(pkg_data)
-
-            # Reconstruct which dependency introduced each transitive package.
-            # Without it a lockfile finding reads "qs is vulnerable" and cannot
-            # say "because express depends on it" — the actionable half.
-            if has_packages_map:
-                root_edges = _npm_entry_edges(lock_packages.get("", {}) or {}) or manifest_edges
-                introduced_by = _npm_introducing_paths(lock_packages, root_edges)
-            else:
-                introduced_by = _npm_v1_introducing_paths(lock_packages, manifest_edges)
-
-            for name, info in lock_packages.items():
-                if not isinstance(info, dict):
-                    continue
-                clean_name = _npm_lock_entry_name(name)
-                if not clean_name:
-                    continue
-
-                version = info.get("version", "unknown")
-                checksums = parse_sri(str(info.get("integrity") or ""))
-                depth, parent_package, scope = introduced_by.get(name, (0, None, "runtime"))
-                packages.append(
-                    Package(
-                        name=clean_name,
-                        version=version,
-                        ecosystem="npm",
-                        purl=_npm_purl(clean_name, version),
-                        is_direct=(depth == 0 and name in introduced_by) or clean_name in direct_deps,
-                        parent_package=parent_package,
-                        dependency_depth=depth,
-                        dependency_scope=scope,
-                        checksums=checksums,
-                    )
-                )
+            packages = _parse_npm_lock_entries(directory, lock_file)
         # OSError covers unreadable/oversize manifests (PermissionError and
         # ManifestTooLargeError, which subclasses OSError); UnicodeDecodeError
         # covers a binary/non-UTF8 manifest. Letting either escape aborted the
@@ -400,28 +326,23 @@ def parse_npm_packages(directory: Path) -> list[Package]:
             )
 
     # Fallback to package.json only
-    elif (directory / "package.json").exists():
+    elif (directory / "package.json").exists() and not has_node_lock(directory):
         try:
             package_json = directory / "package.json"
             package_json_text = read_text_limited(package_json)
             pkg_data = json.loads(package_json_text)
             for dep_type in ("dependencies", "devDependencies"):
                 for name, version_spec in pkg_data.get(dep_type, {}).items():
-                    declared_version = str(version_spec)
+                    installed_name = name
+                    name, declared_version = npm_alias(name, str(version_spec))
                     workspace_resolution = _resolve_workspace_dependency(directory, name, declared_version)
                     version_source = "manifest"
                     resolved_version = None
                     version_confidence = None
                     version_evidence: list[dict] = []
-                    line_number = _json_object_property_line(package_json_text, dep_type, name)
-                    if line_number is not None:
-                        version_evidence.append(
-                            {
-                                "type": "manifest",
-                                "source_file": str(package_json),
-                                "line": line_number,
-                            }
-                        )
+                    version_evidence = _manifest_identity_evidence(
+                        package_json, package_json_text, dep_type, installed_name, name, str(version_spec)
+                    )
                     if workspace_resolution:
                         version, declared_version = workspace_resolution
                         version_source = "workspace"
@@ -434,18 +355,33 @@ def parse_npm_packages(directory: Path) -> list[Package]:
                                 "resolved_version": version,
                             }
                         )
-                    else:
-                        version = declared_version.lstrip("^~>=< ")
-                        # Validate: must look like a semver (at least major.minor.patch)
-                        # Otherwise mark as "latest" for resolver to handle
-                        if not re.match(r"^\d+\.\d+\.\d+", version):
+                    floating_reason = None
+                    if not workspace_resolution:
+                        # Without a lockfile a range names no installed version:
+                        # flooring ``^4.0.0`` to 4.0.0 matched CVEs a fresh
+                        # install (4.0.x latest) does not have. Exact pins are
+                        # versions; ``latest`` keeps its resolver contract; any
+                        # other spec stays unresolved until the registry range
+                        # resolver (or nothing, offline) selects a version.
+                        exact_version = npm_exact_version(declared_version)
+                        if exact_version is not None:
+                            version = exact_version
+                        elif declared_version.strip() == "latest":
                             version = "latest"
+                        else:
+                            version = "unknown"
+                            version_source = "detected"
+                            version_confidence = "low"
+                            floating_reason = (
+                                f"declared as {declared_version or 'an empty spec'} in package.json with no lockfile — "
+                                "the installed version is unknown"
+                            )
                     packages.append(
                         Package(
                             name=name,
                             version=version,
                             ecosystem="npm",
-                            purl=_npm_purl(name, version),
+                            purl=_npm_purl(name, version) if version != "unknown" else None,
                             is_direct=True,
                             reachability_evidence="workspace_manifest" if workspace_resolution else "declaration_only",
                             version_source=version_source,
@@ -453,6 +389,8 @@ def parse_npm_packages(directory: Path) -> list[Package]:
                             resolved_version=resolved_version,
                             version_confidence=version_confidence,
                             version_evidence=version_evidence,
+                            floating_reference=floating_reason is not None,
+                            floating_reference_reason=floating_reason,
                         )
                     )
         # Same graceful-degradation contract as the package-lock.json branch
@@ -467,6 +405,20 @@ def parse_npm_packages(directory: Path) -> list[Package]:
             )
 
     return packages
+
+
+def _node_lock_package(name: str, version: str, lock_file: Path) -> Package:
+    return Package(
+        name=name,
+        version=version,
+        ecosystem="npm",
+        purl=_npm_purl(name, version),
+        is_direct=None,
+        version_source="lockfile",
+        reachability_evidence="lockfile",
+        dependency_scope="unknown",
+        version_evidence=[{"type": "lockfile", "source_file": str(lock_file)}],
+    )
 
 
 def parse_yarn_lock(directory: Path) -> list[Package]:
@@ -508,22 +460,14 @@ def parse_yarn_lock(directory: Path) -> list[Package]:
                     for part in header.strip('"').split(", "):
                         m = re.match(r'^"?(@?[^@]+)@', part)
                         if m:
-                            current_names.append(m.group(1))
+                            current_names.append(yarn_descriptor_name(part.strip('"')))
                 elif stripped.startswith("version:") and current_names:
                     version = stripped.split(":", 1)[1].strip().strip('"')
                     for name in current_names:
                         key = (name, version)
                         if key not in seen:
                             seen.add(key)
-                            packages.append(
-                                Package(
-                                    name=name,
-                                    version=version,
-                                    ecosystem="npm",
-                                    purl=f"pkg:npm/{name}@{version}",
-                                    is_direct=False,
-                                )
-                            )
+                            packages.append(_node_lock_package(name, version, lock_file))
                     current_names = []
         else:
             # Classic v1: '"name@range, name@range":\n  version "x.y.z"'
@@ -538,23 +482,16 @@ def parse_yarn_lock(directory: Path) -> list[Package]:
                     for part in header.strip('"').split(", "):
                         m = re.match(r'^"?(@?[^@"]+)@', part.strip('"'))
                         if m:
-                            current_names.append(m.group(1))
+                            current_names.append(yarn_descriptor_name(part.strip('"')))
                 elif stripped.startswith("version ") and current_names:
                     version = stripped.split(" ", 1)[1].strip().strip('"')
                     for name in current_names:
                         key = (name, version)
                         if key not in seen:
                             seen.add(key)
-                            packages.append(
-                                Package(
-                                    name=name,
-                                    version=version,
-                                    ecosystem="npm",
-                                    purl=f"pkg:npm/{name}@{version}",
-                                    is_direct=False,
-                                )
-                            )
+                            packages.append(_node_lock_package(name, version, lock_file))
                     current_names = []
+        yarn_topology(directory, packages, content)
     except Exception as exc:
         logger.debug("Failed to parse yarn.lock at %s: %s", lock_file, exc)
         record_manifest_parse_warning(
@@ -569,9 +506,8 @@ def parse_yarn_lock(directory: Path) -> list[Package]:
 def parse_pnpm_lock(directory: Path) -> list[Package]:
     """Parse packages from pnpm-lock.yaml.
 
-    pnpm-lock.yaml v6+ uses a ``packages`` map with keys like
-    ``/name@version`` or ``name@version``.  Earlier versions use
-    ``/name/version``.  We support both.
+    Keys are parsed per ``lockfileVersion`` (v5 ``/name/version_peers``,
+    v6 ``/name@version(peers)``, v9 ``name@version``); see ``pnpm_keys``.
     """
     lock_file = directory / "pnpm-lock.yaml"
     if not lock_file.exists():
@@ -585,38 +521,25 @@ def parse_pnpm_lock(directory: Path) -> list[Package]:
             logger.debug("PyYAML not installed; skipping pnpm-lock.yaml parsing")
             return []
 
-        data = yaml.safe_load(read_text_limited(lock_file)) or {}
-        pkg_map = data.get("packages", {})
-        for key in pkg_map:
-            # key formats (pnpm v6): "/name@version", "/@scope/name@version"
-            # key formats (pnpm v9): "name@version", "@scope/name@version"
-            key = key.lstrip("/")
-            # Handle scoped packages: @scope/name@version
-            m = re.match(r"^(@[^/]+/[^@]+)@([^()\s]+)", key)
-            if not m:
-                # Unscoped: name@version
-                m = re.match(r"^([^@][^@]*)@([^()\s]+)", key)
-            if not m:
-                # Fallback: name/version (old pnpm)
-                parts = key.rsplit("/", 1)
-                if len(parts) == 2:
-                    name, version = parts[0], parts[1]
+        by_key: dict[tuple[str, str], Package] = {}
+        for data in yaml.safe_load_all(read_text_limited(lock_file)):
+            if data is None:
+                continue
+            document_packages = _pnpm_document_packages(directory, lock_file, data)
+            for package in document_packages:
+                key = (package.name, package.version)
+                if key not in by_key:
+                    packages.append(package)
+                    by_key[key] = package
                 else:
-                    continue
-            else:
-                name, version = m.group(1), m.group(2)
-            name = name.strip()
-            version = version.strip()
-            if name and version:
-                packages.append(
-                    Package(
-                        name=name,
-                        version=version,
-                        ecosystem="npm",
-                        purl=f"pkg:npm/{name}@{version}",
-                        is_direct=False,  # pnpm lock is flat; all entries are resolved
-                    )
-                )
+                    existing = by_key[key]
+                    existing.version_evidence.extend(e for e in package.version_evidence if e not in existing.version_evidence)
+                    if existing.parent_package != package.parent_package:
+                        existing.parent_package = None
+                    if package.is_direct is True:
+                        existing.is_direct = True
+                        existing.dependency_depth = 0
+                        existing.dependency_scope = package.dependency_scope
     except Exception as exc:
         logger.debug("Failed to parse pnpm-lock.yaml at %s: %s", lock_file, exc)
         record_manifest_parse_warning(
@@ -628,84 +551,29 @@ def parse_pnpm_lock(directory: Path) -> list[Package]:
     return packages
 
 
-def parse_bun_packages(directory: Path) -> list[Package]:
-    """Parse packages from bun.lock (text format, Bun 1.2+) or fall back gracefully.
-
-    Bun uses a binary ``bun.lockb`` that cannot be read without the Bun
-    runtime.  Bun 1.2+ also writes a text ``bun.lock`` (YAML-like format)
-    which we prefer.  If only the binary lock exists we log a debug message
-    and return an empty list rather than crashing.
-
-    ``bun.lock`` format::
-
-        lockfileVersion: 0
-        packages:
-          "react@19.0.0":
-            resolution: {integrity: sha512-...}
-        dependencies:
-          "react": "19.0.0"
-        devDependencies:
-          "@types/node": "22.0.0"
-
-    We parse the ``dependencies`` and ``devDependencies`` sections by looking
-    for quoted ``"name": "version"`` pairs.  The ``packages:`` metadata block
-    is skipped.
-    """
-    bun_lock = directory / "bun.lock"
-    bun_lockb = directory / "bun.lockb"
-
-    if not bun_lock.exists():
-        if bun_lockb.exists():
-            logger.debug(
-                "bun.lockb found at %s but binary format is unreadable; run 'bun install' with Bun 1.2+ to generate bun.lock",
-                bun_lockb,
-            )
-        return []
-
+def _pnpm_document_packages(directory: Path, lock_file: Path, data: dict) -> list[Package]:
+    """Resolve topology within its own YAML document before joining inventory."""
+    lockfile_version = lockfile_major(data)
     packages: list[Package] = []
-    try:
-        content = read_text_limited(bun_lock, encoding="utf-8")
-        # State machine: track which top-level section we are in.
-        # We only care about "dependencies" and "devDependencies".
-        deps_sections = {"dependencies:", "devDependencies:"}
-        skip_sections = {"packages:", "patchedDependencies:", "workspaces:"}
-        in_deps = False
-
-        for raw_line in content.splitlines():
-            stripped = raw_line.strip()
-
-            # Detect section headers (no leading whitespace on section keys)
-            if not raw_line.startswith(" ") and not raw_line.startswith("\t"):
-                in_deps = stripped in deps_sections
-                if stripped in skip_sections:
-                    in_deps = False
-                continue
-
-            if not in_deps:
-                continue
-
-            # Match: "name": "version" — both quoted
-            bun_entry = re.match(r'^\s*"([^"]+)":\s*"([^"]+)"\s*$', raw_line)
-            if bun_entry:
-                pkg_name = bun_entry.group(1)
-                pkg_version = bun_entry.group(2)
-                packages.append(
-                    Package(
-                        name=pkg_name,
-                        version=pkg_version,
-                        ecosystem="npm",
-                        purl=_npm_purl(pkg_name, pkg_version),
-                        is_direct=True,
-                    )
-                )
-    except Exception as exc:
-        logger.debug("Failed to parse bun.lock at %s: %s", bun_lock, exc)
-        record_manifest_parse_warning(
-            ecosystem="npm",
-            path=str(bun_lock),
-            detail="bun.lock could not be read or parsed; Bun dependencies were not scanned",
+    seen: set[tuple[str, str]] = set()
+    for key in data.get("packages", {}) or {}:
+        parsed = parse_pnpm_key(key, lockfile_version)
+        if parsed is None or parsed in seen:
+            continue
+        seen.add(parsed)
+        name, version = parsed
+        packages.append(
+            Package(
+                name=name,
+                version=version,
+                ecosystem="npm",
+                purl=_npm_purl(name, version),
+                version_evidence=[{"type": "lockfile", "source_file": str(lock_file)}],
+                is_direct=None,
+                version_source="lockfile",
+            )
         )
-
+    pnpm_topology(directory, packages, data)
     return packages
 
 
@@ -725,17 +593,31 @@ def detect_npx_package(server: MCPServer) -> list[Package]:
             pinned_version = match.group(2)
             declared_version = pinned_version or "latest"
             is_floating = declared_version in {"latest", "*"}
+            exact_pin = npm_exact_version(declared_version)
             cached = _resolve_npx_cached_version(name) if is_floating else None
-            version = cached[0] if cached else declared_version
+            if cached:
+                version = cached[0]
+            elif exact_pin is not None:
+                version = exact_pin
+            elif declared_version == "latest":
+                version = "latest"
+            else:
+                version = "unknown"
             pkg = Package(
                 name=name,
                 version=version,
                 ecosystem="npm",
-                purl=_npm_purl(name, version),
+                purl=_npm_purl(name, version) if version != "unknown" else None,
                 is_direct=True,
             )
             pkg.declared_version = declared_version
-            if not is_floating:
+            if not is_floating and exact_pin is None:
+                # A range/tag argument (``pkg@^1.2.0``, ``pkg@next``) names no
+                # version; the registry range resolver selects one online.
+                pkg.version_confidence = "low"
+                pkg.floating_reference = True
+                pkg.floating_reference_reason = f"npx command declared a version range or tag ({declared_version}), not an exact pin"
+            elif not is_floating:
                 pkg.resolved_version = version
                 pkg.version_source = "command_pin"
                 pkg.version_confidence = "exact"
@@ -752,7 +634,7 @@ def detect_npx_package(server: MCPServer) -> list[Package]:
             else:
                 pkg.resolved_from_registry = True
                 pkg.version_source = "registry_fallback"
-                pkg.registry_version = declared_version
+                pkg.registry_version = declared_version if declared_version != "*" else None
                 pkg.floating_reference = True
                 pkg.floating_reference_reason = "npx command omitted an explicit package version"
             packages.append(pkg)

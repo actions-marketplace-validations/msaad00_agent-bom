@@ -74,7 +74,8 @@ def test_force_cancel_helper_has_bounded_grace_and_race_safe_fallback() -> None:
     assert "for attempt in 1 2 3 4 5" in helper
     assert 'gh run cancel "${RUN_ID}"' in helper
     assert "actions/runs/${RUN_ID}/force-cancel" in helper
-    assert helper.count('if [ "${status}" = "completed" ]') == 3
+    assert helper.count('if [ "${status}" = "completed" ]') == 2
+    assert helper.count("if wait_until_completed; then") == 2
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
@@ -109,6 +110,67 @@ exit 70
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+@pytest.mark.parametrize("stale_status", ["queued", "in_progress", "unknown"])
+def test_cancel_helper_accepts_completed_rejection_despite_stale_status(tmp_path: Path, stale_status: str) -> None:
+    bin_dir = _gh_stub(
+        tmp_path,
+        f"""#!/usr/bin/env bash
+if [ "$1 $2" = "run cancel" ]; then
+  echo "Cannot cancel a workflow run that is completed" >&2
+  exit 1
+fi
+if [ "$1 $2" = "run view" ]; then
+  echo {stale_status}
+  exit 0
+fi
+echo "unexpected escalation: $*" >&2
+exit 70
+""",
+    )
+    result = _run_cancel_helper(bin_dir)
+    assert result.returncode == 0, result.stderr
+    assert "requesting force-cancel" not in result.stdout
+    assert "unexpected escalation" not in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+def test_cancel_helper_waits_out_a_pending_cancellation_after_force_cancel_409(tmp_path: Path) -> None:
+    """The accepted cancel is still winding down: force-cancel gets 409 and status lags.
+
+    Replays a real recovery run where the superseded run completed as cancelled
+    within a second, yet the helper failed on a stale in_progress read.
+    """
+    counter = tmp_path / "views"
+    bin_dir = _gh_stub(
+        tmp_path,
+        f"""#!/usr/bin/env bash
+if [ "$1 $2" = "run cancel" ]; then
+  echo "Request to cancel workflow 12345 submitted."
+  exit 0
+fi
+if [ "$1 $2" = "run view" ]; then
+  n=$(( $(cat {counter} 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > {counter}
+  if [ "$n" -le 6 ]; then echo in_progress; else echo completed; fi
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  echo "gh: Cannot cancel a workflow run that is not in progress. (HTTP 409)" >&2
+  exit 1
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 70
+""",
+    )
+
+    result = _run_cancel_helper(bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert "requesting force-cancel" in result.stdout
+    assert "failed to cancel" not in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
 def test_cancel_helper_still_fails_when_run_stays_active(tmp_path: Path) -> None:
     """A rejected cancel on a still-running workflow must not be swallowed."""
     bin_dir = _gh_stub(
@@ -138,7 +200,7 @@ exit 70
 
 
 def test_recovery_required_checks_match_branch_protection() -> None:
-    canonical = "Lint and Type Check,Test (Python 3.13),Build Package,Security Scan,CodeQL"
+    canonical = "Lint and Type Check,Test (Python 3.13),Build Package,Security Scan,CodeQL,Version Alignment,Dependency Review,UI Validate"
     paths = (
         ROOT / "scripts" / "dispatch_required_ci.sh",
         ROOT / "scripts" / "retrigger_stranded_pr.sh",
@@ -158,3 +220,95 @@ def test_ci_runbook_documents_fallback_workflows() -> None:
     assert "`ci.yml`" in runbook
     assert "`pr-security-gate.yml`" in runbook
     assert "`codeql.yml`" in runbook
+
+
+def test_merge_queue_check_reads_live_protection_and_workflow_state(tmp_path: Path) -> None:
+    bin_dir = _gh_stub(
+        tmp_path,
+        """#!/usr/bin/env bash
+case "$1 $2" in
+  'api repos/owner/repo/rules/branches/main') echo '[]' ;;
+  'api repos/owner/repo/branches/main/protection')
+    case "$*" in
+      *contexts*) echo '{"strict":false,"contexts":["Test (Python 3.13)"]}' ;;
+      *) echo '["required_status_checks"]' ;;
+    esac ;;
+  'api repos/owner/repo/actions/workflows/auto-retrigger-stranded.yml') echo '  state=active' ;;
+  *) echo 'unsupported gh invocation' >&2; exit 70 ;;
+esac
+""",
+    )
+    env = {**os.environ, "GH_REPO": "owner/repo", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "enable_merge_queue.sh"), "--check"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert '"strict":false' in result.stdout
+    assert '"Test (Python 3.13)"' in result.stdout
+    assert "state=active" in result.stdout
+    assert "workflow not present" not in result.stdout
+
+
+@pytest.mark.parametrize("script", ["dispatch_required_ci.sh", "retrigger_stranded_pr.sh"])
+@pytest.mark.parametrize("context", ["UI Validate", "Version Alignment"])
+@pytest.mark.parametrize("conclusion", ["skipped", "failure"])
+def test_path_gated_checks_do_not_retrigger(tmp_path: Path, script: str, context: str, conclusion: str) -> None:
+    import json
+
+    check = json.dumps([{"name": context, "status": "completed", "conclusion": conclusion}])
+    stub = """#!/usr/bin/env bash
+case "$*" in
+  'pr view '*) echo '{"isDraft":false,"isCrossRepository":false,"headRepositoryOwner":{"login":"owner"},
+"headRefName":"topic","headRefOid":"head","baseRefName":"main"}' ;;
+  *'/pulls/1 '*) echo head ;;
+  *'/git/ref/heads/main '*) echo base ;;
+  *'/compare/'*) echo 0 ;;
+  *'/commits/head/check-runs'*) echo 'CHECK_JSON' ;;
+  *'actions/runs?head_sha='*) echo 0 ;;
+  *'actions/runs'*) echo '{"workflow_runs":[]}' ;;
+  *) echo "unexpected mutation: $*" >&2; exit 70 ;;
+esac
+""".replace("CHECK_JSON", check)
+    bin_dir = _gh_stub(tmp_path, stub)
+    env = {**os.environ, "GH_REPO": "owner/repo", "REQUIRED_CHECKS": context, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(["bash", str(ROOT / "scripts" / script), "1"], capture_output=True, text=True, env=env, timeout=15)
+    assert result.returncode == 0, result.stderr
+    if conclusion == "failure":
+        assert "required check(s) failed" in result.stdout
+    else:
+        assert "No fallback dispatch needed" in result.stdout or "No retrigger needed" in result.stdout
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
+def test_retrigger_cancels_only_queue_and_pr_events(tmp_path: Path, event: str) -> None:
+    import json
+
+    runs = json.dumps(
+        {"workflow_runs": [{"id": 12345, "name": "CI/CD Pipeline", "status": "in_progress", "head_sha": "old", "event": event}]}
+    )
+    stub = """#!/usr/bin/env bash
+case "$*" in
+  *'/pulls/1 '*) echo head ;;
+  *'/commits/head/check-runs'*) echo '[]' ;;
+  *'actions/runs?head_sha='*) echo 1 ;;
+  *'actions/runs'*) echo 'RUNS_JSON' ;;
+  'run cancel '*) echo cancelled ;;
+  'run view '*) echo completed ;;
+  *) echo "unexpected invocation: $*" >&2; exit 70 ;;
+esac
+""".replace("RUNS_JSON", runs)
+    bin_dir = _gh_stub(tmp_path, stub)
+    env = {**os.environ, "GH_REPO": "owner/repo", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/retrigger_stranded_pr.sh"), "1"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert ("cancelling superseded" in result.stdout) == (event in {"pull_request", "merge_group"})

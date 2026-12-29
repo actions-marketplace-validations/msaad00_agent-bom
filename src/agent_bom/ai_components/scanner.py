@@ -18,11 +18,14 @@ import logging
 import os
 from pathlib import Path
 
+from agent_bom.ai_components.eval_suites import scan_eval_suites
+from agent_bom.ai_components.local_shadow import declared_python_packages, is_sdk_import
 from agent_bom.ai_components.models import (
     AIComponent,
     AIComponentReport,
     AIComponentSeverity,
     AIComponentType,
+    SDKPattern,
 )
 from agent_bom.ai_components.patterns import (
     API_KEY_PATTERNS,
@@ -32,6 +35,10 @@ from agent_bom.ai_components.patterns import (
     MODEL_PATTERNS,
     SDK_PATTERNS_BY_LANGUAGE,
 )
+from agent_bom.core import regex_prefilter
+from agent_bom.core.scan_budget import budget_stop_detail, current_source_budget
+from agent_bom.scanners.secret_lines import is_placeholder_value
+from agent_bom.scanners.state import record_coverage_warning
 from agent_bom.traversal import is_nested_worktree_root
 
 logger = logging.getLogger(__name__)
@@ -96,7 +103,9 @@ def scan_source(
         if root.is_file():
             _scan_file(root, root.parent, report, manifest_pkgs, seen_keys)
         elif root.is_dir():
-            _walk_directory(root, report, manifest_pkgs, seen_keys)
+            # Shadow checks need the project's own declarations even when the
+            # caller passed none; the manifest set is only for shadow-AI flags.
+            _walk_directory(root, report, manifest_pkgs, seen_keys, manifest_pkgs | declared_python_packages(root))
         else:
             report.warnings.append(f"Path not found: {root}")
 
@@ -105,8 +114,16 @@ def scan_source(
     report.deprecated_models = [c for c in report.components if c.component_type == AIComponentType.DEPRECATED_MODEL]
     report.api_keys = [c for c in report.components if c.component_type == AIComponentType.API_KEY]
     report.framework_agents = _scan_framework_relationships(*paths)
+    _scan_eval_suites(report, *paths)
 
     return report
+
+
+def _scan_eval_suites(report: AIComponentReport, *paths: str | Path) -> None:
+    """Read eval suites over the same paths and link them to the agents just found; never runs them."""
+    result = scan_eval_suites(*paths, framework_agents=report.framework_agents)
+    report.eval_suites = [suite.to_dict() for suite in result.suites]
+    report.eval_coverage = result.coverage
 
 
 def _scan_framework_relationships(*paths: str | Path) -> list[dict]:
@@ -119,27 +136,60 @@ def _scan_framework_relationships(*paths: str | Path) -> list[dict]:
     return [agent.to_dict() for agent in scan_framework_agents(*paths)]
 
 
+def _ai_budget_exhausted(report: AIComponentReport) -> bool:
+    """True once a default ``scan`` has read its AI-component file budget; records the gap once."""
+    budget = current_source_budget()
+    if budget is None or report.files_scanned < budget.ai_component_files:
+        return False
+    detail = budget_stop_detail("AI-component scan", report.files_scanned)
+    if detail not in report.warnings:
+        report.warnings.append(detail)
+        record_coverage_warning(
+            {
+                "ecosystem": "ai-components",
+                "release": "ai-components:file-budget",
+                "reason": "source_file_limit",
+                "detail": detail,
+                "package_count": 0,
+                "advisory_rows": 0,
+            }
+        )
+    return True
+
+
 def _walk_directory(
     root: Path,
     report: AIComponentReport,
     manifest_pkgs: set[str],
     seen_keys: set[str],
+    declared: frozenset[str] | set[str] = frozenset(),
 ) -> None:
     """Walk directory tree, scanning source files."""
     for dirpath, dirnames, filenames in os.walk(root):
-        # Prune skip directories in-place
+        # Prune skip directories in-place; sorted so a budget stop is deterministic.
         dirnames[:] = [
             d
-            for d in dirnames
+            for d in sorted(dirnames)
             if d not in _SKIP_DIRS
             and not d.endswith(".egg-info")
             # A linked worktree is a second copy of the project.
             and not is_nested_worktree_root(Path(dirpath) / d)
         ]
 
-        for filename in filenames:
+        for filename in sorted(filenames):
+            if _ai_budget_exhausted(report):
+                return
             filepath = Path(dirpath) / filename
-            _scan_file(filepath, root, report, manifest_pkgs, seen_keys)
+            _scan_file(filepath, root, report, manifest_pkgs, seen_keys, declared)
+
+
+def _applicable_sdk_patterns(language: str, filepath: Path, root: Path, declared: frozenset[str]) -> list[SDKPattern]:
+    """SDK patterns for ``language`` minus those whose import root is a module the project ships itself."""
+    return [
+        pattern
+        for pattern in SDK_PATTERNS_BY_LANGUAGE.get(language, [])
+        if not pattern.import_root or is_sdk_import(pattern.import_root, (pattern.package_name,), filepath, root, declared)
+    ]
 
 
 def _scan_file(
@@ -148,10 +198,10 @@ def _scan_file(
     report: AIComponentReport,
     manifest_pkgs: set[str],
     seen_keys: set[str],
+    declared: frozenset[str] | set[str] = frozenset(),
 ) -> None:
     """Scan a single source file for AI components."""
-    ext = filepath.suffix.lower()
-    language = EXTENSION_TO_LANGUAGE.get(ext)
+    language = EXTENSION_TO_LANGUAGE.get(filepath.suffix.lower())
     if not language:
         return
 
@@ -172,9 +222,9 @@ def _scan_file(
     rel_path = str(filepath.relative_to(root)) if filepath.is_relative_to(root) else str(filepath)
 
     # 1. SDK import detection
-    sdk_patterns = SDK_PATTERNS_BY_LANGUAGE.get(language, [])
-    for pattern in sdk_patterns:
-        for match in pattern.regex.finditer(content):
+    view = regex_prefilter.ContentView(content)
+    for pattern in _applicable_sdk_patterns(language, filepath, root, frozenset(declared)):
+        for match in regex_prefilter.finditer(pattern.regex, view):
             # Line number: count newlines before the actual content (not the leading \n in the regex)
             match_text = match.group(0)
             offset = match.start() + len(match_text) - len(match_text.lstrip("\n"))
@@ -202,7 +252,7 @@ def _scan_file(
 
     # 2. Model string references (all languages)
     for model_pat in MODEL_PATTERNS:
-        for match in model_pat.regex.finditer(content):
+        for match in regex_prefilter.finditer(model_pat.regex, view):
             model_name = match.group(0)
             line_num = content[: match.start()].count("\n") + 1
             dedup_key = f"{rel_path}:{line_num}:model:{model_name}"
@@ -224,7 +274,7 @@ def _scan_file(
 
     # 3. Deprecated model detection (all languages)
     for dep_pat in DEPRECATED_MODEL_PATTERNS:
-        for match in dep_pat.regex.finditer(content):
+        for match in regex_prefilter.finditer(dep_pat.regex, view):
             model_name = match.group(0)
             line_num = content[: match.start()].count("\n") + 1
             dedup_key = f"{rel_path}:{line_num}:deprecated:{model_name}"
@@ -246,10 +296,43 @@ def _scan_file(
             )
             report.components.append(comp)
 
-    # 4. API key detection (all languages)
+    _scan_api_keys(content, view, language, rel_path, report, seen_keys)
+
+    # 5. Invisible Unicode detection (GlassWorm / supply-chain attack vectors)
+    for unicode_pat in INVISIBLE_UNICODE_PATTERNS:
+        for match in regex_prefilter.finditer(unicode_pat.regex, view):
+            line_num = content[: match.start()].count("\n") + 1
+            dedup_key = f"{rel_path}:{line_num}:unicode:{unicode_pat.name}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            comp = AIComponent(
+                component_type=AIComponentType.INVISIBLE_UNICODE,
+                name=unicode_pat.name,
+                language=language,
+                file_path=rel_path,
+                line_number=line_num,
+                matched_text=f"<{unicode_pat.name}>",  # don't store invisible chars
+                severity=unicode_pat.severity,
+                description=unicode_pat.description,
+            )
+            report.components.append(comp)
+
+
+def _scan_api_keys(
+    content: str,
+    view: regex_prefilter.ContentView,
+    language: str,
+    rel_path: str,
+    report: AIComponentReport,
+    seen_keys: set[str],
+) -> None:
     for key_pat in API_KEY_PATTERNS:
-        for match in key_pat.regex.finditer(content):
+        for match in regex_prefilter.finditer(key_pat.regex, view):
             key_value = match.group(1)
+            if is_placeholder_value(key_value):
+                continue
             line_num = content[: match.start()].count("\n") + 1
             # Mask the key for safe display
             masked = key_value[:8] + "..." + key_value[-4:] if len(key_value) > 12 else key_value[:4] + "..."
@@ -267,27 +350,6 @@ def _scan_file(
                 matched_text=masked,  # never store full key
                 severity=key_pat.severity,
                 description=key_pat.description,
-            )
-            report.components.append(comp)
-
-    # 5. Invisible Unicode detection (GlassWorm / supply-chain attack vectors)
-    for unicode_pat in INVISIBLE_UNICODE_PATTERNS:
-        for match in unicode_pat.regex.finditer(content):
-            line_num = content[: match.start()].count("\n") + 1
-            dedup_key = f"{rel_path}:{line_num}:unicode:{unicode_pat.name}"
-            if dedup_key in seen_keys:
-                continue
-            seen_keys.add(dedup_key)
-
-            comp = AIComponent(
-                component_type=AIComponentType.INVISIBLE_UNICODE,
-                name=unicode_pat.name,
-                language=language,
-                file_path=rel_path,
-                line_number=line_num,
-                matched_text=f"<{unicode_pat.name}>",  # don't store invisible chars
-                severity=unicode_pat.severity,
-                description=unicode_pat.description,
             )
             report.components.append(comp)
 

@@ -14,6 +14,8 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers import algorithms
 from cryptography.hazmat.primitives.cmac import CMAC
 
+from agent_bom.core.settings import env_bool
+
 _logger = logging.getLogger(__name__)
 _AUDIT_CHAIN_EPHEMERAL_KEY: bytes | None = None
 
@@ -21,7 +23,7 @@ CHAIN_KEY_SIDECAR_SUFFIX = ".chain-key"
 
 
 def _env_truthy(name: str) -> bool:
-    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+    return env_bool(name, False, on_invalid="default")
 
 
 def _split_hmac_keys(configured: str) -> list[bytes]:
@@ -180,7 +182,7 @@ def verify_audit_jsonl_chain(log_path: Path, *, max_lines: int = 50_000) -> dict
     algorithms_seen: set[str] = set()
 
     try:
-        lines = log_path.read_text().splitlines()
+        lines = log_path.read_text(encoding="utf-8").splitlines()
     except OSError:
         _logger.warning("Failed to read runtime audit log: %s", log_path, exc_info=True)
         return {

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -45,7 +44,9 @@ from agent_bom.runtime.incident_feedback import (
     RuntimeIncidentRecord,
     RuntimeIncidentSink,
 )
+from agent_bom.runtime.novel_tool import build_novel_tool_alert
 from agent_bom.security import sanitize_sensitive_payload, sanitize_text
+from agent_bom.storage import state_home
 
 logger = logging.getLogger(__name__)
 
@@ -267,14 +268,11 @@ class ProtectionEngine:
             threat-level escalation, kill-switch capability).
         correlation_window: Seconds to correlate alerts across detectors (default 30s).
         block_on_critical: Auto-block tool calls when threat level reaches CRITICAL.
+        server_id: Stable, caller-scoped server identity for drift persistence.
+            Omit to keep the tool baseline in memory for this engine only.
 
-    Typical lifecycle::
-
-        engine = ProtectionEngine(dispatcher, shield=True)
-        engine.start()
-        alerts = await engine.process_tool_call("read_file", {"path": "/etc/passwd"})
-        assessment = engine.assess_threat()  # deep defense assessment
-        engine.stop()
+    Call ``start()`` before processing tool traffic and ``stop()`` on shutdown.
+    ``assess_threat()`` returns the current deep-defense assessment.
     """
 
     def __init__(
@@ -285,8 +283,9 @@ class ProtectionEngine:
         correlation_window: float = 30.0,
         block_on_critical: bool = True,
         feedback_sink: RuntimeIncidentSink | str | None = None,
+        server_id: str | None = None,
     ) -> None:
-        self.drift_detector = ToolDriftDetector(restore=shield)
+        self.drift_detector = ToolDriftDetector(restore=shield, server_id=server_id)
         self.arg_analyzer = ArgumentAnalyzer()
         self.cred_detector = CredentialLeakDetector()
         self.rate_tracker = RateLimitTracker()
@@ -324,7 +323,7 @@ class ProtectionEngine:
     @staticmethod
     def _state_path() -> Path:
         """Path to the persistent kill-switch state file."""
-        state_dir = Path(os.environ.get("AGENT_BOM_STATE_DIR", Path.home() / ".agent-bom"))
+        state_dir = state_home.state_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
         return state_dir / "killswitch.json"
 
@@ -338,7 +337,7 @@ class ProtectionEngine:
             }
             path = self._state_path()
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
+            tmp.write_text(json.dumps(state), encoding="utf-8")
             tmp.replace(path)  # atomic
         except OSError:
             logger.debug("Could not persist kill-switch state (non-fatal)")
@@ -349,7 +348,7 @@ class ProtectionEngine:
             path = self._state_path()
             if not path.exists():
                 return
-            state = json.loads(path.read_text())
+            state = json.loads(path.read_text(encoding="utf-8"))
             if state.get("blocked"):
                 self._blocked = True
                 self._threat_level = ThreatLevel(state.get("threat_level", ThreatLevel.CRITICAL.value))
@@ -751,11 +750,8 @@ class ProtectionEngine:
         """
         self._stats.tool_calls_analyzed += 1
         self._record_tool_call_graph(tool_name, arguments, agent_id)
-
-        # Cross-agent correlation: record every call for lateral movement detection
-        if agent_id:
-            self._correlator.record_call(agent_id, tool_name, time.time())
-
+        # Cross-agent correlation: lateral movement plus per-agent novel-tool detection.
+        novel_tool = self._correlator.record_call(agent_id, tool_name, time.time()) if agent_id else None
         # Deep defense: check kill-switch before processing
         if self._shield:
             block_alerts = self._check_blocked(tool_name)
@@ -777,6 +773,8 @@ class ProtectionEngine:
                 return block_alerts
 
         all_alerts: list[dict] = []
+        if novel_tool:
+            all_alerts.append(build_novel_tool_alert(novel_tool))
 
         # Argument analysis — shell injection, path traversal, etc.
         arg_alerts = self.arg_analyzer.check(tool_name, arguments)

@@ -14,7 +14,9 @@ from agent_bom.api.audit_log import (
     AuditEntry,
     _AuditChainCheckpoint,
     _verify_audit_chain_with_checkpoint,
+    require_verification_budget,
 )
+from agent_bom.api.storage.audit_schema import AUDIT_FORK_GUARD_INDEX, ensure_audit_fork_guard
 from agent_bom.api.storage_schema import ensure_postgres_schema_version
 from agent_bom.baseline import TrendPoint
 from agent_bom.security import sanitize_error
@@ -60,7 +62,7 @@ def _tenant_scope(tenant_id: str | None) -> Iterator[None]:
 
 # Name of the per-tenant chain-head uniqueness guard. A concurrent fork violates
 # it (SQLSTATE 23505), which `append` catches to re-read the head and re-link.
-_AUDIT_FORK_GUARD_INDEX = "audit_log_team_prevsig_uniq"
+_AUDIT_FORK_GUARD_INDEX = AUDIT_FORK_GUARD_INDEX
 
 
 # Callers deliberately swallow audit failures so audit side effects never block
@@ -150,35 +152,14 @@ class PostgresAuditLog:
                 _ensure_tenant_rls(conn, "audit_log", "team_id")
                 _ensure_tenant_rls(conn, "audit_chain_checkpoint", "tenant_id")
                 conn.commit()
-        # Migration-owned deployments skip runtime DDL, but still need the
-        # fork guard and legacy checkpoint reconciliation.
+        # Verify migration-owned guards without requiring runtime DDL privileges;
+        # bootstrap installations may still create a missing index.
         self._ensure_fork_guard_index()
         self._hydrate_checkpoints()
 
     def _ensure_fork_guard_index(self) -> None:
-        """Serialize the hash chain at the DB via per-tenant head uniqueness.
-
-        ``UNIQUE (team_id, prev_signature)`` lets at most one row link to any
-        given predecessor (and exactly one genesis, ``prev_signature = ''``, per
-        tenant — the column is ``NOT NULL DEFAULT ''`` so no NULL defeats it), so
-        two writers across threadpool workers or ``uvicorn --workers N`` processes
-        cannot fork the chain: the loser's INSERT is rejected and retried against
-        the advanced head. Built defensively — pre-existing forks in older data
-        would fail index creation, so we log rather than refuse to start; appends
-        still retry, but forks cannot be rejected until the data is reconciled.
-        """
-        try:
-            with self._pool.connection() as conn:
-                conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {_AUDIT_FORK_GUARD_INDEX} ON audit_log (team_id, prev_signature)")
-                conn.commit()
-        except Exception:
-            logger.warning(
-                "Could not create audit_log fork-guard unique index %s "
-                "(pre-existing chain forks?); appends will retry but forks cannot "
-                "be rejected at the DB until the existing rows are reconciled",
-                _AUDIT_FORK_GUARD_INDEX,
-                exc_info=False,
-            )
+        """Verify the migrated guard or bootstrap a missing guard."""
+        ensure_audit_fork_guard(self._pool, logger)
 
     def _hydrate_checkpoints(self) -> None:
         # Enumerating DISTINCT team_id spans every tenant, which FORCE ROW LEVEL
@@ -257,27 +238,21 @@ class PostgresAuditLog:
         return _AuditChainCheckpoint(entry_count=int(row[0]), head_signature=str(row[1]))
 
     def _upsert_checkpoint(self, conn: Any, tenant_id: str, head_signature: str) -> None:
-        # First-seed entry_count is the tenant's TRUE audit_log row count, not a
-        # hardcoded 1: a legacy tenant whose rows predate its first checkpoint
-        # upsert (the migration-owned schema creates the table empty and never
-        # runs _hydrate_checkpoints) would otherwise seed entry_count=1 while N
-        # historical rows exist, so verify_integrity's truncation check
-        # (len(entries) == checkpoint.entry_count) under-counts until N further
-        # appends accrue (#4294). The COUNT runs in the SAME transaction as the
-        # audit_log INSERT that precedes it (so it includes the just-inserted
-        # row) and only on the INSERT branch; the steady-state ON CONFLICT path
-        # stays an O(1) increment, correct because each append adds exactly one
-        # row once the checkpoint is seeded true. A genuine genesis (0 prior
-        # rows) still seeds 1 — the just-inserted row.
+        # VALUES expressions run even when INSERT takes ON CONFLICT. Use the
+        # checkpoint's indexed count first so COALESCE skips the legacy history
+        # scan. Missing checkpoints still seed from the true count in this txn.
         conn.execute(
             """
             INSERT INTO audit_chain_checkpoint (tenant_id, entry_count, head_signature)
-            VALUES (%s, (SELECT COUNT(*) FROM audit_log WHERE team_id = %s), %s)
+            VALUES (%s, COALESCE(
+                (SELECT entry_count + 1 FROM audit_chain_checkpoint WHERE tenant_id = %s),
+                (SELECT COUNT(*) FROM audit_log WHERE team_id = %s)
+            ), %s)
             ON CONFLICT (tenant_id) DO UPDATE SET
                 entry_count = audit_chain_checkpoint.entry_count + 1,
                 head_signature = EXCLUDED.head_signature
             """,
-            (tenant_id, tenant_id, head_signature),
+            (tenant_id, tenant_id, tenant_id, head_signature),
         )
 
     def backfill_checkpoints(self) -> int:
@@ -420,7 +395,12 @@ class PostgresAuditLog:
                             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                             (f"audit_chain:{tenant_id}",),
                         )
-                        entry.prev_signature = self._chain_tip_signature_from_log_on_connection(conn, tenant_id)
+                        checkpoint = conn.execute(
+                            "SELECT entry_count, head_signature FROM audit_chain_checkpoint WHERE tenant_id = %s", (tenant_id,)
+                        ).fetchone()
+                        entry.prev_signature = (
+                            str(checkpoint[-1]) if checkpoint else self._chain_tip_signature_from_log_on_connection(conn, tenant_id)
+                        )
                         entry.sign()
                         conn.execute(
                             """INSERT INTO audit_log
@@ -496,7 +476,9 @@ class PostgresAuditLog:
                 for row in rows
             ]
 
-    def count(self, action: str | None = None, tenant_id: str | None = None) -> int:
+    def count(
+        self, action: str | None = None, tenant_id: str | None = None, *, resource: str | None = None, since: str | None = None
+    ) -> int:
         with _tenant_scope(tenant_id):
             sql = "SELECT COUNT(*) FROM audit_log"
             clauses: list[str] = []
@@ -507,6 +489,12 @@ class PostgresAuditLog:
             if action:
                 clauses.append("action = %s")
                 params.append(action)
+            if resource:
+                clauses.append("resource LIKE %s")
+                params.append(f"{resource}%")
+            if since:
+                clauses.append("timestamp >= %s")
+                params.append(since)
             if clauses:
                 sql += " WHERE " + " AND ".join(clauses)
             with _tenant_connection(self._pool) as conn:
@@ -575,11 +563,10 @@ class PostgresAuditLog:
 
     def verify_integrity(self, limit: int = 1000, tenant_id: str | None = None) -> tuple[int, int]:
         tenant_key = tenant_id or "default"
-        # One scope around all three reads: the count, the walk and the
-        # checkpoint must describe the same tenant, or the comparison between
-        # them is meaningless and reports a clean log as tampered.
+        # Count, walk and checkpoint must share one tenant scope, or a clean log can be reported as tampered.
         with _tenant_scope(tenant_id):
             total = self.count(tenant_id=tenant_id)
+            require_verification_budget(total, limit)
             fetch_limit = total if total else limit
             entries = self._list_entries_chronological(limit=fetch_limit, tenant_id=tenant_id)
             checkpoint = self._get_checkpoint(tenant_key)
@@ -595,7 +582,7 @@ class PostgresTrendStore:
 
     def _init_tables(self) -> None:
         with self._pool.connection() as conn:
-            if not ensure_postgres_schema_version(conn, "trend_history"):
+            if not ensure_postgres_schema_version(conn, "trend_history", version=3):
                 return
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS trend_history (
@@ -612,7 +599,9 @@ class PostgresTrendStore:
                     scan_id TEXT
                 )
             """)
+            conn.execute("ALTER TABLE trend_history ADD COLUMN IF NOT EXISTS kev_count INTEGER CHECK (kev_count >= 0)")
             conn.execute("ALTER TABLE trend_history ADD COLUMN IF NOT EXISTS scan_id TEXT")
+            conn.execute("ALTER TABLE trend_history ADD COLUMN IF NOT EXISTS comparison_metadata TEXT NOT NULL DEFAULT '{}'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_trend_history_team_ts ON trend_history(team_id, timestamp DESC)")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_trend_history_team_scan ON trend_history(team_id, scan_id) WHERE scan_id IS NOT NULL"
@@ -621,34 +610,39 @@ class PostgresTrendStore:
             conn.commit()
 
     def record(self, point: TrendPoint) -> None:
-        with _tenant_connection(self._pool) as conn:
-            conn.execute(
-                """INSERT INTO trend_history
-                   (timestamp, team_id, total_vulns, critical, high, medium, low, posture_score, posture_grade, scan_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (team_id, scan_id) WHERE scan_id IS NOT NULL DO UPDATE SET
-                     timestamp = EXCLUDED.timestamp,
-                     total_vulns = EXCLUDED.total_vulns,
-                     critical = EXCLUDED.critical,
-                     high = EXCLUDED.high,
-                     medium = EXCLUDED.medium,
-                     low = EXCLUDED.low,
-                     posture_score = EXCLUDED.posture_score,
-                     posture_grade = EXCLUDED.posture_grade""",
-                (
-                    point.timestamp,
-                    _current_tenant.get(),
-                    point.total_vulns,
-                    point.critical,
-                    point.high,
-                    point.medium,
-                    point.low,
-                    point.posture_score,
-                    point.posture_grade,
-                    point.scan_id,
-                ),
-            )
-            conn.commit()
+        token = _current_tenant.set(point.tenant_id)
+        try:
+            with _tenant_connection(self._pool) as conn:
+                conn.execute(
+                    """INSERT INTO trend_history
+                       (timestamp, team_id, total_vulns, critical, high, medium, low,
+                        posture_score, posture_grade, scan_id, comparison_metadata, kev_count)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (team_id, scan_id) WHERE scan_id IS NOT NULL DO UPDATE SET
+                         timestamp = EXCLUDED.timestamp, total_vulns = EXCLUDED.total_vulns,
+                         critical = EXCLUDED.critical, high = EXCLUDED.high,
+                         medium = EXCLUDED.medium, low = EXCLUDED.low,
+                         posture_score = EXCLUDED.posture_score, posture_grade = EXCLUDED.posture_grade,
+                         comparison_metadata = EXCLUDED.comparison_metadata,
+                         kev_count = EXCLUDED.kev_count""",
+                    (
+                        point.timestamp,
+                        _current_tenant.get(),
+                        point.total_vulns,
+                        point.critical,
+                        point.high,
+                        point.medium,
+                        point.low,
+                        point.posture_score,
+                        point.posture_grade,
+                        point.scan_id,
+                        json.dumps(point.comparison_metadata),
+                        point.kev_count,
+                    ),
+                )
+                conn.commit()
+        finally:
+            _current_tenant.reset(token)
 
     def get_history(self, limit: int = 30, tenant_id: str | None = None) -> list[TrendPoint]:
         token = None
@@ -657,7 +651,11 @@ class PostgresTrendStore:
         try:
             with _tenant_connection(self._pool) as conn:
                 rows = conn.execute(
-                    "SELECT timestamp, total_vulns, critical, high, medium, low, posture_score, posture_grade, scan_id "
+                    "SELECT timestamp, total_vulns, critical, high, medium, low, "
+                    "posture_score, posture_grade, scan_id, "
+                    "CASE WHEN SUM(octet_length(comparison_metadata)) OVER "
+                    "(ORDER BY timestamp DESC, id DESC ROWS UNBOUNDED PRECEDING) <= 16777216 "
+                    "THEN comparison_metadata ELSE '{\"history_processing_limit\":true}' END, kev_count "
                     "FROM trend_history ORDER BY timestamp DESC LIMIT %s",
                     (limit,),
                 ).fetchall()
@@ -676,6 +674,8 @@ class PostgresTrendStore:
                 posture_grade=row[7],
                 tenant_id=tenant_id or _current_tenant.get(),
                 scan_id=row[8] if len(row) > 8 else None,
+                comparison_metadata=json.loads(row[9]) if len(row) > 9 else {},
+                kev_count=row[10] if len(row) > 10 else None,
             )
             for row in rows
         ]

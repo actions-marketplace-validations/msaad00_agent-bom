@@ -14,8 +14,8 @@ from agent_bom.cloud.azure_cis_benchmark import (
     _check_2_2,
     _check_2_3,
     _check_3_1,
-    _check_3_2,
     _check_3_7,
+    _check_3_8,
     _check_3_10,
     _check_4_1_1,
     _check_4_2_1,
@@ -151,11 +151,11 @@ def test_exposed_internet_keyword():
 # ---------------------------------------------------------------------------
 
 
-def test_check_1_1_pass():
+def test_check_1_1_not_applicable():
     auth = MagicMock()
     auth.role_assignments.list_for_scope.return_value = []
     r = _check_1_1(auth, "sub-123")
-    assert r.status == CheckStatus.PASS
+    assert r.status == CheckStatus.NOT_APPLICABLE
 
 
 def test_check_1_1_error():
@@ -177,11 +177,11 @@ def test_check_1_1_with_owners():
     assert "Microsoft Graph" in r.evidence
 
 
-def test_check_1_2_pass():
+def test_check_1_2_not_applicable():
     auth = MagicMock()
     auth.role_assignments.list_for_scope.return_value = []
     r = _check_1_2(auth, "sub-123")
-    assert r.status == CheckStatus.PASS
+    assert r.status == CheckStatus.NOT_APPLICABLE
 
 
 def test_check_1_2_error():
@@ -258,21 +258,21 @@ def test_check_3_7_fail():
     assert r.status == CheckStatus.FAIL
 
 
-def test_check_3_2_pass():
+def test_check_3_8_pass():
     st = MagicMock()
     nr = SimpleNamespace(default_action="Deny")
     acct = SimpleNamespace(name="acct1", network_rule_set=nr)
     st.storage_accounts.list.return_value = [acct]
-    r = _check_3_2(st)
+    r = _check_3_8(st)
     assert r.status == CheckStatus.PASS
 
 
-def test_check_3_2_fail():
+def test_check_3_8_fail():
     st = MagicMock()
     nr = SimpleNamespace(default_action="Allow")
     acct = SimpleNamespace(name="acct1", network_rule_set=nr)
     st.storage_accounts.list.return_value = [acct]
-    r = _check_3_2(st)
+    r = _check_3_8(st)
     assert r.status == CheckStatus.FAIL
 
 
@@ -432,18 +432,18 @@ def test_check_6_1_fail():
     assert r.status == CheckStatus.FAIL
 
 
-def test_check_6_2_pass():
+def test_check_6_2_not_applicable():
     net = MagicMock()
     net.network_security_groups.list_all.return_value = []
     r = _check_6_2(net)
-    assert r.status == CheckStatus.PASS
+    assert r.status == CheckStatus.NOT_APPLICABLE
 
 
-def test_check_6_3_pass():
+def test_check_6_3_not_applicable():
     net = MagicMock()
     net.network_security_groups.list_all.return_value = []
     r = _check_6_3(net)
-    assert r.status == CheckStatus.PASS
+    assert r.status == CheckStatus.NOT_APPLICABLE
 
 
 def test_check_6_5_pass():

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 
 import pytest
 
 from agent_bom.graph.builder import build_unified_graph_from_report
+from tests.snowflake_fixture_helpers import _snowflake_facade_alias  # noqa: F401 - fixture
 
 
 # ── Graph ────────────────────────────────────────────────────────────────
@@ -41,7 +43,8 @@ def test_external_access_flagged() -> None:
     g, _ = _build()
     n = g.nodes["cloud_resource:snowflake:integration:UDF_EGRESS"]
     assert n.attributes["external_access"] is True
-    assert n.attributes["internet_exposed"] is True
+    assert n.attributes["outbound_access_configured"] is True
+    assert n.attributes["internet_exposed"] is None
 
 
 def test_security_integration_marks_federation() -> None:
@@ -51,7 +54,8 @@ def test_security_integration_marks_federation() -> None:
 
 def test_disabled_integration_not_internet_exposed() -> None:
     g, _ = _build()
-    assert g.nodes["cloud_resource:snowflake:integration:OLD_API"].attributes["internet_exposed"] is False
+    assert g.nodes["cloud_resource:snowflake:integration:OLD_API"].attributes["outbound_access_configured"] is False
+    assert g.nodes["cloud_resource:snowflake:integration:OLD_API"].attributes["internet_exposed"] is None
 
 
 def test_non_ok_payload_is_noop() -> None:
@@ -101,7 +105,7 @@ class _FakeConn:
 
 
 def test_discovery_parses_and_flags(monkeypatch) -> None:
-    from agent_bom.cloud import snowflake as sf
+    sf = importlib.import_module("agent_bom.cloud.snowflake")
 
     monkeypatch.setattr(sf, "_get_connection", lambda *a, **k: _FakeConn())
     monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "acct1")
@@ -114,7 +118,33 @@ def test_discovery_parses_and_flags(monkeypatch) -> None:
 
 
 def test_no_account_is_graceful(monkeypatch) -> None:
-    from agent_bom.cloud import snowflake as sf
+    sf = importlib.import_module("agent_bom.cloud.snowflake")
 
     monkeypatch.delenv("SNOWFLAKE_ACCOUNT", raising=False)
     assert sf.discover_snowflake_integrations()["status"] == "no_account"
+
+
+@pytest.mark.parametrize("raw,expected", [("true", True), ("false", False), ("unknown", None), (None, None)])
+def test_show_integrations_enabled_receipt_reaches_graph_without_unknown_coercion(monkeypatch, raw, expected):
+    sf = importlib.import_module("agent_bom.cloud.snowflake")
+
+    original_execute = _FakeCursor.execute
+
+    def execute(cursor, sql, *args, **kwargs):
+        original_execute(cursor, sql, *args, **kwargs)
+        if "SHOW INTEGRATIONS" in sql:
+            cursor._rows = [("UDF_EGRESS", "EXTERNAL_ACCESS", "EXTERNAL_ACCESS", raw, "")]
+
+    monkeypatch.setattr(_FakeCursor, "execute", execute)
+    monkeypatch.setattr(sf, "_get_connection", lambda *a, **k: _FakeConn())
+    out = sf.discover_snowflake_integrations(account="acct1")
+    integration = out["integrations"][0]
+    assert integration["enabled"] is expected
+    assert integration["enabled_evidence"] == {"source": "SHOW INTEGRATIONS", "recorded": True, "value": raw}
+    assert bool(out["findings"]) is (expected is True)
+    graph = build_unified_graph_from_report({"snowflake_integrations": out})
+    attrs = graph.nodes["cloud_resource:snowflake:integration:UDF_EGRESS"].attributes
+    assert attrs["enabled"] is expected
+    assert attrs["outbound_access_configured"] is expected
+    assert attrs["internet_exposed"] is None
+    assert attrs["integration_evidence"]["enabled_observation"] == integration["enabled_evidence"]

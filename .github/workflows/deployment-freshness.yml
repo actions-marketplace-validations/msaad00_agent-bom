@@ -1,28 +1,31 @@
 name: Deployment Freshness
 
 # Checks that the protected Railway surface serves the exact latest release
-# version and MCP tool-schema inventory, and that
-# the Smithery catalog listing is live with a non-empty tool inventory. Runs
+# version and MCP tool-schema inventory. Records Smithery provider retirement. Runs
 # daily and on-demand. Opens an issue if stale or misconfigured.
 #
-# No hosted-demo probe here. The public demo IS ours (Cloud Run, see
-# demo-deploy-cloudrun.yml), but its freshness is gated at deploy time: that
-# workflow asserts the served version matches the image it just pushed and that
-# the seeded estate is non-empty, and it fails the deploy otherwise. Its URL is
-# also not a repo-level configured surface, so there is nothing for this daily
-# probe to resolve. If the demo ever needs continuous monitoring rather than
-# deploy-time verification, add it here rather than assuming it is covered.
+# The public sample demo is static GitHub Pages content. docs-build.yml runs
+# its fixture, leak and browser checks; docs.yml owns its Pages deployment.
+# This workflow continues to verify the separate authenticated MCP service.
 
 on:
   schedule:
     - cron: "0 8 * * *"  # daily at 08:00 UTC
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Deploy MCP SSE"]
+    types: [completed]
+
+concurrency:
+  group: deployment-freshness-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   check:
+    if: ${{ github.event_name != 'workflow_run' || contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -51,7 +54,7 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           METRICS_JSON=$(git show "${RELEASE_SHA}:docs/PRODUCT_METRICS.json")
           METRICS_VERSION=$(echo "$METRICS_JSON" | jq -er '.version')
-          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er 'first(.metrics[] | select(.name == "MCP tools") | .value)')
+          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er '(first(.metrics[] | select(.name == "MCP default tools") | .value) // first(.metrics[] | select(.name == "MCP tools") | .value))')
           if [ "$METRICS_VERSION" != "$VERSION" ]; then
             echo "::error::Published release metrics version $METRICS_VERSION does not match $VERSION"
             exit 1
@@ -67,6 +70,24 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Expected published contract: v${VERSION}, ${TOOL_COUNT} MCP tools"
 
+      # An OAuth deployment registers only the read-only subset of the default
+      # profile. The published release's own registration filter derives that
+      # subset inside the isolated install, so the expectation cannot drift.
+      - name: Export exact published release schemas
+        run: |
+          set -euo pipefail
+          python3 scripts/check_glama_listing.py \
+            --write-tool-names /tmp/deployment-expected-tool-names.json \
+            --git-ref "${{ steps.expected.outputs.release_sha }}"
+          git show "${{ steps.expected.outputs.release_sha }}:uv.lock" > "$RUNNER_TEMP/release.lock"
+          python3 scripts/export_release_mcp_contract.py \
+            --release-lock "$RUNNER_TEMP/release.lock" \
+            --expected "${{ steps.expected.outputs.version }}" \
+            --expected-tool-names-file /tmp/deployment-expected-tool-names.json \
+            --out /tmp/deployment-expected-tool-contract.json \
+            --read-only-out /tmp/deployment-expected-read-only-tool-contract.json \
+            --read-only-names-out /tmp/deployment-expected-read-only-tool-names.json
+
       - name: Check Railway deployment
         shell: bash
         id: railway
@@ -74,231 +95,183 @@ jobs:
         env:
           RAILWAY_MCP_URL: ${{ vars.RAILWAY_MCP_URL }}
           RAILWAY_MCP_BEARER_TOKEN: ${{ secrets.RAILWAY_MCP_BEARER_TOKEN }}
+          MCP_PROBE_OAUTH_ISSUER: ${{ vars.MCP_PROBE_OAUTH_ISSUER }}
+          MCP_PROBE_OAUTH_TOKEN_URL: ${{ vars.MCP_PROBE_OAUTH_TOKEN_URL }}
+          MCP_PROBE_OAUTH_AUDIENCE: ${{ vars.MCP_PROBE_OAUTH_AUDIENCE }}
+          MCP_PROBE_OAUTH_CLIENT_ID: ${{ vars.MCP_PROBE_OAUTH_CLIENT_ID }}
+          MCP_PROBE_OAUTH_CLIENT_SECRET: ${{ secrets.MCP_PROBE_OAUTH_CLIENT_SECRET }}
         run: |
           set -euo pipefail
+          echo "probe_failed=true" >> "$GITHUB_OUTPUT"
           DEPLOY_URL="${RAILWAY_MCP_URL:-https://agent-bom-mcp.up.railway.app}"
-          if RESPONSE=$(PYTHONPATH=src python3 -m agent_bom.deployment_probe \
+          if RESPONSE=$(PYTHONPATH=src python3 scripts/deploy/probe_with_oauth.py -- \
             --base-url "$DEPLOY_URL" \
-            --bearer-token "${RAILWAY_MCP_BEARER_TOKEN:-}" \
-            --server-card \
+            --server-card --require-mcp-auth \
             --expected-version "${{ steps.expected.outputs.version }}" \
-            --expected-tool-count "${{ steps.expected.outputs.tool_count }}" \
+            --expected-tool-names-file /tmp/deployment-expected-tool-names.json \
+            --expected-read-only-tool-names-file /tmp/deployment-expected-read-only-tool-names.json \
             --attempts 3 \
             --backoff-seconds 5 \
             --timeout 15); then
             DEPLOYED=$(echo "$RESPONSE" | jq -er '.serverInfo.version')
             TOOL_COUNT=$(echo "$RESPONSE" | jq -er '.tools | length')
+            EXPECTED_CONTRACT=/tmp/deployment-expected-tool-contract.json
+            if echo "$RESPONSE" | jq -e '(.authentication.schemes // []) | index("oauth2") != null' >/dev/null; then
+              EXPECTED_CONTRACT=/tmp/deployment-expected-read-only-tool-contract.json
+            fi
+            echo "$RESPONSE" | jq -S '[.tools[] | {name, inputSchema}] | sort_by(.name)' > /tmp/railway-actual-tool-contract.json
+            if ! python3 scripts/check_surface_freshness.py \
+              --compare-tool-contract-files "$EXPECTED_CONTRACT" /tmp/railway-actual-tool-contract.json; then
+              {
+                echo "railway_version=$DEPLOYED (schema drift)"
+                echo "tool_count=$TOOL_COUNT"
+              } >> "$GITHUB_OUTPUT"
+              echo "::warning::Railway schemas differ from the published release; reconcile the deployed artifact"
+              exit 0
+            fi
           else
             {
               echo "railway_version=unreachable"
               echo "tool_count=unknown"
               echo "probe_failed=true"
             } >> "$GITHUB_OUTPUT"
-            echo "::warning::Railway server card does not match the latest published release contract"
+            echo "::warning::Railway authenticated MCP or published contract check failed"
             exit 0
           fi
           {
+            echo "probe_failed=false"
             echo "railway_version=$DEPLOYED"
             echo "tool_count=$TOOL_COUNT"
           } >> "$GITHUB_OUTPUT"
           echo "Railway contract: v${DEPLOYED}, ${TOOL_COUNT} tools"
 
-      - name: Check Smithery catalog listing
+      - name: Record Smithery provider retirement
         shell: bash
         id: public
         continue-on-error: true
         env:
           SMITHERY_SERVER_QUALIFIED_NAME: ${{ vars.SMITHERY_SERVER_QUALIFIED_NAME }}
+          SMITHERY_MCP_URL: ${{ vars.SMITHERY_MCP_URL }}
+          EXPECTED_TOOL_COUNT: ${{ steps.expected.outputs.tool_count }}
         run: |
-          QUALIFIED_NAME="${SMITHERY_SERVER_QUALIFIED_NAME:-agent-bom/agent-bom}"
-          RESPONSE=$(python3 - <<'PY'
-          import json
-          import os
-          import sys
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-
-          name = os.environ.get("SMITHERY_SERVER_QUALIFIED_NAME") or "agent-bom/agent-bom"
-          if "/" not in name:
-              print(json.dumps({"error": f"invalid Smithery qualified name: {name!r}"}))
-              sys.exit(1)
-          namespace, server = name.split("/", 1)
-          url = "https://api.smithery.ai/servers/" + urllib.parse.quote(namespace, safe="") + "/" + urllib.parse.quote(server, safe="")
-          req = urllib.request.Request(
-              url,
-              headers={"Accept": "application/json", "User-Agent": "agent-bom-deployment-freshness"},
-          )
-          try:
-              with urllib.request.urlopen(req, timeout=15) as response:
-                  data = json.loads(response.read().decode("utf-8", errors="replace"))
-          except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-              print(json.dumps({"error": str(exc), "url": url}))
-              sys.exit(1)
-          tools = data.get("tools") if isinstance(data.get("tools"), list) else []
-          print(json.dumps({
-              "qualified_name": data.get("qualifiedName"),
-              "remote": bool(data.get("remote")),
-              "deployment_url": data.get("deploymentUrl") or "",
-              "tool_count": len(tools),
-          }, separators=(",", ":")))
-          PY
-          ) || {
-            {
-              echo "public_version=unreachable"
-              echo "tool_count=unknown"
-              echo "auth_required=smithery-oauth"
-              echo "probe_failed=true"
-            } >> "$GITHUB_OUTPUT"
-            echo "::warning::Could not verify Smithery catalog listing"
-            exit 0
-          }
-          STATE=$(echo "$RESPONSE" | EXPECTED_QUALIFIED_NAME="$QUALIFIED_NAME" python3 -c "
-          import json, os, sys
-          data = json.load(sys.stdin)
-          if data.get('qualified_name') != os.environ['EXPECTED_QUALIFIED_NAME'] or not data.get('remote') or not data.get('deployment_url') or int(data.get('tool_count') or 0) < 1:
-              print('invalid')
-          else:
-              print('catalog_live')
-          ")
-          TOOL_COUNT=$(echo "$RESPONSE" | python3 -c "import json, sys; print(json.load(sys.stdin).get('tool_count', 'unknown'))")
-          DEPLOY_URL=$(echo "$RESPONSE" | python3 -c "import json, sys; print(json.load(sys.stdin).get('deployment_url', 'unknown'))")
+          set -euo pipefail
+          # Stay fail-closed if contract extraction or probing exits early.
+          echo "probe_failed=true" >> "$GITHUB_OUTPUT"
+          python3 scripts/check_surface_freshness.py \
+            --surface smithery --retired-smithery \
+            --expected "${{ steps.expected.outputs.version }}" \
+            --expected-tool-count "$EXPECTED_TOOL_COUNT" \
+            --expected-tool-names-file /tmp/deployment-expected-tool-names.json \
+            --expected-tool-contract-file /tmp/deployment-expected-tool-contract.json \
+            --out /tmp/deployment-smithery-report.json
+          STATE=$(jq -er '.surfaces[0].status' /tmp/deployment-smithery-report.json)
+          TOOL_COUNT=$(jq -r '.surfaces[0].tool_count // "unknown"' /tmp/deployment-smithery-report.json)
           {
             echo "public_version=$STATE"
             echo "tool_count=$TOOL_COUNT"
-            echo "auth_required=smithery-oauth"
+            echo "auth_required=retired"
           } >> "$GITHUB_OUTPUT"
-          echo "Smithery catalog state: $STATE"
-          echo "Smithery deployment URL: $DEPLOY_URL"
-          echo "Smithery tool count: $TOOL_COUNT"
-          if [ "$STATE" != "catalog_live" ]; then
-            echo "probe_failed=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::Smithery catalog listing is missing remote deployment metadata or tools"
+          if [ "$STATE" = "retired" ]; then
+            echo "probe_failed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Smithery retirement status could not be recorded"
           fi
 
-      - name: Open issue if deployment surfaces drift or public endpoint is misconfigured
-        shell: bash
-        if: steps.railway.outputs.stale == 'true' || steps.railway.outputs.probe_failed == 'true' || steps.public.outputs.stale == 'true' || steps.public.outputs.auth_gate == 'true' || steps.public.outputs.probe_failed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          EXPECTED="${{ steps.expected.outputs.version }}"
-          RAILWAY="${{ steps.railway.outputs.railway_version }}"
-          RAILWAY_TOOLS="${{ steps.railway.outputs.tool_count }}"
-          PUBLIC="${{ steps.public.outputs.public_version }}"
-          PUBLIC_TOOLS="${{ steps.public.outputs.tool_count }}"
-          PUBLIC_AUTH="${{ steps.public.outputs.auth_required }}"
-          TITLE="supply-chain-drift: deployment surfaces out of sync"
-          LEGACY_TITLE_PREFIX="${TITLE} with "
-
-          gh label create supply-chain-drift --color FBCA04 --description "Automated supply-chain or deployment drift detection" >/dev/null 2>&1 || true
-          gh label create security-preventive --color 0E8A16 --description "Preventive daily security automation findings" >/dev/null 2>&1 || true
-          gh label create automated --color 5319E7 --description "Opened or updated automatically by CI" >/dev/null 2>&1 || true
-
-          # Match the stable title and migrate version-bound alerts created by
-          # older workflow revisions. Labels and the exact prefix keep the
-          # separate distribution-surface alert out of scope.
-          EXISTING=$(gh issue list --state open --label automated --label supply-chain-drift --limit 100 --json number,title |
-            jq -r --arg title "$TITLE" --arg legacy "$LEGACY_TITLE_PREFIX" '.[] | select(.title == $title or (.title | startswith($legacy))) | .number' |
-            head -n 1)
-          if [ -n "$EXISTING" ]; then
-            gh issue edit "$EXISTING" --title "$TITLE"
-            gh issue comment "$EXISTING" --body "$(cat <<EOF
-          ## Supply-Chain Drift Check Failed
-
-          | Surface | Version | Expected | Auth Required | Tool Count |
-          |---------|---------|----------|---------------|------------|
-          | Railway (protected) | $RAILWAY | $EXPECTED | true | $RAILWAY_TOOLS |
-          | Public marketplace | $PUBLIC | $EXPECTED | $PUBLIC_AUTH | $PUBLIC_TOOLS |
-
-          **Action**: Ensure the protected Railway deployment is fresh and the Smithery catalog API lists a remote deployment with tools, then re-run this workflow.
-
-          This issue was auto-updated by the deployment-freshness workflow.
-          EOF
-          )"
-            exit 0
-          fi
-
-          gh issue create \
-            --title "$TITLE" \
-            --label "supply-chain-drift,security-preventive,automated" \
-            --body "$(cat <<EOF
-          ## Supply-Chain Drift Check Failed
-
-          | Surface | Version | Expected | Auth Required | Tool Count |
-          |---------|---------|----------|---------------|------------|
-          | Railway (protected) | $RAILWAY | $EXPECTED | true | $RAILWAY_TOOLS |
-          | Public marketplace | $PUBLIC | $EXPECTED | $PUBLIC_AUTH | $PUBLIC_TOOLS |
-
-          **Action**: Ensure the protected Railway deployment is fresh and the Smithery catalog API lists a remote deployment with tools, then re-run this workflow.
-
-          This issue was auto-created by the deployment-freshness workflow.
-          EOF
-          )"
-
-      - name: Open or update misconfiguration issue for unmonitored surfaces
-        if: steps.public.outputs.not_configured == 'true'
+      # Railway remains the required freshness gate. Smithery status is recorded
+      # without treating an unavailable catalog probe as proof of recovery.
+      - name: Reconcile deployment monitoring issues
+        if: ${{ always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPECTED_VERSION: ${{ steps.expected.outputs.version }}
+          RAILWAY_VERSION: ${{ steps.railway.outputs.railway_version }}
+          RAILWAY_TOOLS: ${{ steps.railway.outputs.tool_count }}
+          RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
+          RAILWAY_PROBE_FAILED: ${{ steps.railway.outputs.probe_failed }}
+          RAILWAY_STALE: ${{ steps.railway.outputs.stale }}
+          PUBLIC_VERSION: ${{ steps.public.outputs.public_version }}
+          PUBLIC_TOOLS: ${{ steps.public.outputs.tool_count }}
+          PUBLIC_OUTCOME: ${{ steps.public.outcome }}
+          PUBLIC_NOT_CONFIGURED: ${{ steps.public.outputs.not_configured }}
         with:
           script: |
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const title = "deployment-monitoring: a deployment surface is UNMONITORED (missing config)";
+            const {owner, repo} = context.repo;
             const labels = ["supply-chain-drift", "security-preventive", "automated"];
-
-            const unmonitored = [
-              "**Smithery / public marketplace** — set repo variable `SMITHERY_SERVER_QUALIFIED_NAME` only if the listing is not `agent-bom/agent-bom`. The monitor checks Smithery's catalog API because Smithery-hosted remotes are OAuth-gated and do not expose agent-bom `/health`.",
-            ];
-
-            const body = [
-              "## Deployment surface is unmonitored",
-              "",
-              "One or more deployment surfaces have no monitoring configuration, so drift on them is invisible. This issue replaces the old silent `::notice:: skipping` behavior.",
-              "",
-              ...unmonitored.map((u) => `- ${u}`),
-              "",
-              "Set the named repo variable(s) under **Settings → Secrets and variables → Actions → Variables**, then re-run the **Deployment Freshness** workflow. This issue auto-closes once every surface is monitored.",
-            ].join("\n");
-
-            for (const name of labels) {
-              try { await github.rest.issues.createLabel({ owner, repo, name }); } catch (e) {}
-            }
             const existing = await github.paginate(github.rest.issues.listForRepo, {
-              owner, repo, state: "open", labels: "supply-chain-drift", per_page: 100,
+              owner, repo, state: "all", labels: "supply-chain-drift", per_page: 100,
             });
-            const match = existing.find((issue) => issue.title === title);
-            if (match) {
-              await github.rest.issues.createComment({ owner, repo, issue_number: match.number, body });
-              return;
+            async function reconcile(title, legacyPrefix, state, body) {
+              const candidates = existing.filter(issue => !issue.pull_request &&
+                (issue.title === title || (legacyPrefix && issue.title.startsWith(legacyPrefix))));
+              if (state === "closed") {
+                for (const issue of candidates.filter(issue => issue.state === "open")) {
+                  await github.rest.issues.update({owner, repo, issue_number: issue.number,
+                    state: "closed", state_reason: "completed", body});
+                }
+                return;
+              }
+              // Completed trackers are reusable. Duplicates closed as not_planned
+              // stay closed; stable-title trackers take precedence over legacy ones.
+              const eligible = candidates.filter(issue => issue.state === "open" || issue.state_reason === "completed")
+                .sort((a, b) => Number(b.title === title) - Number(a.title === title) || a.number - b.number);
+              const match = eligible.find(issue => issue.state === "open") || eligible[0];
+              if (match) {
+                if (match.state === "open" && match.title === title && match.body === body) return;
+                await github.rest.issues.update({owner, repo, issue_number: match.number, title, body, state: "open"});
+              } else {
+                for (const name of labels) {
+                  try { await github.rest.issues.createLabel({owner, repo, name}); } catch (e) {}
+                }
+                await github.rest.issues.create({owner, repo, title, body, labels});
+              }
             }
-            await github.rest.issues.create({ owner, repo, title, body, labels });
+            const e = process.env;
+            const title = "supply-chain-drift: deployment surfaces out of sync";
+            const fresh = Boolean(e.EXPECTED_VERSION) && e.RAILWAY_VERSION === e.EXPECTED_VERSION &&
+              e.RAILWAY_OUTCOME === "success" && e.RAILWAY_PROBE_FAILED === "false" && e.RAILWAY_STALE !== "true";
+            const body = [
+              fresh ? "## Deployment freshness verified" : "## Supply-Chain Drift Check Failed",
+              "",
+              "| Surface | Version | Expected | Tool Count |",
+              "|---------|---------|----------|------------|",
+              `| Railway (protected) | ${e.RAILWAY_VERSION || "unverified"} | ${e.EXPECTED_VERSION || "unknown"} | ${e.RAILWAY_TOOLS || "unknown"} |`,
+              `| Smithery catalog | ${e.PUBLIC_VERSION || "unverified"} | ${e.EXPECTED_VERSION || "unknown"} | ${e.PUBLIC_TOOLS || "unknown"} |`,
+              "",
+              fresh ? "The required protected Railway probe matches the published version and tool schemas." :
+                "**Action**: Reconcile the protected Railway deployment with the published version and tool schemas, then re-run Deployment Freshness.",
+              "Smithery catalog status is reported separately and does not determine the required deployment gate.",
+            ].join("\n");
+            await reconcile(title, `${title} with `, fresh ? "closed" : "open", body);
+            const monitoringTitle = "deployment-monitoring: a deployment surface is UNMONITORED (missing config)";
+            if (e.PUBLIC_NOT_CONFIGURED === "true") {
+              await reconcile(monitoringTitle, null, "open", [
+                "## Deployment surface is unmonitored", "",
+                "Smithery catalog monitoring is not configured. Set repository variable `SMITHERY_SERVER_QUALIFIED_NAME` if the listing is not `agentbom/agent-bom`, then re-run Deployment Freshness.",
+                "This tracker closes only after a successful probe step explicitly reports a configured surface.",
+              ].join("\n"));
+            } else if (e.PUBLIC_OUTCOME === "success" && e.PUBLIC_VERSION && e.PUBLIC_NOT_CONFIGURED !== "true") {
+              await reconcile(monitoringTitle, null, "closed", "Deployment surfaces are configured for monitoring. Freshness is tracked separately.");
+            }
 
-      - name: Close misconfiguration issue when every surface is monitored
-        if: steps.public.outputs.not_configured != 'true'
+      - name: Require deployment freshness
+        if: always()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_VERSION: ${{ steps.expected.outputs.version }}
+          RAILWAY_VERSION: ${{ steps.railway.outputs.railway_version }}
+          RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
+          RAILWAY_PROBE_FAILED: ${{ steps.railway.outputs.probe_failed }}
+          PUBLIC_OUTCOME: ${{ steps.public.outcome }}
+          PUBLIC_PROBE_FAILED: ${{ steps.public.outputs.probe_failed }}
+          PUBLIC_VERSION: ${{ steps.public.outputs.public_version }}
         run: |
-          set -euo pipefail
-          TITLE="deployment-monitoring: a deployment surface is UNMONITORED (missing config)"
-          EXISTING=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$EXISTING" ]; then
-            gh issue close "$EXISTING" --comment "All deployment surfaces are now configured for monitoring; closing the misconfiguration alert."
+          if [ -z "$EXPECTED_VERSION" ] || [ "$RAILWAY_VERSION" != "$EXPECTED_VERSION" ] ||
+             [ "$RAILWAY_OUTCOME" != "success" ] || [ "$RAILWAY_PROBE_FAILED" != "false" ]; then
+            echo "::error::Deployment freshness failed; recording an incident does not make a failed or missing probe pass"
+            exit 1
           fi
-
-      - name: Close supply-chain drift issue when deployment is fresh
-        if: steps.railway.outputs.stale != 'true' && steps.railway.outputs.probe_failed != 'true' && steps.public.outputs.not_configured != 'true' && steps.public.outputs.stale != 'true' && steps.public.outputs.probe_failed != 'true' && steps.public.outputs.auth_gate != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TITLE="supply-chain-drift: deployment surfaces out of sync"
-          LEGACY_TITLE_PREFIX="${TITLE} with "
-          # Close every stable or legacy deployment alert. The title predicate
-          # deliberately excludes the separate distribution-surface issue.
-          gh issue list --state open --label automated --label supply-chain-drift --limit 100 --json number,title |
-            jq -r --arg title "$TITLE" --arg legacy "$LEGACY_TITLE_PREFIX" '.[] | select(.title == $title or (.title | startswith($legacy))) | .number' |
-            while read -r issue; do
-              if [ -n "$issue" ]; then
-                gh issue close "$issue" --comment "Deployment freshness check is clean again; closing the automated supply-chain drift alert."
-              fi
-            done
+          if [ "$PUBLIC_VERSION" = "retired" ]; then
+            echo "Smithery publishing retired on 2026-10-31: https://www.smithery.ai/future"
+          else
+            echo "::warning::Smithery retirement status was not recorded"
+          fi

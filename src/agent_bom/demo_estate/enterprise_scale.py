@@ -24,6 +24,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from agent_bom.demo_estate.cloud_names import globally_unique_name
 from agent_bom.demo_estate.enterprise import (
     ENTERPRISE_SCHEMA_VERSION,
     CollectionRun,
@@ -47,11 +48,9 @@ from agent_bom.demo_estate.enterprise_ai import (
     index_cloud_accounts,
     mark_cloud_exposure,
 )
-from agent_bom.demo_estate.enterprise_journeys import (
-    actor_for,
-    build_journeys,
-    session_trace_id,
-)
+from agent_bom.demo_estate.enterprise_journeys import actor_for, build_journeys, session_trace_id
+from agent_bom.demo_estate.estate_external_stages import record_external_stages
+from agent_bom.demo_estate.estate_mcp_hosting import place_on_workloads
 
 # Clouds that must show real depth: several accounts, every environment. The
 # graph audit found `environment` silently null for AWS and GCP and Snowflake
@@ -346,6 +345,8 @@ class ScaleProfile:
     def __post_init__(self) -> None:
         if self.accounts_per_cloud < 2:
             raise ValueError("a cloud needs at least two accounts for drill-down to mean anything")
+        if self.accounts_per_cloud > 9:
+            raise ValueError("at most 9 accounts per cloud have documented example AWS ids")
         if self.resources_per_account < len(ENVIRONMENTS):
             raise ValueError("each account needs at least one resource per environment")
         if self.events_per_asset < 1:
@@ -372,10 +373,8 @@ def _workload_name(provider: str, scope: str, resource_type: str, environment: s
     Deterministic: the same (provider, account, type, slot) always yields the
     same name, so snapshots, the drift lens and every pinned test stay stable.
 
-    The environment suffix carries real information — ``claims-etl-prod`` and
-    ``claims-etl-staging`` are genuinely different blast radii — and the numeric
-    tail only appears when a pool wraps within one account, so the common case
-    reads as a name rather than a serial number.
+    The environment suffix carries real information (``claims-etl-prod`` vs
+    ``-staging`` blast radii); a numeric tail appears only when a pool wraps.
     """
     pool_key = _RESOURCE_NAME_POOL.get(resource_type, "compute")
     pool = _WORKLOAD_NAMES[pool_key]
@@ -388,7 +387,7 @@ def _workload_name(provider: str, scope: str, resource_type: str, environment: s
 
 def _account_scope(provider: str, index: int) -> str:
     if provider == "aws":
-        return f"{100000000000 + index:012d}"
+        return str(index + 1) * 12  # AWS Organizations guide example ids
     if provider == "azure":
         return f"sub-{index:04d}-northstar"
     if provider == "gcp":
@@ -399,7 +398,7 @@ def _account_scope(provider: str, index: int) -> str:
 def _build_assets(profile: ScaleProfile, tenant_id: str) -> tuple[EstateAsset, ...]:
     assets: list[EstateAsset] = [
         EstateAsset(
-            asset_id="organization:northstar-health-ai",
+            asset_id="org:enterprise:northstar-health-ai",
             tenant_id=tenant_id,
             provider="enterprise",
             resource_type="organization",
@@ -427,6 +426,7 @@ def _build_assets(profile: ScaleProfile, tenant_id: str) -> tuple[EstateAsset, .
                 environment = ENVIRONMENTS[slot % len(ENVIRONMENTS)]
                 name = _workload_name(provider, scope, resource_type, environment, slot)
                 region = regions[_stable_index(provider, scope, name) % len(regions)]
+                name = globally_unique_name(resource_type, name, scope)
                 assets.append(
                     EstateAsset(
                         asset_id=f"{provider}:{resource_type}:{scope}:{name}",
@@ -478,7 +478,7 @@ def _build_estate_assets(profile: ScaleProfile, tenant_id: str) -> tuple[EstateA
         workloads_per_cluster=profile.workloads_per_cluster,
         packages_per_image=profile.packages_per_image,
     )
-    return (*cloud, *first_party, *third_party, *delivery)
+    return record_external_stages((*cloud, *first_party, *place_on_workloads(third_party, delivery), *delivery))
 
 
 _PLACEHOLDER_HASH = "0" * 64
@@ -593,7 +593,7 @@ def _build_collection_runs(observations: tuple[RawObservation, ...], tenant_id: 
                 read_only=True,
                 watermark=(started + timedelta(minutes=6)).isoformat(),
                 source_schema="generated-demo-collection",
-                schema_url="https://github.com/msaad00/agent-bom/blob/main/docs/HOSTED_POC.md",
+                schema_url="https://github.com/koda-ai-studio/agent-bom/blob/main/docs/HOSTED_POC.md",
                 next_cursor="cursor-gcp-audit-page-2" if partial else "",
                 failure_code=_PARTIAL_FAILURE_CODE if partial else "",
             )

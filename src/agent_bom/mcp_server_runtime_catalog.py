@@ -6,11 +6,15 @@ from typing import Annotated, Awaitable, Callable
 
 from pydantic import Field
 
+from agent_bom.mcp_tools.audit_registration import register_audit_tool
+from agent_bom.mcp_tools.tool_annotations import LOCAL_READ_ONLY
+
 
 def register_runtime_catalog_tools(
     mcp,
     *,
     read_only,
+    runtime_introspection,
     execute_tool_sync_async: Callable[..., Awaitable[str]],
     safe_path,
     truncate_response,
@@ -21,11 +25,10 @@ def register_runtime_catalog_tools(
         skill_scan_impl,
         skill_trust_impl,
         skill_verify_impl,
-        tool_risk_assessment_impl,
         where_impl,
     )
 
-    @mcp.tool(annotations=read_only, title="Skill Scan")
+    @mcp.tool(annotations=LOCAL_READ_ONLY, title="Skill Scan")
     async def skill_scan(
         path: Annotated[str, Field(description="Path to a skill/instruction file or directory to scan.")] = ".",
     ) -> str:
@@ -51,7 +54,7 @@ def register_runtime_catalog_tools(
             _truncate_response=truncate_response,
         )
 
-    @mcp.tool(annotations=read_only, title="Skill Trust Assessment")
+    @mcp.tool(annotations=LOCAL_READ_ONLY, title="Skill Trust Assessment")
     async def skill_trust(
         skill_path: Annotated[str, Field(description="Path to a SKILL.md file (or any skill/instruction file) to assess.")],
     ) -> str:
@@ -69,7 +72,7 @@ def register_runtime_catalog_tools(
         """Show all MCP discovery paths and which config files exist."""
         return await execute_tool_sync_async("where", where_impl, _truncate_response=truncate_response)
 
-    @mcp.tool(annotations=read_only, title="Agent Inventory")
+    @mcp.tool(annotations=LOCAL_READ_ONLY, title="Agent Inventory")
     async def inventory(
         config_path: Annotated[str | None, Field(description="Path to MCP client config directory. Auto-discovers all if omitted.")] = None,
     ) -> str:
@@ -81,35 +84,10 @@ def register_runtime_catalog_tools(
             _truncate_response=truncate_response,
         )
 
-    @mcp.tool(annotations=read_only, title="Tool Capability Risk")
-    async def tool_risk_assessment(
-        config_path: Annotated[str | None, Field(description="Path to MCP client config directory. Auto-discovers all if omitted.")] = None,
-        timeout: Annotated[float, Field(description="Per-server introspection timeout in seconds.")] = 10.0,
-    ) -> str:
-        """Live-introspect MCP servers and score each tool's capability risk.
-
-        Discovers configured MCP clients, connects to their servers, calls
-        ``tools/list``, and classifies every exposed tool by capability
-        (filesystem, network, code execution, credential access) to produce a
-        per-tool and per-server risk score from what the servers actually
-        advertise at runtime.
-
-        Args:
-            config_path: MCP client config directory to read; auto-discovers all
-                supported clients when omitted.
-            timeout: Per-server introspection timeout in seconds.
-
-        Returns:
-            JSON with per-server tool inventories, per-tool capability classes
-            and risk levels, and an aggregate server risk rating.
-
-        Use this to assess the blast radius of MCP servers an agent can reach
-        before granting or trusting their tools.
-        """
-        return await execute_tool_sync_async(
-            "tool_risk_assessment",
-            tool_risk_assessment_impl,
-            config_path=config_path,
-            timeout=timeout,
-            _truncate_response=truncate_response,
-        )
+    register_audit_tool(
+        mcp,
+        runtime_introspection=runtime_introspection,
+        execute_tool_sync_async=execute_tool_sync_async,
+        safe_path=safe_path,
+        truncate_response=truncate_response,
+    )

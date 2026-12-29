@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -15,7 +16,17 @@ from agent_bom.api.audit_log import InMemoryAuditLog, get_audit_log, set_audit_l
 from agent_bom.api.credential_store import InMemoryCredentialRefStore
 from agent_bom.api.fleet_store import FleetAgent, FleetLifecycleState, InMemoryFleetStore
 from agent_bom.api.graph_store import SQLiteGraphStore
-from agent_bom.api.models import FleetAgentUpdate, JobStatus, PushPayload, ScanJob, ScanRequest, ScheduleCreate, StateUpdate
+from agent_bom.api.models import (
+    FleetAgentUpdate,
+    JobStatus,
+    PushPayload,
+    ScanJob,
+    ScanRequest,
+    ScheduleCreate,
+    SourceKind,
+    SourceRecord,
+    StateUpdate,
+)
 from agent_bom.api.pipeline import _sync_scan_agents_to_fleet
 from agent_bom.api.policy_store import GatewayPolicy, InMemoryPolicyStore
 from agent_bom.api.routes import assets as asset_routes
@@ -26,19 +37,24 @@ from agent_bom.api.routes import observability as observability_routes
 from agent_bom.api.routes import scan as scan_routes
 from agent_bom.api.routes import schedules as schedule_routes
 from agent_bom.api.schedule_store import InMemoryScheduleStore, ScanSchedule
+from agent_bom.api.source_store import InMemorySourceStore
 from agent_bom.api.store import InMemoryJobStore, SQLiteJobStore
 from agent_bom.api.stores import (
     _jobs,
+    _jobs_put,
     set_credential_ref_store,
     set_fleet_store,
     set_graph_store,
     set_job_store,
     set_policy_store,
     set_schedule_store,
+    set_source_store,
     set_tenant_quota_store,
 )
 from agent_bom.api.tenant_quota_store import InMemoryTenantQuotaStore
 from agent_bom.asset_tracker import AssetTracker
+from agent_bom.models import Agent, AgentType
+from tests._host_discovery import host_bound_to
 
 
 def _now() -> str:
@@ -113,11 +129,11 @@ async def test_fleet_routes_are_tenant_scoped():
     assert exc.value.status_code == 404
 
     with pytest.raises(HTTPException) as exc:
-        await fleet_routes.update_fleet_state(req, "beta-1", StateUpdate(state="approved"))
+        fleet_routes.update_fleet_state(req, "beta-1", StateUpdate(state="approved"))
     assert exc.value.status_code == 404
 
     with pytest.raises(HTTPException) as exc:
-        await fleet_routes.update_fleet_agent(req, "beta-1", FleetAgentUpdate(owner="alice"))
+        fleet_routes.update_fleet_agent(req, "beta-1", FleetAgentUpdate(owner="alice"))
     assert exc.value.status_code == 404
 
 
@@ -127,15 +143,10 @@ async def test_fleet_sync_assigns_request_tenant():
     set_fleet_store(store)
     req = _request("tenant-alpha")
 
-    class _Discovered:
-        name = "alpha"
-        agent_type = "claude-desktop"
-        config_path = "/tmp/alpha.json"
-        mcp_servers = []
-        version = "1.0"
+    discovered = Agent(name="alpha", agent_type=AgentType.CLAUDE_DESKTOP, config_path="/tmp/alpha.json", version="1.0")
 
-    with patch("agent_bom.discovery.discover_all", return_value=[_Discovered()]):
-        resp = await fleet_routes.sync_fleet(req)
+    with patch("agent_bom.discovery.discover_all", return_value=[discovered]):
+        resp = fleet_routes.sync_fleet(req)
 
     assert resp["synced"] == 1
     agents = store.list_by_tenant("tenant-alpha")
@@ -151,10 +162,18 @@ async def test_fleet_sync_audit_logs_request_tenant(isolated_audit_log):
 
     payload = PushPayload(
         source_id="collector-1",
-        agents=[{"name": "alpha", "agent_type": "claude-desktop", "trust_score": 70.0, "trust_factors": {}}],
+        agents=[
+            {
+                "name": "alpha",
+                "canonical_id": "collector-1:alpha-id",
+                "agent_type": "claude-desktop",
+                "trust_score": 70.0,
+                "trust_factors": {},
+            }
+        ],
     )
 
-    resp = await fleet_routes.sync_fleet(req, payload)
+    resp = fleet_routes.sync_fleet(req, payload)
 
     assert resp["synced"] == 1
     entries = isolated_audit_log.list_entries()
@@ -167,14 +186,9 @@ def test_pipeline_fleet_sync_uses_job_tenant_scope():
     set_fleet_store(store)
     store.put(_fleet_agent("beta-1", "tenant-beta", "shared-agent"))
 
-    class _Discovered:
-        name = "shared-agent"
-        agent_type = "claude-desktop"
-        config_path = "/tmp/shared.json"
-        mcp_servers = []
-        version = "1.0"
+    discovered = Agent(name="shared-agent", agent_type=AgentType.CLAUDE_DESKTOP, config_path="/tmp/shared.json", version="1.0")
 
-    _sync_scan_agents_to_fleet([_Discovered()], tenant_id="tenant-alpha")
+    _sync_scan_agents_to_fleet([discovered], tenant_id="tenant-alpha")
 
     alpha_agents = store.list_by_tenant("tenant-alpha")
     beta_agents = store.list_by_tenant("tenant-beta")
@@ -189,34 +203,34 @@ def test_pipeline_fleet_sync_uses_job_tenant_scope():
 async def test_schedule_routes_are_tenant_scoped():
     store = InMemoryScheduleStore()
     set_schedule_store(store)
-    store.put(_schedule("sched-alpha", "tenant-alpha"))
-    store.put(_schedule("sched-beta", "tenant-beta"))
+    store.put(_schedule("sched-alpha", "tenant-alpha"), tenant_id="tenant-alpha")
+    store.put(_schedule("sched-beta", "tenant-beta"), tenant_id="tenant-beta")
 
     req = _request("tenant-alpha")
 
-    items = await schedule_routes.list_schedules(req)
+    items = schedule_routes.list_schedules(req)
     assert [s["schedule_id"] for s in items] == ["sched-alpha"]
 
-    got = await schedule_routes.get_schedule(req, "sched-alpha")
+    got = schedule_routes.get_schedule(req, "sched-alpha")
     assert got["schedule_id"] == "sched-alpha"
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.get_schedule(req, "sched-beta")
+        schedule_routes.get_schedule(req, "sched-beta")
     assert exc.value.status_code == 404
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.delete_schedule(req, "sched-beta")
+        schedule_routes.delete_schedule(req, "sched-beta")
     assert exc.value.status_code == 404
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.toggle_schedule(req, "sched-beta")
+        schedule_routes.toggle_schedule(req, "sched-beta")
     assert exc.value.status_code == 404
 
 
 def test_schedule_store_list_all_accepts_tenant_scope():
     store = InMemoryScheduleStore()
-    store.put(_schedule("sched-alpha", "tenant-alpha"))
-    store.put(_schedule("sched-beta", "tenant-beta"))
+    store.put(_schedule("sched-alpha", "tenant-alpha"), tenant_id="tenant-alpha")
+    store.put(_schedule("sched-beta", "tenant-beta"), tenant_id="tenant-beta")
 
     assert [s.schedule_id for s in store.list_all(tenant_id="tenant-alpha")] == ["sched-alpha"]
 
@@ -228,7 +242,7 @@ async def test_schedule_create_uses_authenticated_tenant():
     req = _request("tenant-alpha")
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.create_schedule(
+        schedule_routes.create_schedule(
             req,
             ScheduleCreate(
                 name="alpha-scan",
@@ -239,7 +253,7 @@ async def test_schedule_create_uses_authenticated_tenant():
         )
     assert exc.value.status_code == 403
 
-    created = await schedule_routes.create_schedule(
+    created = schedule_routes.create_schedule(
         req,
         ScheduleCreate(
             name="alpha-scan",
@@ -256,7 +270,7 @@ async def test_schedule_create_audit_logs_authenticated_tenant(isolated_audit_lo
     set_schedule_store(store)
     req = _request("tenant-alpha")
 
-    await schedule_routes.create_schedule(
+    schedule_routes.create_schedule(
         req,
         ScheduleCreate(
             name="alpha-scan",
@@ -276,7 +290,7 @@ async def test_schedule_create_rejects_invalid_cron(isolated_audit_log):
     set_schedule_store(store)
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.create_schedule(
+        schedule_routes.create_schedule(
             _request("tenant-alpha"),
             ScheduleCreate(
                 name="bad-scan",
@@ -288,6 +302,57 @@ async def test_schedule_create_rejects_invalid_cron(isolated_audit_log):
     assert exc.value.status_code == 422
     assert store.list_all(tenant_id="tenant-alpha") == []
     assert isolated_audit_log.list_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_create_rejects_enabled_missing_source(isolated_audit_log):
+    schedule_store = InMemoryScheduleStore()
+    set_schedule_store(schedule_store)
+    set_source_store(InMemorySourceStore())
+
+    with pytest.raises(HTTPException) as exc:
+        schedule_routes.create_schedule(
+            _request("tenant-alpha"),
+            ScheduleCreate(
+                name="orphaned-source",
+                cron_expression="0 */6 * * *",
+                scan_config={"source_id": "missing-source"},
+            ),
+        )
+
+    assert exc.value.status_code == 409
+    assert schedule_store.list_all(tenant_id="tenant-alpha") == []
+    assert isolated_audit_log.list_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_create_accepts_enabled_runnable_source(isolated_audit_log):
+    schedule_store = InMemoryScheduleStore()
+    source_store = InMemorySourceStore()
+    set_schedule_store(schedule_store)
+    set_source_store(source_store)
+    source_store.put(
+        SourceRecord(
+            source_id="repo-source",
+            tenant_id="tenant-alpha",
+            display_name="Repository",
+            kind=SourceKind.SCAN_REPO,
+            config={"scan_request": {"repo_url": "https://example.com/acme/repo"}},
+        ),
+        tenant_id="tenant-alpha",
+    )
+
+    created = schedule_routes.create_schedule(
+        _request("tenant-alpha"),
+        ScheduleCreate(
+            name="source-schedule",
+            cron_expression="0 */6 * * *",
+            scan_config={"source_id": "repo-source"},
+        ),
+    )
+
+    assert created["enabled"] is True
+    assert created["scan_config"] == {"source_id": "repo-source"}
 
 
 @pytest.mark.asyncio
@@ -312,7 +377,6 @@ async def test_scan_routes_are_tenant_scoped():
     )
     store.put(alpha_job)
     store.put(beta_job)
-    _jobs_put = _jobs.__setitem__
     _jobs_put(alpha_job.job_id, alpha_job)
     _jobs_put(beta_job.job_id, beta_job)
 
@@ -321,13 +385,16 @@ async def test_scan_routes_are_tenant_scoped():
     listed = await scan_routes.list_jobs(req)
     assert [j["job_id"] for j in listed["jobs"]] == ["job-alpha"]
     assert listed["jobs"][0]["tenant_id"] == "tenant-alpha"
-    assert listed["jobs"][0]["request"] == {}
-    assert listed["jobs"][0]["summary"] is None
-    assert listed["jobs"][0]["error"] is None
+    assert "request" not in listed["jobs"][0]
+    detailed = await scan_routes.list_jobs(req, include_details=True)
+    assert [j["job_id"] for j in detailed["jobs"]] == ["job-alpha"]
+    assert detailed["jobs"][0]["request"] == {}
+    assert detailed["jobs"][0]["summary"] is None
+    assert detailed["jobs"][0]["error"] is None
 
-    got = await scan_routes.get_scan(req, "job-alpha")
-    assert got.job_id == "job-alpha"
-    assert got.tenant_id == "tenant-alpha"
+    got = json.loads((await scan_routes.get_scan(req, "job-alpha")).body)
+    assert got["job_id"] == "job-alpha"
+    assert got["tenant_id"] == "tenant-alpha"
 
     with pytest.raises(HTTPException) as exc:
         await scan_routes.get_scan(req, "job-beta")
@@ -335,7 +402,8 @@ async def test_scan_routes_are_tenant_scoped():
 
 
 @pytest.mark.asyncio
-async def test_create_scan_and_push_stamp_request_tenant(monkeypatch):
+@pytest.mark.parametrize("package_count", [0, 2])
+async def test_create_scan_and_push_stamp_request_tenant(monkeypatch, package_count, isolated_audit_log):
     store = InMemoryJobStore()
     set_job_store(store)
     _jobs.clear()
@@ -348,7 +416,7 @@ async def test_create_scan_and_push_stamp_request_tenant(monkeypatch):
             return None
 
     monkeypatch.setattr(scan_routes.asyncio, "get_running_loop", lambda: _Loop())
-    monkeypatch.setattr(scan_routes, "submit_scan_job", lambda _job: None)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.submit_scan_job", lambda _job: None)
 
     created = await scan_routes.create_scan(req, ScanRequest())
     assert created.tenant_id == "tenant-alpha"
@@ -358,7 +426,24 @@ async def test_create_scan_and_push_stamp_request_tenant(monkeypatch):
         req,
         PushPayload(
             source_id="source-a",
-            agents=[],
+            agents=[
+                {
+                    "name": "scanned-project",
+                    "agent_type": "claude-desktop",
+                    "mcp_servers": [
+                        {
+                            "name": "dependency-server",
+                            "command": "node",
+                            "args": ["server.js"],
+                            "packages": [
+                                {"name": f"package-{index}", "version": "1.0.0", "ecosystem": "npm"} for index in range(package_count)
+                            ],
+                        }
+                    ],
+                }
+            ]
+            if package_count
+            else [],
             blast_radii=[],
             warnings=[],
             summary={"total_packages": 12, "total_vulnerabilities": 55},
@@ -370,8 +455,10 @@ async def test_create_scan_and_push_stamp_request_tenant(monkeypatch):
     assert pushed_job.tenant_id == "tenant-alpha"
     assert pushed_job.triggered_by == "analyst@example.com:source-a"
     assert pushed_job.completed_at is not None
-    assert pushed_job.result["summary"]["total_packages"] == 12
-    assert pushed_job.result["posture_scorecard"]["overall_score"] == 82
+    assert pushed_job.result["summary"]["total_packages"] == package_count
+    assert pushed_job.result["summary"]["total_vulnerabilities"] == 0
+    # The control plane recomputes posture from the pushed evidence; a client-sent score is never trusted.
+    assert pushed_job.result.get("posture_scorecard", {}).get("overall_score") != 82
 
     listed = await scan_routes.list_jobs(req)
     pushed_summary = next(job for job in listed["jobs"] if job["job_id"] == pushed["job_id"])
@@ -380,7 +467,10 @@ async def test_create_scan_and_push_stamp_request_tenant(monkeypatch):
 
     hydrated = await scan_routes.list_jobs(req, include_details=True)
     pushed_hydrated = next(job for job in hydrated["jobs"] if job["job_id"] == pushed["job_id"])
-    assert pushed_hydrated["summary"]["total_packages"] == 12
+    assert pushed_hydrated["summary"]["total_packages"] == package_count
+    with pytest.raises(HTTPException) as exc:
+        await scan_routes.get_scan(_request("tenant-beta"), pushed["job_id"])
+    assert exc.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -439,7 +529,7 @@ async def test_receive_push_normalizes_report_contract_and_persists_graph(tmp_pa
     assert pushed_job is not None
     assert pushed_job.result["scan_id"] == pushed["job_id"]
     assert pushed_job.result["blast_radius"][0]["vulnerability_id"] == "CVE-2026-0001"
-    assert pushed_job.result["blast_radii"][0]["vulnerability_id"] == "CVE-2026-0001"
+    assert "blast_radii" not in pushed_job.result
     assert pushed_job.result["agents"][0]["type"] == "claude-desktop"
     assert pushed_job.result["agents"][0]["agent_type"] == "claude-desktop"
     pushed_server = pushed_job.result["agents"][0]["mcp_servers"][0]
@@ -637,11 +727,11 @@ async def test_schedule_routes_enforce_tenant_schedule_quota(monkeypatch):
     store = InMemoryScheduleStore()
     set_schedule_store(store)
     req = _request("tenant-alpha")
-    store.put(_schedule("sched-alpha", "tenant-alpha"))
+    store.put(_schedule("sched-alpha", "tenant-alpha"), tenant_id="tenant-alpha")
     monkeypatch.setattr(tenant_quota_module, "API_MAX_SCHEDULES_PER_TENANT", 1)
 
     with pytest.raises(HTTPException) as exc:
-        await schedule_routes.create_schedule(
+        schedule_routes.create_schedule(
             req,
             ScheduleCreate(
                 name="alpha-scan",
@@ -764,16 +854,27 @@ async def test_compliance_routes_are_tenant_scoped():
     assert llm01["affected_agents"] == ["alpha-agent"]
 
     scorecard = await compliance_routes.get_posture_scorecard(req)
-    assert scorecard["score"] == 97
+    from agent_bom.api.routes.overview import _build_overview
+
+    assert scorecard["scan_scorecard"] == {"grade": "A", "score": 97}
+    assert scorecard["basis"] == "exec_posture"
+    assert scorecard["score"] == _build_overview(req)["posture"]["score"]
+    assert scorecard["score"] != _build_overview(_request("tenant-beta"))["posture"]["score"]
+    alpha_store = InMemoryJobStore()
+    alpha_store.put(alpha_job)
+    set_job_store(alpha_store)
+    alpha_only = await compliance_routes.get_posture_scorecard(req)
+    set_job_store(store)
+    assert scorecard["score"] == alpha_only["score"]
 
     counts = await compliance_routes.get_posture_counts(req)
     assert counts["critical"] == 1
     assert counts["high"] == 0
 
-    creds = await compliance_routes.get_credential_risk_ranking(req)
+    creds = compliance_routes.get_credential_risk_ranking(req)
     assert creds["credentials"] == [{"name": "ALPHA_KEY"}]
 
-    incidents = await compliance_routes.get_incident_correlation(req)
+    incidents = compliance_routes.get_incident_correlation(req)
     assert incidents["incidents"] == [{"agent": "alpha-agent"}]
 
 
@@ -817,7 +918,7 @@ async def test_findings_and_incidents_redact_replay_only_fields_on_read():
     req = _request("tenant-alpha")
 
     findings = await scan_routes.list_findings(req)
-    incidents = await compliance_routes.get_incident_correlation(req)
+    incidents = compliance_routes.get_incident_correlation(req)
     encoded = f"{findings}{incidents}"
 
     assert "CVE-2026-0001" in encoded
@@ -848,6 +949,7 @@ async def test_discovery_and_traces_are_tenant_scoped():
                     "severity": "critical",
                     "package": "langchain",
                     "affected_agents": ["alpha"],
+                    "affected_agent_ids": ["agent-alpha-id"],
                     "affected_servers": ["sqlite-mcp"],
                 }
             ]
@@ -867,6 +969,7 @@ async def test_discovery_and_traces_are_tenant_scoped():
                     "severity": "high",
                     "package": "requests",
                     "affected_agents": ["beta"],
+                    "affected_agent_ids": ["agent-beta-id"],
                     "affected_servers": ["beta-mcp"],
                 }
             ]
@@ -879,6 +982,7 @@ async def test_discovery_and_traces_are_tenant_scoped():
 
     @dataclass
     class _Server:
+        canonical_id: str = "server-sqlite-id"
         name: str = "sqlite-mcp"
         packages: list = field(default_factory=list)
         tools: list = field(default_factory=list)
@@ -888,11 +992,13 @@ async def test_discovery_and_traces_are_tenant_scoped():
 
     @dataclass
     class _Agent:
+        canonical_id: str = "agent-alpha-id"
+        stable_id: str = "agent-alpha-id"
         name: str = "alpha"
         agent_type: str = "claude-desktop"
         mcp_servers: list[_Server] = field(default_factory=lambda: [_Server()])
 
-    with patch("agent_bom.discovery.discover_all", return_value=[_Agent()]):
+    with patch.dict("os.environ", host_bound_to("tenant-alpha")), patch("agent_bom.discovery.discover_all", return_value=[_Agent()]):
         with patch("agent_bom.parsers.extract_packages", return_value=[]):
             detail = await discovery_routes.get_agent_detail(req, "alpha")
             assert [item["vulnerability_id"] for item in detail["blast_radius"]] == ["CVE-alpha"]
@@ -946,15 +1052,13 @@ async def test_discovery_and_traces_are_tenant_scoped():
 
     with patch("agent_bom.otel_ingest.parse_otel_traces", side_effect=_parse):
         with patch("agent_bom.otel_ingest.flag_vulnerable_tool_calls", side_effect=_flag):
-            with patch("agent_bom.api.routes.observability._get_analytics_store", return_value=analytics):
+            with patch("agent_bom.api.observability_trace_read._get_analytics_store", return_value=analytics):
                 result = await observability_routes.ingest_traces(req, {"resourceSpans": []})
     assert result["traces"] == 1
-    assert result["persisted_events"] == 1
-    assert analytics.events[0]["event_type"] == "vulnerable_tool_call"
-    assert analytics.events[0]["detector"] == "otel_vulnerable_tool_call"
-    # Trace analytics ingest must carry the authed tenant through to
-    # ClickHouse so cross-tenant queries cannot see each other's events.
-    assert analytics.event_tenants[0] == req.state.tenant_id
+    assert result["persisted_events"] == 0
+    assert result["flagged"][0]["correlation_basis"] == "candidate_name"
+    assert analytics.events == []
+    assert analytics.event_tenants == []
 
 
 @pytest.mark.asyncio
@@ -991,14 +1095,14 @@ async def test_asset_routes_are_tenant_scoped(tmp_path, monkeypatch):
         )
 
         req = _request("tenant-alpha")
-        data = await asset_routes.list_assets(req)
+        data = asset_routes.list_assets(req)
         assert data["schema_version"] == "vulnerability-assets.v1"
         assert data["scope"] == "vulnerability_asset_lifecycle"
         assert data["count_definition"] == ("tracked vulnerability-package records after lifecycle filters; not unified estate assets")
         assert data["count"] == 1
         assert [asset["vuln_id"] for asset in data["assets"]] == ["CVE-alpha"]
 
-        stats = await asset_routes.get_asset_stats(req)
+        stats = asset_routes.get_asset_stats(req)
         assert stats["schema_version"] == "vulnerability-assets.stats.v1"
         assert stats["scope"] == "vulnerability_asset_lifecycle"
         assert stats["count_definition"] == ("tracked vulnerability-package records across lifecycle states; not unified estate assets")
@@ -1051,7 +1155,7 @@ async def test_ocsf_ingest_is_tenant_scoped_and_audited(isolated_audit_log):
         ]
     }
 
-    with patch("agent_bom.api.routes.observability._get_analytics_store", return_value=analytics):
+    with patch("agent_bom.api.observability_events._get_analytics_store", return_value=analytics):
         result = await observability_routes.ingest_ocsf(req, payload)
 
     assert result == {
@@ -1106,7 +1210,7 @@ async def test_ocsf_ingest_normalizes_expected_analytics_contract():
         },
     }
 
-    with patch("agent_bom.api.routes.observability._get_analytics_store", return_value=analytics):
+    with patch("agent_bom.api.observability_events._get_analytics_store", return_value=analytics):
         result = await observability_routes.ingest_ocsf(req, payload)
 
     assert result == {
@@ -1120,6 +1224,7 @@ async def test_ocsf_ingest_normalizes_expected_analytics_contract():
         {
             "event_id": "finding-42",
             "event_timestamp": "2026-04-22T04:00:00+00:00",
+            "timestamp_basis": "reported",
             "tenant_id": "tenant-alpha",
             "event_type": "ocsf_detection_finding",
             "detector": "visual_leak",
@@ -1127,12 +1232,16 @@ async def test_ocsf_ingest_normalizes_expected_analytics_contract():
             "tool_name": "screenshot-tool",
             "message": "Credential exposed in screenshot",
             "agent_name": "",
-            "session_id": "",
+            "session_id": "8f46c305-b676-5923-9c48-33086ba06279",
             "trace_id": "",
             "request_id": "",
             "source_id": "splunk",
             "ocsf_class_uid": 2004,
             "ocsf_class_name": "Detection Finding",
+            "actor": {"user": {}, "session": {}},
+            "cloud": {"account": {}},
+            "device": {},
+            "session_id_basis": "event",
         }
     ]
 
@@ -1194,7 +1303,7 @@ async def test_ocsf_ingest_offloads_sync_persistence(monkeypatch):
         ]
     }
 
-    with patch("agent_bom.api.routes.observability._get_analytics_store", return_value=_Analytics()):
+    with patch("agent_bom.api.observability_events._get_analytics_store", return_value=_Analytics()):
         result = await observability_routes.ingest_ocsf(req, payload)
 
     assert result["ingested"] == 1
@@ -1295,7 +1404,7 @@ class TestTenantQuotaAdvisoryLockFailClosed:
             "agent_bom.api.postgres_common._get_pool",
             lambda: (_ for _ in ()).throw(RuntimeError("pool down")),
         )
-        monkeypatch.setattr("agent_bom.api.middleware.clustered_control_plane_required", lambda: True)
+        monkeypatch.setattr("agent_bom.api.storage.deployment.clustered_control_plane_required", lambda: True)
 
         with pytest.raises(HTTPException) as exc_info:
             with tenant_quota_module._maybe_postgres_advisory_lock("tenant-x"):
@@ -1308,7 +1417,7 @@ class TestTenantQuotaAdvisoryLockFailClosed:
             "agent_bom.api.postgres_common._get_pool",
             lambda: (_ for _ in ()).throw(RuntimeError("pool down")),
         )
-        monkeypatch.setattr("agent_bom.api.middleware.clustered_control_plane_required", lambda: False)
+        monkeypatch.setattr("agent_bom.api.storage.deployment.clustered_control_plane_required", lambda: False)
 
         entered = False
         with tenant_quota_module._maybe_postgres_advisory_lock("tenant-x"):

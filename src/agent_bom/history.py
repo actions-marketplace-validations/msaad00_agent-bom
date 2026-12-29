@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional, cast
 
+from agent_bom.evidence.report_comparison import comparison_basis
 from agent_bom.models import Package
+from agent_bom.output.report_packing import load_report_document
 from agent_bom.package_utils import canonical_package_key, vulnerability_occurrence_key
 from agent_bom.sbom import parse_sbom_document
 from agent_bom.security import sanitize_path_label, sanitize_text
+from agent_bom.storage import state_home
 
 logger = logging.getLogger(__name__)
 
-HISTORY_DIR = Path.home() / ".agent-bom" / "history"
+# Test/embedding override; ``None`` resolves under the active state dir per call.
+HISTORY_DIR: Path | None = None
 
 # On-disk scan history is unbounded by default, so a long-lived workstation or
 # CI cache can accumulate thousands of reports. Cap the retained count and prune
@@ -33,10 +38,12 @@ def _history_max_reports() -> int:
         return _DEFAULT_HISTORY_MAX_REPORTS
 
 
-def history_dir() -> Path:
-    """Return (and create) the history directory."""
-    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-    return HISTORY_DIR
+def history_dir(*, create: bool = True) -> Path:
+    """Return (and by default create) the history directory."""
+    directory = HISTORY_DIR if HISTORY_DIR is not None else state_home.state_path("history")
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
 def prune_history(max_reports: Optional[int] = None) -> int:
@@ -70,7 +77,7 @@ def save_report(report_json: dict, label: Optional[str] = None) -> Path:
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     stem = f"{ts}-{label}" if label else ts
     path = history_dir() / f"{stem}.json"
-    path.write_text(json.dumps(report_json, indent=2))
+    path.write_text(json.dumps(report_json, indent=2), encoding="utf-8")
     from agent_bom.db.adoption_events import adoption_channel, record_adoption_event_best_effort
 
     record_adoption_event_best_effort("artifact_created", channel=adoption_channel(), artifact_type="json")
@@ -79,7 +86,7 @@ def save_report(report_json: dict, label: Optional[str] = None) -> Path:
 
         record_scan_report_best_effort(report_json, source="cli", artifact_path=path)
     except Exception:
-        pass
+        pass  # local analytics is best-effort; the history file written above is the record
     _ingest_clickhouse_best_effort(report_json)
     prune_history()
     return path
@@ -116,9 +123,20 @@ def list_reports() -> list[Path]:
     return sorted(history_dir().glob("*.json"), reverse=True)
 
 
+def _open_report(path: Path) -> BinaryIO:
+    """Open a report for reading, transparently inflating gzip (``-o report.json.gz``)."""
+    stream = path.open("rb")
+    if stream.read(2) == b"\x1f\x8b":
+        stream.seek(0)
+        return cast(BinaryIO, gzip.GzipFile(fileobj=stream))
+    stream.seek(0)
+    return stream
+
+
 def load_report(path: Path) -> dict:
-    """Load a saved report JSON file."""
-    return json.loads(path.read_text())
+    """Load a saved report JSON file, plain or gzip-compressed."""
+    with _open_report(path) as stream:
+        return load_report_document(json.load(stream))
 
 
 def _synthetic_report_from_packages(
@@ -179,8 +197,17 @@ def _synthetic_report_from_packages(
 
 
 def load_report_or_sbom(path: Path) -> dict:
-    """Load either an agent-bom report or an external CycloneDX/SPDX SBOM."""
-    data = load_report(path)
+    """Load either an agent-bom report or an external CycloneDX/SPDX SBOM.
+
+    CycloneDX XML and SPDX tag-value inputs are re-shaped by the SBOM decoder;
+    JSON keeps the unbounded report reader because saved reports can exceed
+    the SBOM import limit.
+    """
+    from agent_bom.sbom_formats.decode import decode_sbom_document, sbom_serialization
+
+    with _open_report(path) as stream:
+        head = stream.read(4096)
+    data = load_report(path) if sbom_serialization(head) == "json" else decode_sbom_document(path.read_bytes())
     if "blast_radius" in data or "ai_bom_version" in data:
         return data
 
@@ -228,10 +255,11 @@ def diff_reports(baseline: dict, current: dict) -> dict:
 
     Returns a dict with:
       new       – findings in current not in baseline
-      resolved  – findings in baseline not in current
+      resolved  – findings absent from a later complete scan of the same scope
       unchanged – findings in both
       summary   – human-readable counts
     """
+    comparison = comparison_basis(baseline, current)
     baseline_vulns = _extract_blast_vulns(baseline)
     current_vulns = _extract_blast_vulns(current)
 
@@ -246,6 +274,10 @@ def diff_reports(baseline: dict, current: dict) -> dict:
         new.extend(current_entries[matched_count:])
         resolved.extend(baseline_entries[matched_count:])
 
+    unverified_absences = resolved if comparison["status"] != "comparable" else []
+    if unverified_absences:
+        resolved = []
+
     # Package-level changes
     baseline_pkgs = _extract_packages(baseline)
     current_pkgs = _extract_packages(current)
@@ -257,6 +289,8 @@ def diff_reports(baseline: dict, current: dict) -> dict:
         "current_generated_at": current.get("generated_at", "unknown"),
         "new": new,
         "resolved": resolved,
+        "unverified_absences": unverified_absences,
+        "comparison": comparison,
         "unchanged": unchanged,
         "new_packages": new_pkgs,
         "removed_packages": removed_pkgs,
@@ -264,6 +298,7 @@ def diff_reports(baseline: dict, current: dict) -> dict:
         "summary": {
             "new_findings": len(new),
             "resolved_findings": len(resolved),
+            "unverified_absences": len(unverified_absences),
             "unchanged_findings": len(unchanged),
             "new_packages": len(new_pkgs),
             "removed_packages": len(removed_pkgs),

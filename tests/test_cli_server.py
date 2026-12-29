@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from click.testing import CliRunner
@@ -76,6 +77,8 @@ def test_serve_cmd_loopback_auto_generates_dev_key(monkeypatch):
     """Bare loopback `serve` mints + prints an ephemeral dev key and seeds it into the API."""
     for name in _AUTH_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    # The key is shown only on an interactive terminal.
+    monkeypatch.setattr("agent_bom.cli._ui_handoff.interactive_terminal", lambda: True)
     runner = CliRunner()
     with (
         patch("agent_bom.api.server.configure_api") as mock_configure,
@@ -87,8 +90,8 @@ def test_serve_cmd_loopback_auto_generates_dev_key(monkeypatch):
     assert result.exit_code == 0
     assert mock_run.called
     # Prominent, honest banner line with the actual key.
-    assert "Dev API key (loopback only): abk_" in result.output
-    assert "uses this automatically" in result.output
+    assert "Dev API key (this start only, loopback only): abk_" in result.output
+    assert "The dashboard does not need the key" in result.output
     assert "AGENT_BOM_NO_AUTO_DEV_KEY=1 to disable" in result.output
     # The same key is both seeded into the API and registered for the UI.
     configured_key = mock_configure.call_args.kwargs["api_key"]
@@ -387,6 +390,8 @@ def test_serve_cmd_loopback_no_auth_mints_dev_key(monkeypatch):
         "AGENT_BOM_NO_AUTO_DEV_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
+    # The key is shown only on an interactive terminal.
+    monkeypatch.setattr("agent_bom.cli._ui_handoff.interactive_terminal", lambda: True)
     runner = CliRunner()
 
     with patch("agent_bom.api.server.configure_api") as mock_configure, patch("uvicorn.run") as mock_run:
@@ -396,7 +401,7 @@ def test_serve_cmd_loopback_no_auth_mints_dev_key(monkeypatch):
     mock_configure.assert_called_once()
     mock_run.assert_called_once()
     assert "local unauthenticated mode" not in result.output
-    assert "Dev API key (loopback only): abk_" in result.output
+    assert "Dev API key (this start only, loopback only): abk_" in result.output
     assert "AGENT_BOM_NO_AUTO_DEV_KEY=1 to disable" in result.output
     assert "In-memory (ephemeral)" in result.output
 
@@ -461,8 +466,9 @@ def test_mcp_server_help_does_not_require_an_optional_extra():
     assert result.exit_code == 0
     assert "pip install 'agent-bom[mcp-server]'" not in result.output
     assert "included in the standard agent-bom install" in result.output
-    assert "--profile [guided|full]" in result.output
-    assert "full 84-tool catalog" in result.output
+    assert "[default: scan]" in result.output
+    assert "--profile full" in result.output
+    assert "Scan exposes 8 tools" in result.output
 
 
 def test_mcp_server_cmd_invalid_port_is_usage_error():
@@ -504,7 +510,7 @@ def test_mcp_server_cmd_sse():
     mock_server = MagicMock()
     with patch("agent_bom.mcp_server.create_mcp_server", return_value=mock_server):
         runner.invoke(mcp_server_cmd, ["--transport", "sse"], catch_exceptions=False)
-        mock_server.run.assert_called_once_with(transport="sse")
+        mock_server.run.assert_called_once_with(transport="sse", host="127.0.0.1", port=8423)
 
 
 def test_mcp_server_cmd_rejects_unauthenticated_non_loopback_remote_bind():
@@ -532,8 +538,10 @@ def test_mcp_server_cmd_allows_remote_bind_with_bearer_token():
         )
 
     assert result.exit_code == 0
-    mock_create.assert_called_once_with(host="0.0.0.0", port=8423, bearer_token="test-token", profile="full")
-    mock_server.run.assert_called_once_with(transport="sse")
+    mock_create.assert_called_once_with(
+        host="0.0.0.0", port=8423, bearer_token="test-token", profile="scan", oauth_enabled=False, public_readonly=False
+    )
+    mock_server.run.assert_called_once_with(transport="sse", host="0.0.0.0", port=8423)
     assert "Bearer token required" in result.output
     assert "Transport" in result.output
 
@@ -571,7 +579,19 @@ def test_gateway_serve_allows_non_loopback_bind_with_bearer_token(tmp_path):
     upstreams.write_text("upstreams:\n  - name: jira\n    url: https://jira.example.com/mcp\n")
 
     with patch("uvicorn.run") as mock_run:
-        result = runner.invoke(gateway_serve_cmd, ["--bind", "0.0.0.0:8090", "--upstreams", str(upstreams), "--bearer-token", "gw-token"])
+        result = runner.invoke(
+            gateway_serve_cmd,
+            [
+                "--bind",
+                "0.0.0.0:8090",
+                "--upstreams",
+                str(upstreams),
+                "--bearer-token",
+                "gw-token",
+                "--bearer-token-expires-at",
+                (datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat(),
+            ],
+        )
 
     assert result.exit_code == 0
     assert "token required" in result.output
@@ -592,7 +612,7 @@ def test_gateway_serve_allows_non_loopback_bind_with_api_key_store(tmp_path):
 
     with (
         patch("agent_bom.api.auth.get_key_store", return_value=_KeyStore()),
-        patch("agent_bom.gateway_server.get_key_store", return_value=_KeyStore()),
+        patch("agent_bom.api.gateway_auth.get_key_store", return_value=_KeyStore()),
         patch("uvicorn.run") as mock_run,
     ):
         result = runner.invoke(gateway_serve_cmd, ["--bind", "0.0.0.0:8090", "--upstreams", str(upstreams)])
@@ -658,6 +678,71 @@ def test_gateway_serve_passes_runtime_rate_limit_settings(tmp_path):
     assert settings.runtime_rate_limit_per_tenant_per_minute == 120
     assert settings.require_shared_rate_limit is True
     mock_run.assert_called_once()
+
+
+def test_gateway_serve_passes_signed_correlation_bundle_settings(tmp_path):
+    runner = CliRunner()
+    upstreams = tmp_path / "upstreams.yaml"
+    signing_key = tmp_path / "runtime-facts.key"
+    upstreams.write_text("upstreams:\n  - name: jira\n    url: https://jira.example.com/mcp\n")
+    signing_key.write_bytes(b"runtime-facts-signing-key-32-bytes!!\n")
+
+    with (
+        patch("agent_bom.gateway_server.create_gateway_app") as mock_create_app,
+        patch("uvicorn.run") as mock_run,
+    ):
+        mock_create_app.return_value = object()
+        result = runner.invoke(
+            gateway_serve_cmd,
+            [
+                "--bind",
+                "127.0.0.1:8090",
+                "--upstreams",
+                str(upstreams),
+                "--graph-reachability-enforcement",
+                "enforce",
+                "--graph-reachability-bundle-url",
+                "https://control.example/v1/graph/correlations/corr-1/runtime-facts",
+                "--graph-reachability-bundle-tenant",
+                "tenant-a",
+                "--graph-reachability-bundle-signing-key-file",
+                str(signing_key),
+                "--graph-reachability-bundle-poll-seconds",
+                "15",
+                "--graph-reachability-failure-mode",
+                "deny",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    settings = mock_create_app.call_args.args[0]
+    assert settings.graph_reachability_bundle_url.endswith("/runtime-facts")
+    assert settings.graph_reachability_bundle_tenant_id == "tenant-a"
+    assert settings.graph_reachability_bundle_signing_key == b"runtime-facts-signing-key-32-bytes!!"
+    assert settings.graph_reachability_bundle_poll_interval_seconds == 15
+    assert settings.graph_reachability_failure_mode == "deny"
+    mock_run.assert_called_once()
+
+
+def test_gateway_serve_rejects_bundle_without_signing_key(tmp_path):
+    runner = CliRunner()
+    upstreams = tmp_path / "upstreams.yaml"
+    upstreams.write_text("upstreams:\n  - name: jira\n    url: https://jira.example.com/mcp\n")
+
+    result = runner.invoke(
+        gateway_serve_cmd,
+        [
+            "--bind",
+            "127.0.0.1:8090",
+            "--upstreams",
+            str(upstreams),
+            "--graph-reachability-bundle-url",
+            "https://control.example/runtime-facts",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "requires --graph-reachability-bundle-signing-key-file" in result.output
 
 
 def test_gateway_serve_passes_canonical_profile_enforcement_settings(tmp_path):
@@ -819,15 +904,15 @@ def test_mcp_server_cmd_missing_sdk():
     """Test mcp-server command when MCP SDK is not installed."""
     runner = CliRunner()
 
-    import builtins
-
-    original_import = builtins.__import__
-
-    def mock_import(name, *args, **kwargs):
-        if "mcp_server" in name and "create_mcp_server" not in str(args):
-            raise ImportError("mocked")
-        return original_import(name, *args, **kwargs)
-
     with patch("agent_bom.mcp_server.create_mcp_server", side_effect=ImportError("no mcp")):
         result = runner.invoke(mcp_server_cmd, [])
         assert result.exit_code == 1
+
+
+def test_mcp_server_help_never_shows_a_token_in_argv():
+    """A token on the command line is visible in ``ps``; the example must use the environment variable."""
+    result = CliRunner().invoke(mcp_server_cmd, ["--help"])
+
+    assert result.exit_code == 0
+    assert "--bearer-token <" not in result.output
+    assert "AGENT_BOM_MCP_BEARER_TOKEN" in result.output

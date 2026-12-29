@@ -1,16 +1,44 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/msaad00/agent-bom/main/docs/images/brand/logo-dark.svg">
-    <img src="https://raw.githubusercontent.com/msaad00/agent-bom/main/docs/images/brand/logo-light.svg" alt="agent-bom" width="380">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/docs/images/brand/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/docs/images/brand/logo-light.svg" alt="agent-bom" width="380">
   </picture>
 </p>
 
 # agent-bom
 
-**Open security scanner and self-hosted control plane for AI, MCP, and cloud infrastructure.**
+**AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach.**
 
-Run scans in your environment, centralize findings, govern in your VPC — your team and your agents
-work from the same evidence model.
+agent-bom maps the chain your AI tools create, **agent → MCP server → tool →
+package → credential**, and what each link can reach in code, cloud and data.
+For AppSec, platform and AI teams who run Claude Code, Cursor, Codex or any MCP
+client: findings are ranked by that reach on one graph that runs on your
+machine or your own infrastructure. Local scans need no account.
+[Try it in your browser](https://koda-ai-studio.github.io/agent-bom/demo/) first, no install.
+
+```bash
+uvx agent-bom scan -f html -o agent-bom-report.html
+```
+
+This finds the agents on this machine (Claude Desktop and Claude Code, Cursor,
+Codex and others), the MCP servers each one runs, and the packages, tools and
+credential variables behind them. Open `agent-bom-report.html` to inspect
+inventory, findings, coverage and fix guidance; `uvx agent-bom scan --dry-run`
+lists every file it would read first. Run the same scan again later and
+agent-bom prints what changed since the last one.
+
+To scan a repository instead, run `uvx agent-bom scan . -f html -o agent-bom-report.html` from its root. That scan stays inside
+the repository, including its secrets and personal data. No MCP configuration?
+Package findings remain useful; agent/tool relationships require discovered
+configuration or an explicit inventory.
+[Measured matching accuracy on real repositories](features/real-repository-accuracy.md).
+New here? [Start with the five-minute path for your role](getting-started/start-by-role.md).
+
+| Where | Start with | You get |
+|---|---|---|
+| On your laptop | `uvx agent-bom scan .` and `claude mcp add agent-bom -- uvx agent-bom mcp server` | Findings with fixes, a delta on every rescan, agent-bom as a tool in your coding agent |
+| In your team | `uses: koda-ai-studio/agent-bom@v0` on pull requests plus a weekly `schedule:` ([GitHub Action](integrations/github-action.md)) | A PR gate with a findings comment and SARIF, and a weekly rescan for new CVEs |
+| Across your org | `agent-bom up`, then Docker Compose or the [Helm chart](deployment/control-plane-helm.md) | Retained scans, one graph of agents, servers, packages and credentials, SSO and audit in your infrastructure |
 
 `agent-bom` is also an open security data plane. It generates a
 reachability-backed AI BOM across agents, MCP servers, tools, packages,
@@ -21,56 +49,65 @@ API/UI, MCP tools, and selected runtime controls. For source-by-source
 boundaries, see the
 [AI infrastructure coverage matrix](architecture/ai-infrastructure.md#coverage-matrix).
 
+The shared security graph connects packages, workloads, agents, tools, identities, and data assets through typed relationships with source evidence and explicit completeness.
+
+[Try the demo in your browser](https://koda-ai-studio.github.io/agent-bom/demo/): a read-only copy of the UI on labelled
+sample data. Nothing is installed and no request leaves the page's origin.
+
 ## What it does
 
-```
-better-sqlite3@9.0.0  (npm package)
-  ├─ OSV/GHSA finding  (critical · advisory-backed)
-  └─ sqlite-mcp  (MCP Server · unverified)
-       ├─ Cursor IDE  (Agent · 4 servers · 12 tools)
-       ├─ ANTHROPIC_KEY, DB_URL, AWS_SECRET  (Credential env names visible)
-       └─ query_db, read_file, write_file  (Tools at risk)
+Follow an agent to its MCP server, the vulnerable package it uses, and the
+advisory finding. Inspect each relationship's source, review the proposed
+remediation, then rescan the changed input. Credential references are names,
+not secret values; a modeled path does not prove execution or successful access.
 
- Fix: upgrade better-sqlite3 → 11.7.0
-```
+Package risk is only the start. The committed **Reference evidence lab —
+modeled local infrastructure** correlates real parser and bundled-advisory
+output for `pillow@9.0.0` / `CVE-2023-4863` with exact image, Kubernetes, MCP,
+identity, and runtime receipts. It is local modeled proof, not customer or
+live-cloud evidence.
 
-Package risk is only the start. agent-bom maps the reachable path from a vulnerable package instance to MCP servers, agents, credential names, tools, and runtime context.
-
-![Path-first investigation with a ranked finding, attack path, evidence, owner, remediation, and verification workflow](https://raw.githubusercontent.com/msaad00/agent-bom/main/docs/images/security-graph-live.png)
+![Reference evidence lab confirmed path for CVE-2023-4863 with exact canonical joins, per-hop provenance and freshness, runtime proof, and remediation handoff](https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/docs/images/correlation-path-live.png)
 
 Start with the highest-ranked path, confirm why it is reachable, assign an
 owner and SLA, remediate, then verify against the next scan.
 
 ## Quick start
 
+With [uv installed](https://docs.astral.sh/uv/getting-started/installation/),
+scan the repository you want to inspect:
+
 ```bash
-pip install agent-bom
-agent-bom scan .                         # auto-discover local AI agents + MCP servers
-agent-bom skills scan .                 # scan skills / instruction files
-agent-bom check flask@2.0.0 --ecosystem pypi   # check a specific package
+uvx agent-bom scan . -f html -o agent-bom-report.html
 ```
 
+Open `agent-bom-report.html` and review the affected package, recorded agent
+context, vulnerability and recommended fix.
+Check coverage warnings beside the verdict: incomplete evidence is not clean.
+Apply a reviewed fix and rerun the same command to verify what changed.
+[Read the first-run evidence boundaries](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/FIRST_RUN.md#what-this-scan-does-and-does-not-establish).
+
 [Get started](getting-started/install.md){ .md-button .md-button--primary }
-[View on GitHub](https://github.com/msaad00/agent-bom){ .md-button }
+[View on GitHub](https://github.com/koda-ai-studio/agent-bom){ .md-button }
 
 ## Start with one lane
 
 | Lane | First command | Artifact |
 |---|---|---|
-| **Local AI BOM** | `agent-bom scan --demo --offline` | terminal findings and graph-ready inventory |
+| **Bundled sample** | `agent-bom scan --demo --offline` | sample findings and graph-ready inventory; security-verdict exit `1` is expected |
 | **Repository scan** | `agent-bom scan . -f html -o agent-bom-report.html` | local HTML review plus exportable evidence |
 | **Cloud posture gate** | `agent-bom iac infra/ && agent-bom cloud aws --cis` | pre-cloud IaC findings plus point-in-time or scheduled posture evidence |
-| **CI evidence** | `uses: msaad00/agent-bom@v0.102.0` | SARIF, pull-request summary, optional code scanning |
+| **CI evidence** | `uses: koda-ai-studio/agent-bom@v0` | SARIF, pull-request summary, optional code scanning |
 | **Assistant tools** | `agent-bom mcp server` | read-mostly security tools for MCP clients |
-| **Self-hosted control plane** | `docker compose -f docker-compose.pilot.yml up -d` | API and dashboard in your infrastructure |
+| **Self-hosted control plane** | `docker compose -f deploy/docker-compose.pilot.yml up -d` (from a release checkout) | API and dashboard in your infrastructure |
 
-## One evidence model, four consumers
+## Shared evidence across product surfaces
 
 | Surface | Who uses it | What is shipped |
 |---|---|---|
 | **CLI / CI** | developers and pipelines | local scans, SARIF/SBOM/HTML/JSON, graph exports, deterministic gates |
 | **REST API** | security platforms, SIEM jobs, custom services | self-hosted control-plane routes for scans, normalized bulk findings, dataset versions, evaluation runs, graph evidence, audit, and governance |
-| **MCP tools** | AI agents and coding assistants | 84 tools, strict args, `exposure_paths`, `should_i_deploy`, runtime posture, audited write actions |
+| **MCP tools** | AI agents and coding assistants | 8 default tools; explicit full catalog of 101 tools, strict args, `exposure_paths`, `graph_correlate`, runtime posture, audited write actions |
 | **TypeScript client** | services and agent runtimes calling the control plane | typed helper for stable REST endpoints; not a scanner SDK |
 | **TypeScript runtime detectors** | MCP/runtime enforcement integrations | local detector package for runtime policy checks; separate from the control-plane client |
 | **UI cockpit** | security teams and auditors | graph cockpit, compliance, audit, and evidence review over the same backend data |
@@ -123,7 +160,7 @@ SLO or openCypher endpoint.
 !!! info "Canonical docs tree"
     This MkDocs site is the source of truth for **getting-started and narrative
     documentation**. The **engineering/operator reference** lives in the
-    repository's [`docs/`](https://github.com/msaad00/agent-bom/tree/main/docs)
+    repository's [`docs/`](https://github.com/koda-ai-studio/agent-bom/tree/main/docs)
     tree (architecture, threat model, deployment, graph contract, repo map).
     When a topic appears in both, this site is canonical for onboarding and
     `docs/` is canonical for the reference detail.
@@ -135,11 +172,29 @@ SLO or openCypher endpoint.
 | **Discovery** | Auto-detect 29 first-class MCP client types plus dynamic/project surfaces |
 | **CVE scanning** | OSV + NVD CVSS v4 + EPSS + CISA KEV + GHSA |
 | **Blast radius** | Map CVE impact: package → vulnerability finding → MCP server (tools + credential env names) → connected agents |
-| **Registry** | 1112 MCP server security metadata entries |
-| **Compliance** | OWASP LLM/Agentic/MCP Top 10, MITRE ATLAS, EU AI Act, NIST AI RMF, CIS |
+| **Registry** | 1597 MCP server security metadata entries |
+| **Compliance** | Framework applicability and evaluated controls; MITRE ATLAS associations are unscored |
 | **Runtime proxy** | Policy enforcement, credential leak detection, audit logging |
 | **SBOM** | CycloneDX 1.7, SPDX 3.0 output |
-| **Cloud** | AWS, Snowflake, Azure, GCP CIS benchmarks |
+| **Cloud** | CIS benchmarks for AWS, Azure, GCP, Snowflake and Kubernetes; Databricks security best practices. See [Supported sources](#supported-sources) |
+
+## Supported sources
+
+Discovery and scanning read from these sources today; the last row lists where evidence can be sent. The list is generated from a code-backed manifest (`docs/images/integrations-manifest.json`); a test fails if it names anything without an implementation.
+
+<!-- integrations:begin (generated by scripts/render_social_preview_svg.py; do not edit) -->
+| Area | Integrations |
+|---|---|
+| AI clients + IDEs | Claude, Codex, Cursor, GitHub Copilot, Windsurf, Cortex Code, Gemini CLI, JetBrains AI, Junie, Amazon Q, Cline, Roo Code, Continue, Zed, Goose, Snowflake CLI, Docker MCP Toolkit, Tabnine, Sourcegraph Cody, Aider, Void, Aide, Trae, Pieces, OpenClaw, mcp-cli |
+| AI platforms + model hubs | OpenAI, Hugging Face, Ollama, MLflow, W&B, Langfuse, LangSmith |
+| GPU + neo clouds | CoreWeave, Nebius, Lambda, RunPod, Vast.ai, Crusoe, GPU containers + K8s GPU nodes |
+| Hyperscalers + Kubernetes | AWS, Azure, GCP, Kubernetes |
+| Data + vector stores | Snowflake, Databricks, Supabase, Pinecone, Qdrant, Weaviate, Chroma, Milvus |
+| Identity + SaaS + dev | Okta, GitHub Actions, Vercel, Microsoft Entra ID, Jira, ServiceNow, Slack, Jamf |
+| Evidence out | ClickHouse, BigQuery, S3, GCS, Azure Blob, Jira tickets, Slack alerts, Vanta, Drata, OCSF syslog |
+
+Product names and logos are trademarks of their owners, used only to identify supported evidence sources. Their use does not imply endorsement or partnership.
+<!-- integrations:end -->
 
 ## Deploy In Your Infra
 

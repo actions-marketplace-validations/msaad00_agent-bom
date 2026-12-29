@@ -11,11 +11,12 @@ includes:
     hero blast-radius chain vuln → package → MCP server → agent → credential →
     tool → potential RCE renders end to end.
   * Credential-backed ``env`` on servers so credential-exposure edges light up.
-  * A typosquat package (``reqeusts``) so the malicious-package differentiator
-    shows in the findings list.
+  * Published affected package releases in simulated ETL and support workloads.
 """
 
 from __future__ import annotations
+
+import copy
 
 DEMO_INVENTORY: dict = {
     "agents": [
@@ -170,14 +171,13 @@ DEMO_INVENTORY: dict = {
                     ],
                 },
                 {
-                    # Ships a KEV package (Pillow/libwebp) alongside a typosquat
-                    # of "requests" — the malicious-package differentiator.
+                    # Historical published packages and CVEs in a simulated ETL workload.
                     "name": "etl-server",
                     "command": "python -m mcp_etl",
                     "transport": "stdio",
                     "packages": [
                         {"name": "pillow", "version": "9.0.0", "ecosystem": "pypi"},
-                        {"name": "reqeusts", "version": "2.99.0", "ecosystem": "pypi"},
+                        {"name": "requests", "version": "2.28.0", "ecosystem": "pypi"},
                     ],
                     "env": {"GCS_SERVICE_ACCOUNT_KEY": "***"},
                     "tools": [
@@ -231,3 +231,20 @@ DEMO_INVENTORY: dict = {
         },
     ],
 }
+
+
+DEMO_INVENTORY_SOURCE = "agent-bom --demo"
+
+
+def demo_inventory_document() -> dict:
+    """A copy of the demo inventory whose agents name the bundled source as their config.
+
+    Every demo producer (``scan --demo``, ``mcp inventory --demo`` and the
+    demo-estate showcase) then derives the same agent and server ids on every
+    machine. A home-relative config path would make those ids depend on
+    ``$HOME``, and editing the shared dict in place would leak into later scans.
+    """
+    document = copy.deepcopy(DEMO_INVENTORY)
+    for agent in document.get("agents", []):
+        agent.setdefault("config_path", DEMO_INVENTORY_SOURCE)
+    return document

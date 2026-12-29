@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
+import { test } from "./helpers/playwright-test";
 
 // Renders the unified activity stream against mocked gateway data — including
 // a deliberately overlong agent/target path — and captures it at a narrow
@@ -150,7 +151,7 @@ test("unified activity stream renders without overflow at both widths", async ({
   await page.goto("/activity");
   await expect(stream).toBeVisible();
   await expect(stream.getByRole("heading", { name: "Event stream" })).toBeVisible();
-  await expect(stream.getByText("Live gateway")).toBeVisible();
+  await expect(stream.getByText("Live transport")).toBeVisible();
   await expect(stream.getByText(/extremely-long-undeclared-shadow/)).toBeVisible();
 
   // No event row extends past the stream's right edge.

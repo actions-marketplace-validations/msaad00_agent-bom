@@ -6,17 +6,22 @@ while moving the discovery + scan pipeline out of the monolith.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shlex
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional
 
 from agent_bom.config import MCP_MAX_FILE_SIZE as _MAX_FILE_SIZE
+from agent_bom.mcp_blocklist import flag_blocklisted_mcp_servers
 from agent_bom.mcp_errors import (
     CODE_VALIDATION_INVALID_ECOSYSTEM,
     CODE_VALIDATION_INVALID_IMAGE_REF,
     CODE_VALIDATION_INVALID_PATH,
 )
+from agent_bom.models import ServerSurface
+from agent_bom.scanners.state import consume_coverage_warnings, consume_scan_warnings, reset_scan_warnings, restore_scan_warnings
 from agent_bom.security import sanitize_error  # noqa: F401 — kept for downstream importers
 
 
@@ -175,9 +180,133 @@ def unresolved_package_spec_warning(package_spec: str) -> str:
     )
 
 
+_REPO_TREE_INVENTORY: ContextVar[Optional[dict]] = ContextVar("mcp_repo_tree_inventory", default=None)
+
+
+_REPO_TREE_IAC: ContextVar[Optional[dict]] = ContextVar("mcp_repo_tree_iac", default=None)
+
+
+def consume_repo_tree_inventory() -> Optional[dict]:
+    """Return and clear the repo-tree side inventory (secrets, AST, ...) of the last pipeline run."""
+    inventory = _REPO_TREE_INVENTORY.get()
+    _REPO_TREE_INVENTORY.set(None)
+    return inventory
+
+
+def _publish_repo_tree_side(inventory: Optional[dict], iac: Optional[dict]) -> None:
+    _REPO_TREE_INVENTORY.set(inventory)
+    _REPO_TREE_IAC.set(iac)
+
+
+def consume_repo_tree_iac() -> Optional[dict]:
+    """Return and clear the repo-tree IaC findings (active, accepted exceptions, notices) of the last pipeline run."""
+    iac = _REPO_TREE_IAC.get()
+    _REPO_TREE_IAC.set(None)
+    return iac
+
+
+def _bound_tenant_iac_exceptions(warnings: list[str]) -> list:
+    """The bound tenant's approved IaC exceptions; an unavailable store means none apply (findings stay active)."""
+    try:
+        from agent_bom.mcp_tools.exceptions import bound_tenant_iac_exceptions
+
+        return bound_tenant_iac_exceptions()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Tenant IaC exceptions unavailable: %s", sanitize_error(exc))
+        warnings.append("Tenant IaC exceptions unavailable; IaC findings are reported without them")
+        return []
+
+
+def _scan_config_path_statically(
+    config_path: str, agents: list, warnings: list[str], scan_sources: list[str], *, offline: bool
+) -> tuple[Optional[dict], Optional[dict]]:
+    """Repo-tree, Python-agent, Terraform and GitHub Actions passes over an explicit target.
+
+    Returns the repo-tree AI inventory and IaC findings; the caller publishes them,
+    because this runs in a worker thread whose context-variable writes do not propagate.
+    """
+    inventory: Optional[dict] = None
+    iac_data: Optional[dict] = None
+    try:
+        from agent_bom.api.repo_tree_scan import scan_cloned_repo_tree
+        from agent_bom.github_actions import scan_github_actions
+        from agent_bom.python_agents import scan_python_agents
+        from agent_bom.terraform import scan_terraform_dir
+
+        tree = scan_cloned_repo_tree(
+            config_path, agents=agents, warnings=warnings, offline=offline, iac_exceptions=_bound_tenant_iac_exceptions(warnings)
+        )
+        inventory = tree.ai_inventory_data or None
+        iac_data = tree.iac_findings_data
+        scan_sources.append("repo_tree")
+        # IaC is scanned opportunistically here, so a tree without .tf files is not a warning.
+        passes = (
+            ("python_agents", lambda: scan_python_agents(config_path)),
+            ("terraform", lambda: scan_terraform_dir(config_path, report_missing=False)),
+            ("github_actions", lambda: scan_github_actions(config_path)),
+        )
+        for source, run_pass in passes:
+            found, found_warnings = run_pass()
+            agents.extend(found)
+            warnings.extend(found_warnings)
+            if found:
+                scan_sources.append(source)
+    except Exception as exc:
+        msg = f"Repo static scan failed for {config_path}: {sanitize_error(exc)}"
+        logger.warning(msg)
+        warnings.append(msg)
+    return inventory, iac_data
+
+
+def _scan_project_dir(discover_all, project_dir: str, warnings: list[str], scan_sources: list[str], *, offline: bool):
+    """Project-scoped discovery plus the static passes; runs in a worker thread.
+
+    Scanner warnings are thread-local, so the worker drains its own channels and
+    hands them back for the event-loop thread to re-record.
+    """
+    reset_scan_warnings()
+    agents = discover_all(project_dir=project_dir)
+    if agents:
+        scan_sources.append("agent_discovery")
+    side = _scan_config_path_statically(project_dir, agents, warnings, scan_sources, offline=offline)
+    return agents, side, consume_scan_warnings(), consume_coverage_warnings()
+
+
+def _resolve_scan_dir(safe_path, value: str, *, argument: str) -> str:
+    """Sandbox-resolve a directory target; a missing path or a file fails closed."""
+    try:
+        resolved = safe_path(value)
+    except ValueError as exc:
+        raise McpScanValidationError(CODE_VALIDATION_INVALID_PATH, exc, argument=argument) from exc
+    if not Path(resolved).is_dir():
+        raise McpScanValidationError(CODE_VALIDATION_INVALID_PATH, "Path is not an existing directory", argument=argument)
+    return str(resolved)
+
+
+def _scan_image_in_thread(image: str):
+    """Drain image-worker warning channels even when collection raises."""
+    from agent_bom.discovery.carriers import scan_image_carrier
+
+    reset_scan_warnings()
+    scanned, error = None, None
+    try:
+        scanned = scan_image_carrier(image, server_context=True)
+    except Exception as exc:
+        error = exc
+    return scanned, error, consume_scan_warnings(), consume_coverage_warnings()
+
+
+def _host_discovery_refused(config_path: str | None, explicit_target: bool, warnings: list[str]) -> bool:
+    """A path-less scan over HTTP or SSE must not read the server host's agent configs."""
+    from agent_bom.mcp_tools.host_local import host_discovery_allowed  # dispatch imports this module
+
+    return not config_path and not host_discovery_allowed(explicit_target=explicit_target, warnings=warnings)
+
+
 async def run_scan_pipeline(
     *,
     safe_path,
+    project_path: Optional[str] = None,
     config_path: Optional[str] = None,
     image: Optional[str] = None,
     sbom_path: Optional[str] = None,
@@ -190,18 +319,20 @@ async def run_scan_pipeline(
 ):
     """Run discovery -> extraction -> scanning and return agents + findings."""
     from agent_bom.discovery import discover_all
-    from agent_bom.models import Agent, AgentType, MCPServer, TransportType
     from agent_bom.parsers import extract_packages
     from agent_bom.scanners import ScanOptions, scan_agents, scan_agents_with_enrichment
 
     warnings: list[str] = []
     scan_sources: list[str] = []
+    _publish_repo_tree_side(None, None)
 
-    if config_path:
-        try:
-            config_path = str(safe_path(config_path))
-        except ValueError as exc:
-            raise McpScanValidationError(CODE_VALIDATION_INVALID_PATH, exc, argument="config_path") from exc
+    if project_path and config_path:
+        conflict = "Provide only one of project_path or config_path"
+        raise McpScanValidationError(CODE_VALIDATION_INVALID_PATH, conflict, argument="project_path")
+    if project_path:
+        config_path = _resolve_scan_dir(safe_path, project_path, argument="project_path")
+    elif config_path:
+        config_path = _resolve_scan_dir(safe_path, config_path, argument="config_path")
 
     if sbom_path:
         try:
@@ -217,43 +348,22 @@ async def run_scan_pipeline(
         except Exception as exc:
             raise McpScanValidationError(CODE_VALIDATION_INVALID_IMAGE_REF, exc, argument="image") from exc
 
-    # Match the CLI's deterministic CI mode: explicit repo/config/SBOM/image
-    # inputs can be scanned without merging unrelated host-level MCP clients.
-    agents = [] if no_discover else discover_all(project_dir=config_path)
-    if agents:
-        scan_sources.append("agent_discovery")
-
+    # no_discover skips only machine-wide discovery: an explicit config_path is
+    # still scanned with project-scoped discovery, like `--no-discover --config-dir`.
+    # Machine-wide discovery reads host data, so shared transports refuse it.
     if config_path:
-        try:
-            from agent_bom.api.repo_tree_scan import scan_cloned_repo_tree
-            from agent_bom.github_actions import scan_github_actions
-            from agent_bom.python_agents import scan_python_agents
-            from agent_bom.terraform import scan_terraform_dir
-
-            scan_cloned_repo_tree(config_path, agents=agents, warnings=warnings)
-            scan_sources.append("repo_tree")
-
-            py_agents, py_warnings = scan_python_agents(config_path)
-            agents.extend(py_agents)
-            warnings.extend(py_warnings)
-            if py_agents:
-                scan_sources.append("python_agents")
-
-            tf_agents, tf_warnings = scan_terraform_dir(config_path)
-            agents.extend(tf_agents)
-            warnings.extend(tf_warnings)
-            if tf_agents:
-                scan_sources.append("terraform")
-
-            gha_agents, gha_warnings = scan_github_actions(config_path)
-            agents.extend(gha_agents)
-            warnings.extend(gha_warnings)
-            if gha_agents:
-                scan_sources.append("github_actions")
-        except Exception as exc:
-            msg = f"Repo static scan failed for {config_path}: {sanitize_error(exc)}"
-            logger.warning(msg)
-            warnings.append(msg)
+        # A large repo walk must not stall the MCP event loop (and its timeout).
+        agents, side, thread_warnings, thread_coverage = await asyncio.to_thread(
+            _scan_project_dir, discover_all, config_path, warnings, scan_sources, offline=offline
+        )
+        _publish_repo_tree_side(*side)
+        restore_scan_warnings(thread_warnings, thread_coverage)
+    elif no_discover or _host_discovery_refused(config_path, any((image, sbom_path, package)), warnings):
+        agents = []
+    else:
+        agents = discover_all()
+        if agents:
+            scan_sources.append("agent_discovery")
 
     if package:
         try:
@@ -268,29 +378,13 @@ async def run_scan_pipeline(
 
     if image:
         try:
-            from agent_bom.image import scan_image as _scan_image
-            from agent_bom.models import ServerSurface
-
-            img_packages, _strategy = _scan_image(image)
-            if img_packages:
-                img_server = MCPServer(
-                    name=f"image:{image}",
-                    command="",
-                    args=[],
-                    env={},
-                    transport=TransportType.UNKNOWN,
-                    packages=img_packages,
-                    surface=ServerSurface.CONTAINER_IMAGE,
-                )
-                agents.append(
-                    Agent(
-                        name=f"image:{image}",
-                        agent_type=AgentType.CUSTOM,
-                        config_path="",
-                        mcp_servers=[img_server],
-                    )
-                )
-                scan_sources.append("image")
+            scanned, error, thread_warnings, thread_coverage = await asyncio.to_thread(_scan_image_in_thread, image)
+            restore_scan_warnings(thread_warnings, thread_coverage)
+            if error is not None:
+                raise error
+            assert scanned is not None
+            agents.append(scanned.carrier)
+            scan_sources.append("image")
         except Exception as exc:
             msg = f"Image scan failed for {image}: {sanitize_error(exc)}"
             logger.warning(msg)
@@ -301,42 +395,29 @@ async def run_scan_pipeline(
             sbom_file = Path(sbom_path)
             if sbom_file.exists() and sbom_file.stat().st_size > _MAX_FILE_SIZE:
                 msg = f"SBOM file too large ({sbom_file.stat().st_size} bytes, max {_MAX_FILE_SIZE})"
-                warnings.append(msg)
+                raise ValueError(msg)
             else:
-                from agent_bom.models import ServerSurface
-                from agent_bom.sbom import load_sbom
+                from agent_bom.parsers.sbom_context import load_sbom_agents
 
-                sbom_packages, _warnings, _sbom_name = load_sbom(sbom_path)
-                if sbom_packages:
-                    sbom_server = MCPServer(
-                        name=f"sbom:{Path(sbom_path).name}",
-                        command="",
-                        args=[],
-                        env={},
-                        transport=TransportType.UNKNOWN,
-                        packages=sbom_packages,
-                        surface=ServerSurface.SBOM,
-                    )
-                    agents.append(
-                        Agent(
-                            name=f"sbom:{Path(sbom_path).name}",
-                            agent_type=AgentType.CUSTOM,
-                            config_path=sbom_path,
-                            mcp_servers=[sbom_server],
-                        )
-                    )
-                    scan_sources.append("sbom")
+                sbom_agents, _fmt = load_sbom_agents(sbom_path)
+                agents.extend(sbom_agents)
+                scan_sources.append("sbom")
         except Exception as exc:
-            msg = f"SBOM load failed for {sbom_path}: {exc}"
-            logger.warning(msg)
-            warnings.append(msg)
+            raise McpScanValidationError(CODE_VALIDATION_INVALID_PATH, exc, argument="sbom_path") from exc
 
     if not agents:
         return [], [], warnings, scan_sources
 
+    # Stamp the blocklist first so a known-malicious server is reported, not
+    # unpacked and scanned, exactly as the CLI pipeline does.
+    flag_blocklisted_mcp_servers(agents)
     for agent in agents:
         for server in agent.mcp_servers:
-            if not server.packages:
+            if (
+                not server.packages
+                and not server.security_blocked
+                and server.surface not in {ServerSurface.CONTAINER_IMAGE, ServerSurface.OCI_TARBALL}
+            ):
                 server.packages = extract_packages(server)
             if offline:
                 for pkg in server.packages:

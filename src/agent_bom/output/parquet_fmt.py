@@ -13,8 +13,10 @@ from agent_bom.compliance_utils import framework_qualified_finding_tags
 from agent_bom.models import AIBOMReport, BlastRadius
 from agent_bom.output.finding_views import (
     evidence,
+    export_workflow_fields,
     is_package_malicious,
     package_ecosystem,
+    package_malicious_basis,
     package_name,
     package_version,
     sanitize_output_text,
@@ -26,57 +28,11 @@ from agent_bom.security import sanitize_sensitive_payload
 # Lake/Parquet schema version. v1 = the CVE+malicious 28-column table; v2 added
 # unified finding identity; v3 appends scan provenance, source/asset identity,
 # and persisted workflow context; v4 appends transitive runtime reach
-# provenance. Every evolution is additive: no prior column
+# provenance; v5 appends SLA deadline provenance; v6 appends the malicious-package
+# basis (known vs suspected). Every evolution is additive: no prior column
 # is renamed, retyped, or reordered, so existing Iceberg/lake consumers keep
 # reading their original projection unchanged.
-PARQUET_SCHEMA_VERSION = "4"
-
-_COLUMNS = [
-    "cve_id",
-    "package",
-    "version",
-    "ecosystem",
-    "severity",
-    "cvss_score",
-    "epss_score",
-    "is_kev",
-    "is_malicious",
-    "malicious_reason",
-    "published_at",
-    "modified_at",
-    "fixed_version",
-    "cwe_ids",
-    "affected_agents",
-    "affected_servers",
-    "exposed_credentials",
-    "summary",
-    "severity_source",
-    "epss_percentile",
-    "kev_date_added",
-    "kev_due_date",
-    "compliance_tags",
-    "reachability",
-    "symbol_reachability",
-    "reachable_affected_symbols",
-    "graph_reachable",
-    "graph_min_hop_distance",
-    # Appended (not inserted) so positional consumers of the original CVE
-    # columns keep working; new nullable columns for the unified finding types
-    # (COMBINATION / PROMPT_SECURITY / CIS / SAST / secret) that a CVE-only row
-    # leaves null. Mirrors the CSV export (#4279).
-    "finding_type",
-    "finding_id",
-    "title",
-    "scan_id",
-    "generated_at",
-    "source",
-    "asset_identifier",
-    "owner",
-    "sla_due_at",
-    "lifecycle_status",
-    "symbol_reachability_reason",
-    "runtime_dependency_chain",
-]
+PARQUET_SCHEMA_VERSION = "6"
 
 
 def _require_pyarrow():
@@ -89,7 +45,7 @@ def _require_pyarrow():
 
 
 def _row_dict(finding, report: AIBOMReport) -> dict[str, Any]:
-    workflow = finding.to_dict()
+    workflow = export_workflow_fields(finding, report.generated_at)
     row = {
         "cve_id": finding.cve_id or finding.id,
         "package": package_name(finding),
@@ -101,6 +57,7 @@ def _row_dict(finding, report: AIBOMReport) -> dict[str, Any]:
         "is_kev": bool(finding.is_kev),
         "is_malicious": bool(finding.is_malicious or is_package_malicious(finding)),
         "malicious_reason": finding.malicious_reason or evidence(finding, "malicious_reason", "") or None,
+        "malicious_basis": package_malicious_basis(finding),
         "published_at": evidence(finding, "published_at", "") or None,
         "modified_at": evidence(finding, "modified_at", "") or None,
         "fixed_version": finding.fixed_version or None,
@@ -126,9 +83,10 @@ def _row_dict(finding, report: AIBOMReport) -> dict[str, Any]:
         "generated_at": report.generated_at.isoformat(),
         "source": finding.source.value,
         "asset_identifier": finding.asset.identifier or None,
-        "owner": workflow.get("owner"),
-        "sla_due_at": workflow.get("sla_due_at"),
-        "lifecycle_status": workflow.get("lifecycle_status"),
+        "owner": workflow["owner"],
+        "sla_due_at": workflow["sla_due_at"],
+        "sla_due_at_source": workflow["sla_due_at_source"],
+        "lifecycle_status": finding.lifecycle_status,
         "symbol_reachability_reason": evidence(finding, "symbol_reachability_reason", "") or None,
         "runtime_dependency_chain": ";".join(evidence(finding, "runtime_dependency_chain", []) or []) or None,
     }
@@ -212,6 +170,8 @@ def _schema(pa):
             ("lifecycle_status", pa.string()),
             ("symbol_reachability_reason", pa.string()),
             ("runtime_dependency_chain", pa.string()),
+            ("sla_due_at_source", pa.string()),
+            ("malicious_basis", pa.string()),
         ],
         metadata={b"agent_bom.parquet_schema_version": PARQUET_SCHEMA_VERSION.encode()},
     )

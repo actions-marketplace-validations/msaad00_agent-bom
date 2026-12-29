@@ -19,16 +19,15 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from tree_sitter import Language, Parser
+    from tree_sitter import Language
     from tree_sitter import Node as TreeSitterNode
 else:
     Language = Any
-    Parser = Any
     TreeSitterNode = Any
 
 
 class JSTSAstUnavailableError(RuntimeError):
-    """Raised when the parser runtime is unavailable."""
+    """Raised when structured JS/TS analysis cannot produce complete evidence."""
 
 
 @dataclass
@@ -255,6 +254,12 @@ def _is_dangerous_reference(reference_name: str) -> bool:
     return reference_name.startswith(_DANGEROUS_CALL_PREFIXES)
 
 
+def _register_namespace_alias(analysis: JSTSAstAnalysis, alias: str, module_name: str) -> None:
+    analysis.imported_module_refs[alias] = JSImportRef(module_name=_normalize_module_name(module_name))
+    if canonical := _canonical_namespace(module_name):
+        analysis.namespace_aliases[alias] = canonical
+
+
 def _collect_import_aliases(root: TreeSitterNode, source: bytes, analysis: JSTSAstAnalysis) -> None:
     for node in _iter_nodes(root):
         if node.type != "import_statement":
@@ -288,8 +293,7 @@ def _collect_import_aliases(root: TreeSitterNode, source: bytes, analysis: JSTSA
                         module_name=_normalize_module_name(module_name),
                         exported_name=imported_name,
                     )
-                    canonical = _canonical_function_call(module_name, imported_name)
-                    if canonical:
+                    if canonical := _canonical_function_call(module_name, imported_name):
                         analysis.function_aliases[alias] = canonical
             elif child.type == "namespace_import":
                 alias_nodes = [
@@ -297,12 +301,7 @@ def _collect_import_aliases(root: TreeSitterNode, source: bytes, analysis: JSTSA
                 ]
                 if not alias_nodes:
                     continue
-                analysis.imported_module_refs[_identifier_like_text(alias_nodes[-1], source)] = JSImportRef(
-                    module_name=_normalize_module_name(module_name)
-                )
-                canonical = _canonical_namespace(module_name)
-                if canonical:
-                    analysis.namespace_aliases[_identifier_like_text(alias_nodes[-1], source)] = canonical
+                _register_namespace_alias(analysis, _identifier_like_text(alias_nodes[-1], source), module_name)
             elif child.type == "identifier":
                 alias = _identifier_like_text(child, source)
                 analysis.imported_function_refs[alias] = JSImportRef(
@@ -357,8 +356,7 @@ def _collect_require_aliases(root: TreeSitterNode, source: bytes, analysis: JSTS
                         module_name=_normalize_module_name(module_name),
                         exported_name=imported_name,
                     )
-                    canonical = _canonical_function_call(module_name, imported_name)
-                    if canonical:
+                    if canonical := _canonical_function_call(module_name, imported_name):
                         analysis.function_aliases[alias] = canonical
                 elif child.type in {"identifier", "shorthand_property_identifier_pattern"}:
                     imported_name = _identifier_like_text(child, source)
@@ -366,8 +364,7 @@ def _collect_require_aliases(root: TreeSitterNode, source: bytes, analysis: JSTS
                         module_name=_normalize_module_name(module_name),
                         exported_name=imported_name,
                     )
-                    canonical = _canonical_function_call(module_name, imported_name)
-                    if canonical:
+                    if canonical := _canonical_function_call(module_name, imported_name):
                         analysis.function_aliases[imported_name] = canonical
         elif name_node.type == "identifier":
             alias = _identifier_like_text(name_node, source)
@@ -375,7 +372,7 @@ def _collect_require_aliases(root: TreeSitterNode, source: bytes, analysis: JSTS
                 module_name=_normalize_module_name(module_name),
                 exported_name="default",
             )
-            analysis.imported_module_refs[alias] = JSImportRef(module_name=_normalize_module_name(module_name))
+            _register_namespace_alias(analysis, alias, module_name)
 
 
 def _propagate_alias_assignments(root: TreeSitterNode, source: bytes, analysis: JSTSAstAnalysis) -> None:
@@ -867,6 +864,8 @@ def analyze_js_ts_block(source: str, *, language_hint: str = "javascript") -> JS
     parser = parser_cls(_language_for_hint(language_hint))
     source_bytes = source.encode("utf-8", errors="replace")
     tree = parser.parse(source_bytes)
+    if tree.root_node.has_error:
+        raise JSTSAstUnavailableError("JS/TS source contains syntax the structured parser could not fully analyze")
     analysis = JSTSAstAnalysis()
 
     _collect_import_aliases(tree.root_node, source_bytes, analysis)

@@ -4,26 +4,40 @@ Start with:
     agent-bom api                      # default: http://localhost:8422
     agent-bom api --host 0.0.0.0 --port 8422
 
-Core infrastructure: lifespan, middleware, CORS, meta routes (/, /health, /version),
-dashboard mounting. All domain routes live in api/routes/ sub-modules.
+Owns lifespan, middleware, CORS, /, /health, /version and dashboard mounting; domain routes live in api/routes/.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
-import re
-import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bom import __version__
+from agent_bom import config as _config
+from agent_bom.api import current_graph_prewarm
+from agent_bom.api import host_guard as _host_guard
+from agent_bom.api import push_ingest_process as _push_ingest_process
+from agent_bom.api import scan_queue as _scan_queue_module
 from agent_bom.api import stores as _stores
-from agent_bom.api.audit_log import get_audit_log
-from agent_bom.api.auth import Role, create_api_key_record, get_key_store
+from agent_bom.api.audit_log import warn_if_ephemeral_hmac_key
+from agent_bom.api.auth import Role, get_key_store
+from agent_bom.api.compliance_signing import validate_compliance_signing_config
+from agent_bom.api.dev_auth_state import get_dev_api_key as get_dev_api_key
+from agent_bom.api.dev_auth_state import get_dev_api_role as get_dev_api_role
+from agent_bom.api.dev_auth_state import set_dev_api_key
+from agent_bom.api.docs_ui import configure_docs
+from agent_bom.api.error_envelope import ERROR_RESPONSES, install_error_envelope
+from agent_bom.api.experimental_gate import ExperimentalFeatureHealth, SystemHealthResponse
+from agent_bom.api.finding_lifecycle_tick import run_finding_lifecycle_tick
+from agent_bom.api.foreground_activity import ForegroundActivityMiddleware
+from agent_bom.api.hub_materialization import run_materialization_tick
+from agent_bom.api.malloc_arenas import apply_api_malloc_tuning
 from agent_bom.api.middleware import (
     DEFAULT_SCAN_RATE_LIMIT_RPM,
     MAX_RATE_LIMIT_RPM,
@@ -33,26 +47,29 @@ from agent_bom.api.middleware import (
     RateLimitMiddleware,
     TrustHeadersMiddleware,
     global_ip_rate_limit_rpm,
-    install_error_envelope,
-    register_dashboard_spa_routes,
 )
-
-# ─── Extracted modules ────────────────────────────────────────────────────────
-from agent_bom.api.models import (
+from agent_bom.api.middleware_body import effective_result_push_max_bytes
+from agent_bom.api.models import (  # noqa: F401 — legacy model imports
     AnalyticsHealth,
     EntitlementHealth,
     HealthResponse,
     JobStatus,
     PostgresPortabilityHealth,
     PublicHealthResponse,
-    ScanJob,
+    ScanJob,  # noqa: F401 — re-exported for legacy store imports
     ScanRequest,
     StepStatus,  # noqa: F401 — re-exported for tests
     StorageHealth,
     TracingHealth,
     VersionInfo,
 )
-from agent_bom.api.stores import (
+from agent_bom.api.operator_keys import parse_env_api_keys, seed_operator_keys
+from agent_bom.api.route_warmup import start_route_warmup, wait_for_route_warmup
+from agent_bom.api.routes.enterprise_routes._session_helpers import _maybe_attach_dev_session_cookie as _maybe_attach_dev_session_cookie
+from agent_bom.api.scan_snapshot_store import expire_jobs_and_snapshots
+from agent_bom.api.storage.analytics import peek_analytics_store
+from agent_bom.api.storage_schema import postgres_deployment_configured
+from agent_bom.api.stores import (  # noqa: F401 — legacy store injection hooks  # noqa: F401 — legacy store injection hooks
     _get_credential_ref_store,
     _get_schedule_store,
     _get_source_store,
@@ -76,14 +93,28 @@ from agent_bom.api.stores import (
 from agent_bom.api.tracing import configure_otel_tracing, get_tracing_health
 from agent_bom.config import API_JOB_TTL_SECONDS as _JOB_TTL_SECONDS
 from agent_bom.config import resolved_cors_origins_raw
+from agent_bom.core import graceful_shutdown as _graceful_shutdown
+from agent_bom.core.experimental import feature_status
+from agent_bom.core.settings import env_flag as _env_truthy
+from agent_bom.demo_estate import boot_seed as _demo_boot_seed
 from agent_bom.output.brand_tokens import POSITIONING_META, PRODUCT_NAME, TAGLINE_CHAIN
+from agent_bom.storage import state_home as _state_home
+from agent_bom.storage.tiers import preflight_storage_backends
 
 _logger = logging.getLogger(__name__)
-_DASHBOARD_CSP_META_RE = re.compile(
-    r"<meta\s+[^>]*(?:http-equiv|httpEquiv)=[\"']Content-Security-Policy[\"'][^>]*>",
-    re.IGNORECASE,
-)
+__all__ = ["_analytics_backend_config", "AnalyticsHealth", "PIPELINE_DAG_EDGES", "_api_key", "_dataclass_to_dict",
+    "_get_credential_ref_store", "_load_registry", "_sanitize_api_path", "push_proxy_alert", "set_dev_api_key", "set_job_store",
+    "PIPELINE_DAG_EVENT_SCHEMA", "PostgresPortabilityHealth", "_backend_name", "_get_source_store", "push_proxy_metrics", "PIPELINE_STEPS",
+    "ScanJob", "ScanPipeline", "ScanRequest", "StepStatus", "StorageHealth", "_control_plane_backend", "_executor", "_jobs_get",
+    "_jobs_pop", "_jobs_put", "_postgres_portability_health", "_run_scan_sync", "_sync_scan_agents_to_fleet", "get_executor",
+    "iter_pipeline_dag_event_records", "pipeline_dag_events_jsonl", "set_analytics_store", "set_credential_ref_store",
+    "set_exception_store", "set_fleet_store", "set_graph_store", "set_policy_store", "set_schedule_store", "set_source_store",
+    "set_trend_store"]  # fmt: skip
 
+# Pin every demo-estate default store under its own data directory before lazy store access.
+# This covers ``uvicorn agent_bom.api.server:app``, multi-worker re-imports and the CLI, which activates it earlier.
+_state_home.activate_demo_state_dir()
+apply_api_malloc_tuning()
 # ─── Dependency check ─────────────────────────────────────────────────────────
 
 
@@ -103,7 +134,6 @@ try:
     from fastapi import FastAPI, Request
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse, RedirectResponse, Response
-    from pydantic import BaseModel  # noqa: F401 — presence check for [api] extra
     from starlette.middleware import Middleware
     from starlette.middleware.gzip import GZipMiddleware
 except ImportError as exc:  # pragma: no cover
@@ -112,403 +142,77 @@ except ImportError as exc:  # pragma: no cover
 if TYPE_CHECKING:
     import datetime as _datetime
 
-    from fastapi.responses import HTMLResponse
 
 # ─── App ──────────────────────────────────────────────────────────────────────
 
 from contextlib import asynccontextmanager  # noqa: E402
 
-
-def _analytics_backend_config() -> tuple[str, str | None]:
-    """Resolve the requested analytics backend and configured ClickHouse URL."""
-    backend = os.environ.get("AGENT_BOM_ANALYTICS_BACKEND", "").strip().lower()
-    clickhouse_url = os.environ.get("AGENT_BOM_CLICKHOUSE_URL", "").strip() or None
-    if backend in {"", "auto"}:
-        backend = "clickhouse" if clickhouse_url else "disabled"
-    return backend, clickhouse_url
-
-
-def _analytics_health() -> AnalyticsHealth:
-    """Return the active analytics backend contract for operators."""
-    backend, clickhouse_url = _analytics_backend_config()
-    active_store = _stores._analytics_store
-    if active_store is None:
-        return AnalyticsHealth(
-            backend=backend if backend != "disabled" else "disabled",
-            enabled=False,
-            buffered=False,
-            clickhouse_url_configured=bool(clickhouse_url),
-        )
-
-    store_name = type(active_store).__name__
-    buffered = hasattr(active_store, "flush_interval") and hasattr(active_store, "max_batch")
-    return AnalyticsHealth(
-        backend="clickhouse" if "ClickHouse" in store_name or buffered else backend,
-        enabled=store_name != "NullAnalyticsStore",
-        buffered=buffered,
-        clickhouse_url_configured=bool(clickhouse_url),
-        flush_interval_seconds=float(getattr(active_store, "flush_interval", 0.0)) if buffered else None,
-        max_batch=int(getattr(active_store, "max_batch", 0)) if buffered else None,
-        queue_capacity=int(getattr(active_store, "queue_capacity", 0)) if buffered else None,
-        queue_depth=int(getattr(active_store, "queue_depth", 0)) if buffered else None,
-        dropped_count=int(getattr(active_store, "dropped_count", 0)) if buffered else None,
-    )
+# Imported after the optional API dependency diagnostic; legacy names remain available.
+from agent_bom.api.server_dashboard import (  # noqa: E402, F401
+    _dashboard_html_response,
+    _DashboardFile,
+    _validated_dashboard_file,
+    mount_dashboard,
+)
+from agent_bom.api.server_schedules import _enqueue_scheduled_scan  # noqa: E402, F401
+from agent_bom.api.server_storage import (  # noqa: E402, F401
+    _analytics_backend_config,
+    _analytics_health,
+    _apply_worker_thread_limit,
+    _backend_name,
+    _control_plane_backend,
+    _freeze_startup_heap,
+    _log_control_plane_auth_posture,
+    _postgres_portability_health,
+    _preflight_postgres_tenant_isolation,
+    _storage_health,
+    _validate_configured_registries,
+    initialize_storage,
+)
 
 
-def _backend_name(store: object | None) -> str:
-    if store is None:
-        return "disabled"
-    name = type(store).__name__.lower()
-    if "snowflake" in name:
-        return "snowflake"
-    if "postgres" in name:
-        return "postgres"
-    if "sqlite" in name:
-        return "sqlite"
-    if "clickhouse" in name:
-        return "clickhouse"
-    if "memory" in name:
-        return "inmemory"
-    if "null" in name:
-        return "disabled"
-    return type(store).__name__
-
-
-def _control_plane_backend(storage: StorageHealth) -> str:
-    primary = [storage.job_store, storage.fleet_store, storage.policy_store, storage.source_store]
-    if any(name == "snowflake" for name in primary):
-        return "snowflake"
-    if any(name == "postgres" for name in primary):
-        return "postgres"
-    if any(name == "sqlite" for name in primary):
-        return "sqlite"
-    return "inmemory"
-
-
-def _postgres_portability_health(control_plane_backend: str) -> PostgresPortabilityHealth | None:
-    """Return declarative Postgres posture without blocking the health route."""
-    if control_plane_backend != "postgres":
-        return None
-    from agent_bom.storage.postgres_capabilities import declared_postgres_portability
-
-    posture = declared_postgres_portability()
-    return PostgresPortabilityHealth(
-        provider=posture.provider,
-        declared_hint=posture.declared_hint,
-        contract=posture.contract,
-        evidence=posture.evidence,
-        next_action=posture.next_action,
-    )
-
-
-def _storage_health() -> StorageHealth:
+async def _prewarm_demo_story() -> None:
     try:
-        source_store = _get_source_store()
-    except RuntimeError:
-        source_store = None
+        from agent_bom.api.routes.demo_estate import prewarm_demo_story
+
+        await asyncio.to_thread(prewarm_demo_story)
+    except Exception:  # noqa: BLE001
+        _logger.warning("demo story prewarm skipped", exc_info=False)
+
+
+def _log_rate_limit_key_status() -> None:
     try:
-        credential_ref_store = _get_credential_ref_store()
-    except RuntimeError:
-        credential_ref_store = None
-    try:
-        schedule_store = _get_schedule_store()
-    except RuntimeError:
-        schedule_store = None
+        from agent_bom.api.middleware import get_rate_limit_key_status
 
-    storage = StorageHealth(
-        job_store=_backend_name(_stores._store or _stores._get_store()),
-        fleet_store=_backend_name(_stores._fleet_store or _stores._get_fleet_store()),
-        policy_store=_backend_name(_stores._policy_store or _stores._get_policy_store()),
-        source_store=_backend_name(_stores._source_store or source_store),
-        credential_ref_store=_backend_name(_stores._credential_ref_store or credential_ref_store),
-        schedule_store=_backend_name(_stores._schedule_store or schedule_store),
-        exception_store=_backend_name(_stores._exception_store or _stores._get_exception_store()),
-        trend_store=_backend_name(_stores._trend_store or _stores._get_trend_store()),
-        graph_store=_backend_name(_stores._graph_store or _stores._get_graph_store()),
-        key_store=_backend_name(get_key_store()),
-        audit_log=_backend_name(get_audit_log()),
-    )
-    storage.control_plane_backend = _control_plane_backend(storage)
-    storage.postgres = _postgres_portability_health(storage.control_plane_backend)
-    return storage
-
-
-def _log_control_plane_auth_posture() -> None:
-    """Emit the control-plane auth-posture warning once, at serving start.
-
-    Reads the *final* runtime auth status so the log reflects the effective
-    posture after every ``configure_api`` call. The module-level
-    ``configure_api_from_env`` runs at import with only environment auth in
-    scope, so emitting from ``configure_api`` itself surfaced a misleading
-    transient "no auth configured" CRITICAL whenever the key arrived via a CLI
-    ``--api-key`` flag (which is not in the environment yet). Logging here — the
-    lifespan startup, after the CLI has reconfigured — avoids that.
-    """
-    from agent_bom.api.middleware import get_auth_posture
-
-    posture = get_auth_posture()
-    # One structured line summarizing the single derived posture (effective
-    # sources in precedence order, anonymous state, listener scope, trusted-proxy
-    # and OIDC status). This is the same object /health and the middleware read.
-    _logger.info(posture.summary_line())
-
-    auth_configured = posture.auth_configured
-    unauthenticated_allowed = posture.anonymous_allowed
-    if not auth_configured and not unauthenticated_allowed:
-        _logger.critical(
-            "SECURITY: No control-plane authentication configured; protected API endpoints will fail closed. "
-            "Set AGENT_BOM_API_KEY, AGENT_BOM_API_KEYS, OIDC/SAML/proxy auth, or "
-            "AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1 for local development only."
-        )
-    elif not auth_configured:
-        _logger.warning(
-            "SECURITY: AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1 enables unauthenticated API access. "
-            "Use only for single-user local development."
-        )
-
-
-def _apply_worker_thread_limit() -> None:
-    """Cap offloaded worker threads so they cannot outrun the connection pool.
-
-    AnyIO's default limiter is per-event-loop, so this runs at startup inside
-    the running loop rather than at import time.
-    """
-    import anyio.to_thread
-
-    from agent_bom.config import WORKER_THREAD_LIMIT
-
-    anyio.to_thread.current_default_thread_limiter().total_tokens = WORKER_THREAD_LIMIT
-
-
-def _preflight_postgres_tenant_isolation() -> None:
-    """Fail bare ASGI startup before traffic when the DB role can bypass RLS."""
-    # Store selection is Snowflake > Postgres > SQLite. A dormant Postgres URL
-    # must not load an optional driver or contact an unused backend when the
-    # selected Snowflake control plane starts.
-    if os.environ.get("SNOWFLAKE_ACCOUNT") or not os.environ.get("AGENT_BOM_POSTGRES_URL"):
-        return
-    from agent_bom.api.postgres_common import preflight_rls_capable_role
-
-    preflight_rls_capable_role()
+        _rl_status = get_rate_limit_key_status()
+        status = _rl_status["status"]
+        if status == "ok":
+            _logger.info("rate_limit_key_rotation status=%s age_days=%s", status, _rl_status["age_days"])
+            return
+        # An ephemeral key in a single local process loses nothing on restart, so the status carries severity "info".
+        level = logging.ERROR if status == "max_age_exceeded" else logging.INFO if _rl_status.get("severity") == "info" else logging.WARNING
+        age, message = _rl_status["age_days"], _rl_status["message"]
+        _logger.log(level, "rate_limit_key_rotation status=%s age_days=%s message=%s", status, age, message)
+    except Exception:
+        _logger.debug("rate_limit_key_rotation status check skipped", exc_info=False)
 
 
 @asynccontextmanager
 async def _lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
     """Start background cleanup task on startup, cancel on shutdown."""
+    preflight_storage_backends()
+    _state_home.activate_demo_state_dir()
     _log_control_plane_auth_posture()
+    _host_guard.log_host_policy()
+    warn_if_ephemeral_hmac_key()
+    validate_compliance_signing_config()
     _apply_worker_thread_limit()
     configure_otel_tracing()
     _preflight_postgres_tenant_isolation()
-    # Priority: Snowflake > Postgres > SQLite > InMemory (lazy default)
-    snowflake_configured = bool(os.environ.get("SNOWFLAKE_ACCOUNT"))
-    if snowflake_configured:
-        from agent_bom.api.snowflake_store import (
-            SnowflakeExceptionStore,
-            SnowflakeFleetStore,
-            SnowflakeJobStore,
-            SnowflakePolicyStore,
-            SnowflakeScheduleStore,
-            build_connection_params,
-        )
-
-        sf = build_connection_params()
-        if _stores._store is None:
-            set_job_store(SnowflakeJobStore(sf))
-        if _stores._fleet_store is None:
-            set_fleet_store(SnowflakeFleetStore(sf))
-        if _stores._policy_store is None:
-            set_policy_store(SnowflakePolicyStore(sf))
-        if _stores._schedule_store is None:
-            set_schedule_store(SnowflakeScheduleStore(sf))
-        if _stores._exception_store is None:
-            set_exception_store(SnowflakeExceptionStore(sf))
-    elif os.environ.get("AGENT_BOM_GRAPH_BACKEND", "").strip().lower() == "neptune":
-        from agent_bom.api.neptune_graph import NeptuneGraphStore
-
-        if _stores._graph_store is None:
-            set_graph_store(NeptuneGraphStore())
-    elif os.environ.get("AGENT_BOM_POSTGRES_URL"):
-        from agent_bom.api import audit_log as _audit_log_mod
-        from agent_bom.api import auth as _auth
-        from agent_bom.api import cost_store as _cost_store_mod
-        from agent_bom.api.audit_log import set_audit_log
-        from agent_bom.api.auth import set_key_store
-        from agent_bom.api.cost_store import set_cost_store
-        from agent_bom.api.postgres_store import (
-            PostgresAuditLog,
-            PostgresCostStore,
-            PostgresCredentialRefStore,
-            PostgresExceptionStore,
-            PostgresFleetStore,
-            PostgresGraphStore,
-            PostgresJobStore,
-            PostgresKeyStore,
-            PostgresPolicyStore,
-            PostgresSourceStore,
-            PostgresTrendStore,
-        )
-
-        if _stores._store is None:
-            set_job_store(PostgresJobStore())
-        if _cost_store_mod._COST_STORE is None:
-            set_cost_store(PostgresCostStore())
-        if _stores._fleet_store is None:
-            set_fleet_store(PostgresFleetStore())
-        if _stores._policy_store is None:
-            set_policy_store(PostgresPolicyStore())
-        if _stores._source_store is None:
-            set_source_store(PostgresSourceStore())
-        if _stores._credential_ref_store is None:
-            set_credential_ref_store(PostgresCredentialRefStore())
-        if _stores._exception_store is None:
-            set_exception_store(PostgresExceptionStore())
-        if _stores._trend_store is None:
-            set_trend_store(PostgresTrendStore())
-        if _stores._graph_store is None:
-            set_graph_store(PostgresGraphStore())
-        if _auth._key_store is None:
-            set_key_store(PostgresKeyStore())
-        if _audit_log_mod._audit_log is None:
-            set_audit_log(PostgresAuditLog())
-    elif os.environ.get("AGENT_BOM_DB"):
-        from agent_bom.api import audit_log as _audit_log_mod
-        from agent_bom.api.audit_log import SQLiteAuditLog, set_audit_log
-
-        db_path = os.environ["AGENT_BOM_DB"]
-        if _stores._store is None:
-            from agent_bom.api.store import SQLiteJobStore
-
-            set_job_store(SQLiteJobStore(db_path))
-        if _stores._fleet_store is None:
-            from agent_bom.api.fleet_store import SQLiteFleetStore
-
-            set_fleet_store(SQLiteFleetStore(db_path))
-        if _stores._policy_store is None:
-            from agent_bom.api.policy_store import SQLitePolicyStore
-
-            set_policy_store(SQLitePolicyStore(db_path))
-        if _stores._source_store is None:
-            from agent_bom.api.source_store import SQLiteSourceStore
-
-            set_source_store(SQLiteSourceStore(db_path))
-        if _stores._credential_ref_store is None:
-            from agent_bom.api.credential_store import SQLiteCredentialRefStore
-
-            set_credential_ref_store(SQLiteCredentialRefStore(db_path))
-        if _stores._trend_store is None:
-            from agent_bom.baseline import SQLiteTrendStore
-
-            set_trend_store(SQLiteTrendStore(db_path))
-        if _stores._graph_store is None:
-            from agent_bom.api.graph_store import SQLiteGraphStore
-
-            set_graph_store(SQLiteGraphStore())
-        if _audit_log_mod._audit_log is None:
-            set_audit_log(SQLiteAuditLog(db_path))
-
-    if _stores._source_store is None:
-        if os.environ.get("AGENT_BOM_POSTGRES_URL") and not snowflake_configured:
-            from agent_bom.api.postgres_store import PostgresSourceStore
-
-            set_source_store(PostgresSourceStore())
-        elif os.environ.get("AGENT_BOM_DB"):
-            from agent_bom.api.source_store import SQLiteSourceStore
-
-            set_source_store(SQLiteSourceStore(os.environ["AGENT_BOM_DB"]))
-        else:
-            from agent_bom.api.source_store import InMemorySourceStore
-
-            set_source_store(InMemorySourceStore())
-
-    if _stores._credential_ref_store is None:
-        if os.environ.get("AGENT_BOM_POSTGRES_URL") and not snowflake_configured:
-            from agent_bom.api.postgres_store import PostgresCredentialRefStore
-
-            set_credential_ref_store(PostgresCredentialRefStore())
-        elif os.environ.get("AGENT_BOM_DB"):
-            from agent_bom.api.credential_store import SQLiteCredentialRefStore
-
-            set_credential_ref_store(SQLiteCredentialRefStore(os.environ["AGENT_BOM_DB"]))
-        else:
-            from agent_bom.api.credential_store import InMemoryCredentialRefStore
-
-            set_credential_ref_store(InMemoryCredentialRefStore())
-
-    # ── Schedule store ──
-    if _stores._schedule_store is None:
-        if os.environ.get("AGENT_BOM_POSTGRES_URL") and not snowflake_configured:
-            from agent_bom.api.postgres_store import PostgresScheduleStore
-
-            set_schedule_store(PostgresScheduleStore())
-        elif os.environ.get("AGENT_BOM_DB"):
-            from agent_bom.api.schedule_store import SQLiteScheduleStore
-
-            set_schedule_store(SQLiteScheduleStore(os.environ["AGENT_BOM_DB"]))
-        else:
-            from agent_bom.api.schedule_store import InMemoryScheduleStore
-
-            set_schedule_store(InMemoryScheduleStore())
-
-    # ── Analytics store (ClickHouse OLAP — optional) ──
-    analytics_backend, clickhouse_url = _analytics_backend_config()
-    if analytics_backend == "clickhouse" and _stores._analytics_store is None:
-        try:
-            from agent_bom.api.clickhouse_store import BufferedAnalyticsStore, ClickHouseAnalyticsStore
-
-            if not clickhouse_url:
-                raise ValueError("ClickHouse analytics backend requires AGENT_BOM_CLICKHOUSE_URL")
-            base_store = ClickHouseAnalyticsStore(url=clickhouse_url)
-            if os.environ.get("AGENT_BOM_CLICKHOUSE_BUFFERED", "1").strip().lower() not in {"0", "false", "no"}:
-                flush_interval = float(os.environ.get("AGENT_BOM_CLICKHOUSE_FLUSH_INTERVAL", "1.0"))
-                max_batch = int(os.environ.get("AGENT_BOM_CLICKHOUSE_MAX_BATCH", "200"))
-                max_queue = int(os.environ.get("AGENT_BOM_CLICKHOUSE_MAX_QUEUE", "10000"))
-                set_analytics_store(
-                    BufferedAnalyticsStore(
-                        base_store,
-                        flush_interval=flush_interval,
-                        max_batch=max_batch,
-                        max_queue=max_queue,
-                    )
-                )
-                _logger.info(
-                    "ClickHouse analytics store enabled with buffered writes (batch=%s, queue=%s, flush_interval=%.2fs)",
-                    max_batch,
-                    max_queue,
-                    flush_interval,
-                )
-            else:
-                set_analytics_store(base_store)
-                _logger.info("ClickHouse analytics store enabled without buffering")
-        except Exception:
-            _logger.warning("ClickHouse analytics unavailable, using NullAnalyticsStore", exc_info=False)
-
-    # ── Rate-limit key rotation status ──
-    try:
-        from agent_bom.api.middleware import get_rate_limit_key_status
-
-        _rl_status = get_rate_limit_key_status()
-        if _rl_status["status"] == "max_age_exceeded":
-            _logger.error(
-                "rate_limit_key_rotation status=%s age_days=%s message=%s",
-                _rl_status["status"],
-                _rl_status["age_days"],
-                _rl_status["message"],
-            )
-        elif _rl_status["status"] in {"rotation_due", "ephemeral", "unknown_age"}:
-            _logger.warning(
-                "rate_limit_key_rotation status=%s age_days=%s message=%s",
-                _rl_status["status"],
-                _rl_status["age_days"],
-                _rl_status["message"],
-            )
-        else:
-            _logger.info(
-                "rate_limit_key_rotation status=%s age_days=%s",
-                _rl_status["status"],
-                _rl_status["age_days"],
-            )
-    except Exception:
-        _logger.debug("rate_limit_key_rotation status check skipped", exc_info=False)
+    _validate_configured_registries()
+    initialize_storage()
+    route_worker = start_route_warmup(app_instance)
+    _log_rate_limit_key_status()
 
     global _cleanup_task
     from agent_bom.api.scan_job_reconciliation import fail_orphaned_active_scan_jobs, reconcile_scan_jobs_active
@@ -524,56 +228,9 @@ async def _lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
 
     # Start scheduler background loop
     global _scheduler_task
-    from agent_bom.api.pipeline import _now
     from agent_bom.api.scheduler import scheduler_loop
-    from agent_bom.api.tenant_quota import enforce_active_scan_quota, enforce_retained_jobs_quota, tenant_quota_guard
 
-    def _schedule_scan(scan_config: dict, *, schedule_id: str | None = None, tenant_id: str | None = None) -> str:
-        """Trigger a scan from a schedule."""
-        resolved_tenant_id = tenant_id or (
-            getattr(scan_config, "tenant_id", None) if hasattr(scan_config, "tenant_id") else scan_config.get("tenant_id", "default")
-        )
-        tenant_id = str(resolved_tenant_id or "default")
-        request_payload = scan_config
-        if isinstance(scan_config, dict):
-            request_payload = {key: value for key, value in scan_config.items() if key in ScanRequest.model_fields}
-            legacy_path = scan_config.get("path")
-            if isinstance(legacy_path, str) and legacy_path and not request_payload.get("agent_projects"):
-                request_payload["agent_projects"] = [legacy_path]
-        job = ScanJob(
-            job_id=str(uuid.uuid4()),
-            tenant_id=tenant_id,
-            schedule_id=schedule_id,
-            triggered_by="scheduler",
-            created_at=_now(),
-            request=ScanRequest(**request_payload) if isinstance(request_payload, dict) else request_payload,
-        )
-        # Per-tenant quota lock makes (check + insert) atomic. See
-        # tenant_quota.tenant_quota_guard for rationale (audit-4 P1).
-        with tenant_quota_guard(
-            tenant_id,
-            lambda: enforce_active_scan_quota(tenant_id),
-            lambda: enforce_retained_jobs_quota(tenant_id),
-        ):
-            store = _get_store()
-            store.put(job)
-            _jobs_put(job.job_id, job)
-            try:
-                from agent_bom.api.scan_job_reconciliation import reconcile_scan_jobs_active
-
-                reconcile_scan_jobs_active(store)
-            except Exception:  # noqa: BLE001
-                pass
-        from agent_bom.api.scan_queue import distributed_scans_enabled, store_supports_dispatch
-
-        if distributed_scans_enabled() and store_supports_dispatch(store):
-            store.enqueue_for_dispatch(job)
-        else:
-            loop = asyncio.get_running_loop()
-            submit_scheduled_scan_job(loop, job)
-        return job.job_id
-
-    _scheduler_task = asyncio.create_task(scheduler_loop(_get_schedule_store(), _schedule_scan))
+    _scheduler_task = asyncio.create_task(scheduler_loop(_get_schedule_store(), _enqueue_scheduled_scan))
 
     # ── Cloud-connection scan scheduler (Phase B.2) ──
     # Opt-in background loop that re-scans due cloud connections so a connection
@@ -611,33 +268,49 @@ async def _lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         _side_scan_scheduler_task = asyncio.create_task(side_scan_scheduler_loop())
         _logger.info("Cross-cloud side-scan scheduler enabled")
 
-    # ── Distributed scan dispatch ──
-    # Start a per-replica claim-loop so queued scans are stolen across the
-    # cluster. No-op on single-node / non-Postgres deployments.
-    _scan_worker = None
-    try:
-        from agent_bom.api.scan_queue import (
-            DistributedScanWorker,
-            distributed_scans_enabled,
-            store_supports_dispatch,
-        )
+    global _advisory_rematch_task
+    from agent_bom.api.advisory_rematch import start_advisory_rematch_task
 
-        _scan_store = _get_store()
-        if distributed_scans_enabled() and store_supports_dispatch(_scan_store):
-            _scan_worker = DistributedScanWorker(_scan_store)
-            await _scan_worker.start()
-    except Exception:  # noqa: BLE001
-        _logger.error("Distributed scan worker failed to start; continuing single-node")
-        _scan_worker = None
+    _advisory_rematch_task = start_advisory_rematch_task()
 
+    # ── Exact-batch graph correlation scheduler ──
+    # Enabled by default for supported durable stores and strict-freshness only.
+    # It correlates the child snapshots from one explicit multi-target scan
+    # batch; it never groups tenant-latest rows, recurring source ids, mutable
+    # tags, or similar labels. Unsupported stores no-op with a bounded metric.
+    global _auto_correlation_task
+    from agent_bom.api.auto_correlation import auto_correlation_enabled, auto_correlation_job_store_skip_reason, auto_correlation_loop
+
+    if auto_correlation_enabled():
+        auto_correlation_job_store = _get_store()
+        auto_correlation_skip_reason = auto_correlation_job_store_skip_reason(auto_correlation_job_store)
+        if auto_correlation_skip_reason:
+            from agent_bom.api.metrics import record_auto_correlation
+
+            record_auto_correlation(outcome="skipped", reason=auto_correlation_skip_reason)
+            _logger.info("Exact-batch graph correlation skipped: %s", auto_correlation_skip_reason.replace("_", " "))
+        else:
+            _auto_correlation_task = asyncio.create_task(auto_correlation_loop(auto_correlation_job_store, _stores._get_graph_store()))
+            _logger.info("Exact-batch graph correlation configured; durable-store eligibility check scheduled")
+
+    # Each Postgres replica claims queued scans. Other stores run locally.
+    _scan_worker = await _scan_queue_module.start_dispatch_worker(_get_store())
+
+    _freeze_startup_heap()
+    demo_seed_task: asyncio.Task[None] | None = None
     if os.environ.get("AGENT_BOM_DEMO_ESTATE", "").strip().lower() in {"1", "true", "yes", "on"}:
-        try:
-            from agent_bom.demo_estate.bootstrap import maybe_bootstrap_demo_estate
+        from agent_bom.config import demo_story_prewarm_enabled
 
-            await asyncio.to_thread(maybe_bootstrap_demo_estate)
-        except Exception:  # noqa: BLE001
-            _logger.warning("demo estate bootstrap skipped", exc_info=False)
+        demo_seed_task = _demo_boot_seed.start_demo_estate_boot_seed(_prewarm_demo_story if demo_story_prewarm_enabled() else None)
 
+    if demo_seed_task is None:
+        current_graph_prewarm.start_current_graph_prewarm()
+
+    from agent_bom.api.report_queue import start_report_worker
+
+    _report_worker = await start_report_worker()
+    await wait_for_route_warmup(route_worker)
+    _graceful_shutdown.install_sigterm_drain()
     yield
 
     # ── Graceful shutdown ──
@@ -646,22 +319,18 @@ async def _lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
     # _shutting_down under the same module; see meta_routes.
     global _shutting_down
     _shutting_down = True
+    await _report_worker.stop(float(os.environ.get("AGENT_BOM_SHUTDOWN_DRAIN_SECONDS", "25")))
+    await _demo_boot_seed.drain_demo_estate_boot_seed(demo_seed_task, float(os.environ.get("AGENT_BOM_SHUTDOWN_DRAIN_SECONDS", "25")))
     # Stop claiming new distributed work before draining in-flight scans.
     if _scan_worker is not None:
         try:
-            await _scan_worker.stop()
+            await _scan_worker.stop(keep_leases=True)
         except Exception:  # noqa: BLE001
             _logger.debug("scan worker stop skipped", exc_info=False)
-    if _scheduler_task:
-        _scheduler_task.cancel()
-    if _connection_scheduler_task:
-        _connection_scheduler_task.cancel()
-    if _export_scheduler_task:
-        _export_scheduler_task.cancel()
-    if _side_scan_scheduler_task:
-        _side_scan_scheduler_task.cancel()
-    if _cleanup_task:
-        _cleanup_task.cancel()
+    background = (_scheduler_task, _connection_scheduler_task, _export_scheduler_task, _side_scan_scheduler_task)
+    for task in (*background, _advisory_rematch_task, _auto_correlation_task, _cleanup_task):
+        if task:
+            task.cancel()
     # Drain in-flight scans. Honor the operator-configured drain budget so the
     # pod exits before Kubernetes force-kills at terminationGracePeriodSeconds.
     # Default 25s leaves a 5s margin under the recommended 30s Helm value.
@@ -677,17 +346,20 @@ async def _lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
             _drain_seconds,
         )
         shutdown_scan_executor(wait=False, cancel_futures=True)
+    if _scan_worker is not None:
+        _scan_worker.stop_heartbeat()
+    _push_ingest_process.shutdown_pool()  # an unfinished child ingest rolls back and stays admitted
     # Close Postgres connection pool if active
     try:
-        if os.environ.get("AGENT_BOM_POSTGRES_URL"):
+        if postgres_deployment_configured():
             from agent_bom.api import postgres_common as _postgres_common
 
             _postgres_common.reset_pool()
     except Exception:
         _logger.debug("Postgres pool close skipped")
     try:
-        if _stores._analytics_store is not None and hasattr(_stores._analytics_store, "close"):
-            _stores._analytics_store.close()
+        if (active_analytics := peek_analytics_store()) is not None and hasattr(active_analytics, "close"):
+            active_analytics.close()
     except Exception:
         _logger.debug("Analytics store close skipped", exc_info=False)
 
@@ -696,11 +368,12 @@ app = FastAPI(
     title=f"{PRODUCT_NAME} API",
     description=f"{POSITIONING_META}. {TAGLINE_CHAIN}.",
     version=__version__,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None if APIKeyMiddleware._DOCS_DISABLED else "/openapi.json",
     lifespan=_lifespan,
-    swagger_ui_parameters={"favicon_url": "/brand/mark.svg"},
 )
+configure_docs(app, disabled=APIKeyMiddleware._DOCS_DISABLED)
 
 _default_origins = [
     "http://localhost:3000",
@@ -715,33 +388,6 @@ DEFAULT_RATE_LIMIT_RPM = DEFAULT_SCAN_RATE_LIMIT_RPM
 _rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM
 _env_api_keys_seeded = False
 _runtime_api_key_seeded = False
-# Ephemeral, per-process loopback dev API key. Only ever set by the CLI
-# (`agent-bom serve`) on a LOOPBACK bind when no other auth is configured, so
-# the same-origin dashboard can mint a matching browser session and load with
-# zero flags. Never persisted; non-loopback binds never set this (the CLI auth
-# gate refuses them first). See cli/_server._should_auto_generate_dev_key.
-_dev_api_key: str | None = None
-
-
-def set_dev_api_key(raw_key: str | None) -> None:
-    """Register (or clear) the ephemeral loopback dev API key for the UI.
-
-    The key itself is seeded into the RBAC key store by ``configure_api``; this
-    holder only lets the dashboard HTML routes issue a matching browser-session
-    cookie so the first-party same-origin UI authenticates automatically on a
-    loopback bind. Process-local and never written to disk.
-    """
-    global _dev_api_key
-    _dev_api_key = (raw_key or "").strip() or None
-
-
-def get_dev_api_key() -> str | None:
-    """Return the active ephemeral loopback dev API key, if any."""
-    return _dev_api_key
-
-
-def _env_truthy(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _parse_cors_origins_from_env(default: list[str]) -> tuple[list[str], bool]:
@@ -764,22 +410,9 @@ def _seed_api_key_store_from_env() -> bool:
     if _env_api_keys_seeded:
         return get_key_store().has_keys()
 
-    store = get_key_store()
-    for idx, item in enumerate(configured.split(","), start=1):
-        raw_item = item.strip()
-        if not raw_item:
-            continue
-        raw_key, sep, role_value = raw_item.partition(":")
-        if not sep or not raw_key.strip() or not role_value.strip():
-            raise RuntimeError("AGENT_BOM_API_KEYS entries must use '<raw-key>:<admin|analyst|viewer>' format")
-        try:
-            role = Role(role_value.strip().lower())
-        except ValueError as exc:
-            raise RuntimeError(f"Invalid AGENT_BOM_API_KEYS role {role_value!r}; expected admin, analyst, or viewer") from exc
-        store.add(create_api_key_record(raw_key.strip(), f"env:{role.value}:{idx}", role))
-
+    seed_operator_keys("env", parse_env_api_keys(configured))
     _env_api_keys_seeded = True
-    return store.has_keys()
+    return get_key_store().has_keys()
 
 
 def _seed_runtime_api_key(raw_key: str | None) -> bool:
@@ -792,7 +425,8 @@ def _seed_runtime_api_key(raw_key: str | None) -> bool:
     if _runtime_api_key_seeded:
         return get_key_store().has_keys()
 
-    get_key_store().add(create_api_key_record(value, "runtime:admin", Role.ADMIN))
+    role = get_dev_api_role() if value == get_dev_api_key() else Role.ADMIN
+    seed_operator_keys("runtime", [(value, f"runtime:{role.value}", role)])
     _runtime_api_key_seeded = True
     return True
 
@@ -804,7 +438,7 @@ def _apply_cors_middleware(origins: list[str]) -> None:
         allow_origins=origins,
         allow_credentials="*" not in origins,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Agent-Bom-CSRF"],
+        allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Agent-Bom-CSRF", "X-Agent-Bom-Session-Resume"],
     )
     if app.middleware_stack is not None:
         app.middleware_stack = app.build_middleware_stack()
@@ -828,6 +462,16 @@ def _validated_rate_limit_rpm(value: int) -> int:
     return rpm
 
 
+def _is_loopback_listener(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 # CORS: defaults to localhost; configure via configure_api() before startup
 _apply_cors_middleware(_cors_origins)
 
@@ -836,14 +480,13 @@ _apply_cors_middleware(_cors_origins)
 
 
 app.add_middleware(TrustHeadersMiddleware)
-# Starlette defaults to compresslevel=9, and GZipResponder.apply_compression is
-# synchronous — it runs on the event loop, so the whole worker stalls for the
-# duration. Measured on the 2.7 MB /v1/graph?limit=5000 payload: level 9 cost
-# 32.5ms for 175.4 KB, level 6 cost 17.7ms for 185.2 KB. Paying 15ms of blocked
-# loop per response to save 10 KB on the wire is the wrong trade on the modest
-# vCPU the demo runs on; 6 is the level nginx and friends ship for the same
-# reason. Bytes on the wire grow ~5.6%; loop time halves.
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+app.add_middleware(ForegroundActivityMiddleware)
+# Starlette defaults to compresslevel=9. Measured on the 2.7 MB
+# /v1/graph?limit=5000 payload: level 9 cost 32.5ms for 175.4 KB, level 6 cost
+# 17.7ms for 185.2 KB; 6 is the level nginx and friends ship. Since Starlette
+# 1.4 (the pinned floor), bodies of thread_minimum_size or more are compressed
+# in a worker thread, so a large scan result does not stall the event loop.
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6, thread_minimum_size=128 * 1024)
 
 # wrap FastAPI's bare ``{"detail": ...}`` errors in the
 # structured ``{error: {code, message, correlation_id, details}}`` envelope.
@@ -856,6 +499,7 @@ def configure_api(
     api_key: str | None = None,
     rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM,
     allow_unauthenticated: bool | None = None,
+    listener_host: str | None = None,
 ) -> None:
     """Configure API hardening before server startup.
 
@@ -865,15 +509,13 @@ def configure_api(
 
     validated_rate_limit_rpm = _validated_rate_limit_rpm(rate_limit_rpm)
 
-    if cors_allow_all:
-        _cors_origins = ["*"]
-    elif cors_origins:
-        _cors_origins = cors_origins
-
+    effective_origins = ["*"] if cors_allow_all else list(cors_origins or _cors_origins)
+    if "*" in effective_origins and (not listener_host or not _is_loopback_listener(listener_host)):
+        raise ValueError("Wildcard CORS requires an explicit loopback listener_host")
+    _cors_origins = effective_origins
     _apply_cors_middleware(_cors_origins)
 
-    _api_key = api_key
-    _rate_limit_rpm = validated_rate_limit_rpm
+    _api_key, _rate_limit_rpm = api_key, validated_rate_limit_rpm
 
     from agent_bom.api.secret_source import secret_is_configured
 
@@ -893,11 +535,12 @@ def configure_api(
     # Single derivation: the env-based credential-source facts are computed once
     # here (and identically by the CLI serve gate) instead of re-derived per
     # surface. The runtime status, /health, and the startup log all read this.
-    from agent_bom.api.middleware import apply_auth_posture, derive_auth_posture
+    from agent_bom.api.auth_posture import apply_auth_posture, derive_auth_posture
 
     posture = derive_auth_posture(
         api_key_configured=api_key_configured,
         allow_unauthenticated=allow_unauthenticated,
+        listener_host=listener_host,
     )
     apply_auth_posture(posture)
     # The control-plane auth-posture warning is emitted once at serving start
@@ -907,29 +550,29 @@ def configure_api(
     # transient "no auth configured" CRITICAL before a CLI ``--api-key`` flag
     # reconfigures. Logging at lifespan reflects the final effective posture.
 
-    # Refresh runtime-configurable middleware. _replace_middleware inserts at
-    # the front; this call order keeps the coarse per-IP limiter outermost
-    # (capping unauthenticated floods before auth), then body-size, then auth
-    # before the tenant-scoped rate limiter, which needs tenant/auth state.
-    # The authenticated read budget keeps the same 2x relationship to the
-    # anonymous one that the defaults have, so an operator override of
-    # rate_limit_rpm still controls both.
+    # _replace_middleware inserts at the front. Response headers wrap admission:
+    # coarse IP limit, auth, body-size, then tenant-scoped rate limiting. Bodies
+    # are buffered only after auth; authenticated reads retain twice the budget.
     _replace_middleware(
         RateLimitMiddleware,
         scan_rpm=_rate_limit_rpm,
         read_rpm=_rate_limit_rpm * 5,
         authenticated_read_rpm=_rate_limit_rpm * 10,
     )
-    # Authentication can be optional; authorization cannot.  Keep the
-    # principal resolver installed in pure no-auth mode so credential-less
-    # callers receive the configured NO_AUTH_ROLE and traverse the same route
-    # role matrix as authenticated principals.  Removing the middleware here
-    # used to let a no-auth viewer mutate sources, schedules, and scan jobs
-    # directly.  The anonymous resolver preserves local self-hosted operation,
-    # while DEMO_ESTATE still clamps the effective role to viewer.
+    # Authentication can be optional; authorization cannot. The principal
+    # resolver stays installed in no-auth mode so credential-less callers get
+    # NO_AUTH_ROLE and the same route role matrix (DEMO_ESTATE clamps to viewer).
+
+    _replace_middleware(
+        MaxBodySizeMiddleware, path_limits={"/v1/results/push": effective_result_push_max_bytes(_config.API_RESULT_PUSH_MAX_BYTES)}
+    )
     _replace_middleware(APIKeyMiddleware, api_key=api_key, allow_unauthenticated=allow_unauthenticated)
-    _replace_middleware(MaxBodySizeMiddleware)
-    _replace_middleware(GlobalRateLimitMiddleware, rpm=global_ip_rate_limit_rpm())
+    anonymous_request = APIKeyMiddleware.anonymous_request if allow_unauthenticated else None
+    _replace_middleware(GlobalRateLimitMiddleware, rpm=global_ip_rate_limit_rpm(), anonymous_request=anonymous_request)
+    _host_guard.configure_host_policy(posture.listener_host, _cors_origins)
+    _replace_middleware(_host_guard.HostAllowlistMiddleware)  # Host check precedes limits, auth, routes, cookies.
+    # Wrap admission denials with security/correlation headers without reading bodies.
+    _replace_middleware(TrustHeadersMiddleware)
     if app.middleware_stack is not None:
         app.middleware_stack = app.build_middleware_stack()
 
@@ -945,6 +588,7 @@ def configure_api_from_env() -> None:
         cors_allow_all=allow_all,
         api_key=api_key,
         rate_limit_rpm=DEFAULT_RATE_LIMIT_RPM,
+        listener_host=os.environ.get("AGENT_BOM_API_HOST"),
     )
 
 
@@ -964,122 +608,12 @@ from agent_bom.api.pipeline import (  # noqa: E402
     iter_pipeline_dag_event_records,  # noqa: F401 — re-exported for tests/artifact consumers
     pipeline_dag_events_jsonl,  # noqa: F401 — re-exported for tests/artifact consumers
     shutdown_scan_executor,
-    submit_scheduled_scan_job,
 )
 
 # ─── Route modules ────────────────────────────────────────────────────────
-from agent_bom.api.routes.adoption import router as _adoption_router  # noqa: E402
-from agent_bom.api.routes.agent_manifest import router as _agent_manifest_router  # noqa: E402
-from agent_bom.api.routes.assets import router as _assets_router  # noqa: E402
-from agent_bom.api.routes.blueprints import router as _blueprints_router  # noqa: E402
-from agent_bom.api.routes.campaigns import router as _campaigns_router  # noqa: E402
-from agent_bom.api.routes.cloud import router as _cloud_router  # noqa: E402
-from agent_bom.api.routes.cloud_connections import router as _cloud_connections_router  # noqa: E402
-from agent_bom.api.routes.compliance import router as _compliance_router  # noqa: E402
-from agent_bom.api.routes.connectors import router as _connectors_router  # noqa: E402
-from agent_bom.api.routes.credentials import router as _credentials_router  # noqa: E402
-from agent_bom.api.routes.datasets import router as _datasets_router  # noqa: E402
-from agent_bom.api.routes.demo_estate import router as _demo_estate_router  # noqa: E402
-from agent_bom.api.routes.discovery import router as _discovery_router  # noqa: E402
-from agent_bom.api.routes.enterprise import router as _enterprise_router  # noqa: E402
-from agent_bom.api.routes.entitlements import router as _entitlements_router  # noqa: E402
-from agent_bom.api.routes.estate import router as _estate_router  # noqa: E402
-from agent_bom.api.routes.evaluations import router as _evaluations_router  # noqa: E402
-from agent_bom.api.routes.exports import router as _exports_router  # noqa: E402
-from agent_bom.api.routes.fleet import router as _fleet_router  # noqa: E402
-from agent_bom.api.routes.frameworks import router as _frameworks_router  # noqa: E402
-from agent_bom.api.routes.gateway import router as _gateway_router  # noqa: E402
-from agent_bom.api.routes.gateway_feed import router as _gateway_feed_router  # noqa: E402
-from agent_bom.api.routes.governance import router as _governance_router  # noqa: E402
-from agent_bom.api.routes.graph import router as _graph_router  # noqa: E402
-from agent_bom.api.routes.graph_scenarios import router as _graph_scenarios_router  # noqa: E402
-from agent_bom.api.routes.identities import router as _identities_router  # noqa: E402
-from agent_bom.api.routes.intel import router as _intel_router  # noqa: E402
-from agent_bom.api.routes.inventory_assets import router as _inventory_assets_router  # noqa: E402
-from agent_bom.api.routes.kspm import router as _kspm_router  # noqa: E402
-from agent_bom.api.routes.mcp_config import router as _mcp_config_router  # noqa: E402
-from agent_bom.api.routes.mitre import router as _mitre_router  # noqa: E402
-from agent_bom.api.routes.model_keys import router as _model_keys_router  # noqa: E402
-from agent_bom.api.routes.observability import infra_router as _observability_infra_router  # noqa: E402
-from agent_bom.api.routes.observability import router as _observability_router  # noqa: E402
-from agent_bom.api.routes.overview import router as _overview_router  # noqa: E402
-from agent_bom.api.routes.plugins import router as _plugins_router  # noqa: E402
-from agent_bom.api.routes.posture_streaming import router as _posture_streaming_router  # noqa: E402
-from agent_bom.api.routes.privacy import router as _privacy_router  # noqa: E402
-from agent_bom.api.routes.proxy import router as _proxy_router  # noqa: E402
-from agent_bom.api.routes.proxy import ws_router as _proxy_ws_router  # noqa: E402
-from agent_bom.api.routes.reports import router as _reports_router  # noqa: E402
-from agent_bom.api.routes.runtime_blueprints import router as _runtime_blueprints_router  # noqa: E402
-from agent_bom.api.routes.scan import router as _scan_router  # noqa: E402
-from agent_bom.api.routes.schedules import router as _schedules_router  # noqa: E402
-from agent_bom.api.routes.scim import router as _scim_router  # noqa: E402
-from agent_bom.api.routes.self_posture import router as _self_posture_router  # noqa: E402
-from agent_bom.api.routes.skills import router as _skills_router  # noqa: E402
-from agent_bom.api.routes.sources import router as _sources_router  # noqa: E402
-from agent_bom.api.routes.ticketing import router as _ticketing_router  # noqa: E402
-from agent_bom.api.routes.webhooks import router as _webhooks_router  # noqa: E402
-from agent_bom.api.versioning import create_v1_api_router  # noqa: E402
+from agent_bom.api.server_routes import register_domain_routes  # noqa: E402
 
-_v1_api_router = create_v1_api_router()
-
-for _router in (
-    _adoption_router,
-    _assets_router,
-    _agent_manifest_router,
-    _campaigns_router,
-    _cloud_router,
-    _cloud_connections_router,
-    _compliance_router,
-    _connectors_router,
-    _credentials_router,
-    _datasets_router,
-    _demo_estate_router,
-    _discovery_router,
-    _entitlements_router,
-    _estate_router,
-    _enterprise_router,
-    _exports_router,
-    _fleet_router,
-    _evaluations_router,
-    _frameworks_router,
-    _gateway_router,
-    _gateway_feed_router,
-    _governance_router,
-    _blueprints_router,
-    _graph_router,
-    _graph_scenarios_router,
-    _identities_router,
-    _intel_router,
-    _inventory_assets_router,
-    _kspm_router,
-    _mcp_config_router,
-    _mitre_router,
-    _model_keys_router,
-    _observability_router,
-    _overview_router,
-    _plugins_router,
-    _posture_streaming_router,
-    _privacy_router,
-    _proxy_router,
-    _reports_router,
-    _runtime_blueprints_router,
-    _scan_router,
-    _schedules_router,
-    _self_posture_router,
-    _skills_router,
-    _sources_router,
-    _ticketing_router,
-    _webhooks_router,
-):
-    _v1_api_router.include_router(_router)
-
-app.include_router(_v1_api_router)
-# SCIM base path is RFC-driven (/scim/v2 by default), not under API_V1_PREFIX.
-app.include_router(_scim_router)
-# Prometheus scrape surface stays unversioned (infra contract).
-app.include_router(_observability_infra_router)
-# Proxy live streams are root-level WebSocket paths (/ws/proxy/*), not /v1.
-app.include_router(_proxy_ws_router)
+register_domain_routes(app)
 
 # Resolve agent-bom-issued (abi_) identity tokens through the lifecycle store so
 # the proxy/gateway honor issuance, rotation overlap, and revocation.
@@ -1087,22 +621,20 @@ from agent_bom.api.agent_identity_store import register_local_identity_verifier 
 
 register_local_identity_verifier()
 
-# Re-export proxy push functions for backward compatibility
-# Re-export connectors helpers for backward compatibility
+# Re-export proxy, connectors and scan helpers for backward compatibility
+from agent_bom.api.ai_scan_runtime import _dataclass_to_dict  # noqa: E402, F401
 from agent_bom.api.routes.connectors import _load_registry  # noqa: E402, F401
 from agent_bom.api.routes.proxy import push_proxy_alert, push_proxy_metrics  # noqa: E402, F401
-
-# Re-export scan helpers for backward compatibility
-from agent_bom.api.routes.scan import _dataclass_to_dict, _sanitize_api_path  # noqa: E402, F401
+from agent_bom.api.scan_path_jail import _sanitize_api_path  # noqa: E402, F401
 
 _cleanup_task: asyncio.Task | None = None
 _scheduler_task: asyncio.Task | None = None
 _connection_scheduler_task: asyncio.Task | None = None
 _export_scheduler_task: asyncio.Task | None = None
 _side_scan_scheduler_task: asyncio.Task | None = None
-# Flipped to True during graceful shutdown so the /readyz probe goes red
-# and upstream load balancers stop sending new traffic while in-flight
-# requests complete under the drain budget.
+_advisory_rematch_task: asyncio.Task | None = None
+_auto_correlation_task: asyncio.Task | None = None
+# Set during graceful shutdown: /readyz rejects new traffic while in-flight requests finish under the drain budget.
 _shutting_down: bool = False
 
 
@@ -1116,9 +648,16 @@ async def _cleanup_loop() -> None:
     #2261: rows in ``proxy_replay_log`` with ``not_after < now`` are deleted
     on every tick.
     """
+    from agent_bom.api.campaign_reconciliation import poll_campaign_reconciliation
+
     while True:
+        await asyncio.to_thread(poll_campaign_reconciliation)
         await asyncio.sleep(60)
         await _cleanup_tick()
+        # Fail-open like the rest of the loop; the next tick resumes where this one stopped.
+        outcome = (await asyncio.gather(asyncio.to_thread(run_finding_lifecycle_tick), return_exceptions=True))[0]
+        if isinstance(outcome, BaseException):
+            _logger.warning("finding lifecycle backfill tick failed: %s", type(outcome).__name__)
 
 
 async def _cleanup_tick() -> None:
@@ -1131,7 +670,7 @@ async def _cleanup_tick() -> None:
     one item instead of killing the loop.
     """
     store = _get_store()
-    await asyncio.to_thread(store.cleanup_expired, _JOB_TTL_SECONDS)
+    await asyncio.to_thread(expire_jobs_and_snapshots, store, _JOB_TTL_SECONDS)
     # Public demo self-heal: if AGENT_BOM_DEMO_ESTATE is on and the curated
     # scan job is missing/empty (TTL wipe, partial boot, operator reset),
     # reseed without waiting for a container restart. Cheap no-op when a
@@ -1146,8 +685,7 @@ async def _cleanup_tick() -> None:
             await asyncio.to_thread(maybe_bootstrap_demo_estate)
     except Exception:  # noqa: BLE001
         _logger.warning("demo estate cleanup-loop reseed skipped", exc_info=False)
-    # Tier-B replay-log TTL purge (#2261). Wrapped so a backend hiccup
-    # never takes down the whole cleanup loop.
+    # Tier-B replay-log TTL purge (#2261); wrapped so a backend hiccup never takes down the cleanup loop.
     try:
         from agent_bom.api.proxy_replay_store import get_proxy_replay_store
 
@@ -1171,9 +709,8 @@ async def _cleanup_tick() -> None:
     except Exception:  # noqa: BLE001
         _logger.debug("hub observations retention skipped", exc_info=False)
     # Generic partition maintenance for the other append-only tables (#3463):
-    # ensure next partitions exist and roll over expired ones. Postgres-only;
-    # a strict no-op on SQLite and on any table an operator has not converted
-    # to declarative partitioning. Fail-open like the hooks above.
+    # ensure next partitions exist and roll over expired ones (Postgres-only;
+    # a no-op on any table not converted to partitioning). Fail-open.
     try:
         from agent_bom.api.partition_maintenance import run_partition_retention
 
@@ -1185,6 +722,7 @@ async def _cleanup_tick() -> None:
                 partitions_created,
                 partitions_dropped,
             )
+        await asyncio.to_thread(run_materialization_tick)
     except Exception:  # noqa: BLE001
         _logger.debug("partition maintenance skipped", exc_info=False)
     # NHI lifecycle enforcement (#nhi): expire lingering JIT grants, opt-in
@@ -1193,13 +731,10 @@ async def _cleanup_tick() -> None:
     # the loop survives. Timestamp injected for deterministic, replica-safe
     # transitions.
     try:
-        from datetime import datetime as _dt
-        from datetime import timezone as _tz
-
         from agent_bom.api.agent_identity_store import get_agent_identity_store, run_nhi_lifecycle_cleanup
         from agent_bom.api.governance_audit_log import get_governance_audit_log
 
-        nhi_now = _dt.now(_tz.utc)
+        nhi_now = datetime.now(timezone.utc)
         nhi_result = await asyncio.to_thread(
             lambda: run_nhi_lifecycle_cleanup(
                 get_agent_identity_store(),
@@ -1247,16 +782,14 @@ async def _cleanup_tick() -> None:
         )
     # Unstick jobs that have been RUNNING for too long
     try:
-        from datetime import datetime, timezone
-
         from agent_bom.api.scan_job_reconciliation import fail_stale_active_scan_jobs, reconcile_scan_jobs_active
 
         now = datetime.now(timezone.utc)
         await asyncio.to_thread(_fail_stuck_running_jobs, store, now)
         await asyncio.to_thread(fail_stale_active_scan_jobs, store, timeout_seconds=_STUCK_JOB_TIMEOUT, now=now)
         await asyncio.to_thread(reconcile_scan_jobs_active, store)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Stuck scan job reconciliation failed; will retry next sweep (%s)", type(exc).__name__)
 
 
 def _fail_stuck_running_jobs(store: Any, now: _datetime.datetime) -> None:
@@ -1265,8 +798,11 @@ def _fail_stuck_running_jobs(store: Any, now: _datetime.datetime) -> None:
     Synchronous by design — ``store.put`` is a DB write, so the caller runs
     this in a worker thread.
     """
-    from datetime import datetime
+    from agent_bom.api.scan_queue import distributed_scans_enabled, store_supports_dispatch
 
+    if distributed_scans_enabled() and store_supports_dispatch(store):
+        return
+    stuck_jobs: list[Any] = []
     with _jobs_lock:
         for job in list(_jobs.values()):
             if job.status == JobStatus.RUNNING and job.created_at:
@@ -1278,16 +814,15 @@ def _fail_stuck_running_jobs(store: Any, now: _datetime.datetime) -> None:
                     job.status = JobStatus.FAILED
                     job.error = "Timed out (stuck in RUNNING state)"
                     job.completed_at = now.isoformat()
-                    store.put(job)
+                    stuck_jobs.append(job)
+
+    # Durable stores may block on database I/O. Persist after releasing the
+    # process-wide cache lock so unrelated job reads and writes keep flowing.
+    for job in stuck_jobs:
+        store.put(job)
 
 
 # ─── Meta Routes ─────────────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class _DashboardFile:
-    path: Path
-    relative_path: str
 
 
 def _dashboard_dist_dir() -> Path:
@@ -1305,104 +840,10 @@ def _ui_disabled() -> bool:
     return bool(os.environ.get("AGENT_BOM_NO_UI"))
 
 
-def _validated_dashboard_file(ui_dist: Path, relative_path: str) -> _DashboardFile | None:
-    ui_root = ui_dist.resolve()
-    raw_path = relative_path.strip()
-    if not raw_path:
-        return None
-    if Path(raw_path).is_absolute():
-        return None
-    rel = raw_path.strip("/")
-    if not rel:
-        return None
-    rel_path = Path(rel)
-    candidate = (ui_root / rel_path).resolve()
-    try:
-        normalized = candidate.relative_to(ui_root).as_posix()
-    except ValueError:
-        return None
-    if not candidate.is_file():
-        return None
-    return _DashboardFile(path=candidate, relative_path=normalized)
-
-
 def _dashboard_index_file() -> _DashboardFile | None:
     """Return the packaged dashboard index path when bundled UI assets exist."""
 
     return _validated_dashboard_file(_dashboard_dist_dir(), "index.html")
-
-
-def _dashboard_html_response(dashboard_file: _DashboardFile) -> HTMLResponse:
-    from fastapi.responses import HTMLResponse
-
-    try:
-        html = dashboard_file.path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        html = dashboard_file.path.read_text(encoding="utf-8", errors="replace")
-    return HTMLResponse(_DASHBOARD_CSP_META_RE.sub("", html))
-
-
-_DEV_SESSION_MAX_AGE_SECONDS = 8 * 60 * 60
-
-
-def _maybe_attach_dev_session_cookie(response: Any, request: Request) -> None:
-    """Seed a loopback browser session so the zero-config dev key authenticates
-    the same-origin dashboard without any flag or manual key entry.
-
-    No-op unless an ephemeral dev key is active. The dev key is only ever set on
-    a loopback bind (the CLI auth gate refuses non-loopback binds before the key
-    is generated), so a set key already means "loopback, no other auth". The
-    minted session carries no ``key_id``, so it stays valid for the process
-    lifetime without depending on key-store lookups, and is re-used across page
-    loads instead of churning a fresh nonce each request.
-    """
-    if _dev_api_key is None:
-        return
-    from agent_bom.api.browser_session import (
-        CSRF_COOKIE_NAME,
-        SESSION_COOKIE_NAME,
-        BrowserSessionError,
-        create_browser_session_token,
-        verify_browser_session_token,
-    )
-
-    existing = request.cookies.get(SESSION_COOKIE_NAME, "")
-    if existing:
-        try:
-            verify_browser_session_token(existing)
-            return
-        except BrowserSessionError:
-            pass
-    try:
-        token, csrf = create_browser_session_token(
-            subject="loopback-dev-key",
-            role="admin",
-            tenant_id="default",
-            auth_method="browser_session_dev_key",
-            key_id=None,
-            scopes=[],
-            max_age_seconds=_DEV_SESSION_MAX_AGE_SECONDS,
-        )
-    except BrowserSessionError:
-        return
-    response.set_cookie(
-        SESSION_COOKIE_NAME,
-        token,
-        max_age=_DEV_SESSION_MAX_AGE_SECONDS,
-        httponly=True,
-        secure=False,
-        samesite="strict",
-        path="/",
-    )
-    response.set_cookie(
-        CSRF_COOKIE_NAME,
-        csrf,
-        max_age=_DEV_SESSION_MAX_AGE_SECONDS,
-        httponly=False,
-        secure=False,
-        samesite="strict",
-        path="/",
-    )
 
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
@@ -1417,7 +858,7 @@ async def root(request: Request) -> Response:
 
 
 def _public_health() -> PublicHealthResponse:
-    from agent_bom.api.middleware import get_auth_runtime_status
+    from agent_bom.api.auth_posture import get_auth_runtime_status
 
     auth_runtime = get_auth_runtime_status()
     return PublicHealthResponse(
@@ -1453,15 +894,15 @@ async def health() -> PublicHealthResponse:
     return _public_health()
 
 
-@app.get("/v1/system/health", response_model=HealthResponse, tags=["meta"])
-async def system_health() -> HealthResponse:
+@app.get("/v1/system/health", response_model=SystemHealthResponse, tags=["meta"], responses=ERROR_RESPONSES)
+async def system_health() -> SystemHealthResponse:
     """Authenticated operator diagnostics for configured subsystems."""
+    from agent_bom.api.auth_posture import get_auth_runtime_status
     from agent_bom.api.connection_scheduler import connections_scheduler_enabled
-    from agent_bom.api.middleware import get_auth_runtime_status
     from agent_bom.entitlements import load_entitlement_state
 
     auth_runtime = get_auth_runtime_status()
-    return HealthResponse(
+    return SystemHealthResponse(
         status="ok",
         version=__version__,
         auth_required=bool(auth_runtime["auth_required"]),
@@ -1473,6 +914,7 @@ async def system_health() -> HealthResponse:
         analytics=_analytics_health(),
         storage=_storage_health(),
         entitlements=EntitlementHealth(**load_entitlement_state().health_summary()),
+        experimental_features=[ExperimentalFeatureHealth.model_validate(item) for item in feature_status()],
     )
 
 
@@ -1496,14 +938,9 @@ async def readiness() -> JSONResponse:
     so new requests stop arriving while in-flight work drains under the
     operator-configured drain budget (AGENT_BOM_SHUTDOWN_DRAIN_SECONDS).
     """
-    if _shutting_down:
-        return JSONResponse(status_code=503, content={"status": "draining"})
-    from agent_bom.api.readiness import evaluate_control_plane_readiness
+    from agent_bom.api.readiness import control_plane_readiness_response
 
-    status = evaluate_control_plane_readiness()
-    if not status.ready:
-        return JSONResponse(status_code=503, content=status.as_dict())
-    return JSONResponse(status_code=200, content=status.as_dict())
+    return await control_plane_readiness_response(lambda: _shutting_down or _graceful_shutdown.termination_requested())
 
 
 @app.get("/livez", response_model=PublicHealthResponse, tags=["meta"])
@@ -1529,72 +966,7 @@ async def status() -> HealthResponse:
 
 
 def _mount_dashboard(application: FastAPI) -> None:
-    """Mount pre-built Next.js dashboard if ui_dist/ exists in the package."""
-    import os as _os
-
-    from fastapi import HTTPException as _HTTPException
-
-    # REST-only mode (`serve --no-ui` / legacy `api`): never mount the dashboard.
-    if _os.environ.get("AGENT_BOM_NO_UI"):
-        return
-
-    ui_dist = _dashboard_dist_dir()
-    if not ui_dist.is_dir() or not (ui_dist / "index.html").exists():
-        return
-
-    from starlette.responses import FileResponse
-    from starlette.staticfiles import StaticFiles
-
-    # Hashed JS/CSS assets
-    next_static = ui_dist / "_next"
-    if next_static.is_dir():
-        application.mount("/_next", StaticFiles(directory=str(next_static)), name="next-static")
-
-    # Pre-build a bounded static file map at startup so request paths are
-    # resolved only as lookup keys.
-    _static_file_map: dict[str, _DashboardFile] = {}
-    for _f in ui_dist.rglob("*"):
-        if not _f.is_file():
-            continue
-        relative = _f.relative_to(ui_dist).as_posix()
-        if relative.startswith("_next"):
-            continue
-        dashboard_file = _validated_dashboard_file(ui_dist, relative)
-        if dashboard_file is not None:
-            _static_file_map[dashboard_file.relative_path] = dashboard_file
-    _index_html = _validated_dashboard_file(ui_dist, "index.html")
-    if _index_html is None:
-        return
-
-    # Auth's public-SPA allowlist is derived from exactly the files the
-    # catch-all below can resolve, so a cold deep-link to a real page never
-    # 401s and a route the SPA does not serve is never allowlisted.
-    register_dashboard_spa_routes(_static_file_map)
-
-    # SPA catch-all for client-side routing
-    @application.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-    async def _spa_catch_all(path: str, request: Request) -> Response:
-        # Skip API and docs paths
-        if path.startswith(("v1/", "docs", "redoc", "openapi.json", "health", "version", "readyz", "metrics")):
-            raise _HTTPException(status_code=404)
-        # Look up the pre-resolved path — user input is only a dict key,
-        # never used in any filesystem operation (no path-injection risk).
-        normalized_path = path.strip("/")
-        resolved = (
-            _static_file_map.get(path)
-            or (normalized_path and _static_file_map.get(f"{normalized_path}.html"))
-            or (normalized_path and _static_file_map.get(f"{normalized_path}/index.html"))
-        )
-        if resolved:
-            if path.lower().endswith(".html") or resolved.relative_path.lower().endswith(".html"):
-                html_response = _dashboard_html_response(resolved)
-                _maybe_attach_dev_session_cookie(html_response, request)
-                return html_response
-            return FileResponse(resolved.path)
-        # SPA fallback — serve index.html for client-side routing
-        fallback_response = _dashboard_html_response(_index_html)
-        _maybe_attach_dev_session_cookie(fallback_response, request)
-        return fallback_response
+    mount_dashboard(application, _dashboard_dist_dir())
 
 
 _mount_dashboard(app)

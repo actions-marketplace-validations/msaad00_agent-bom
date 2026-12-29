@@ -67,12 +67,12 @@ export const PIPELINE_GRAPH: readonly PipelineGraphNodeSpec[] = [
   },
   {
     id: "secrets",
-    label: "Secrets",
+    label: "Secrets / PII",
     kind: "scanner",
     domain: "secrets",
     stepId: "scanning",
     dependsOn: ["extraction"],
-    description: "Scan for exposed credentials",
+    description: "Scan for exposed credentials and personal data",
   },
   {
     id: "iac",
@@ -85,21 +85,21 @@ export const PIPELINE_GRAPH: readonly PipelineGraphNodeSpec[] = [
   },
   {
     id: "cis",
-    label: "CIS · CSPM",
+    label: "CIS benchmarks",
     kind: "scanner",
     domain: "cis",
     stepId: "scanning",
     dependsOn: ["extraction"],
-    description: "Benchmark cloud posture controls",
+    description: "Evaluate implemented CIS configuration checks; one part of cloud security posture",
   },
   {
     id: "cloud",
-    label: "Cloud posture",
+    label: "Cloud inventory",
     kind: "scanner",
     domain: "cloud",
     stepId: "scanning",
     dependsOn: ["extraction"],
-    description: "Inventory + exposure evidence",
+    description: "Collect cloud resources and identity context; inventory alone is not an exposure assessment",
   },
   {
     id: "enrichment",
@@ -156,23 +156,16 @@ export interface DomainLaneData {
 
 const EMPTY_LANE: DomainLaneData = { ran: false, findings: null };
 
-/** Failed CIS checks — the honest "findings" count behind a pass rate. */
+/** Count only reported failures; errors and unevaluated checks are not failures. */
 export function cisFailedCount(cis: CisSummary | null | undefined): number | null {
-  if (!cis) return null;
-  if (cis.failed != null && cis.failed >= 0) return cis.failed;
-  if (cis.total != null && cis.passed != null) return Math.max(0, cis.total - cis.passed);
-  if (cis.total != null && cis.passRate != null) {
-    const rate = cis.passRate <= 1 ? cis.passRate : cis.passRate / 100;
-    return Math.max(0, Math.round(cis.total * (1 - rate)));
-  }
-  return null;
+  return cis?.failed != null && cis.failed >= 0 ? cis.failed : null;
 }
 
-function cisDetail(cis: CisSummary): string | undefined {
+function cisDetail(cis: CisSummary): string {
   const failed = cisFailedCount(cis);
   if (cis.total != null && failed != null) return `${failed} fail · ${cis.total} checks`;
   if (failed != null) return `${failed} fail`;
-  return undefined;
+  return "Failure count unavailable";
 }
 
 export interface DeriveDomainLanesInput {
@@ -209,9 +202,7 @@ export function deriveDomainLanes(
     if (!input.cis) return { ...EMPTY_LANE };
     const failed = cisFailedCount(input.cis);
     const lane: DomainLaneData = { ran: true, findings: failed, summarized };
-    const detail = cisDetail(input.cis);
-    if (detail !== undefined) lane.detail = detail;
-    else if (failed === 0) lane.detail = "clean";
+    lane.detail = cisDetail(input.cis);
     return lane;
   })();
 
@@ -234,8 +225,7 @@ export interface ReconciledFindings {
 
 /**
  * Reconcile the headline finding count with the domain lanes: CIS failures
- * count as findings, so a "0 vulnerabilities / 32% CIS pass" run reports the
- * 68 failing controls instead of a contradictory "0 findings".
+ * count as findings only when reported; missing assessment data is not a failure.
  */
 export function reconcileFindings(
   lanes: Record<ScannerDomain, DomainLaneData>,
@@ -288,7 +278,10 @@ function statusOf(
 ): StepStatus {
   const raw = (steps.get(spec.stepId)?.status ?? "pending") as StepStatus;
   if (spec.kind === "scanner" && spec.domain) {
-    return laneStatus(raw, lanes?.[spec.domain]?.ran ?? false);
+    const lane = lanes?.[spec.domain];
+    // Discovery-time scanners can finish even when CVE scanning is skipped.
+    if (TERMINAL.has(raw) && lane?.ran && lane.summarized) return "done";
+    return laneStatus(raw, lane?.ran ?? false);
   }
   return raw;
 }

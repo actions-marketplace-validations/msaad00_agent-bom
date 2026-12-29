@@ -64,13 +64,11 @@ def run_default_scan(cfg: ScanConfig, con: "Console") -> ScanResult:
     iac_paths: tuple = ()
 
     if cfg.demo:
-        from agent_bom.demo import DEMO_INVENTORY
+        from agent_bom.demo import demo_inventory_document
 
-        for agent_data in DEMO_INVENTORY.get("agents", []):
-            agent_data.setdefault("config_path", f"~/.config/{agent_data.get('agent_type', 'agent')}/config.json")
         _demo_fd, _demo_path = tempfile.mkstemp(suffix=".json", prefix="agent-bom-demo-")
         with os.fdopen(_demo_fd, "w") as _df:
-            json.dump(DEMO_INVENTORY, _df)
+            json.dump(demo_inventory_document(), _df)
         inventory = _demo_path
         enrich = True
         compliance = True
@@ -83,7 +81,7 @@ def run_default_scan(cfg: ScanConfig, con: "Console") -> ScanResult:
     # ── Offline mode ─────────────────────────────────────────────────
     previous_offline_mode: bool | None = None
     if cfg.offline:
-        import agent_bom.scanners as _scanners
+        from agent_bom import scanners as _scanners
         from agent_bom.scanners import set_offline_mode
 
         previous_offline_mode = _scanners.offline_mode
@@ -124,7 +122,6 @@ def run_default_scan(cfg: ScanConfig, con: "Console") -> ScanResult:
             k8s_mcp_context=None,
             no_skill=True,
             skill_paths=(),
-            skill_only_mode=False,
             ai_enrich=False,
             ai_model="",
             sbom_file=None,

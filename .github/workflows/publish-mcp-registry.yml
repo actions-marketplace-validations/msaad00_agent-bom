@@ -22,9 +22,27 @@ jobs:
     permissions:
       contents: read
       id-token: write  # Required for GitHub OIDC token exchange
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A failed Release run still published its artifacts when only post-publish
+      # jobs failed (docs, pins); any other failure, or a superseded tag, skips.
+      - name: Verify the release published its artifacts
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/resolve_published_mcp_release.py
+
+      # Publish the entry the release shipped, not whatever main holds now.
+      - name: Use the released server.json
+        if: steps.release.outputs.publish_current == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        run: git checkout "$RELEASE_SHA" -- integrations/mcp-registry/server.json
 
       - name: Validate server.json
         run: |
@@ -50,8 +68,12 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_DISPATCH_PUBLISH: ${{ inputs.publish || false }}
           RELEASE_PUBLISH_ENABLED: ${{ vars.MCP_REGISTRY_PUBLISH_ENABLED || 'false' }}
+          RELEASE_CURRENT: ${{ steps.release.outputs.publish_current || 'false' }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$WORKFLOW_DISPATCH_PUBLISH" = "true" ]; then
+          if [ "$RELEASE_CURRENT" != "true" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "No current published release to register; validation-only run."
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$WORKFLOW_DISPATCH_PUBLISH" = "true" ]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "Manual MCP Registry publish requested."
           elif [ "$EVENT_NAME" = "workflow_run" ] && [ "$RELEASE_PUBLISH_ENABLED" = "true" ]; then
@@ -69,6 +91,10 @@ jobs:
           echo "Skipping official MCP Registry publish because MCP_REGISTRY_PUBLISH_ENABLED is not true and manual publish was not requested."
           echo "After the repository is registered with the official MCP Registry, set repository variable MCP_REGISTRY_PUBLISH_ENABLED=true or run this workflow manually with publish=true."
 
+      - name: Verify namespace and exact published package ownership
+        if: steps.mode.outputs.publish == 'true'
+        run: python3 scripts/check_mcp_registry_identity.py --published --repository "$GITHUB_REPOSITORY"
+
       - name: Get GitHub OIDC token
         shell: bash
         id: oidc
@@ -79,7 +105,7 @@ jobs:
             exit 1
           fi
           OIDC_TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=mcp-registry" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fregistry.modelcontextprotocol.io" \
             | jq -r '.value')
           if [ -z "$OIDC_TOKEN" ] || [ "$OIDC_TOKEN" = "null" ]; then
             echo "::error::Failed to obtain OIDC token from GitHub"
@@ -99,7 +125,7 @@ jobs:
             -d "{\"oidc_token\": \"${{ steps.oidc.outputs.token }}\"}")
           echo "MCP Registry auth status: HTTP $HTTP_STATUS"
           if [ "$HTTP_STATUS" -ge 400 ]; then
-            ERROR=$(jq -r '.error // .message // "unknown"' /tmp/auth-response.json 2>/dev/null || echo "non-JSON response")
+            ERROR=$(jq -r '[.error, .message, .detail, ((.errors // []) | map(.message) | join("; "))] | map(select(type == "string" and . != "")) | join(": ") | if . == "" then "unknown" else . end' /tmp/auth-response.json 2>/dev/null || echo "non-JSON response")
             echo "::error::MCP Registry OIDC auth failed (HTTP $HTTP_STATUS): $ERROR"
             echo "::error::If this is a new repo, you may need to register at https://registry.modelcontextprotocol.io"
             exit 1

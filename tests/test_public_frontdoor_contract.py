@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 
+from scripts.integrations_manifest import load as load_integrations
 from scripts.render_release_highlights import render_highlights
 from scripts.render_social_preview_svg import render as render_social_preview
 
 ROOT = Path(__file__).resolve().parents[1]
+DURABLE_LOCAL_CONTROL_PLANE = "agent-bom serve --persist ~/.agent-bom/control-plane.db"
 
 
 def test_social_preview_is_portable_and_evidence_focused() -> None:
@@ -18,29 +21,25 @@ def test_social_preview_is_portable_and_evidence_focused() -> None:
 
     png_header = preview.read_bytes()[:24]
     assert png_header[:8] == b"\x89PNG\r\n\x1a\n"
-    assert struct.unpack(">II", png_header[16:24]) == (1280, 420)
+    assert struct.unpack(">II", png_header[16:24]) == (1280, 640)
 
     svg = source.read_text(encoding="utf-8")
     template_svg = template.read_text(encoding="utf-8")
     for claim in (
-        "Discover. Scan.",
-        "Correlate. Act.",
-        "Security evidence across repositories, supply chains, AI + MCP, cloud, identity, and data.",
-        "repos + SCA",
-        "images + IaC",
-        "AI + MCP + models",
-        "cloud + identity + data",
-        "AI CLIENTS + MODELS",
-        "CLOUD + IDENTITY + DATA",
-        "discover → scan → correlate → act",
+        "AI supply-chain ",
+        ">BOM<",
+        "Supported agents, MCP servers and AI packages, and what each one can reach.",
+        "Agents → MCP servers → tools → packages → credentials → data, with evidence for every edge.",
+        "Open the integration directory for all vendors and coverage",
+        "agent → MCP server → packages → CVEs → blast radius",
     ):
         assert claim in svg
     for integration in (
         "Claude",
-        "OpenAI / Codex",
+        "OpenAI",
+        "Codex",
         "Cursor",
         "GitHub Copilot",
-        "VS Code",
         "Windsurf",
         "Cortex Code",
         "AWS",
@@ -56,7 +55,9 @@ def test_social_preview_is_portable_and_evidence_focused() -> None:
     assert ">CVE</text>" not in svg
     assert ">package</text>" not in svg
     assert 'width="244" height="64"' not in svg
-    assert svg.count('width="64" height="64" rx="16"') == 13
+    assert svg.count('<rect width="50" height="50" rx="13"') == sum(
+        len(group.logos) for group in (*load_integrations().groups, load_integrations().evidence_out)
+    )
 
     assert "file:///" not in svg
     assert "/Users/" not in svg
@@ -64,105 +65,177 @@ def test_social_preview_is_portable_and_evidence_focused() -> None:
     assert "tint-" not in svg
     assert "Codex CLI" not in svg
     assert "OpenAI · GPT" not in svg
-    assert 'href="vendor/openai-blossom-white.svg" x="-15" y="-15" width="94" height="94"' in template_svg
-    assert 'href="vendor/simple-icons/clickhouse.svg"' in template_svg
-    assert "Also supports VS Code · Okta · ClickHouse" not in template_svg
-    assert svg.count("<symbol ") == 13
-    assert svg.count('href="#embedded-') == 14
+    for brand_color in ("#EA4335", "#4285F4", "#34A853", "#FBBC05"):
+        assert brand_color in svg
+    assert 'href="#embedded-google-cloud-mark"' in svg
+    assert 'href="#embedded-googlecloud"' not in svg
+    assert "Also supports" not in svg
+    assert '<g id="coverage" />' in template_svg or '<g id="coverage"/>' in template_svg
+    logos = {item.logo for group in (*load_integrations().groups, load_integrations().evidence_out) for item in group.logos}
+    assert svg.count("<symbol ") == len(logos) + 1
     assert render_social_preview(template) == svg
-    for relative_asset in (
-        "brand/mark-dark.svg",
-        "vendor/claude-icon-rounded.svg",
-        "vendor/openai-blossom-white.svg",
-        "vendor/simple-icons/cursor.svg",
-        "vendor/simple-icons/githubcopilot.svg",
-        "vendor/simple-icons/amazonwebservices.svg",
-        "vendor/simple-icons/microsoftazure.svg",
-        "vendor/simple-icons/googlecloud.svg",
-        "vendor/simple-icons/kubernetes.svg",
-        "vendor/simple-icons/snowflake.svg",
-        "vendor/simple-icons/databricks.svg",
-        "vendor/simple-icons/clickhouse.svg",
-    ):
-        assert relative_asset in template_svg
+    assert "brand/mark-dark.svg" in template_svg
+    for relative_asset in sorted(logos):
         assert (source.parent / relative_asset).is_file()
 
 
-def test_readme_shows_the_end_to_end_product_journey_and_links_the_gallery() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    journey = readme.split("### Product journey", 1)[1].split("## Quick start", 1)[0]
-    stages = ["Discover inventory", "Scan", "Reachable graph", "Ranked path", "Act and verify"]
-    images = ["inventory-live.png", "jobs-pipeline-live.png", "lineage-graph-live.png", "security-graph-live.png", "remediation-live.png"]
-    assert all(stage in journey for stage in stages)
-    assert all(image in journey for image in images)
-    assert [journey.index(stage) for stage in stages] == sorted(journey.index(stage) for stage in stages)
-    assert [journey.index(image) for image in images] == sorted(journey.index(image) for image in images)
-    assert 'width="900"' in readme
-    assert "[Continue to runtime enforcement in the full product gallery](docs/GALLERY.md)" in readme
-    for diagram in ("workflow-dark.svg", "architecture-dark.svg", "persona-value-dark.svg"):
-        assert diagram not in readme
+def test_readme_links_to_the_detailed_source_tour():
+    readme = (ROOT / "README.md").read_text()
+    tour = (ROOT / "docs/GALLERY.md").read_text()
+    assert "docs/GALLERY.md" in readme
+    assert "## Product tour" not in readme
+    assert "current source" in tour and "release notes" in tour
+    for image in ("dashboard-live.png", "correlation-graph-live.png", "graph-relationship-dark-live.png", "remediation-live.png"):
+        assert image in tour
+        assert (ROOT / "docs/images" / image).is_file()
+    for boundary in ("labeled sample data", "modeled infrastructure", "A blocked call does not establish"):
+        assert boundary in tour
 
 
-def test_readme_leads_with_discover_scan_correlate_act_brand_header() -> None:
+def test_readme_leads_with_canonical_tagline_brand_header() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     header = readme.split("<!-- mcp-name:", 1)[0]
 
     assert "docs/images/social-preview.svg" in header
-    assert "Discover. Scan. Correlate. Act." in header
+    assert "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach." in header
+    assert "Discover. Scan. Correlate. Act." not in header
     assert "logo-dark.svg" not in header
     assert header.index("social-preview.svg") < header.index("img.shields.io")
 
 
 def test_readme_frontdoor_is_short_and_integration_roles_are_explicit() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    frontdoor = readme.split("## Discover → Scan → Correlate → Act", 1)[1].split("## Who it is for", 1)[0]
-    content_lines = [line for line in frontdoor.splitlines() if line.strip()]
-    normalized = " ".join(frontdoor.split())
-
-    assert len(content_lines) <= 12
-    assert "agent or tool entrypoint → MCP server → package → finding" in frontdoor
-    for capability in ("repositories", "SCA", "secrets", "IaC", "AI agents", "models", "cloud", "identity"):
-        assert capability in frontdoor
-    assert "scheduled or connected scans" in frontdoor
-    assert "incomplete evidence stays explicit" in normalized
-    assert "[Integration capability matrix](docs/INTEGRATIONS.md)" in frontdoor
-
-    header_note = readme.split('<p align="center">', 2)[2].split("</p>", 1)[0]
-    assert "Supported backends vary by capability" in header_note
-    assert "Capability matrix" in header_note
-
-    matrix = (ROOT / "docs" / "INTEGRATIONS.md").read_text(encoding="utf-8")
+    integrations = readme.split("<summary>Work with your existing tools</summary>", 1)[1].split("\n## ", 1)[0]
+    for capability in ("CLI or GitHub Action", "REST API", "MCP", "SARIF", "CycloneDX", "SPDX", "fleet sync", "runtime evidence"):
+        assert capability in integrations
+    assert "[Integration capability matrix](docs/CLOUD_CONNECT.md)" in integrations
+    matrix = (ROOT / "docs/CLOUD_CONNECT.md").read_text(encoding="utf-8")
     for role in ("Client discovery", "Read-only cloud connection", "Scan and deploy", "Identity", "Data platform", "Analytics backend"):
         assert role in matrix
     assert "agent-bom scan --databricks --databricks-security" in matrix
     assert "agent-bom cloud databricks" not in matrix
 
 
-def test_gallery_retains_full_size_product_screens() -> None:
+def test_scenarios_separate_reproducible_proof_from_synthetic_layout_fixtures() -> None:
     gallery = (ROOT / "docs" / "GALLERY.md").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    for image in (
-        "dashboard-live.png",
-        "dependency-map-live.png",
-        "security-graph-live.png",
-        "remediation-live.png",
-        "lineage-graph-live.png",
-        "mesh-live.png",
-    ):
-        assert image in gallery
+    scenario, layouts = gallery.split("## Explore connections and inspect evidence", 1)
+    assert scenario.count("<img ") == 1
+    layouts = layouts.split("## Team investigation walkthrough", 1)[0]
+    assert layouts.count("<img ") == 5
+    assert "labeled synthetic UI fixtures" in layouts
+    assert "graph-relationship-dark-live.png" in layouts
+    assert "context-map-live.png" in layouts
+    assert "Select an arrow" in layouts
+    assert "release notes" in layouts and "installed version" in layouts
+    assert "does not establish a cloud execution or downstream effect" in layouts
+    assert "correlation-path-live.png" in gallery
+    assert "correlation-path-live.png" not in readme
+    assert "correlation-receipts-live.png" not in gallery
     assert 'width="900"' in gallery
+    assert "scripts/replay_package_remediation.py" in gallery
+    assert "CVE-2023-4863" in gallery
+    assert "DEMO-VULN" not in gallery
+    assert "not a current upgrade recommendation" in gallery
+    for synthetic in ("mesh-live.png", "security-graph-live.png", "lineage-graph-live.png"):
+        assert synthetic not in gallery
+
+
+def test_docker_ui_first_run_has_a_result_and_preserves_local_auth_boundary() -> None:
+    guide = (ROOT / "docs" / "registry" / "DOCKER_HUB_UI_README.md").read_text(encoding="utf-8")
+    assert "docker compose -f docker-compose.pilot.yml up -d" in guide
+    assert "**New Scan**" in guide
+    assert "**Connections**" in guide
+    assert "inventory and findings" in guide
+    assert "loopback" in guide
+    assert "configured authentication" in guide
+    assert "AGENT_BOM_API_URL" in guide
+    assert "NEXT_PUBLIC_API_URL" in guide
 
 
 def test_persona_routes_start_with_their_actual_work() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    personas = readme.split("## Who it is for", 1)[1].split("\n## ", 1)[0]
+    personas = (ROOT / "docs/GALLERY.md").read_text().split("## Built for the teams", 1)[1].split("## Product tour", 1)[0]
+    for marker in (
+        "Developers & AI engineers",
+        "AppSec & cloud security",
+        "Platform & DevOps",
+        "GRC & audit",
+        "Security & engineering leaders",
+        "AI assistants & automation",
+    ):
+        assert marker in personas
+    assert "Open **Compliance**" in personas
+    assert "Open **Overview**" in personas
+    assert "GALLERY.md#scan-a-repository-before-shipping" in personas
+    assert "MCP_SERVER.md" in personas
+    assert "caller’s permissions" in personas
 
-    assert "| AppSec / product security | `agent-bom scan . -f sarif -o findings.sarif`" in personas
-    assert "| AI / ML engineer | `agent-bom scan .`" in personas
-    assert "| Cloud security | `agent-bom connect aws --emit --out agent-bom-aws-readonly.json`" in personas
-    assert "| Platform / DevOps | `pip install 'agent-bom[ui]' && agent-bom serve`" in personas
-    assert "owner and sla" in personas.lower()
+
+def test_public_first_run_surfaces_share_one_primary_command() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    pypi = (ROOT / "docs" / "registry" / "PYPI_README.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "FIRST_RUN.md").read_text(encoding="utf-8")
+
+    site = (ROOT / "site-docs/index.md").read_text(encoding="utf-8")
+    for text in (readme, pypi, guide, site):
+        # The first command shows what the AI tools on this machine reach; the repository scan follows.
+        assert text.split("```bash", 1)[1].split("```", 1)[0].strip() == "uvx agent-bom scan -f html -o agent-bom-report.html"
+        assert "uvx agent-bom scan . -f html -o agent-bom-report.html" in text
+        assert "uvx agent-bom scan --dry-run" in text
+    # --no-discover drops secret, personal-data, skill, dataset and training-pipeline
+    # scanning of the project; the first run must keep them.
+    for path in (
+        "README.md",
+        "docs/registry/PYPI_README.md",
+        "docs/FIRST_RUN.md",
+        "site-docs/index.md",
+        "site-docs/getting-started/quickstart.md",
+        "site-docs/deployment/overview.md",
+    ):
+        assert "scan . --no-discover" not in (ROOT / path).read_text(encoding="utf-8"), path
+        assert "`--no-discover` excludes workstation-wide discovery" not in (ROOT / path).read_text(encoding="utf-8"), path
+    assert "Open `agent-bom-report.html`" in readme
+    assert "No MCP configuration" in readme
+    assert "pip install agent-bom\nagent-bom scan ." in guide  # supported alternative
+    assert "agent-bom scan -p ." not in guide
+
+
+def test_primary_local_control_plane_first_runs_use_one_durable_sqlite_path() -> None:
+    for filename, heading in (
+        ("docs/registry/PYPI_README.md", "## Recommended starting points"),
+        ("docs/FIRST_RUN.md", "## 3. Open the Dashboard"),
+    ):
+        text = (ROOT / filename).read_text(encoding="utf-8")
+        section = text.split(heading, 1)[1].split("\n## ", 1)[0]
+        assert DURABLE_LOCAL_CONTROL_PLANE in section
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    self_host = readme.split("## Self-host", 1)[1].split("\n## ", 1)[0]
+    assert "docker compose up -d" in self_host
+    assert "retains state in a Docker volume" in self_host
+    assert "docs/DEPLOY_PLATFORM.md" in self_host
+
+
+def test_readme_primary_local_operator_first_runs_grant_scan_role_explicitly() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    self_host = readme.split("## Self-host", 1)[1].split("\n## ", 1)[0]
+    assert "docker compose up -d" in self_host
+    assert "loopback" in self_host
+    assert "authenticated deployment" in self_host
+    assert "site-docs/deployment/authenticated-hosted-instance.md" in self_host
+    entrypoint = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert "deploy/docker-compose.pilot.yml" in entrypoint
+    compose = (ROOT / "deploy/docker-compose.pilot.yml").read_text(encoding="utf-8")
+    assert "AGENT_BOM_NO_AUTH_ROLE" in compose
+    assert "analyst" in compose
+    assert "127.0.0.1" in compose
+
+
+def test_readme_connection_first_run_requires_an_explicit_scan_after_verification() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    self_host = readme.split("## Self-host", 1)[1].split("\n## ", 1)[0]
+    assert "read-only connection, verify access, then start a scan" in self_host
+    assert "Connections default to auto-scan on creation" not in readme
 
 
 def test_cloud_connect_leads_with_wheel_safe_emit_before_optional_terraform() -> None:
@@ -176,28 +249,27 @@ def test_cloud_connect_leads_with_wheel_safe_emit_before_optional_terraform() ->
 
 def test_readme_header_omits_volatile_metric_strip() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    header = readme.split("## Discover → Scan → Correlate → Act", 1)[0]
+    header = readme.split("## From evidence source to verified action", 1)[0]
 
     assert "package ecosystems" not in header
     assert "compliance surfaces" not in header
     assert "MCP tools · no account required" not in header
 
 
-def test_readme_offline_bootstrap_leads_with_truthful_ecosystem_scope() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    offline = readme.split("Need a disconnected scan?", 1)[1].split("**A non-zero exit", 1)[0]
-
-    assert "agent-bom db update --osv-ecosystem PyPI" in offline
-    assert "covers only" in offline.lower()
-    assert "selected ecosystem" in offline.lower()
-    assert offline.index("--osv-ecosystem PyPI") < offline.index("--source osv")
+def test_readme_offline_bootstrap_links_the_advisory_prerequisite() -> None:
+    readme = (ROOT / "README.md").read_text()
+    assert "[populate the advisory database](docs/FIRST_RUN.md)" in readme
+    assert "skips package-CVE lookup" in readme
+    guide = (ROOT / "docs/FIRST_RUN.md").read_text()
+    assert "agent-bom db update --source osv" in guide
+    assert "missing, empty, or unreadable advisory" in guide
 
 
 def test_docs_home_leads_with_product_value_and_attack_path_proof() -> None:
     home = (ROOT / "site-docs" / "index.md").read_text(encoding="utf-8")
 
-    assert home.index("**Open security scanner") < home.index('!!! info "Canonical docs tree"')
-    assert home.index("security-graph-live.png") < home.index('!!! info "Canonical docs tree"')
+    assert home.index("**AI supply-chain BOM") < home.index('!!! info "Canonical docs tree"')
+    assert home.index("correlation-path-live.png") < home.index('!!! info "Canonical docs tree"')
 
 
 def test_release_highlights_prepend_three_changelog_bullets() -> None:
@@ -235,5 +307,96 @@ Release context.
 def test_release_workflow_prepends_curated_highlights_to_generated_notes() -> None:
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
-    assert "scripts/render_release_highlights.py" in workflow
+    guard = workflow.split("  version-guard:", 1)[1].split("\n  full-correctness:", 1)[0]
+    assert 'scripts/render_release_highlights.py --tag "$TAG"' in guard
+    assert 'HIGHLIGHTS=$(python scripts/render_release_highlights.py --tag "$TAG")' in workflow
     assert '--generate-notes --notes "$HIGHLIGHTS"' in workflow
+
+
+def test_overview_gallery_fixture_contains_api_scoped_enterprise_evidence() -> None:
+    import gzip
+    import json
+
+    fixture = json.loads(gzip.decompress((ROOT / "ui/fixtures/overview-proof.json.gz").read_bytes()))
+    assert "Synthetic" in fixture["evidence"] and "No live cloud" in fixture["evidence"]
+    responses = fixture["responses"]
+    overview = responses["/v1/overview"]
+    compliance = responses["/v1/compliance"]
+    assert compliance["evaluated_controls"] > 0
+    assert compliance["evaluated_controls"] <= compliance["total_controls"]
+    assert len([lane for lane in overview["coverage"] if lane["count"] > 0]) == 5
+    assert all(not risk["vulnerability_id"].startswith("DEMO-VULN") for risk in overview["top_risks"])
+    # This fixture records only the broad CWE-20 classification for PyYAML.
+    # An older generated payload incorrectly turned it into data disclosure.
+    pyyaml = next(risk for risk in overview["top_risks"] if risk["vulnerability_id"] == "CVE-2020-14343")
+    assert pyyaml["impact_category"] == "unknown"
+    for job in responses["/v1/jobs"]["jobs"]:
+        assert job["status"] == "done" and job["request"]["offline"] is True
+        assert f"/v1/scan/{job['job_id']}" in responses
+    assert (ROOT / "docs/images/dashboard-risks-live.png").is_file()
+
+
+def test_feedback_route_resolves_to_a_complete_public_issue_form() -> None:
+    import yaml
+
+    templates = ROOT / ".github/ISSUE_TEMPLATE"
+    config = yaml.safe_load((templates / "config.yml").read_text())
+    feedback = next((link for link in config["contact_links"] if "template=feedback.yml" in link["url"]), None)
+    assert feedback is not None, "the issue chooser must offer feedback without requiring Discussions"
+    assert feedback["url"].startswith("https://github.com/koda-ai-studio/agent-bom/issues/new?")
+    form = yaml.safe_load((templates / "feedback.yml").read_text())
+    fields = {row["id"]: row for row in form["body"] if "id" in row}
+    assert {"version", "task", "result", "privacy"} <= fields.keys()
+    for key in ("version", "task", "result"):
+        assert fields[key]["validations"]["required"] is True
+    assert fields["privacy"]["attributes"]["options"][0]["required"] is True
+    assert fields["timing"].get("validations", {}).get("required", False) is False
+    assert fields["assistance"].get("validations", {}).get("required", False) is False
+
+
+def test_accuracy_reports_can_capture_directed_graph_evidence() -> None:
+    import yaml
+
+    form = yaml.safe_load((ROOT / ".github/ISSUE_TEMPLATE/inaccurate_finding.yml").read_text())
+    fields = {row["id"]: row for row in form["body"] if "id" in row}
+    options = fields["finding-type"]["attributes"]["options"]
+    assert "Incorrect identity correlation or graph relationship" in options
+    assert "Unsupported reachability or blast-radius claim" in options
+    description = fields["graph-evidence"]["attributes"]["description"].lower()
+    for marker in ("source", "target", "direction", "snapshot", "scope", "freshness", "incomplete"):
+        assert marker in description
+    assert fields["graph-evidence"].get("validations", {}).get("required", False) is False
+
+
+def test_support_and_contributor_feedback_links_use_the_active_repository() -> None:
+    for filename in ("SUPPORT.md", "CONTRIBUTING.md"):
+        content = (ROOT / filename).read_text()
+        assert "https://github.com/koda-ai-studio/agent-bom/issues/new?template=feedback.yml" in content
+        assert "https://github.com/msaad00/agent-bom" not in content
+
+
+def test_pypi_graph_examples_share_readme_identity_and_evidence_story() -> None:
+    pypi = (ROOT / "docs/registry/PYPI_README.md").read_text()
+    assert "graph-relationship-dark-live.png" in pypi
+    assert "image inventory and deployment occurrence stay distinct" in pypi
+    assert "does not prove execution or exploitation" in pypi
+
+
+def test_mesh_storefront_capture_does_not_leave_a_portrait_blank_tail() -> None:
+    header = (ROOT / "docs/images/mesh-live.png").read_bytes()[:24]
+    width, height = struct.unpack(">II", header[16:24])
+    assert width / height >= 1.6, "A small neighborhood should fill a landscape storefront image"
+
+
+def test_readme_hero_is_the_captured_exposure_path_in_both_themes() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    pypi = (ROOT / "docs" / "registry" / "PYPI_README.md").read_text(encoding="utf-8")
+    manifest = json.loads((ROOT / "docs" / "images" / "product-screenshots.json").read_text(encoding="utf-8"))
+    captured = {entry["path"] for entry in manifest["screenshots"]}
+    for theme in ("light", "dark"):
+        image = f"agent-exposure-path-{theme}-live.png"
+        assert image in readme
+        assert image in captured
+        assert (ROOT / "docs" / "images" / image).is_file()
+    assert "agent-exposure-path-dark-live.png" in pypi
+    assert "*Sample data.*" in readme

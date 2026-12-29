@@ -18,6 +18,16 @@ Current evidence pages:
 - [`fleet-reconciliation.md`](fleet-reconciliation.md) — fleet and Kubernetes
   reconciliation latency.
 
+- [`image-layer-streaming.md`](image-layer-streaming.md) — native image
+  parser peak memory and wall time on synthetic 256 MiB / 1 GiB images.
+- [`image-scan-end-to-end.md`](image-scan-end-to-end.md) — `agent-bom image
+  php:8.3.30-cli` end to end (extraction, matching, kernel-header CVE fan-out,
+  report build) and a 40,000-package offline manifest, before and after.
+
+- [`report-volume.md`](report-volume.md) — JSON report, gzip output and
+  stored scan-job row sizes on the demo estate, before and after compression
+  and blast-radius deduplication.
+
 - [`gateway-relay-latency.md`](gateway-relay-latency.md) — HTTP gateway JSON-RPC
   relay p50/p95/p99 + RSS under concurrency (Go-gate evidence for ADR-009).
 
@@ -37,6 +47,21 @@ Current raw result artifact:
 - [`results/postgres-graph-explain-sample.json`](results/postgres-graph-explain-sample.json)
   — dry-run Postgres EXPLAIN artifact index; it contains no measured query
   plans.
+
+- [`results/workflow-resource-budget-2026-11-11.json`](results/workflow-resource-budget-2026-11-11.json)
+  — collect, scan, ingest, store, query, export, retention, rebuild, restart,
+  SIGKILL cancellation and two-replica runs on SQLite and Postgres; summarized in
+  [`PERFORMANCE_BENCHMARKS.md`](../PERFORMANCE_BENCHMARKS.md#end-to-end-workflow-budgets).
+- [`results/workflow-postgres-plans-2026-11-11.json`](results/workflow-postgres-plans-2026-11-11.json)
+  — Postgres hot-read plans at four tenants before and after migration
+  `20261111_01`, index usage, write and migration cost, the 200-agent Postgres
+  run with field equivalence, graph-page growth probes and the 1,000-agent push;
+  summarized in
+  [`PERFORMANCE_BENCHMARKS.md`](../PERFORMANCE_BENCHMARKS.md#postgres-query-plans-and-tenant-scoped-indexes).
+
+- [`results/image-scan-end-to-end-2026-10-26.json`](results/image-scan-end-to-end-2026-10-26.json)
+  — `php:8.3.30-cli` and 40,000-package manifest before/after wall time, max
+  RSS and load average per run.
 
 - [`results/gateway-relay-baseline-2026-07-23.json`](results/gateway-relay-baseline-2026-07-23.json)
   — local gateway relay baseline (mock MCP upstream, concurrency ladder to 500).

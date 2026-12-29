@@ -2,8 +2,11 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Lock, Package, Server, ShieldAlert, Users, Wrench } from "lucide-react";
+import { Lock, Server, ShieldAlert, Users, Wrench } from "lucide-react";
+import { ASSET_KINDS } from "@/lib/asset-icon-registry";
 
+import { AgentSourceMark } from "@/components/agent-source-mark";
+import { agentSource } from "@/lib/agent-source";
 import { Drawer } from "@/components/drawer";
 import type { Agent } from "@/lib/api";
 import {
@@ -11,8 +14,12 @@ import {
   serverVulnerabilityCount,
   serviceKey,
   topologyAgentDisplayName,
+  topologyAgentKey,
+  type TopologySelection,
   topologyAgentTypeLabel,
 } from "@/lib/agent-topology-graph";
+
+const PackageGlyph = ASSET_KINDS.package.icon;
 
 type MCPServer = NonNullable<Agent["mcp_servers"]>[number];
 type DetailTab = "overview" | "services" | "actions";
@@ -29,17 +36,25 @@ export function TopologyDetailDrawer({
   onClose,
 }: {
   agents: Agent[];
-  selection:
-    | { kind: "agent"; name: string }
-    | { kind: "server"; serviceKey: string; label: string }
-    | null;
+  selection: TopologySelection | null;
   onClose: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<DetailTab>("overview");
   if (!selection) return null;
 
-  const agent =
-    selection.kind === "agent" ? agents.find((entry) => entry.name === selection.name) : undefined;
+  const candidates = selection.kind === "agent"
+    ? agents.filter(entry => selection.agentKey ? topologyAgentKey(entry) === selection.agentKey : entry.name === selection.name)
+    : [];
+  const agent = candidates.length === 1 ? candidates[0] : undefined;
+  if (selection.kind === "agent" && !agent) {
+    return (
+      <Drawer open onClose={onClose} title={selection.name} ariaLabel="Agent identity unavailable">
+        <p role="status" className="text-sm text-ink-secondary">
+          This agent could not be uniquely identified in the current inventory. Select a record with a recorded identity.
+        </p>
+      </Drawer>
+    );
+  }
   const connectedAgents =
     selection.kind === "server"
       ? agents.filter((entry) =>
@@ -64,7 +79,7 @@ export function TopologyDetailDrawer({
   const subtitle =
     selection.kind === "agent"
       ? `${topologyAgentTypeLabel(agent?.agent_type ?? "agent")} · ${selection.name}`
-      : `${connectedAgents.length} agent${connectedAgents.length === 1 ? "" : "s"} share this service identity`;
+      : `${connectedAgents.length} agent${connectedAgents.length === 1 ? "" : "s"} in this display group`;
 
   const totalVulns = serverMatches.reduce((sum, match) => sum + serverVulnerabilityCount(match.server), 0);
   const totalTools = serverMatches.reduce((sum, match) => sum + (match.server.tools?.length ?? 0), 0);
@@ -80,15 +95,16 @@ export function TopologyDetailDrawer({
       closeLabel="Close topology details"
       backdropLabel="Dismiss topology details"
       bodyClassName="topology-detail-body"
-      eyebrow={selection.kind === "agent" ? "Agent runtime" : "Shared MCP service"}
+      eyebrow={selection.kind === "agent" ? "Agent runtime" : "Service display group"}
       title={title}
+      headerAside={agent ? <AgentSourceMark source={agentSource({ agentType: agent.agent_type })} className="h-9 w-9" /> : undefined}
       subtitle={subtitle}
     >
       <div className="flex h-full min-h-0 flex-col">
         <div className="topology-detail-header">
           <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
             <Metric label="Servers" value={serverMatches.length} icon={Server} tone="blue" />
-            <Metric label="Packages" value={totalPackages} icon={Package} tone="violet" />
+            <Metric label="Packages" value={totalPackages} icon={PackageGlyph} tone="violet" />
             <Metric label="Tools" value={totalTools} icon={Wrench} tone="cyan" />
             <Metric label="CVEs" value={totalVulns} icon={ShieldAlert} tone={totalVulns > 0 ? "danger" : "neutral"} />
           </div>
@@ -125,21 +141,21 @@ export function TopologyDetailDrawer({
               {hasCredentials ? (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/20 dark:text-amber-200">
                   <Lock className="mr-1.5 inline h-3.5 w-3.5" />
-                  Credential-backed env vars detected on this service path.
+                  Credential references are configured on this service connection.
                 </div>
               ) : (
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-muted)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                  No credential-backed environment variables were observed on this service path.
+                <div className="rounded-lg border border-outline bg-surface-muted px-3 py-2 text-xs text-ink-secondary">
+                  No credential references were observed on this service connection.
                 </div>
               )}
               {selection.kind === "server" && connectedAgents.length > 1 ? (
                 <div className="topology-detail-shared">
-                  <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
-                    <Users className="h-3.5 w-3.5" /> Shared blast radius
+                  <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Users className="h-3.5 w-3.5" /> Agents in this service group
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     {connectedAgents.map((entry) => (
-                      <span key={entry.name} className="rounded bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-secondary)]">
+                      <span key={topologyAgentKey(entry)} className="rounded bg-surface px-2 py-1 text-xs text-ink-secondary">
                         {topologyAgentDisplayName(entry)}
                       </span>
                     ))}
@@ -159,14 +175,14 @@ export function TopologyDetailDrawer({
           {activeTab === "services" ? (
             <section role="tabpanel" id="topology-services-panel" aria-labelledby="topology-services-tab" className="grid gap-2 sm:grid-cols-2">
               {serverMatches.map(({ agent: entry, server }) => (
-                <ServerCard key={`${entry.name}:${serviceKey(server)}`} agentName={entry.name} server={server} />
+                <ServerCard key={`${topologyAgentKey(entry)}:${serviceKey(server)}`} agentName={entry.name} server={server} />
               ))}
             </section>
           ) : null}
           {activeTab === "actions" ? (
             <section role="tabpanel" id="topology-actions-panel" aria-labelledby="topology-actions-tab" className="grid gap-3 sm:grid-cols-2">
               {selection.kind === "agent" ? (
-                <ActionLink href={`/agents?name=${encodeURIComponent(selection.name)}`} title="Open agent record" description="Review inventory, ownership, and discovered services." />
+                <ActionLink href={`/agents?name=${encodeURIComponent(agent?.canonical_id || agent?.stable_id || selection.name)}`} title="Open agent record" description="Review inventory, ownership, and discovered services." />
               ) : null}
               <ActionLink href="/mesh" title="Open agent mesh" description="Compare agent-to-agent and shared-service relationships." />
               <ActionLink href="/security-graph" title="Open security graph" description="Traverse correlated findings, reachability, and ranked paths." />
@@ -189,10 +205,10 @@ function SummaryCard({
 }) {
   return (
     <div className="topology-detail-summary">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--text-tertiary)]">{label}</p>
+      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-ink-tertiary">{label}</p>
       <p
         className={`mt-2 text-sm font-medium ${
-          tone === "danger" ? "text-red-700 dark:text-red-200" : "text-[var(--foreground)]"
+          tone === "danger" ? "text-red-700 dark:text-red-200" : "text-foreground"
         }`}
       >
         {value}
@@ -207,10 +223,10 @@ function ActionLink({ href, title, description }: { href: string; title: string;
       href={href}
       className="topology-detail-action group"
     >
-      <p className="text-sm font-semibold text-[var(--foreground)] group-hover:text-emerald-700 dark:group-hover:text-emerald-200">
+      <p className="text-sm font-semibold text-foreground group-hover:text-emerald-700 dark:group-hover:text-emerald-200">
         {title}
       </p>
-      <p className="mt-1 text-xs leading-5 text-[var(--text-secondary)]">{description}</p>
+      <p className="mt-1 text-xs leading-5 text-ink-secondary">{description}</p>
     </Link>
   );
 }
@@ -252,11 +268,11 @@ function ServerCard({ agentName, server }: { agentName: string; server: MCPServe
   return (
     <div className={`topology-detail-service ${serverHasCredentials(server) ? "topology-detail-service-credential" : "topology-detail-service-normal"}`}>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-sm font-medium text-[var(--foreground)]">{server.name}</span>
+        <span className="text-sm font-medium text-foreground">{server.name}</span>
         {serverHasCredentials(server) ? <Lock className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" /> : null}
       </div>
-      <p className="mt-1 truncate font-mono text-[10px] text-[var(--text-tertiary)]">{agentName}</p>
-      <div className="mt-2 flex flex-wrap gap-2 text-[10px] text-[var(--text-tertiary)]">
+      <p className="mt-1 truncate font-mono text-[10px] text-ink-tertiary">{agentName}</p>
+      <div className="mt-2 flex flex-wrap gap-2 text-[10px] text-ink-tertiary">
         <span>{server.packages?.length ?? 0} packages</span>
         <span>{server.tools?.length ?? 0} tools</span>
         {vulns > 0 ? <span className="text-red-700 dark:text-red-300">{vulns} CVE{vulns === 1 ? "" : "s"}</span> : null}

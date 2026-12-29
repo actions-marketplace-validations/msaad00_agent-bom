@@ -62,6 +62,16 @@ def _stores() -> Iterator[None]:
                 os.environ[key] = value
 
 
+def _reconcile_loaded_evidence() -> None:
+    """Explicit evidence-worker step; campaign GETs never seed workflow state."""
+    from types import SimpleNamespace
+
+    from agent_bom.api.routes.campaigns import _load_findings, _reconcile_campaigns, _source_payload
+
+    request = SimpleNamespace(state=SimpleNamespace(tenant_id="tenant-alpha", api_key_name="evidence-reconciler"), headers={})
+    _reconcile_campaigns(request, _source_payload(_load_findings(request)))
+
+
 def _findings() -> list[dict[str, Any]]:
     return [
         {
@@ -251,8 +261,9 @@ def test_incomplete_api_snapshot_never_reconciles_or_reactivates(monkeypatch) ->
     store = InMemoryCampaignStore()
     set_campaign_store(store)
     full = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: full)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: full)
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     updated = store.patch(
         "tenant-alpha",
@@ -268,6 +279,7 @@ def test_incomplete_api_snapshot_never_reconciles_or_reactivates(monkeypatch) ->
         "agent_bom.api.routes.campaigns._load_findings",
         lambda request: {"findings": partial, "total": 99, "has_more": True, "total_approximate": False},
     )
+    _reconcile_loaded_evidence()  # evidence update, before the read
     body = client.get("/v1/campaigns", headers=_headers()).json()
     after = store.get("tenant-alpha", campaign["id"])
     assert after == before
@@ -281,8 +293,9 @@ def test_provisional_campaign_does_not_inherit_changed_or_inactive_workflow(monk
     store = InMemoryCampaignStore()
     set_campaign_store(store)
     full = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: full)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: full)
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     updated = store.patch(
         "tenant-alpha",
@@ -293,7 +306,8 @@ def test_provisional_campaign_does_not_inherit_changed_or_inactive_workflow(monk
     store.verify("tenant-alpha", campaign["id"], expected_version=updated.version, remaining_ids=())
 
     partial = {"findings": [full[0]], "total": 2, "has_more": True, "total_approximate": False}
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: partial)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: partial)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     changed = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     assert changed["id"] == campaign["id"]
     assert changed["state"] == "open" and changed["verification_status"] == "unverified"
@@ -303,6 +317,7 @@ def test_provisional_campaign_does_not_inherit_changed_or_inactive_workflow(monk
         "agent_bom.api.routes.campaigns._load_findings",
         lambda request: {"findings": full, "total": len(full) + 1, "has_more": True, "total_approximate": False},
     )
+    _reconcile_loaded_evidence()  # evidence update, before the read
     reappeared = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["id"] == campaign["id"])
     assert reappeared["state"] == "open" and reappeared["verification_status"] == "unverified"
 
@@ -537,12 +552,47 @@ def test_postgres_campaign_reconcile_locks_tenant_before_read(monkeypatch) -> No
 def test_campaign_api_requires_auth_and_rejects_viewer_writes(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
 
     assert client.get("/v1/campaigns").status_code == 401
     assert client.post("/v1/campaigns/campaign-1/verify", json={"version": 1}).status_code == 401
     assert client.patch("/v1/campaigns/campaign-1", json={"owner": "alice"}, headers=_headers(role="viewer")).status_code == 403
+
+
+def test_finding_campaign_handoff_filters_before_pagination_and_resolves_occurrence_ids(monkeypatch) -> None:
+    from agent_bom.api.server import app
+
+    rows = [
+        {"id": f"occurrence-{i}", "canonical_id": f"canonical-{i}", "severity": "high", "package": "shared", "fixed_version": "2.0"}
+        for i in range(40)
+    ] + [{"id": "other", "severity": "critical"}]
+    monkeypatch.setattr(
+        "agent_bom.api.routes.campaigns._load_findings", lambda request, **_: rows if request.state.tenant_id == "tenant-alpha" else []
+    )
+    client = TestClient(app)
+    assert client.get("/v1/campaigns?finding_id=occurrence-39").status_code == 401
+    for identity in ("occurrence-39", "canonical-39"):
+        response = client.get("/v1/campaigns", params={"finding_id": identity, "limit": 1}, headers=_headers())
+        assert response.status_code == 200
+        result = response.json()
+        assert result["total_campaigns"] == 1
+        assert result["campaigns"][0]["finding_count"] == 40
+        assert result["campaigns"][0]["finding_ids_truncated"] is True
+    assert client.get("/v1/campaigns?finding_id=missing", headers=_headers()).json()["count"] == 0
+    assert client.get("/v1/campaigns?finding_id=occurrence-39", headers=_headers(tenant="tenant-other")).json()["count"] == 0
+    assert client.get("/v1/campaigns", headers=_headers()).json()["total_campaigns"] == 2
+
+
+def test_non_package_campaign_titles_explain_the_finding_and_redact_secrets() -> None:
+    synthetic_token = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+    rows = [
+        {"id": "one", "title": "Agent can reach a privileged tool", "severity": "high"},
+        {"id": "two", "title": f"Leaked {synthetic_token}", "severity": "high"},
+    ]
+    campaigns = derive_campaigns(rows, tenant_id="tenant-alpha", workflow_by_id={})
+    assert next(row for row in campaigns if row["finding_ids"] == ["one"])["title"] == "Remediate Agent can reach a privileged tool"
+    assert synthetic_token not in str(campaigns)
 
 
 def test_campaign_api_derives_from_bulk_findings_spine() -> None:
@@ -614,18 +664,18 @@ def test_campaign_api_labels_bounded_source_as_truncated(monkeypatch) -> None:
     response = TestClient(app).get("/v1/campaigns", headers=_headers())
 
     assert response.status_code == 200
-    assert response.json()["finding_limit"] == 1000
+    assert response.json()["finding_limit"] == 50_000
     assert response.json()["finding_window_days"] == 90
     assert response.json()["truncated"] is True
     expected = response.json()["campaigns"][0]["expected_risk_reduction"]
     assert expected["portfolio_complete"] is False
-    assert expected["scope"] == "last 90 days, first 1000 findings"
+    assert expected["scope"] == "last 90 days, up to 50000 findings"
 
 
 def test_campaign_api_persists_workflow_without_cross_tenant_leak(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
     first = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
 
@@ -651,7 +701,7 @@ def test_campaign_api_persists_workflow_without_cross_tenant_leak(monkeypatch) -
 def test_campaign_patch_preserves_omitted_workflow_fields(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     campaign_id = campaign["id"]
@@ -673,7 +723,7 @@ def test_campaign_patch_preserves_omitted_workflow_fields(monkeypatch) -> None:
 def test_campaign_patch_cannot_set_server_owned_verification(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     response = client.patch(
@@ -687,8 +737,9 @@ def test_campaign_patch_cannot_set_server_owned_verification(monkeypatch) -> Non
 def test_campaign_verify_fails_with_remaining_members_and_is_cas_safe(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     first = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers())
     assert first.status_code == 200
@@ -702,8 +753,9 @@ def test_campaign_verify_fails_with_remaining_members_and_is_cas_safe(monkeypatc
 def test_campaign_verify_returns_honest_outcome_and_replays_idempotently(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     headers = {**_headers(), "Idempotency-Key": "verify-campaign-once"}
 
@@ -719,8 +771,9 @@ def test_campaign_verify_returns_honest_outcome_and_replays_idempotently(monkeyp
 def test_campaign_verify_reports_unavailable_evidence_without_mutating(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     monkeypatch.setattr(
         "agent_bom.api.routes.campaigns._load_findings",
@@ -735,25 +788,30 @@ def test_campaign_verify_reports_unavailable_evidence_without_mutating(monkeypat
     assert get_campaign_store().get("tenant-alpha", campaign["id"]).version == campaign["version"]
 
 
-def test_campaign_verify_survives_restart_and_disappeared_campaign(monkeypatch, tmp_path) -> None:
+def test_campaign_verify_does_not_equate_disappeared_campaign_with_a_verified_fix(monkeypatch, tmp_path) -> None:
     from agent_bom.api.server import app
 
     path = str(tmp_path / "verify-restart.db")
     set_campaign_store(SQLiteCampaignStore(path))
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     set_campaign_store(SQLiteCampaignStore(path))
     current = [_findings()[2]]
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: current)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: current)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     client.get("/v1/campaigns", headers=_headers())
     retired = get_campaign_store().get("tenant-alpha", campaign["id"])
     assert retired is not None and retired.active is False
     response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": retired.version}, headers=_headers())
-    assert response.status_code == 200
-    assert response.json()["verification_status"] == "verified"
-    assert response.json()["state"] == "done"
-    assert response.json()["remaining_count"] == 0
+    assert response.status_code == 409
+    assert response.json()["detail"]["outcome"] == "unavailable_evidence"
+    assert response.json()["detail"]["retry_state"] == "awaiting_fresh_scope_evidence"
+    assert "alternate graph paths have not been verified" in response.json()["detail"]["reason"]
+    unchanged = get_campaign_store().get("tenant-alpha", campaign["id"])
+    assert unchanged == retired
+    assert unchanged.verification_status == "unverified"
 
 
 def test_verification_queue_rediscovers_retired_campaign_after_reload(monkeypatch, tmp_path) -> None:
@@ -762,11 +820,13 @@ def test_verification_queue_rediscovers_retired_campaign_after_reload(monkeypatc
     path = str(tmp_path / "verification-queue.db")
     set_campaign_store(SQLiteCampaignStore(path))
     findings = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: findings)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: findings)
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     set_campaign_store(SQLiteCampaignStore(path))
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: [findings[2]])
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: [findings[2]])
+    _reconcile_loaded_evidence()  # evidence update, before the read
     client.get("/v1/campaigns", headers=_headers())
 
     queue = client.get("/v1/campaigns/verification-queue", headers=_headers())
@@ -779,8 +839,9 @@ def test_verification_queue_rediscovers_retired_campaign_after_reload(monkeypatc
     assert client.get("/v1/campaigns/verification-queue").status_code == 401
 
     verified = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": entry["version"]}, headers=_headers())
-    assert verified.status_code == 200 and verified.json()["verification_status"] == "verified"
-    assert client.get("/v1/campaigns/verification-queue", headers=_headers()).json()["entries"] == []
+    assert verified.status_code == 409
+    assert verified.json()["detail"]["retry_state"] == "awaiting_fresh_scope_evidence"
+    assert client.get("/v1/campaigns/verification-queue", headers=_headers()).json()["entries"] == [entry]
 
 
 def test_verification_queue_uses_filtered_keyset_pagination(tmp_path) -> None:
@@ -836,8 +897,9 @@ def test_campaign_verify_fails_for_same_target_replacement_membership(monkeypatc
         path = str(tmp_path / "replacement.db")
         set_campaign_store(SQLiteCampaignStore(path))
     original = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: original)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: original)
     client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
     campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
     if persistent:
         set_campaign_store(SQLiteCampaignStore(path))
@@ -850,13 +912,53 @@ def test_campaign_verify_fails_for_same_target_replacement_membership(monkeypatc
             "risk_score": 7.0,
         }
     ]
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: replacement)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: replacement)
     response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers())
     assert response.status_code == 200
     assert response.json()["verification_status"] == "failed"
     assert response.json()["remaining_finding_ids"] == ["finding-replacement"]
     stale = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers())
     assert stale.status_code == 409
+
+
+@pytest.mark.parametrize("persistent", (False, True), ids=("memory", "sqlite-restart"))
+@pytest.mark.parametrize("regroup", ("fixed_version", "purl", "missing_fix"))
+def test_campaign_verify_does_not_lose_original_members_when_remediation_group_changes(monkeypatch, tmp_path, persistent, regroup):
+    """Correcting advisory metadata is not evidence that an existing finding was fixed."""
+    from agent_bom.api.server import app
+
+    path = str(tmp_path / "regrouped.db")
+    if persistent:
+        set_campaign_store(SQLiteCampaignStore(path))
+    original = _findings()
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: original)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    if persistent:
+        set_campaign_store(SQLiteCampaignStore(path))
+    retained = dict(original[0])
+    if regroup == "fixed_version":
+        retained["fixed_version"] = "2.1"
+    elif regroup == "purl":
+        retained["purl"] = "pkg:pypi/acme-lib@1.0"
+    else:
+        retained.pop("fixed_version")
+    current = [retained, original[2]]
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: current)
+    # Evidence reconciliation may retire the old group; its original IDs must still be checked.
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    client.get("/v1/campaigns", headers=_headers())
+    stored = get_campaign_store().get("tenant-alpha", campaign["id"])
+    response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": stored.version}, headers=_headers())
+
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "still_affected"
+    assert response.json()["verification_status"] == "failed"
+    assert response.json()["remaining_finding_ids"] == ["finding-a"]
+    assert response.json()["remaining_count"] == 1
+    assert response.json()["original_member_count"] == 2
+    assert get_campaign_store().get("tenant-alpha", campaign["id"]).state == "open"
 
 
 @pytest.mark.parametrize(
@@ -873,7 +975,7 @@ def test_campaign_verify_rejects_incomplete_evidence(monkeypatch, source) -> Non
     store = InMemoryCampaignStore()
     store.reconcile_memberships("tenant-alpha", {"campaign-1": ("fingerprint", ("finding-a",))})
     set_campaign_store(store)
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: source)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: source)
     response = TestClient(app).post("/v1/campaigns/campaign-1/verify", json={"version": 1}, headers=_headers())
     assert response.status_code == 409
 
@@ -882,7 +984,7 @@ def test_campaign_verify_is_tenant_scoped_and_requires_stored_evidence(monkeypat
     from agent_bom.api.server import app
 
     source = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: source)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: source)
     client = TestClient(app)
     assert client.post("/v1/campaigns/missing/verify", json={"version": 1}, headers=_headers()).status_code == 404
     store = get_campaign_store()
@@ -894,7 +996,7 @@ def test_campaign_verify_is_tenant_scoped_and_requires_stored_evidence(monkeypat
 def test_campaign_patch_rejects_invalid_sla_timestamp(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     client = TestClient(app)
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     campaign_id = campaign["id"]
@@ -910,7 +1012,7 @@ def test_campaign_patch_rejects_invalid_sla_timestamp(monkeypatch) -> None:
 def test_campaign_ticket_action_forbids_credentials_and_reports_partial_result(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
 
     async def _create(**kwargs):
         if kwargs["finding_id"] == "finding-b":
@@ -962,7 +1064,7 @@ def test_campaign_ticket_action_forbids_credentials_and_reports_partial_result(m
 def test_campaign_ticket_create_preserves_only_public_service_codes(monkeypatch, service_code: str, expected_code: str) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
 
     async def _create(**kwargs):
         raise TicketingError("secret connection detail", code=service_code)
@@ -981,7 +1083,7 @@ def test_ticket_action_is_bounded_and_resumable_before_side_effects(monkeypatch)
     from agent_bom.api.server import app
 
     findings = [{"id": f"f-{i}", "purl": "pkg:npm/shared", "fixed_version": "2", "severity": "high"} for i in range(30)]
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: findings)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: findings)
     called: list[str] = []
 
     async def _create(**kwargs):
@@ -1005,7 +1107,7 @@ def test_action_cursor_binds_action_membership_items_and_connection(monkeypatch)
     from agent_bom.api.server import app
 
     findings = [{"id": f"f-{i}", "purl": "pkg:npm/shared@1", "fixed_version": "2", "severity": "high"} for i in range(30)]
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: findings)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: findings)
     called: list[str] = []
 
     async def _create(**kwargs):
@@ -1044,7 +1146,7 @@ def test_malformed_cursor_has_zero_workflow_audit_or_transport_side_effects(monk
 
     store = InMemoryCampaignStore()
     set_campaign_store(store)
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     audits: list[str] = []
     calls: list[str] = []
     monkeypatch.setattr("agent_bom.api.routes.campaigns._audit", lambda action, *args, **kwargs: audits.append(action))
@@ -1075,7 +1177,7 @@ def test_provisional_campaign_actions_fail_before_ticket_audit_or_transport_side
     from agent_bom.api.server import app
 
     source = {"findings": _findings(), **source_overrides}
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: source)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: source)
     audits: list[str] = []
     transport: list[str] = []
     ticket_store_reads: list[str] = []
@@ -1112,7 +1214,7 @@ def test_provisional_campaign_patch_has_zero_workflow_or_audit_side_effects(monk
     store = InMemoryCampaignStore()
     set_campaign_store(store)
     full = _findings()
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: full)
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: full)
     client = TestClient(app)
     campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
     before = store.get("tenant-alpha", campaign["id"])
@@ -1143,7 +1245,7 @@ def test_campaign_audit_failure_does_not_log_raw_exception() -> None:
 def test_campaign_ticket_sync_is_tenant_and_finding_scoped(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     store = get_ticketing_store()
     for ticket_id, tenant, dedupe in (
         ("ticket-a", "tenant-alpha", "finding-a"),
@@ -1181,7 +1283,7 @@ def test_campaign_ticket_sync_is_tenant_and_finding_scoped(monkeypatch) -> None:
 def test_campaign_ticket_sync_returns_207_and_sanitizes_partial_failure(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     store = get_ticketing_store()
     for ticket_id, dedupe in (("ticket-a", "finding-a"), ("ticket-b", "finding-b")):
         store.claim_ticket_link(
@@ -1220,7 +1322,7 @@ def test_campaign_ticket_sync_returns_207_and_sanitizes_partial_failure(monkeypa
 def test_campaign_ticket_sync_preserves_transport_code_without_exception_detail(monkeypatch) -> None:
     from agent_bom.api.server import app
 
-    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request: _findings())
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
     store = get_ticketing_store()
     store.claim_ticket_link(
         TicketLink(
@@ -1249,3 +1351,354 @@ def test_campaign_ticket_sync_preserves_transport_code_without_exception_detail(
         }
     ]
     assert "secret sync detail" not in result.text
+
+
+def test_campaign_verification_does_not_replay_unsupported_cached_success(monkeypatch):
+    from agent_bom.api.idempotency_store import idempotency_request_fingerprint
+    from agent_bom.api.server import app
+
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: _findings())
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = client.get("/v1/campaigns", headers=_headers()).json()["campaigns"][0]
+    cache = InMemoryIdempotencyStore()
+    set_idempotency_store(cache)
+    cache.put(
+        f"/v1/campaigns/{campaign['id']}/verify",
+        "tenant-alpha",
+        "risk-campaign",
+        "legacy-success",
+        {"outcome": "verified_fixed", "verification_status": "verified"},
+        request_hash=idempotency_request_fingerprint({"campaign_id": campaign["id"], "version": campaign["version"]}),
+    )
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: [])
+    before = get_campaign_store().get("tenant-alpha", campaign["id"])
+    result = client.post(
+        f"/v1/campaigns/{campaign['id']}/verify",
+        json={"version": campaign["version"]},
+        headers={**_headers(), "Idempotency-Key": "legacy-success"},
+    )
+    assert result.status_code == 409
+    assert result.json()["detail"]["outcome"] == "unavailable_evidence"
+    assert get_campaign_store().get("tenant-alpha", campaign["id"]) == before
+
+
+def test_campaign_remaining_count_unions_replacement_and_regrouped_members(monkeypatch):
+    from agent_bom.api.server import app
+
+    original = _findings()
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: original)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    current = [
+        {**original[0], "fixed_version": "2.1"},
+        original[1],
+        {**original[1], "id": "finding-replacement"},
+    ]
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: current)
+    result = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers()).json()
+    assert result["outcome"] == "still_affected"
+    assert result["remaining_finding_ids"] == ["finding-a", "finding-b", "finding-replacement"]
+    assert result["remaining_count"] == 3
+    assert result["original_member_count"] == 2
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_campaign_verify_rejects_unreconfirmed_original_members_before_cached_outcome(monkeypatch, replay):
+    from agent_bom.api.server import app
+
+    rows = _findings()
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: rows)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    headers = {**_headers(), "Idempotency-Key": "partial-rescan-verify"}
+    if replay:
+        assert (
+            client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=headers).status_code == 200
+        )
+    before = get_campaign_store().get("tenant-alpha", campaign["id"])
+    rows[0]["observation_status"] = "unreconfirmed"
+    rows[0]["fixed_version"] = "changed-group"
+    response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=headers)
+    assert response.status_code == 409
+    assert response.json()["detail"]["outcome"] == "unavailable_evidence"
+    assert response.json()["detail"]["retry_state"] == "awaiting_fresh_scope_evidence"
+    assert get_campaign_store().get("tenant-alpha", campaign["id"]) == before
+
+
+def test_unrelated_unreconfirmed_finding_does_not_block_observed_campaign(monkeypatch):
+    from agent_bom.api.server import app
+
+    rows = _findings()
+    rows[2]["observation_status"] = "unreconfirmed"
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: rows)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers())
+    assert response.status_code == 200 and response.json()["outcome"] == "still_affected"
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("original_still_observed", [False, True])
+def test_campaign_verify_rejects_unreconfirmed_replacement_members(monkeypatch, tmp_path, persistent, replay, original_still_observed):
+    from agent_bom.api.server import app
+
+    path = str(tmp_path / "replacement-verification.db")
+    if persistent:
+        set_campaign_store(SQLiteCampaignStore(path))
+    original = _findings()
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: original)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    headers = {**_headers(), "Idempotency-Key": "replacement-reconfirmation"}
+    if replay:
+        assert (
+            client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=headers).status_code == 200
+        )
+    if persistent:
+        set_campaign_store(SQLiteCampaignStore(path))
+    before = get_campaign_store().get("tenant-alpha", campaign["id"])
+    current = [
+        {
+            **original[1],
+            "id": "finding-replacement",
+            "observation_status": "unreconfirmed",
+            "reconfirmation": {"scan_id": "partial-rescan", "reason_codes": ["scope_permission_denied"]},
+        }
+    ]
+    if original_still_observed:
+        current.append({**original[0], "fixed_version": "moved-group", "observation_status": "observed"})
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: current)
+    response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=headers)
+    assert response.status_code == 409
+    assert response.json()["detail"]["outcome"] == "unavailable_evidence"
+    assert response.json()["detail"]["retry_state"] == "awaiting_fresh_scope_evidence"
+    assert response.json()["detail"]["message"] == response.json()["detail"]["reason"]
+    assert get_campaign_store().get("tenant-alpha", campaign["id"]) == before
+
+
+def test_observed_replacement_remains_verifiable_with_unrelated_unreconfirmed_group(monkeypatch):
+    from agent_bom.api.server import app
+
+    original = _findings()
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: original)
+    client = TestClient(app)
+    _reconcile_loaded_evidence()  # evidence update, before the read
+    campaign = next(item for item in client.get("/v1/campaigns", headers=_headers()).json()["campaigns"] if item["finding_count"] == 2)
+    current = [
+        {**original[1], "id": "finding-replacement", "observation_status": "observed"},
+        {**original[1], "id": "unrelated-replacement", "fixed_version": "different-group", "observation_status": "unreconfirmed"},
+    ]
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: current)
+    response = client.post(f"/v1/campaigns/{campaign['id']}/verify", json={"version": campaign["version"]}, headers=_headers())
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "still_affected"
+    assert response.json()["remaining_finding_ids"] == ["finding-replacement"]
+
+
+def test_campaign_source_walks_cursor_pages_and_keeps_occurrence_provenance(monkeypatch) -> None:
+    from starlette.requests import Request
+
+    from agent_bom.api.routes.campaigns import _load_findings, _source_incomplete
+
+    rows = [
+        {"id": f"occurrence-{i}", "vulnerability_id": "CVE-2026-1234", "scan_id": f"scan-{i}", "node_id": f"package:{i}"}
+        for i in range(1001)
+    ]
+    cursors = []
+
+    def page(request, **kwargs):
+        cursors.append(kwargs["cursor"])
+        return {
+            "findings": rows[:1000] if kwargs["cursor"] is None else rows[1000:],
+            "total": 1001,
+            "total_approximate": False,
+            "has_more": kwargs["cursor"] is None,
+            "next_cursor": "second" if kwargs["cursor"] is None else "",
+        }
+
+    monkeypatch.setattr("agent_bom.api.finding_page_read._list_findings_impl", page)
+    request = Request({"type": "http"})
+    request.state.tenant_id = "tenant-alpha"
+    result = _load_findings(request)
+    assert cursors == [None, "second"]
+    assert result["findings"] == rows
+    assert not _source_incomplete(result)
+
+
+@pytest.mark.parametrize("failure", ["missing_cursor", "repeated_cursor", "duplicate", "changed_total", "approximate"])
+def test_campaign_source_pagination_fails_closed(monkeypatch, failure) -> None:
+    from starlette.requests import Request
+
+    from agent_bom.api.routes.campaigns import _load_findings, _source_incomplete
+
+    calls = 0
+
+    def page(request, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "findings": [{"id": "first" if calls == 1 or failure == "duplicate" else "second"}],
+            "total": 3 if calls == 2 and failure == "changed_total" else 2,
+            "total_approximate": failure == "approximate",
+            "has_more": calls == 1 or failure == "repeated_cursor",
+            "next_cursor": "" if failure == "missing_cursor" or calls == 2 and failure != "repeated_cursor" else "same",
+        }
+
+    monkeypatch.setattr("agent_bom.api.finding_page_read._list_findings_impl", page)
+    request = Request({"type": "http"})
+    request.state.tenant_id = "tenant-alpha"
+    result = _load_findings(request)
+    assert _source_incomplete(result)
+    assert calls <= 2
+
+
+def test_campaign_does_not_use_shared_advisory_as_occurrence_identity() -> None:
+    rows = [{"vulnerability_id": "CVE-2026-1234", "scan_id": f"scan-{i}", "node_id": f"package:{i}"} for i in range(2)]
+    assert derive_campaigns(rows, tenant_id="tenant", workflow_by_id={}) == []
+
+
+def test_campaign_source_stops_at_budget_without_retiring_owner(monkeypatch) -> None:
+    from starlette.requests import Request
+
+    from agent_bom.api.routes.campaigns import _campaigns, _load_findings, _reconcile_campaigns, _source_incomplete
+
+    request = Request({"type": "http"})
+    request.state.tenant_id = "tenant-alpha"
+    request.state.api_key_name = "operator"
+    rows = _findings()
+    before = _reconcile_campaigns(request, {"findings": rows, "total": len(rows), "has_more": False})
+    target = next(item for item in before if item["finding_count"] == 2)
+    store = get_campaign_store()
+    store.patch("tenant-alpha", target["id"], expected_version=target["version"], fields={"owner": "alice"})
+    preserved = store.get("tenant-alpha", target["id"])
+    monkeypatch.setattr("agent_bom.api.routes.campaigns.CAMPAIGN_FINDING_LIMIT", 1)
+    monkeypatch.setattr(
+        "agent_bom.api.finding_page_read._list_findings_impl",
+        lambda request, **kwargs: {"findings": rows[:1], "total": 3, "next_cursor": "more", "has_more": True},
+    )
+    source = _load_findings(request)
+    assert _source_incomplete(source)
+    provisional = _campaigns(request, source)
+    assert next(item for item in provisional if item["id"] == target["id"])["owner"] == "alice"
+    assert store.get("tenant-alpha", target["id"]) == preserved
+
+
+def test_campaign_complete_membership_expansion_preserves_owner() -> None:
+    store = InMemoryCampaignStore()
+    row = store.reconcile_memberships("tenant", {"campaign": ("one", ("finding-a",), "Upgrade")})[0]
+    store.patch("tenant", "campaign", expected_version=row.version, fields={"owner": "alice"})
+    expanded = store.reconcile_memberships("tenant", {"campaign": ("two", ("finding-a", "finding-b"), "Upgrade")})[0]
+    assert expanded.owner == "alice"
+    assert expanded.member_ids == ("finding-a", "finding-b")
+    assert expanded.generation == 2
+
+
+def test_campaign_prefers_occurrence_identity_to_advisory_display_id() -> None:
+    rows = [
+        {
+            "id": "CVE-2026-1234",
+            "vulnerability_id": "CVE-2026-1234",
+            "finding_id": f"occurrence-{i}",
+            "package": "example",
+            "fixed_version": "2",
+            "scan_id": f"scan-{i}",
+        }
+        for i in range(2)
+    ]
+    campaigns = derive_campaigns(rows, tenant_id="tenant", workflow_by_id={})
+    assert campaigns[0]["finding_ids"] == ["occurrence-0", "occurrence-1"]
+    assert campaigns[0]["finding_count"] == 2
+
+
+def test_campaign_source_rejects_same_count_generation_change(monkeypatch) -> None:
+    from starlette.requests import Request
+
+    from agent_bom.api.routes.campaigns import _load_findings, _source_incomplete
+
+    revisions = iter([("jobs", 1), ("jobs", 2)])
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._campaign_source_revision", lambda request: next(revisions))
+    monkeypatch.setattr(
+        "agent_bom.api.finding_page_read._list_findings_impl",
+        lambda request, **kwargs: {"findings": [{"id": "occurrence"}], "total": 1, "has_more": False, "next_cursor": ""},
+    )
+    request = Request({"type": "http"})
+    request.state.tenant_id = "tenant-alpha"
+    assert _source_incomplete(_load_findings(request))
+
+
+def test_campaign_list_is_read_only_even_when_membership_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api.routes import campaigns as routes
+    from agent_bom.api.server import app
+
+    audit_events: list[object] = []
+    monkeypatch.setattr(routes, "_load_findings", lambda request, **_: _findings())
+    monkeypatch.setattr(routes, "log_action", lambda *args, **kwargs: audit_events.append(args))
+    with TestClient(app, raise_server_exceptions=True) as client:
+        response = client.get("/v1/campaigns", headers=_headers("viewer"))
+    assert response.status_code == 200
+    assert response.json()["count"] == 2
+    assert get_campaign_store().list("tenant-alpha") == []
+    assert audit_events == []
+
+
+def test_campaign_get_projects_changed_membership_without_resetting_persisted_workflow(monkeypatch):
+    from agent_bom.api.routes import campaigns
+    from agent_bom.api.server import app
+
+    findings = _findings()
+    monkeypatch.setattr(campaigns, "_load_findings", lambda request, **_: findings)
+    _reconcile_loaded_evidence()
+    before = get_campaign_store().list("tenant-alpha")
+    audit = []
+    monkeypatch.setattr(campaigns, "log_action", lambda *args, **kwargs: audit.append(args))
+    findings.pop(0)
+    result = TestClient(app).get("/v1/campaigns", headers=_headers("viewer"))
+    assert result.status_code == 200
+    assert get_campaign_store().list("tenant-alpha") == before
+    assert audit == []
+    assert all(c["verification_status"] == "unverified" for c in result.json()["campaigns"])
+
+
+def test_campaign_list_pages_bound_response_and_reject_stale_or_cross_tenant_cursor(monkeypatch):
+    from agent_bom.api.server import app
+
+    rows = [{"id": f"unique-{i}", "severity": "high"} for i in range(10000)]
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: rows)
+    client = TestClient(app)
+    first = client.get("/v1/campaigns", headers=_headers())
+    assert first.status_code == 200
+    body = first.json()
+    assert body["count"] == 25 and body["total_campaigns"] == 10000
+    assert body["has_more"] and body["next_cursor"]
+    assert len(first.content) < 250000
+    next_page = client.get("/v1/campaigns", params={"cursor": body["next_cursor"]}, headers=_headers()).json()
+    assert len(next_page["campaigns"]) == 25
+    assert not {c["id"] for c in body["campaigns"]} & {c["id"] for c in next_page["campaigns"]}
+    assert client.get("/v1/campaigns", params={"cursor": body["next_cursor"]}, headers=_headers(tenant="other")).status_code == 409
+    rows.pop()
+    assert client.get("/v1/campaigns", params={"cursor": body["next_cursor"]}, headers=_headers()).status_code == 409
+    assert client.get("/v1/campaigns?limit=101", headers=_headers()).status_code == 422
+    assert client.get("/v1/campaigns?cursor=not-a-cursor", headers=_headers()).status_code == 400
+
+
+def test_campaign_list_bounds_member_ids_without_truncating_action_membership(monkeypatch):
+    from agent_bom.api.server import app
+
+    rows = [dict(_findings()[0], id=f"member-{i}") for i in range(200)]
+    monkeypatch.setattr("agent_bom.api.routes.campaigns._load_findings", lambda request, **_: rows)
+    body = TestClient(app).get("/v1/campaigns", headers=_headers()).json()
+    campaign = body["campaigns"][0]
+    assert campaign["finding_count"] == 200
+    assert len(campaign["finding_ids"]) == 25 and campaign["finding_ids_truncated"]
+    assert campaign["membership_complete"]
+    from agent_bom.api.routes.campaigns import _campaigns, _source_payload
+    from agent_bom.mcp_tools.risk_campaigns import _request_for_tenant
+
+    full = _campaigns(_request_for_tenant("tenant-alpha", "reader"), _source_payload(rows))[0]
+    assert len(full["finding_ids"]) == 200

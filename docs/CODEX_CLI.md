@@ -2,6 +2,15 @@
 
 This guide covers `agent-bom` with OpenAI Codex CLI and other Codex-oriented local setups that use `~/.codex/config.toml`.
 
+## Install the agent-bom plugin
+
+There are two Codex packages with the same skills: the repository marketplace
+plugin, `agent-bom-local`, which runs pinned local MCP servers, and `agent-bom`,
+a skills-only package for the public plugin directory, which runs the pinned CLI
+from the shell. See
+[Two ways to install in Codex](../integrations/claude-code/README.md#two-ways-to-install-in-codex)
+for what each can do.
+
 ## Use agent-bom as an MCP server
 
 Add this to `~/.codex/config.toml`:
@@ -50,7 +59,7 @@ agent-bom mcp inventory
 
 ## Runtime proxy for Codex-connected MCP servers
 
-Codex uses TOML, so `agent-bom proxy-configure` does not auto-rewrite the config today. Wrap the target server manually:
+Codex uses TOML, so `agent-bom runtime configure` does not auto-rewrite the config today. Wrap the target server manually:
 
 ```toml
 [mcp_servers.filesystem]
@@ -79,11 +88,11 @@ Important boundary:
 - `agent-bom agents` is read-only
 - `agent-bom proxy` intentionally runs the wrapped stdio server so it can enforce policy on live traffic
 
-For deeper protection workflows beyond the lighter proxy path, use the broader runtime engine documented in [RUNTIME_MONITORING.md](RUNTIME_MONITORING.md).
+For deeper protection workflows beyond the lighter proxy path, use the broader runtime engine documented in [RUNTIME_REFERENCE.md](RUNTIME_REFERENCE.md).
 
 ## Notes
 
 - `agent-bom mcp server` is read-mostly.
 - `agent-bom proxy` is the runtime enforcement path.
 - Codex TOML configs support both local stdio and remote URL-based MCP servers, but only stdio targets can be wrapped with the local proxy command pattern.
-- See [MCP_CLIENT_GUIDES.md](MCP_CLIENT_GUIDES.md) for the broader client matrix.
+- See [MCP_SERVER.md](MCP_SERVER.md) for the broader client matrix.

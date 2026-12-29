@@ -2,25 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
 import click
 
-from agent_bom.client import AgentBomApiError, AgentBomClient, JsonObject
+from agent_bom import client as api_client
+from agent_bom.cbom.families import CRYPTO_FAMILIES, CRYPTO_FINDING_CLASSES
+from agent_bom.client import AgentBomApiError, JsonObject
+from agent_bom.core.settings import env_opt, env_str
+from agent_bom.evidence.finding_lanes import FINDING_LANES
 
 _RequestResult = TypeVar("_RequestResult")
 
 
-def _make_client(api_url: str | None, api_key: str | None, bearer_token: str | None, tenant_id: str | None) -> AgentBomClient:
-    base_url = api_url or os.getenv("AGENT_BOM_API_URL") or "http://127.0.0.1:8422"
-    resolved_api_key = api_key or os.getenv("AGENT_BOM_API_KEY")
-    resolved_bearer_token = bearer_token or os.getenv("AGENT_BOM_API_TOKEN")
-    resolved_tenant_id = tenant_id or os.getenv("AGENT_BOM_TENANT_ID")
-    return AgentBomClient(
+def _make_client(api_url: str | None, api_key: str | None, bearer_token: str | None, tenant_id: str | None) -> api_client.AgentBomClient:
+    base_url = api_url or env_str("AGENT_BOM_API_URL", "http://127.0.0.1:8422")
+    resolved_api_key = api_key or env_opt("AGENT_BOM_API_KEY")
+    resolved_bearer_token = bearer_token or env_opt("AGENT_BOM_API_TOKEN")
+    resolved_tenant_id = tenant_id or env_opt("AGENT_BOM_TENANT_ID")
+    return api_client.AgentBomClient(
         base_url=base_url,
         api_key=resolved_api_key,
         bearer_token=resolved_bearer_token,
@@ -78,7 +82,10 @@ def _print_findings_table(payload: JsonObject) -> None:
     rows = payload.get("findings")
     if not isinstance(rows, list):
         rows = []
-    click.echo("id\tseverity\tstatus\towner\tpackage\tfirst_seen\tlast_seen\tsla_due_at\ttitle")
+    click.echo(
+        "id\tseverity\tstatus\towner\tpackage\tfirst_seen\tlast_seen\tsla_due_at\ttitle\tresolved_at\treopened_at\tresolution_reason\tstale"
+        "\tobservation_status"
+    )
     for item in rows:
         if not isinstance(item, dict):
             continue
@@ -94,6 +101,11 @@ def _print_findings_table(payload: JsonObject) -> None:
                     _string(item.get("last_seen")),
                     _string(item.get("sla_due_at")),
                     _string(item.get("title") or item.get("summary") or item.get("message")),
+                    _string(item.get("resolved_at")),
+                    _string(item.get("reopened_at")),
+                    _string(item.get("resolution_reason")),
+                    "stale" if item.get("stale") else "",
+                    _string(item.get("observation_status")) or "unavailable",
                 ]
             )
         )
@@ -121,26 +133,25 @@ def _print_triage_table(payload: JsonObject) -> None:
         )
 
 
-def _run_request(client: AgentBomClient, callback: Callable[[AgentBomClient], _RequestResult]) -> _RequestResult:
+def _run_request(client: api_client.AgentBomClient, callback: Callable[[api_client.AgentBomClient], _RequestResult]) -> _RequestResult:
     import httpx
 
-    try:
-        return callback(client)
-    except httpx.RequestError as exc:
-        # No server listening (or unreachable): give the same friendly
-        # guidance the `fleet` commands print instead of dumping a raw
-        # "[Errno 61] Connection refused" traceback.
-        raise click.ClickException(
-            f"Could not reach the agent-bom API server at {client.base_url}. "
-            "This command requires the API server. Start it with:\n"
-            "  agent-bom api"
-        ) from exc
-    except AgentBomApiError as exc:
-        raise click.ClickException(f"API request failed with {exc.status_code}: {exc.body[:500]}") from exc
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
-    finally:
-        client.close()
+    with contextlib.closing(client):
+        try:
+            return callback(client)
+        except httpx.RequestError as exc:
+            # No server listening (or unreachable): give the same friendly
+            # guidance the `fleet` commands print instead of dumping a raw
+            # "[Errno 61] Connection refused" traceback.
+            raise click.ClickException(
+                f"Could not reach the agent-bom API server at {client.base_url}. "
+                "This command requires the API server. Start it with:\n"
+                "  agent-bom api"
+            ) from exc
+        except AgentBomApiError as exc:
+            raise click.ClickException(f"API request failed with {exc.status_code}: {exc.body[:500]}") from exc
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
 
 
 @click.group(name="findings")
@@ -151,7 +162,22 @@ def findings_cmd() -> None:
 @findings_cmd.command("push")
 @click.argument("input_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--source", default="external_scan", show_default=True, help="Source label stored on ingested findings.")
-@click.option("--reconcile", "reconcile_absent", is_flag=True, help="Mark findings absent from this batch as resolved.")
+@click.option(
+    "--reconcile",
+    "reconcile_absent",
+    is_flag=True,
+    help="This file is a complete scan: resolve this source's open findings absent from it, on the assets it covers.",
+)
+@click.option(
+    "--reconcile-scope",
+    type=click.Choice(["assets", "source"]),
+    default="assets",
+    show_default=True,
+    help="assets limits --reconcile to scanned assets; source asserts the file covers everything from --source.",
+)
+@click.option(
+    "--scanned-asset", "scanned_assets", multiple=True, help="Asset identifier the scan covered, even with no findings. Repeatable."
+)
 @click.option("--observed-at", help="ISO-8601 observation timestamp for the batch.")
 @click.option("--idempotency-key", help="Optional Idempotency-Key header for safe retries.")
 @click.option("--format", "output_format", type=click.Choice(["json"]), default="json", show_default=True)
@@ -164,6 +190,8 @@ def push_findings_cmd(
     input_path: Path,
     source: str,
     reconcile_absent: bool,
+    reconcile_scope: str,
+    scanned_assets: tuple[str, ...],
     observed_at: str | None,
     idempotency_key: str | None,
     output_format: str,
@@ -181,6 +209,7 @@ def push_findings_cmd(
             source=source,
             observed_at=observed_at,
             reconcile_absent=reconcile_absent,
+            reconcile_options={"reconcile_scope": reconcile_scope, "scanned_assets": list(scanned_assets)} if reconcile_absent else None,
             idempotency_key=idempotency_key,
         ),
     )
@@ -201,8 +230,18 @@ def push_findings_cmd(
     type=click.Choice(["vulnerability", "misconfiguration", "secret", "identity", "unclassified"]),
     help="Canonical finding class.",
 )
-@click.option("--status", type=click.Choice(["open", "resolved", "all"]), help="Lifecycle status scope.")
+@click.option(
+    "--status",
+    type=click.Choice(["open", "stale", "resolved", "all"]),
+    help="Lifecycle status scope; stale is open findings whose asset was not re-checked recently.",
+)
 @click.option("--kev", is_flag=True, default=None, help="Return only CISA KEV findings.")
+@click.option(
+    "--fix", type=click.Choice(["available", "none"]), help="Only findings with a recorded fix (available) or without one (none)."
+)
+@click.option("--lane", type=click.Choice(FINDING_LANES), help="Finding lane, as the dashboard tabs (for example crypto or iac).")
+@click.option("--crypto-class", type=click.Choice(CRYPTO_FINDING_CLASSES), help="Crypto lane: quantum-readiness class.")
+@click.option("--crypto-family", type=click.Choice(CRYPTO_FAMILIES), help="Crypto lane: algorithm family.")
 @click.option("--window-days", type=click.IntRange(min=0, max=3650), help="Current-state lookback; 0 means all retained history.")
 @click.option("--framework", help="Compliance framework drill-through (e.g. soc2, nist-csf).")
 @click.option("--control", help="Framework control code; narrows within --framework (e.g. CC6.1).")
@@ -210,6 +249,12 @@ def push_findings_cmd(
 @click.option("--limit", default=500, show_default=True, type=click.IntRange(min=1, max=1000), help="Maximum rows to return.")
 @click.option("--offset", default=0, show_default=True, type=click.IntRange(min=0), help="Rows to skip.")
 @click.option("--cursor", help="Keyset cursor returned by the prior page.")
+@click.option(
+    "--include-controls",
+    is_flag=True,
+    default=False,
+    help="Return full per-finding compliance control mappings (rows otherwise carry controls_count).",
+)
 @click.option("--format", "output_format", type=click.Choice(["table", "json"]), default="table", show_default=True)
 @_common_api_options
 def list_findings_cmd(
@@ -227,6 +272,10 @@ def list_findings_cmd(
     finding_class: str | None,
     status: str | None,
     kev: bool | None,
+    fix: str | None,
+    lane: str | None,
+    crypto_class: str | None,
+    crypto_family: str | None,
     window_days: int | None,
     framework: str | None,
     control: str | None,
@@ -234,6 +283,7 @@ def list_findings_cmd(
     limit: int,
     offset: int,
     cursor: str | None,
+    include_controls: bool,
     output_format: str,
 ) -> None:
     """List findings with the same filters as the REST API."""
@@ -257,10 +307,16 @@ def list_findings_cmd(
         "finding_class": finding_class,
         "status": status,
         "kev": kev,
+        "fix": fix,
+        "lane": lane,
+        "crypto_class": crypto_class,
+        "crypto_family": crypto_family,
         "window_days": window_days,
         "cursor": cursor,
     }
     filters.update({key: value for key, value in optional_filters.items() if value is not None})
+    if include_controls:
+        filters["include_controls"] = True
     payload = _run_request(client, lambda api: api.list_findings(**filters))
     if output_format == "json":
         _emit_json(payload)
@@ -271,6 +327,64 @@ def list_findings_cmd(
 @findings_cmd.group("triage")
 def triage_group() -> None:
     """Manage finding triage decisions and OpenVEX export."""
+
+
+@findings_cmd.command("affected")
+@click.argument("query")
+@click.option("--format", "output_format", type=click.Choice(["table", "json"]), default="table", show_default=True)
+@_common_api_options
+def affected_cmd(
+    api_url: str | None, api_key: str | None, bearer_token: str | None, tenant_id: str | None, query: str, output_format: str
+) -> None:
+    """Am I affected? QUERY is an advisory id (CVE-2024-3094, GHSA-...) or a package as name or name@version."""
+
+    client = _make_client(api_url, api_key, bearer_token, tenant_id)
+    payload = _run_request(client, lambda api: api.affected(query))
+    if output_format == "json":
+        _emit_json(payload)
+        return
+    click.echo(_affected_summary(payload))
+
+
+def _obj(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _affected_summary(payload: JsonObject) -> str:
+    """Verdict first, then the window, the counts, the first assets and what they reach."""
+    body = _obj(payload)
+    findings, exposure, reach = (_obj(body.get(key)) for key in ("findings", "exposure", "reach"))
+    verdict = {
+        "affected": "AFFECTED",
+        "previously_affected": "Previously affected",
+        "not_found": "No match found",
+        "possibly_affected": "Possibly affected",
+    }
+    lines = [f"{verdict.get(str(body.get('verdict')), body.get('verdict'))}: {_obj(body.get('query')).get('raw')}"]
+    if body.get("verdict") == "not_found":
+        return "\n".join(
+            filter(
+                None,
+                [*lines, "No match in the available evidence; this does not prove the estate is unaffected.", str(reach.get("note") or "")],
+            )
+        )
+    lines.append(f"Exposure: first seen {exposure.get('first_seen') or 'unknown'}, last seen {exposure.get('last_seen') or 'unknown'}")
+    lines.append(
+        f"Findings: {findings.get('total')} ({findings.get('open')} open, {findings.get('resolved')} resolved) · "
+        f"KEV: {'yes' if findings.get('kev') else 'no'} · fix available: {findings.get('fix_available')} · no fix: {findings.get('no_fix')}"
+    )
+    raw_assets = body.get("assets")
+    assets: list[Any] = raw_assets if isinstance(raw_assets, list) else []
+    for asset in map(_obj, assets[:10]):
+        lines.append(f"  - {asset.get('name')} {asset.get('version') or ''} [{asset.get('status')}] {asset.get('advisory') or ''}".rstrip())
+    by_kind = _obj(reach.get("by_kind"))
+    if by_kind:
+        lines.append(
+            "Outbound reach (listed): " + ", ".join(f"{count} {kind.replace('_', ' ')}" for kind, count in sorted(by_kind.items()))
+        )
+    if reach.get("note"):
+        lines.append(str(reach["note"]))
+    return "\n".join(lines)
 
 
 @triage_group.command("list")

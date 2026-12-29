@@ -24,6 +24,7 @@ UI action button are tracked follow-ups (see #4004).
 
 from __future__ import annotations
 
+import functools
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_bom.api.audit_log import log_action
 from agent_bom.api.connection_crypto import ConnectionSecretError, connections_key_configured, encrypt_secret
+from agent_bom.api.read_models import TicketingConnectionsResponse, documented
+from agent_bom.api.read_models.governance_b import TicketingConnectionDetailResponse, TicketingTicketsResponse
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.rbac import require_authenticated_permission
 from agent_bom.security import sanitize_error, validate_url
@@ -172,6 +175,7 @@ async def create_connection(request: Request, body: TicketingConnectionCreate, _
         if not body.secret.strip():
             raise HTTPException(status_code=400, detail="A REST api_token connection requires a secret (the API token).")
 
+    connection_id = str(uuid.uuid4())
     secret_encrypted = ""
     if body.secret.strip():
         if not connections_key_configured():
@@ -180,14 +184,16 @@ async def create_connection(request: Request, body: TicketingConnectionCreate, _
                 detail="Connection secret encryption is not configured (AGENT_BOM_CONNECTIONS_KEY unset); refusing to store a secret.",
             )
         try:
-            secret_encrypted = await anyio.to_thread.run_sync(encrypt_secret, body.secret.strip())
+            secret_encrypted = await anyio.to_thread.run_sync(
+                functools.partial(encrypt_secret, body.secret.strip(), tenant_id=tenant_id, record_id=connection_id)
+            )
         except ConnectionSecretError as exc:
             _logger.warning("Ticketing secret encryption unavailable")
             raise HTTPException(status_code=503, detail=sanitize_error(exc, generic=True)) from exc
 
     now = _now()
     record = TicketingConnectionRecord(
-        id=str(uuid.uuid4()),
+        id=connection_id,
         tenant_id=tenant_id,
         provider=provider,
         transport=transport,
@@ -212,7 +218,7 @@ async def create_connection(request: Request, body: TicketingConnectionCreate, _
     return record.to_public_dict()
 
 
-@router.get("/ticketing/connections")
+@router.get("/ticketing/connections", **documented(TicketingConnectionsResponse))
 async def list_connections(request: Request, _role: Any = _READ_DEP) -> dict[str, Any]:
     """List the tenant's ticketing connections (non-secret metadata only)."""
     tenant_id = _tenant(request)
@@ -225,7 +231,7 @@ async def list_connections(request: Request, _role: Any = _READ_DEP) -> dict[str
     }
 
 
-@router.get("/ticketing/connections/{connection_id}")
+@router.get("/ticketing/connections/{connection_id}", **documented(TicketingConnectionDetailResponse))
 async def get_connection(request: Request, connection_id: str, _role: Any = _READ_DEP) -> dict[str, Any]:
     """Return one ticketing connection's non-secret metadata (tenant-scoped)."""
     tenant_id = _tenant(request)
@@ -274,7 +280,7 @@ async def create_ticket(request: Request, body: TicketCreate, _role: Any = _WRIT
         raise HTTPException(status_code=_ERROR_STATUS.get(exc.code, 400), detail=sanitize_error(exc)) from exc
 
 
-@router.get("/ticketing/tickets")
+@router.get("/ticketing/tickets", **documented(TicketingTicketsResponse))
 async def list_tickets(request: Request, _role: Any = _READ_DEP) -> dict[str, Any]:
     """List the tenant's filed tickets (finding→ticket links + last status)."""
     tenant_id = _tenant(request)

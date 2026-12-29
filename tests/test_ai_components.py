@@ -184,6 +184,31 @@ class TestScanner:
         assert "langchain" in names
         assert "chromadb" in names
 
+    @pytest.mark.parametrize(
+        ("source", "name", "package_name"),
+        [
+            ("from agents import Agent\n", "openai-agents", "openai-agents"),
+            ("from llama_index.core.agent import AgentRunner\n", "llama-index", "llama-index-core"),
+        ],
+    )
+    def test_scan_python_agent_framework_imports(self, tmp_path: Path, source: str, name: str, package_name: str):
+        (tmp_path / "agent.py").write_text(source, encoding="utf-8")
+
+        report = scan_source(str(tmp_path))
+        components = [component for component in report.components if component.name == name]
+
+        assert len(components) == 1
+        assert components[0].component_type == AIComponentType.AGENT_FRAMEWORK
+        assert components[0].package_name == package_name
+        assert components[0].ecosystem == "pypi"
+
+    def test_scan_python_agent_framework_import_boundaries(self, tmp_path: Path):
+        (tmp_path / "helpers.py").write_text("import agents_helpers\nimport llama_index_helpers\n", encoding="utf-8")
+
+        report = scan_source(str(tmp_path))
+
+        assert not {"openai-agents", "llama-index"}.intersection(component.name for component in report.components)
+
     def test_scan_ai_observability_imports(self, tmp_path: Path):
         (tmp_path / "observability.py").write_text(
             "from langsmith import Client\n"
@@ -406,6 +431,22 @@ class TestAPIKeys:
         for key in report.api_keys:
             assert full_key not in key.name
             assert full_key not in key.matched_text
+
+    def test_placeholder_key_is_ignored_without_hiding_real_shaped_key(self, tmp_path: Path):
+        placeholder = "sk-" + "your-openai-key-here"
+        real_shaped = "sk-proj-" + "aB3dE5fG7hJ9kL1mN3pQ5rS7"
+        (tmp_path / "config.py").write_text(
+            f'PLACEHOLDER_KEY = "{placeholder}"\nSYNTHETIC_KEY = "{real_shaped}"\n',
+            encoding="utf-8",
+        )
+
+        report = scan_source(str(tmp_path))
+
+        assert len(report.api_keys) == 1
+        assert report.api_keys[0].line_number == 2
+        assert report.api_keys[0].name != placeholder
+        assert real_shaped not in report.api_keys[0].name
+        assert real_shaped not in report.api_keys[0].matched_text
 
 
 # ── Shadow AI detection tests ────────────────────────────────────────────────
@@ -742,3 +783,31 @@ class TestInvisibleUnicodeDetection:
         report = scan_source(str(tmp_path))
         unicode_comps = [c for c in report.components if c.component_type == AIComponentType.INVISIBLE_UNICODE]
         assert len(unicode_comps) == 0
+
+
+def _component_keys(report) -> list[tuple]:
+    return [(c.component_type, c.name, c.file_path, c.line_number, c.matched_text, c.is_shadow) for c in report.components]
+
+
+def test_regex_prefilter_skips_patterns_without_changing_components(monkeypatch):
+    import agent_bom.ai_components.scanner as ai_scanner
+    import agent_bom.core.regex_prefilter as prefilter
+
+    corpus = Path(__file__).resolve().parents[1] / "src" / "agent_bom" / "ai_components"
+    skipped: list[str] = []
+    real_may_match = prefilter.may_match
+
+    def recording(regex, view):
+        allowed = real_may_match(regex, view)
+        if not allowed:
+            skipped.append(regex.pattern)
+        return allowed
+
+    monkeypatch.setattr(prefilter, "may_match", recording)
+    filtered = scan_source(str(corpus))
+    monkeypatch.setattr(prefilter, "may_match", lambda regex, view: True)
+    unfiltered = scan_source(str(corpus))
+
+    assert skipped, f"{ai_scanner.__name__} never consulted the prefilter"
+    assert _component_keys(filtered) == _component_keys(unfiltered)
+    assert filtered.files_scanned == unfiltered.files_scanned

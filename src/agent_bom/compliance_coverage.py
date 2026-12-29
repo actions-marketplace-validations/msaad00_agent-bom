@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from agent_bom.atlas import ATLAS_TECHNIQUES
 from agent_bom.cis_controls import CIS_CONTROLS
-from agent_bom.cloud.aisvs_benchmark import AISVS_CHECK_IDS
 from agent_bom.cmmc import CMMC_PRACTICES
 from agent_bom.eu_ai_act import EU_AI_ACT
 from agent_bom.fedramp import FEDRAMP_MODERATE
 from agent_bom.iso_27001 import ISO_27001
-from agent_bom.mitre_attack import get_bundled_attack_techniques
+from agent_bom.mitre_attack import get_attack_techniques, get_bundled_attack_techniques
 from agent_bom.nist_800_53 import NIST_800_53
 from agent_bom.nist_ai_rmf import NIST_AI_RMF
 from agent_bom.nist_csf import NIST_CSF
@@ -190,8 +190,8 @@ TAG_MAPPED_FRAMEWORKS: tuple[ComplianceFrameworkMetadata, ...] = (
         bundled_unit="techniques",
         source_standard_size="~90",
         coverage=(
-            "Applicability overlay (not scored): LLM/AI techniques — prompt injection, jailbreak, "
-            "supply-chain, exfiltration, agent tool abuse — that the observed findings make applicable"
+            "Applicability overlay (not scored): source-backed technique associations for findings; "
+            "catalog size is not detection coverage or proof of attacker behavior"
         ),
         # ATLAS is the AI counterpart of ATT&CK: an adversary TECHNIQUE matrix,
         # which is why this entry's own catalog and unit are "techniques". The
@@ -233,8 +233,8 @@ TAG_MAPPED_FRAMEWORKS: tuple[ComplianceFrameworkMetadata, ...] = (
         bundled_unit="articles",
         source_standard_size="~113",
         coverage=(
-            "Articles 5/6/9/10/15/17 (prohibited practices, high-risk classification, risk mgmt, "
-            "data governance, accuracy/cybersecurity, QMS)"
+            "Articles 9/10/12/14/15/17 (risk mgmt, data governance, record-keeping, human oversight, "
+            "accuracy/robustness/cybersecurity, QMS); technical evidence only, not a legal classification"
         ),
     ),
     ComplianceFrameworkMetadata(
@@ -248,7 +248,10 @@ TAG_MAPPED_FRAMEWORKS: tuple[ComplianceFrameworkMetadata, ...] = (
         report_label="ISO 27001",
         bundled_unit="Annex A controls",
         source_standard_size="93",
-        coverage="Supplier, vulnerability, cryptography, secure-dev, evidence collection",
+        coverage=(
+            "Supplier, vulnerability, cryptography, secure-dev, evidence collection; identity, access, "
+            "malware and logging controls reached through NIST's SP 800-53 crosswalk"
+        ),
     ),
     ComplianceFrameworkMetadata(
         family="Regulatory",
@@ -331,6 +334,30 @@ def blast_radius_tag_kwargs(payload: Mapping[str, object]) -> dict[str, list[str
 _TAG_NAMESPACE_PREFIXES: tuple[str, ...] = ("FedRAMP-", "CMMC-", "NIST-", "ISO-", "SOC2-", "CIS-", "PCI-")
 
 
+def scoring_catalog(metadata: ComplianceFrameworkMetadata) -> dict[str, str]:
+    """Return the catalog a framework's emitted tags are resolved and scored against.
+
+    The one resolver for every surface (API, evidence export, CLI narrative).
+    ``metadata.catalog`` stays the deterministic *bundled* catalog used for the
+    disclosed counts in docs; MITRE ATT&CK is scored against the ACTIVE catalog
+    (synced when one exists) because that is the catalog its tagger reads. A
+    technique only present in a synced catalog would otherwise be tagged and
+    then dropped by the API while the CLI showed it.
+    """
+    if metadata.slug == "attack":
+        return get_attack_techniques()
+    return dict(metadata.catalog)
+
+
+def scored_control_codes(tag_field: str, codes: Iterable[str]) -> set[str]:
+    """The ``codes`` that resolve in ``tag_field``'s scoring catalog, i.e. the ones ``/v1/compliance`` can count."""
+    metadata = next((m for m in TAG_MAPPED_FRAMEWORKS if m.tag_field == tag_field), None)
+    if metadata is None:
+        return set()
+    catalog = scoring_catalog(metadata)
+    return {code for code in codes if control_key_for_tag(str(code), catalog)}
+
+
 def control_key_for_tag(tag: str, catalog: Mapping[str, str]) -> str | None:
     """Resolve an emitted compliance tag to its catalog key, or None if unmapped."""
     value = tag.strip()
@@ -340,6 +367,15 @@ def control_key_for_tag(tag: str, catalog: Mapping[str, str]) -> str | None:
         if value.startswith(prefix) and value.removeprefix(prefix) in catalog:
             return value.removeprefix(prefix)
     return None
+
+
+def rows_by_control_key(rows: Iterable[Mapping[str, Any]], catalog: Mapping[str, str], tag_field: str) -> dict[str | None, list[Any]]:
+    """Group ``rows`` under each catalog key one of their ``tag_field`` tags resolves to, once per key."""
+    grouped: dict[str | None, list[Any]] = {}
+    for row in rows:
+        for key in {control_key_for_tag(str(tag), catalog) for tag in row.get(tag_field, [])}:
+            grouped.setdefault(key, []).append(row)
+    return grouped
 
 
 # Canonical hyphenated slugs (``TAG_MAPPED_FRAMEWORKS``) vs legacy ingest aliases.
@@ -395,6 +431,10 @@ def resolve_framework_filter(value: str) -> ComplianceFrameworkMetadata | None:
     return None
 
 
+# Mirrors the checks registered in ``cloud.aisvs_benchmark``; kept as data here so
+# compliance metadata does not import the cloud scanners (pinned by a test).
+AISVS_CHECK_IDS: tuple[str, ...] = ("AI-4.1", "AI-4.2", "AI-4.3", "AI-5.2", "AI-6.1", "AI-6.2", "AI-7.1", "AI-7.2", "AI-8.1")
+
 AISVS_BENCHMARK = ComplianceBenchmarkMetadata(
     family="OWASP",
     framework="AISVS v1.0",
@@ -409,6 +449,12 @@ def framework_output_key_by_slug() -> dict[str, str]:
     """Return API output keys keyed by public framework slug."""
 
     return {metadata.slug: metadata.output_key for metadata in TAG_MAPPED_FRAMEWORKS}
+
+
+def scored_framework_slugs() -> frozenset[str]:
+    """Canonical framework slugs that carry pass/warn/fail semantics."""
+
+    return frozenset(metadata.slug for metadata in TAG_MAPPED_FRAMEWORKS if metadata.scored)
 
 
 def framework_report_labels_by_slug() -> dict[str, tuple[str, str]]:

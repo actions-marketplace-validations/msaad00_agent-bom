@@ -44,9 +44,10 @@ only).
 
 from __future__ import annotations
 
+import heapq
 import json
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent_bom.graph.analysis import GraphAnalysisStatus
@@ -60,11 +61,16 @@ from agent_bom.graph.build_workspace import (
     open_workspace_backend,
 )
 from agent_bom.graph.container import GraphCompleteness, UnifiedGraph
-from agent_bom.graph.edge import UnifiedEdge
+from agent_bom.graph.edge import UnifiedEdge, merge_edge_evidence
+from agent_bom.graph.edge_evidence import merge_edge_provenance, normalize_edge_evidence
 from agent_bom.graph.node import UnifiedNode
-from agent_bom.graph.severity import SEVERITY_RANK
-from agent_bom.graph.types import EntityType
+from agent_bom.graph.node_merge import merge_node
+from agent_bom.graph.recorded_time import stamp_edge, stamp_node
+from agent_bom.graph.rekey import normalized_rekey_mapping, rekey_path_references
+from agent_bom.graph.relationship_contract import ContractRejections
+from agent_bom.graph.types import EntityType, entity_type_value
 from agent_bom.graph.util import _now_iso
+from agent_bom.graph.workspace_writes import WorkspaceWrites
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -221,6 +227,7 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
     ) -> None:
         self._backend = backend
         self._tenant = _normalize_tenant(tenant_id)
+        self._writes = WorkspaceWrites(backend, self._tenant)
         self._capacity = max(1, capacity)
         self._page_size = max(1, page_size)
         self._owns_backend = owns_backend
@@ -232,6 +239,7 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
         # (see the interface-identity audit); the default is sized well above that.
         self._cache: OrderedDict[str, UnifiedNode] = OrderedDict()
         self._dirty: set[str] = set()
+        self._writes_finished = False
 
         self._nodes_view = _NodesView(self)
         self._edges_view = _EdgesView(self)
@@ -244,13 +252,16 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
         self.interaction_risks = []
         self.analysis_status = dict(analysis_status or {})
         self.nhi_governance_findings = []
+        self.runtime_trace_projection = None
         self.scan_id = scan_id
         self.tenant_id = tenant_id
         self.created_at = created_at or _now_iso()
+        self.observed_at = ""
         # Mirrored like every other graph-level field: this subclass skips the
         # dataclass __init__, so a default the base class declares only exists
         # here if it is repeated. `stats()` and the view derivations read it.
         self.completeness = GraphCompleteness()
+        self.contract_rejections = ContractRejections()
 
     # ── Store-backed views (shadow the dataclass fields) ─────────────────────
 
@@ -287,7 +298,7 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
         if cached is not None:
             self._cache.move_to_end(node_id)
             return cached
-        payload = self._backend.get_node_payload(self._tenant, node_id)
+        payload = self._writes.node_payload(node_id) or self._backend.get_node_payload(self._tenant, node_id)
         if payload is None:
             return None
         node = _node_from_payload(json.loads(payload))
@@ -295,30 +306,42 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
         return node
 
     def _mark_dirty(self, node_id: str) -> None:
-        self._dirty.add(node_id)
+        if not self._writes_finished:
+            self._dirty.add(node_id)
+
+    def finish_writes(self) -> None:
+        """Persist pending changes, then stop treating reads through ``nodes`` as changes.
+
+        Path derivation, the snapshot save and delta alerts only read, and each
+        full pass would otherwise rewrite every node it evicts. ``get_node`` and
+        ``add_node`` still record changes.
+        """
+        self.flush()
+        self._writes_finished = True
 
     def _write_back(self, node_id: str, node: UnifiedNode) -> None:
-        self._backend.add_node_payloads(self._tenant, [_node_to_row(node)])
+        self._writes.add_node(_node_to_row(node))
 
     def flush(self) -> None:
         """Persist all dirty (mutated / handed-out) nodes to the store."""
-        if not self._dirty:
-            return
         for node_id in list(self._dirty):
             node = self._cache.get(node_id)
             if node is not None:
                 self._write_back(node_id, node)
         self._dirty.clear()
+        self._writes.flush()
 
     def _has_node(self, node_id: str) -> bool:
-        if node_id in self._cache:
+        if node_id in self._cache or node_id in self._writes.nodes:
             return True
         return self._backend.get_node_payload(self._tenant, node_id) is not None
 
     def _node_count(self) -> int:
+        self._writes.flush_nodes()
         return self._backend.count_nodes(self._tenant)
 
     def _edge_count(self) -> int:
+        self._writes.flush_edges()
         return self._backend.count_edges(self._tenant)
 
     # ── Keyset-paged iteration (write-back safe between pages) ────────────────
@@ -335,7 +358,16 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
                 yield seq, node_id, payload
 
     def _iter_nodes(self, *, mark_dirty: bool, entity_type: str | None = None) -> Iterator[UnifiedNode]:
-        for _seq, node_id, payload in self._iter_node_rows(entity_type=entity_type):
+        return self._nodes_from_rows(self._iter_node_rows(entity_type=entity_type), mark_dirty=mark_dirty)
+
+    def _iter_nodes_of_types(self, entity_types: Iterable[EntityType], *, mark_dirty: bool) -> Iterator[UnifiedNode]:
+        # Each type is an indexed walk in ``seq`` order, so merging keeps insertion order
+        # and a type the graph does not hold costs one empty query, not a full pass.
+        walks = [self._iter_node_rows(entity_type=value) for value in sorted({entity_type_value(et) for et in entity_types})]
+        return self._nodes_from_rows(heapq.merge(*walks), mark_dirty=mark_dirty)
+
+    def _nodes_from_rows(self, rows: Iterable[tuple[int, str, str]], *, mark_dirty: bool) -> Iterator[UnifiedNode]:
+        for _seq, node_id, payload in rows:
             cached = self._cache.get(node_id)
             node = cached if cached is not None else _node_from_payload(json.loads(payload))
             if cached is None:
@@ -345,6 +377,7 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
             yield node
 
     def _iter_edges(self) -> Iterator[UnifiedEdge]:
+        self._writes.flush_edges()
         after = 0
         while True:
             page = self._backend.fetch_edge_page(self._tenant, after, self._page_size)
@@ -355,6 +388,7 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
                 yield _edge_from_payload(json.loads(payload))
 
     def _collect_edges(self, *, source: str | None = None, target: str | None = None) -> list[UnifiedEdge]:
+        self._writes.flush_edges()
         out: list[UnifiedEdge] = []
         after = 0
         while True:
@@ -382,44 +416,87 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
     # ── Mutation (store-backed overrides) ────────────────────────────────────
 
     def add_node(self, node: UnifiedNode) -> None:
+        stamp_node(node, self.observed_at or self.created_at)
         existing = self._resolve_node(node.id)
         if existing is not None:
-            _merge_node(existing, node)
-            self._mark_dirty(node.id)
+            merge_node(existing, node)
+            self._dirty.add(node.id)
             return
-        # New node: insert immediately so ``seq`` fixes insertion order (matching
-        # the in-RAM dict's first-insert ordering), then cache for identity.
-        self._backend.add_node_payloads(self._tenant, [_node_to_row(node)])
+        # Pending rows preserve first-insert order; cache owns the live identity.
+        self._writes.add_node(_node_to_row(node))
         self._cache_put(node.id, node)
         # The caller owns the object it passed and may mutate it immediately
         # after add_node(). Mark the cached identity dirty so an LRU eviction
         # writes those in-place changes back instead of silently losing them.
-        self._mark_dirty(node.id)
+        self._dirty.add(node.id)
+
+    def write_edges(self, edges: list[UnifiedEdge]) -> None:
+        """Persist edges read from this graph and changed in place, as-is (no evidence merge)."""
+        for edge in edges:
+            self._writes.add_edge(_edge_to_row(edge))
+
+    def add_stored_edge(self, edge: UnifiedEdge) -> None:
+        self.add_edge(edge)
 
     def add_edge(self, edge: UnifiedEdge) -> None:
+        # Entity-pair checks need endpoint types, which cost a store read per
+        # edge here; ``audit_graph_contract`` checks pairs once after the build.
+        stamp_edge(edge, self.observed_at or self.created_at)
+        normalize_edge_evidence(edge.evidence, edge.provenance)
         key = _edge_key(edge)
-        existing_payload = self._backend.get_edge_payload(self._tenant, key)
+        existing_payload = self._writes.edge_payload(key) or self._backend.get_edge_payload(self._tenant, key)
         if existing_payload is not None:
-            if edge.evidence:
-                stored = _edge_from_payload(json.loads(existing_payload))
-                changed = False
-                for evidence_key, value in edge.evidence.items():
-                    if value in (None, "", [], {}):
-                        continue
-                    if evidence_key not in stored.evidence or stored.evidence[evidence_key] in (None, "", [], {}):
-                        stored.evidence[evidence_key] = value
-                        changed = True
-                if changed:
-                    self._backend.add_edge_payloads(self._tenant, [_edge_to_row(stored)])
+            stored = _edge_from_payload(json.loads(existing_payload))
+            before = (stored.confidence, json.dumps(stored.provenance, sort_keys=True, default=str))
+            changed = merge_edge_evidence(stored.evidence, edge.evidence)
+            merge_edge_provenance(stored, edge)
+            if changed or before != (stored.confidence, json.dumps(stored.provenance, sort_keys=True, default=str)):
+                self._writes.add_edge(_edge_to_row(stored))
             return
-        self._backend.add_edge_payloads(self._tenant, [_edge_to_row(edge)])
+        self._writes.add_edge(_edge_to_row(edge))
+
+    def rekey_nodes(self, mapping: dict[str, str]) -> int:
+        """Store-backed :meth:`UnifiedGraph.rekey_nodes`: move rows, re-point edges, merge duplicates.
+
+        Every edge touching a re-keyed node is read before anything is deleted,
+        so a re-pointed edge that lands on an existing key merges its evidence
+        exactly as ``add_edge`` does. Returns the number of self-edges dropped.
+        """
+        moves = normalized_rekey_mapping(mapping, self._has_node)
+        if not moves:
+            return 0
+        self.flush()
+        touched: dict[str, UnifiedEdge] = {}
+        for old in sorted(moves):
+            for edge in (*self._collect_edges(source=old), *self._collect_edges(target=old)):
+                touched[_edge_key(edge)] = edge
+        nodes = [(old, self._resolve_node(old)) for old in sorted(moves)]
+        self._backend.delete_edge_payloads(self._tenant, sorted(touched))
+        self._backend.delete_node_payloads(self._tenant, sorted(moves))
+        for old, node in nodes:
+            self._cache.pop(old, None)
+            self._dirty.discard(old)
+            if node is not None:
+                node.id = moves[old]
+                self.add_node(node)
+        dropped = 0
+        for key in sorted(touched):
+            edge = touched[key]
+            source, target = moves.get(edge.source, edge.source), moves.get(edge.target, edge.target)
+            if source == target:
+                dropped += 1
+                continue
+            self.add_edge(edge.with_endpoints(source, target))
+        self.flush()
+        rekey_path_references(self, moves)
+        return dropped
 
     # ── Query overrides that must not fan out over the whole node set ─────────
 
     def get_node(self, node_id: str) -> Optional[UnifiedNode]:
         node = self._resolve_node(node_id)
         if node is not None:
-            self._mark_dirty(node_id)
+            self._dirty.add(node_id)
         return node
 
     def has_node(self, node_id: str) -> bool:
@@ -428,6 +505,19 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
     def nodes_by_type(self, entity_type: EntityType) -> list[UnifiedNode]:
         et = entity_type.value if isinstance(entity_type, EntityType) else str(entity_type)
         return list(self._iter_nodes(mark_dirty=True, entity_type=et))
+
+    def iter_nodes_by_type(self, entity_type: EntityType) -> Iterator[UnifiedNode]:
+        et = entity_type.value if isinstance(entity_type, EntityType) else str(entity_type)
+        return self._iter_nodes(mark_dirty=False, entity_type=et)
+
+    def iter_nodes(self) -> Iterator[UnifiedNode]:
+        return self._iter_nodes(mark_dirty=False)
+
+    def iter_nodes_of_types(self, entity_types: Iterable[EntityType]) -> Iterator[UnifiedNode]:
+        return self._iter_nodes_of_types(entity_types, mark_dirty=False)
+
+    def nodes_of_types(self, entity_types: Iterable[EntityType]) -> list[UnifiedNode]:
+        return list(self._iter_nodes_of_types(entity_types, mark_dirty=True))
 
     def to_dict(self) -> dict[str, Any]:
         self.flush()
@@ -443,42 +533,28 @@ class StoreBackedUnifiedGraph(UnifiedGraph):
     # ── Lifecycle ────────────────────────────────────────────────────────────
 
     def close(self) -> None:
-        if self._owns_backend:
-            self._backend.close()
+        try:
+            self.flush()
+        finally:
+            if self._owns_backend:
+                self._backend.close()
 
     def __enter__(self) -> "StoreBackedUnifiedGraph":
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, exc: Any, _tb: Any) -> None:
+        if exc_type is None:
+            self.close()
+        elif self._owns_backend:
+            # A failed private build is discarded, never promoted. Do not
+            # replace the original failure with another pending-write attempt.
+            self._backend.close()
 
     def __repr__(self) -> str:
         return f"StoreBackedUnifiedGraph(tenant={self._tenant!r}, nodes={self._node_count()}, edges={self._edge_count()})"
 
     __eq__ = object.__eq__
     __hash__ = object.__hash__
-
-
-def _merge_node(existing: UnifiedNode, incoming: UnifiedNode) -> None:
-    """In-place merge-union mirroring :meth:`UnifiedGraph.add_node` exactly."""
-    existing.last_seen = incoming.last_seen or _now_iso()
-    existing.attributes.update(incoming.attributes)
-    if SEVERITY_RANK.get(incoming.severity, 0) > SEVERITY_RANK.get(existing.severity, 0):
-        existing.severity = incoming.severity
-        existing.severity_id = incoming.severity_id
-    if incoming.risk_score > existing.risk_score:
-        existing.risk_score = incoming.risk_score
-    existing_sources = set(existing.data_sources)
-    for ds in incoming.data_sources:
-        if ds not in existing_sources:
-            existing.data_sources.append(ds)
-            existing_sources.add(ds)
-    existing_tags = set(existing.compliance_tags)
-    for tag in incoming.compliance_tags:
-        if tag not in existing_tags:
-            existing.compliance_tags.append(tag)
-            existing_tags.add(tag)
-    existing.dimensions = existing.dimensions.merge(incoming.dimensions)
 
 
 def open_store_backed_unified_graph(

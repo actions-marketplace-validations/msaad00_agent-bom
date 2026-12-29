@@ -412,6 +412,26 @@ describe('api.getGraphRollup', () => {
     expect(result.mode).toBe('drilldown')
   })
 
+  it('passes drill-down page offset and limit', async () => {
+    const fetchMock = mockFetch({
+      scan_id: 'scan-1',
+      tenant_id: 'default',
+      created_at: '2026-01-01T00:00:00Z',
+      mode: 'drilldown',
+      filters: {},
+      children: [],
+      summary: { direct_child_count: 250, returned_child_count: 50 },
+    })
+    global.fetch = fetchMock
+
+    await api.getGraphRollup('scan-1', { node: 'account:prod', offset: 200, limit: 200, snapshotGeneration: 'revision-one' })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/v1/graph/rollup?scan_id=scan-1&node=account%3Aprod&offset=200&limit=200&snapshot_generation=revision-one',
+      expect.objectContaining({ credentials: 'include' }),
+    )
+  })
+
   it('omits optional params when not provided', async () => {
     const fetchMock = mockFetch({
       scan_id: 'scan-1',
@@ -585,7 +605,7 @@ describe('api.getScan', () => {
             credentials_pct: 0,
             reachable_tools: ['filesystem'],
             tools_pct: 100,
-            owasp_tags: ['LLM05'],
+            owasp_tags: ['LLM03'],
             atlas_tags: ['AML.T0010'],
             risk_narrative: 'Test narrative.',
           },
@@ -797,7 +817,7 @@ describe('api.getPosture', () => {
     expect(result.grade).toBe('B')
     expect(result.score).toBe(72)
     expect(result.dimensions).toHaveProperty('vuln')
-    expect(result.dimensions.vuln?.score).toBe(65)
+    expect(result.dimensions?.vuln?.score).toBe(65)
   })
 
   it('throws on error', async () => {
@@ -1246,5 +1266,105 @@ describe('api error handling', () => {
   it('getScan rejects with network error', async () => {
     global.fetch = vi.fn().mockRejectedValue(new Error('Network error'))
     await expect(api.getScan('id')).rejects.toThrow('Network error')
+  })
+})
+
+
+describe('graph node addressing', () => {
+  it.each(['misconfig:iac:/workspace/Dockerfile:2', 'pkg:npm/@scope/tool', 'resource:/cluster/neighbors'])('preserves the full node ID %s', async (nodeId) => {
+    const fetchMock = mockFetch({})
+    global.fetch = fetchMock
+    await api.getGraphNode(nodeId, 'scan-1')
+    await api.getGraphNodeNeighbors(nodeId, { scanId: 'scan-1', limit: 12 })
+    const urls = fetchMock.mock.calls.map(([url]) => new URL(String(url), 'http://localhost'))
+    expect(urls.map(url => url.pathname)).toEqual(['/v1/graph/node-context', '/v1/graph/node-neighbors'])
+    for (const url of urls) {
+      expect(url.searchParams.get('node_id')).toBe(nodeId)
+      expect(url.searchParams.get('scan_id')).toBe('scan-1')
+    }
+    expect(urls[1]!.searchParams.get('limit')).toBe('12')
+  })
+})
+
+describe('api.queryGraph cancellation', () => {
+  it('forwards caller cancellation while retaining session auth', async () => {
+    const fetchMock = mockFetch({ nodes: [], edges: [] })
+    global.fetch = fetchMock
+    document.cookie = 'agent_bom_csrf=query-test; path=/'
+    const controller = new AbortController()
+    await api.queryGraph({ roots: ['agent:1'], scan_id: 'scan:1' }, { signal: controller.signal })
+    const [, options] = fetchMock.mock.calls[0]!
+    expect(options.credentials).toBe('include')
+    expect(options.headers['X-Agent-Bom-CSRF']).toBe('query-test')
+    document.cookie = 'agent_bom_csrf=; Max-Age=0; path=/'
+    expect(options.signal.aborted).toBe(false)
+    controller.abort()
+    expect(options.signal.aborted).toBe(true)
+  })
+})
+
+describe('scoped inventory summary', () => {
+  it('preserves query scope and additive evidence qualifications', async () => {
+    const result = { scan_id: 'snapshot-a', total_assets: 2, count_exact: true,
+      filters: { type: ['agent', 'identity'], environment: 'prod', provider: 'aws', source: 'account/a', search: 'service agent', severity: 'high', min_severity: '' },
+      collection_coverage: { status: 'unknown', reason: 'No collection receipt' } }
+    const fetchMock = mockFetch(result)
+    global.fetch = fetchMock
+    expect(await api.getInventorySummary('snapshot-a', {
+      type: ['agent', 'identity'], environment: 'prod', provider: 'aws',
+      source: 'account/a', search: 'service agent', severity: 'high',
+    })).toEqual(result)
+    const query = new URL(fetchMock.mock.calls[0]![0], 'http://localhost').searchParams
+    expect(Object.fromEntries(query)).toEqual({ scan_id: 'snapshot-a', type: 'agent,identity',
+      environment: 'prod', provider: 'aws', source: 'account/a', search: 'service agent', severity: 'high' })
+  })
+})
+
+
+it('rejects an unqualified legacy aggregate for a filtered inventory query', async () => {
+  global.fetch = mockFetch({ scan_id: 'older-server', total_assets: 3000, by_type: { agent: 3000 } })
+  await expect(api.getInventorySummary(undefined, { provider: 'aws' })).rejects.toThrow('Scoped counts are unavailable')
+})
+
+it('rejects an empty filter receipt without treating missing types as a scoped match', async () => {
+  global.fetch = mockFetch({ scan_id: '', total_assets: 0, filters: {}, status: 'no_snapshot' })
+  await expect(api.getInventorySummary(undefined, { type: ['agent'] })).rejects.toThrow('Scoped counts are unavailable')
+})
+
+it('rejects a summary that echoes a broader scope than requested', async () => {
+  global.fetch = mockFetch({ scan_id: 'snapshot-b', total_assets: 3000, filters: { type: [], provider: '' } })
+  await expect(api.getInventorySummary('snapshot-b', { provider: 'aws' })).rejects.toThrow('Scoped counts are unavailable')
+})
+
+describe('persisted graph owner-bound requests', () => {
+  it('bypasses warm scan/job caches and forwards caller cancellation', async () => {
+    const { clearCache } = await import('@/lib/api-cache')
+    clearCache()
+    const fetchMock = mockFetch({ owner: 'a' })
+    global.fetch = fetchMock
+    await api.listJobs()
+    await api.getScanStatus('owner-bound-job')
+    fetchMock.mockImplementation(() => Promise.resolve({ ok: true, status: 200, statusText: 'OK', json: () => Promise.resolve({ owner: 'b' }) }))
+    const controller = new AbortController()
+    expect(await api.listJobs(undefined, controller.signal)).toEqual({ owner: 'b' })
+    expect(await api.getScanStatus('owner-bound-job', controller.signal)).toEqual({ owner: 'b' })
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    controller.abort()
+    expect((fetchMock.mock.calls.at(-1)?.[1] as RequestInit).signal?.aborted).toBe(true)
+    clearCache()
+  })
+  it('sends exact canonical IDs and generation for paged expansion without path interpolation', async () => {
+    const fetchMock = mockFetch({ found: false })
+    global.fetch = fetchMock
+    const controller = new AbortController()
+    await api.getGraphIncidentEdges('agent:endpoint/a:desktop', { scanId: 'saved/scan', direction: 'in', snapshotGeneration: 'a'.repeat(32), cursor: 'opaque/+cursor', signal: controller.signal })
+    const url = new URL(fetchMock.mock.calls[0]![0] as string, 'https://fixture.invalid')
+    expect(url.pathname).toBe('/v1/graph/incident-edges')
+    expect(url.searchParams.get('node_id')).toBe('agent:endpoint/a:desktop')
+    expect(url.searchParams.get('scan_id')).toBe('saved/scan')
+    expect(url.searchParams.get('snapshot_generation')).toBe('a'.repeat(32))
+    expect(url.searchParams.get('cursor')).toBe('opaque/+cursor')
+    expect(url.searchParams.get('direction')).toBe('in')
+    expect(url.searchParams.get('limit')).toBe('24')
   })
 })

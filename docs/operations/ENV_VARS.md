@@ -25,21 +25,23 @@ so they cannot regress silently, but they are not part of this reference.
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_ALLOW_UNAUTHENTICATED_API` | `bool` | `False` | — |
-| `AGENT_BOM_API_JOB_TTL` | `int` | `3600` | — |
+| `AGENT_BOM_API_JOB_TTL` | `int` | `90 * 24 * 60 * 60` | Retain completed scan results for 90 days by default, matching the default findings read window. These jobs hold the evidence used by findings/posture, not just disposable queue metadata. Explicit TTL overrides remain seconds; shorter value |
 | `AGENT_BOM_API_MAX_ACTIVE_SCAN_JOBS_PER_TENANT` | `int` | `API_MAX_CONCURRENT_JOBS` | — |
 | `AGENT_BOM_API_MAX_BATCH_SCAN_TARGETS` | `int` | `100` | Per-request fan-out ceiling: a single POST /v1/scan expands one batchable target field per child job, so an uncapped request could enqueue unbounded work bounded only by the tenant active-scan quota churn. Reject over-cap requests at valida |
 | `AGENT_BOM_API_MAX_CLOUD_CONNECTIONS_PER_PROVIDER` | `int` | `0` | — |
 | `AGENT_BOM_API_MAX_CLOUD_CONNECTIONS_PER_TENANT` | `int` | `0` | — |
 | `AGENT_BOM_API_MAX_FLEET_AGENTS_PER_TENANT` | `int` | `1000` | — |
-| `AGENT_BOM_API_MAX_JOBS` | `int` | `10` | Used by api/server.py for the REST API job queue.  10 concurrent scan jobs prevents resource exhaustion on shared hosts. 1-hour TTL auto-cleans completed jobs.  200 in-memory ceiling triggers LRU eviction for long-running API instances. |
+| `AGENT_BOM_API_MAX_JOBS` | `int` | `10` | REST job queue: 10 concurrent scans bound shared hosts; the 200-job in-memory LRU ceiling and a separate evidence TTL bound memory. |
 | `AGENT_BOM_API_MAX_JOB_PROGRESS_EVENTS` | `int` | `500` | — |
 | `AGENT_BOM_API_MAX_MEMORY_JOBS` | `int` | `200` | — |
 | `AGENT_BOM_API_MAX_OCSF_INGEST_EVENTS` | `int` | `1000` | — |
 | `AGENT_BOM_API_MAX_RETAINED_JOBS_PER_TENANT` | `int` | `500` | — |
 | `AGENT_BOM_API_MAX_SCAN_CREDITS_24H_PER_TENANT` | `int` | `0` | — |
 | `AGENT_BOM_API_MAX_SCHEDULES_PER_TENANT` | `int` | `100` | — |
+| `AGENT_BOM_API_RESULT_PUSH_MAX_BYTES` | `int` | `192 * 1024 * 1024` | Decoded POST /v1/results/push budget (10k-package estate: 154 MB raw, 8.7 MB gzip); the API clamps it to 240 MiB (jsonb limit). |
 | `AGENT_BOM_API_SCAN_CLAIM_POLL_SECONDS` | `int` | `3` | — |
-| `AGENT_BOM_API_SCAN_LEASE_SECONDS` | `int` | `600` | Distributed scan dispatch (multi-replica work-stealing). When enabled, scan jobs are enqueued to a shared Postgres dispatch queue and any control-plane replica claims them via FOR UPDATE SKIP LOCKED, so scan throughput scales with replicas  |
+| `AGENT_BOM_API_SCAN_LEASE_SECONDS` | `int` | `120` | Distributed scan dispatch (multi-replica work-stealing). When enabled, scan jobs are enqueued to a shared Postgres dispatch queue and any control-plane replica claims them via FOR UPDATE SKIP LOCKED, so scan throughput scales with replicas  |
+| `AGENT_BOM_API_SCAN_MAX_ATTEMPTS` | `int` | `5` | Claims before a job that keeps losing workers fails; below 1 means 1 |
 | `AGENT_BOM_API_SCAN_WORKERS` | `int` | `min(4, os.cpu_count() or 2)` | — |
 | `AGENT_BOM_API_SCAN_WORKER_RECYCLE_JOBS` | `int` | `10` | — |
 | `AGENT_BOM_AWS_EVENT_MAX_BATCHES` | `int` | `10` | — |
@@ -52,7 +54,7 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_BODY_MIN_BPS` | `int` | `256` | Slowloris throughput floor (audit-5 PR-C): minimum sustained body bytes/second once a request body crosses the warmup threshold inside MaxBodySizeMiddleware. 0 disables the floor entirely (escape hatch for legitimate slow clients in restric |
 | `AGENT_BOM_CONNECTIONS_SCHEDULER_MAX_CONCURRENCY` | `int` | `4` | — |
 | `AGENT_BOM_CONNECTIONS_SCHEDULER_MIN_INTERVAL_MINUTES` | `int` | `15` | — |
-| `AGENT_BOM_CONNECTIONS_SCHEDULER_POLL_SECONDS` | `int` | `60` | Cloud-connection scan scheduler (Phase B.2). The background loop re-scans cloud connections that carry an interval, so "connect once, keeps evaluating" is automatic. Disabled by default (AGENT_BOM_CONNECTIONS_SCHEDULER, read live) so it nev |
+| `AGENT_BOM_CONNECTIONS_SCHEDULER_POLL_SECONDS` | `int` | `60` | Cloud-connection scan scheduler: re-scans connections that carry an interval. Disabled by default (AGENT_BOM_CONNECTIONS_SCHEDULER, read live) so it never runs in CLI/dev. The minimum per-connection interval guards against hammering a custo |
 | `AGENT_BOM_FINDINGS_APPROXIMATE_TOTAL_THRESHOLD` | `int` | `50000` | Skip exact COUNT(*) on /v1/findings once cached total exceeds this threshold (0 = disabled). |
 | `AGENT_BOM_GCP_EVENT_MAX_BATCHES` | `int` | `10` | — |
 | `AGENT_BOM_GCP_EVENT_MAX_MESSAGES` | `int` | `10` | Event-driven GCP posture ingestion. When an operator wires Cloud Asset Inventory feed / audit logs → a Pub/Sub subscription (opt-in via AGENT_BOM_GCP_EVENT_SUBSCRIPTION, read live, default off), the bounded Pub/Sub consumer drains change ev |
@@ -60,8 +62,15 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_NO_AUTH_ROLE` | `str` | `'viewer'` | Role granted when unauthenticated API access is explicitly enabled. Default preserves local/dev compatibility; demo-estate mode clamps this to viewer. |
 | `AGENT_BOM_NO_UI` | `bool` | `False` | Hide the bundled browser UI when serving an API-only/local control-plane process. Some CLI paths set this immediately before loading the API server, so the server still reads the live environment value at request time. |
 | `AGENT_BOM_PLATFORM_OPERATOR_TENANT_ID` | `str` | `'default'` | Reserved tenant that may perform cross-tenant trial lifecycle operations. The route guard re-reads the environment so test and deployment overrides are applied without weakening the default operator boundary. |
+| `AGENT_BOM_PUSH_GZIP` | `bool` | `True` | Pushes are gzip-compressed by default; 0 only for a receiver older than #5193 (2026-09-10). |
 | `AGENT_BOM_SIDESCAN_SCHEDULER_MAX_CONCURRENCY` | `int` | `2` | — |
 | `AGENT_BOM_SIDESCAN_SCHEDULER_POLL_SECONDS` | `int` | `3600` | Cross-cloud (Azure/GCP) agentless disk side-scan scheduler (#4158 Stage 4). The background loop re-runs the shipped ``run_provider_side_scan`` executor for each configured target on a cadence, so a CWPP side-scan keeps evaluating without a  |
+
+## API-key verification cache
+| Env var | Type | Default | Description |
+|---|---|---|---|
+| `AGENT_BOM_API_KEY_VERIFY_CACHE_MAX_ENTRIES` | `int` | `1024` | — |
+| `AGENT_BOM_API_KEY_VERIFY_CACHE_TTL_SECONDS` | `float` | `60.0` | Remembers successful API-key verifications so scrypt runs once per key per window. The key record is still re-read and re-checked every request, so it adds no revocation delay. TTL clamps to 0-60 s (0 disables) and never passes the key's ex |
 
 ## Agent-to-Agent (A2A) auth posture
 | Env var | Type | Default | Description |
@@ -74,9 +83,12 @@ so they cannot regress silently, but they are not part of this reference.
 ## Analytics Retention
 | Env var | Type | Default | Description |
 |---|---|---|---|
+| `AGENT_BOM_ANALYTICS_MAX_BYTES` | `int` | `2 * 1024 ** 3` | Caps the local scan mirror's live bytes (pages in use, not freelist): oldest whole runs go first until under the cap. ``<= 0`` disables it. |
 | `AGENT_BOM_ANALYTICS_MAX_EVENTS` | `int` | `50000` | Caps local analytics mirrors and runtime observation tables on write. ClickHouse analytics tables carry their own TTL clauses; this knob bounds SQLite/Postgres growth. ``<= 0`` disables pruning. |
-| `AGENT_BOM_ANALYTICS_MAX_FINDINGS` | `int` | `250000` | Caps finding rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always retained. ``<= 0`` disables this cap. |
-| `AGENT_BOM_ANALYTICS_MAX_PACKAGES` | `int` | `500000` | Caps package rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always retained. ``<= 0`` disables this cap. |
+| `AGENT_BOM_ANALYTICS_MAX_FINDINGS` | `int` | `250000` | Caps finding rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always kept. ``<= 0`` disables it. |
+| `AGENT_BOM_ANALYTICS_MAX_PACKAGES` | `int` | `500000` | Caps package rows in the local scan mirror. Old scan runs are removed atomically; the newest run is always kept. ``<= 0`` disables it. |
+| `AGENT_BOM_ANALYTICS_MAX_RUN_AGE_DAYS` | `int` | `90` | Drops whole scan runs generated more than this many days ago from the local scan mirror; the newest run is always kept. ``<= 0`` disables it. |
+| `AGENT_BOM_ANALYTICS_MAX_TRACE_REVISIONS` | `int` | `250000` | Caps imported-trace revision rows per tenant: pruned spans go oldest first, then superseded revisions. ``<= 0`` disables it. |
 
 ## Blast Radius Risk Scoring
 | Env var | Type | Default | Description |
@@ -122,35 +134,42 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_PUSH_TLS_CERT_FILE` | `str` | `''` | Optional client certificate and custom CA bundle used when pushing local discovery/finding payloads to a hosted/self-hosted control plane. Empty strings keep the standard HTTPS trust store and no client certificate. |
 | `AGENT_BOM_PUSH_TLS_KEY_FILE` | `str` | `''` | Client certificate private key path; used with PUSH_TLS_CERT_FILE. |
 
+## Current-estate projection cache
+| Env var | Type | Default | Description |
+|---|---|---|---|
+| `AGENT_BOM_CURRENT_ESTATE_CACHE_MAX_AGE_DAYS` | `int` | `14` | Rebuildable per-backing-store projections under ``<state dir>/current-estate-cache``: the newest 8 always stay (the lru_cache(maxsize=8) of live stores per process); older ones go once unused this many days. ``<= 0`` disables the age cap. |
+
 ## DSPM content sampling
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_DSPM_AZURE_BLOB_MAX_BYTES_PER_OBJECT` | `int` | `64 * 1024` | — |
 | `AGENT_BOM_DSPM_AZURE_BLOB_MAX_CONTAINERS` | `int` | `25` | — |
-| `AGENT_BOM_DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER` | `int` | `10` | — |
+| `AGENT_BOM_DSPM_AZURE_BLOB_MAX_OBJECTS_PER_CONTAINER` | `int` | `50` | — |
 | `AGENT_BOM_DSPM_DB_MAX_CELL_CHARS` | `int` | `4096` | — |
-| `AGENT_BOM_DSPM_DB_MAX_ROWS_PER_TABLE` | `int` | `100` | — |
+| `AGENT_BOM_DSPM_DB_MAX_ROWS_PER_TABLE` | `int` | `500` | — |
 | `AGENT_BOM_DSPM_DB_MAX_TABLES` | `int` | `200` | — |
 | `AGENT_BOM_DSPM_GCS_MAX_BYTES_PER_OBJECT` | `int` | `64 * 1024` | — |
-| `AGENT_BOM_DSPM_GCS_MAX_OBJECTS_PER_BUCKET` | `int` | `10` | — |
+| `AGENT_BOM_DSPM_GCS_MAX_OBJECTS_PER_BUCKET` | `int` | `50` | — |
 | `AGENT_BOM_DSPM_S3_MAX_BYTES_PER_OBJECT` | `int` | `64 * 1024` | — |
-| `AGENT_BOM_DSPM_S3_MAX_OBJECTS_PER_BUCKET` | `int` | `10` | Content reads are opt-in at the caller/module level. These caps bound the amount of object-store data read when an operator enables object-store sampling. |
+| `AGENT_BOM_DSPM_S3_MAX_OBJECTS_PER_BUCKET` | `int` | `50` | Content reads are opt-in at the caller/module level. These caps bound the amount of object-store data read when an operator enables object-store sampling. |
 
 ## Default Read Window
 | Env var | Type | Default | Description |
 |---|---|---|---|
+| `AGENT_BOM_FINDING_STALE_DAYS` | `int` | `30` | open findings unobserved this long read as stale |
 | `AGENT_BOM_RETENTION_DAYS` | `int` | `90` | Default time-window (days) applied to list / graph / snapshot read surfaces. Views default to the last ``RETENTION_DAYS`` so counts are honestly scoped to a recent window at scale; callers widen or clear the window with ``?window_days=`` (` |
 
 ## Demo Estate
 | Env var | Type | Default | Description |
 |---|---|---|---|
-| `AGENT_BOM_DEMO_ESTATE` | `bool` | `False` | Enables curated demo-estate bootstrap on loopback / hosted proof paths. Off by default so production deployments never seed synthetic estate data unless an operator explicitly opts in. |
+| `AGENT_BOM_DEMO_ESTATE` | `bool` | `False` | Enables curated demo-estate bootstrap on loopback / hosted proof paths. Off by default; production deployments seed synthetic data only with explicit opt-in. |
 
 ## Deployment / integration env aliases
 | Env var | Type | Default | Description |
 |---|---|---|---|
+| `AGENT_BOM_API_ALLOWED_HOSTS` | `str` | `''` | REST API Host allowlist, comma-separated; *.domain = subdomains, * = any |
 | `AGENT_BOM_CORS_ORIGINS` | `str` | `''` | — |
-| `AGENT_BOM_DEPLOYMENT_ENV` | `str` | `''` | Canonical AGENT_BOM_* keys below. Legacy unprefixed or alternate names are still honored via the resolved_* helpers for back-compat: AGENT_BOM_ENV / ENVIRONMENT → DEPLOYMENT_ENV CORS_ORIGINS → CORS_ORIGINS (prefixed) SERVICENOW_INSTANCE → S |
+| `AGENT_BOM_DEPLOYMENT_ENV` | `str` | `''` | Canonical AGENT_BOM_* keys below. Legacy names stay honored via resolved_* helpers: AGENT_BOM_ENV / ENVIRONMENT → DEPLOYMENT_ENV; unprefixed CORS_ORIGINS, SERVICENOW_INSTANCE and VAULT_ADDR → their AGENT_BOM_* forms. |
 | `AGENT_BOM_SERVICENOW_INSTANCE` | `str` | `''` | — |
 | `AGENT_BOM_VAULT_ADDR` | `str` | `''` | — |
 
@@ -170,7 +189,9 @@ so they cannot regress silently, but they are not part of this reference.
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_ENRICHMENT_MAX_CACHE` | `int` | `10000` | — |
-| `AGENT_BOM_ENRICHMENT_TTL` | `int` | `604800` | Used by enrichment.py for persistent NVD + EPSS disk cache.  7-day TTL balances freshness vs. API rate limits.  10,000 entries covers most enterprise scans without unbounded disk/memory growth. |
+| `AGENT_BOM_ENRICHMENT_TTL` | `int` | `604800` | NVD + EPSS disk cache: 7-day TTL vs. API rate limits; 10,000 entries bounds growth. |
+| `AGENT_BOM_EPSS_DEFAULT_JOIN` | `str` | `''` | Plain-scan EPSS join for unscored CVEs; same values as KEV. |
+| `AGENT_BOM_KEV_DEFAULT_JOIN` | `str` | `''` | Plain-scan KEV join: "" cache then network, "cache" local, "off" disabled. |
 
 ## Extension Loading
 | Env var | Type | Default | Description |
@@ -179,6 +200,11 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_ACTIVATE_MCP_TOOL_PLUGINS` | `bool` | `False` | Per-group runtime activation for discovered plugin entry points. Each is a second, explicit opt-in on top of discovery: even with discovery enabled, an operator must set the group flag before agent-bom binds and executes a third-party MCP t |
 | `AGENT_BOM_ACTIVATE_RUNTIME_EMITTER_PLUGINS` | `bool` | `False` | — |
 | `AGENT_BOM_ENABLE_EXTENSION_ENTRYPOINTS` | `bool` | `False` | Disabled by default so third-party provider/connector/parser entry points never execute unless an operator explicitly opts in. |
+
+## Gateway transport credentials
+| Env var | Type | Default | Description |
+|---|---|---|---|
+| `AGENT_BOM_GATEWAY_BEARER_TOKEN_EXPIRES_AT` | `str` | `''` | Required absolute timezone-aware expiry within one hour when a static bearer is configured. |
 
 ## Graph Backend Selection
 | Env var | Type | Default | Description |
@@ -193,7 +219,10 @@ so they cannot regress silently, but they are not part of this reference.
 ## Graph Retention
 | Env var | Type | Default | Description |
 |---|---|---|---|
-| `AGENT_BOM_GRAPH_RETENTION_DAYS` | `int` | `180` | Age-based graph snapshot retention for self-hosted graph stores. Per-tenant overrides resolve from ``AGENT_BOM_GRAPH_RETENTION_OVERRIDES`` (JSON map) and the control-plane tenant retention store before this global default. |
+| `AGENT_BOM_GRAPH_AUTO_CORRELATE` | `bool` | `True` | Supported durable control-plane stores automatically correlate completed multi-target scan batches with strict freshness. The scheduler uses exact batch membership only; recurring source ids and tenant-latest snapshots never form an automat |
+| `AGENT_BOM_GRAPH_AUTO_CORRELATE_MAX_AGE_HOURS` | `int` | `168` | Reject older inputs; automatic runs never allow stale evidence. |
+| `AGENT_BOM_GRAPH_EDGE_FRESHNESS_HOURS` | `int` | `168` | Edge freshness window: a relationship observed within this many hours of its snapshot is stamped fresh, older is stale. |
+| `AGENT_BOM_GRAPH_RETENTION_DAYS` | `int` | `180` | Age-based graph snapshot retention (not the rebuildable current-estate view, which keeps its evidence time). Per-tenant overrides resolve from ``AGENT_BOM_GRAPH_RETENTION_OVERRIDES`` (JSON map) and the tenant store first. |
 
 ## HTTP Client
 | Env var | Type | Default | Description |
@@ -215,6 +244,8 @@ so they cannot regress silently, but they are not part of this reference.
 |---|---|---|---|
 | `AGENT_BOM_ICEBERG_CATALOG_URL` | `str` | `''` | Optional findings-lake side-write. Disabled unless a REST catalog URL is set. Credentials are deliberately not mirrored here; they stay env/KMS-only and are allowlisted as secret material in scripts/env_var_allowlist.txt. |
 | `AGENT_BOM_ICEBERG_NAMESPACE` | `str` | `'agent_bom'` | — |
+| `AGENT_BOM_ICEBERG_OAUTH2_SERVER_URI` | `str` | `''` | — |
+| `AGENT_BOM_ICEBERG_SCOPE` | `str` | `''` | — |
 | `AGENT_BOM_ICEBERG_TABLE` | `str` | `'findings'` | — |
 | `AGENT_BOM_ICEBERG_WAREHOUSE` | `str` | `''` | — |
 
@@ -250,19 +281,26 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_MCP_MAX_REQUEST_TRACES` | `int` | `256` | — |
 | `AGENT_BOM_MCP_MAX_RESPONSE` | `int` | `500000` | — |
 | `AGENT_BOM_MCP_MAX_TOOL_METRICS` | `int` | `128` | — |
+| `AGENT_BOM_MCP_SCAN_RESULT_CACHE_SIZE` | `int` | `4` | Full scan results kept per tenant in shared SQLite/Postgres storage so `scan(result_id=..., section=...)` survives worker changes. Bounded by count and age. |
+| `AGENT_BOM_MCP_SCAN_RESULT_TTL_SECONDS` | `float` | `1800.0` | — |
 | `AGENT_BOM_MCP_TOOL_TIMEOUT_SECONDS` | `float` | `30.0` | — |
+| `AGENT_BOM_MCP_WORKSPACE_ROOTS` | `str` | `''` | Extra directories (os.pathsep-separated absolute paths) that MCP path arguments may resolve into, in addition to HOME — e.g. /workspaces in a devcontainer. Filesystem roots are ignored; read at call time. |
 
 ## MCP server: how remote clients are told to reach us
 | Env var | Type | Default | Description |
 |---|---|---|---|
+| `AGENT_BOM_MCP_OAUTH_AUDIENCE` | `str` | `''` | — |
+| `AGENT_BOM_MCP_OAUTH_ISSUER` | `str` | `''` | Opt-in external issuer for the remote MCP resource server. Read at startup. |
+| `AGENT_BOM_MCP_OAUTH_JWKS_URI` | `str` | `''` | — |
+| `AGENT_BOM_MCP_OAUTH_SUBJECTS` | `str` | `''` | — |
 | `AGENT_BOM_MCP_PUBLIC_URL` | `str` | `''` | The externally reachable base URL of a hosted MCP deployment, used for the OAuth issuer / resource-server URL advertised in the 401 challenge.  The server otherwise derives that from the socket it binds. Behind any proxy (Railway, Cloud Run |
 
 ## Multi-provider LLM harness (issue #3206)
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_AI_DETERMINISTIC` | `bool` | `False` | Temperature-zero mode inherited by CLI/API requests without an override. It improves stability but is not byte-reproducible across provider revisions. |
-| `AGENT_BOM_AI_FINDING_BATCH_SIZE` | `int` | `20` | findings per triage request; runtime cap 50 |
-| `AGENT_BOM_AI_MAX_CALLS` | `int` | `50` | Cap actual provider requests, including retries. 0 is unlimited; negative is invalid. |
+| `AGENT_BOM_AI_FINDING_BATCH_SIZE` | `int` | `1` | findings per request; small models skip entries in larger batches |
+| `AGENT_BOM_AI_MAX_CALLS` | `int` | `150` | Cap actual provider requests, including retries. 0 is unlimited; negative is invalid. |
 | `AGENT_BOM_AI_MAX_FINDINGS` | `int` | `100` | Bound the amount of finding material sent for advisory triage in one run. |
 | `AGENT_BOM_AI_MAX_RETRIES` | `int` | `2` | Reliability: bounded retries with exponential backoff around remote provider calls, and a per-call timeout. Graceful degradation is preserved — exhausted retries return None (no model) rather than raising. |
 | `AGENT_BOM_AI_MODEL_CHEAP` | `str` | `''` | tagging, summaries |
@@ -282,7 +320,9 @@ so they cannot regress silently, but they are not part of this reference.
 ## OS-package reporting
 | Env var | Type | Default | Description |
 |---|---|---|---|
-| `AGENT_BOM_INCLUDE_UNFIXED` | `bool` | `False` | When False (default), OS/distro advisories with no fix for the scanned release (no-dsa / won't-fix / end-of-life open) are suppressed so container reporting matches mainstream scanner conventions. Set AGENT_BOM_INCLUDE_UNFIXED=1 to surface  |
+| `AGENT_BOM_INCLUDE_RANGE_RESOLVED` | `bool` | `False` | Advisories on a registry-selected version (unlocked range) are possibly-affected review items, not gate triggers, unless AGENT_BOM_INCLUDE_RANGE_RESOLVED=1. |
+| `AGENT_BOM_INCLUDE_UNFIXED` | `bool` | `False` | Debian/Alpine advisories with no fix for the scanned release are suppressed unless AGENT_BOM_INCLUDE_UNFIXED=1 (RPM unresolved fixes stay visible). Re-read at scan time; see agent_bom.scanners.set_include_unfixed. |
+| `AGENT_BOM_SCAN_FIXTURE_MANIFESTS` | `bool` | `False` | Skip test-fixture/template manifests inside a locked project (see agent_bom.parsers.fixture_manifests) unless set to 1. |
 
 ## Partition Retention (#3463)
 | Env var | Type | Default | Description |
@@ -294,7 +334,10 @@ so they cannot regress silently, but they are not part of this reference.
 ## PostgreSQL Control Plane Tuning
 | Env var | Type | Default | Description |
 |---|---|---|---|
-| `AGENT_BOM_ALLOW_SUPERUSER_DB` | `bool` | `False` | Tenant isolation on Postgres relies on Row-Level Security. Postgres superusers and roles with BYPASSRLS ignore ``FORCE ROW LEVEL SECURITY``, which silently voids every tenant policy. By default the store refuses to start when the connected  |
+| `AGENT_BOM_ALLOW_SUPERUSER_DB` | `bool` | `False` | Superusers and BYPASSRLS roles bypass FORCE RLS. Allow only for local or single-tenant development; see api.postgres_common. |
+| `AGENT_BOM_AUTH_BACKOFF_SECONDS` | `int` | `30` | — |
+| `AGENT_BOM_AUTH_FAILURE_LIMIT` | `int` | `10` | — |
+| `AGENT_BOM_AUTH_MAX_BACKOFF_SECONDS` | `int` | `900` | — |
 | `AGENT_BOM_DELTA_STREAM_AUTH_SCHEME` | `str` | `''` | — |
 | `AGENT_BOM_DELTA_STREAM_AUTH_TOKEN` | `str` | `''` | — |
 | `AGENT_BOM_DELTA_STREAM_DESTINATION_ID` | `str` | `'delta-stream-default'` | — |
@@ -302,14 +345,16 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_DELTA_STREAM_FORMAT` | `str` | `'ndjson'` | — |
 | `AGENT_BOM_DELTA_STREAM_SIGNING_SECRET` | `str` | `''` | — |
 | `AGENT_BOM_DELTA_STREAM_URL` | `str` | `''` | — |
+| `AGENT_BOM_FAILOVER_GRACE_SECONDS` | `int` | `20` | Operators can extend recovery for addressed graph reads and keyed gateway receipts. |
 | `AGENT_BOM_HUB_REFERENCE_NORMALIZE` | `bool` | `True` | Compliance hub reference-table normalization (#3513). When enabled, repeated CVE/framework blobs are stored once per tenant and ledger rows keep join keys. Set to 0 to disable new extractions (reads still hydrate existing refs). |
 | `AGENT_BOM_POSTGRES_CONNECT_TIMEOUT_SECONDS` | `int` | `5` | — |
 | `AGENT_BOM_POSTGRES_GRAPH_SEARCH_TIMEOUT_MS` | `int` | `3000` | — |
 | `AGENT_BOM_POSTGRES_POOL_MAX_SIZE` | `int` | `20` | — |
-| `AGENT_BOM_POSTGRES_POOL_MIN_SIZE` | `int` | `5` | Used by api/postgres_store.py and shared Postgres-backed control-plane services such as the distributed rate limiter. Defaults target multi-replica self-hosted control planes rather than a single local developer process. |
+| `AGENT_BOM_POSTGRES_POOL_MIN_SIZE` | `int` | `5` | Shared Postgres pool sizing; defaults target multi-replica control planes, not one dev process. |
+| `AGENT_BOM_POSTGRES_POOL_TIMEOUT_SECONDS` | `float` | `10.0` | Seconds a request waits for a pooled connection before a 503 (psycopg_pool's default is 30). |
 | `AGENT_BOM_POSTGRES_PROVIDER` | `str` | `'auto'` | Operator hint only; never changes the PostgreSQL contract or implies certification. |
 | `AGENT_BOM_POSTGRES_STATEMENT_TIMEOUT_MS` | `int` | `15000` | — |
-| `AGENT_BOM_WORKER_THREAD_LIMIT` | `int` | `POSTGRES_POOL_MAX_SIZE` | Route handlers offload synchronous store reads to worker threads. AnyIO's own default allows 40 concurrent threads, so leaving it alone lets offloaded reads outnumber connections two to one and queue inside the pool until they time out. Der |
+| `AGENT_BOM_WORKER_THREAD_LIMIT` | `int` | `POSTGRES_POOL_MAX_SIZE` | Bound offloaded reads by the pool size to avoid checkout timeouts. Raise only for worker threads that are not database-bound. |
 
 ## Public-repo clone-and-scan bounds
 | Env var | Type | Default | Description |
@@ -330,7 +375,11 @@ so they cannot regress silently, but they are not part of this reference.
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_API_MAX_ACTIVE_REPORT_JOBS_PER_TENANT` | `int` | `5` | — |
+| `AGENT_BOM_API_REPORT_LEASE_SECONDS` | `int` | `60` | — |
+| `AGENT_BOM_API_REPORT_MAX_ATTEMPTS` | `int` | `3` | — |
+| `AGENT_BOM_API_REPORT_WORKERS` | `int` | `2` | Zero creates an API-only report queue producer. |
 | `AGENT_BOM_REPORT_ARTIFACT_DIR` | `str` | `''` | Async findings report exports are written to a local artifact directory and downloaded through job-scoped tokens. Empty string means use the per-user default ~/.agent-bom/report-artifacts. The worker re-reads the env var at runtime so tests |
+| `AGENT_BOM_REPORT_ARTIFACT_SHARED` | `bool` | `False` | Explicit acknowledgement of a shared mounted artifact directory. |
 | `AGENT_BOM_REPORT_S3_BUCKET` | `str` | `''` | When REPORT_S3_BUCKET is set, completed exports are uploaded to customer S3 and job status returns a presigned GET URL. Credentials follow the standard AWS SDK chain (IRSA, instance profile, env keys). Requires boto3 (``[aws]`` extra). |
 | `AGENT_BOM_REPORT_S3_PREFIX` | `str` | `'report-artifacts'` | — |
 | `AGENT_BOM_REPORT_S3_PRESIGN_SECONDS` | `int` | `3600` | — |
@@ -339,12 +388,23 @@ so they cannot regress silently, but they are not part of this reference.
 ## Runtime → graph incident feedback
 | Env var | Type | Default | Description |
 |---|---|---|---|
+| `AGENT_BOM_RUNTIME_FACTS_HMAC_KEY` | `str` | `''` | Signed graph-correlation facts consumed by the opt-in runtime gateway. The file mount is preferred for production secrets; the inline value exists for local/self-hosted parity. Empty defaults keep runtime graph enforcement off. |
+| `AGENT_BOM_RUNTIME_FACTS_HMAC_KEY_FILE` | `str` | `''` | — |
+| `AGENT_BOM_RUNTIME_FACTS_KEY_ID` | `str` | `''` | — |
+| `AGENT_BOM_RUNTIME_FACTS_TTL_SECONDS` | `int` | `300` | — |
 | `AGENT_BOM_RUNTIME_FEEDBACK_PATH` | `str` | `''` | The feedback direction of the agentic moat: the runtime ProtectionEngine appends observed incidents (credential reach, lateral movement, kill-switch) to a durable JSONL sink at this path; the next scan's graph builder ingests them so the gr |
 
 ## Scan Cache
 | Env var | Type | Default | Description |
 |---|---|---|---|
 | `AGENT_BOM_SCAN_CACHE_MAX_ENTRIES` | `int` | `100000` | SQLite-backed OSV result cache (~/.agent-bom/scan_cache.db).  100,000 entries covers ~5-10 large enterprise scans before eviction kicks in. Oldest entries are removed first (LRU by insertion time) when the limit is hit. Set to 0 to disable  |
+
+## Scan finding snapshots (opt-in, ADR-015)
+| Env var | Type | Default | Description |
+|---|---|---|---|
+| `AGENT_BOM_SCAN_SNAPSHOTS` | `bool` | `False` | — |
+| `AGENT_BOM_SCAN_SNAPSHOT_FAST_READS` | `bool` | `False` | — |
+| `AGENT_BOM_SCAN_SNAPSHOT_READS` | `bool` | `False` | — |
 
 ## Scanner Batching
 | Env var | Type | Default | Description |
@@ -355,6 +415,11 @@ so they cannot regress silently, but they are not part of this reference.
 | `AGENT_BOM_SCANNER_BATCH_SIZE` | `int` | `1000` | OSV API max is 1000 |
 | `AGENT_BOM_SCANNER_MAX_CONCURRENT` | `int` | `10` | Used by scanners/__init__.py for OSV batch API concurrency.  10 concurrent requests with 500ms delay between batches keeps us well under OSV.dev's rate limit while still being fast for large inventories. |
 | `AGENT_BOM_SCANNER_OSV_BATCH_CONCURRENCY` | `int` | `3` | — |
+
+## Secret Scanner: Live AWS Credential Validation (opt-in)
+| Env var | Type | Default | Description |
+|---|---|---|---|
+| `AGENT_BOM_SECRET_LIVE_VALIDATION_ENABLED` | `bool` | `False` | When enabled, a discovered AWS access key (paired with a discovered AWS secret key in the same file) is checked with a single read-only sts:GetCallerIdentity call to tell a live credential from a dead/rotated one. Off by default: the scanne |
 
 ## Server Risk Scoring
 | Env var | Type | Default | Description |

@@ -18,17 +18,17 @@ export function StatusIcon({ status, className }: { status: string; className?: 
     case "pass":
       return (
         <CheckCircle
-          className={`${className ?? "h-4 w-4"} text-emerald-600 dark:text-emerald-400`}
+          className={`${className ?? "h-4 w-4"} text-emerald-700 dark:text-emerald-400`}
         />
       );
     case "warning":
       return (
         <AlertTriangle
-          className={`${className ?? "h-4 w-4"} text-yellow-600 dark:text-yellow-400`}
+          className={`${className ?? "h-4 w-4"} text-yellow-800 dark:text-yellow-400`}
         />
       );
     case "fail":
-      return <XCircle className={`${className ?? "h-4 w-4"} text-red-600 dark:text-red-400`} />;
+      return <XCircle className={`${className ?? "h-4 w-4"} text-red-700 dark:text-red-400`} />;
     default:
       return <Shield className={`${className ?? "h-4 w-4"} text-[color:var(--text-secondary)]`} />;
   }
@@ -37,24 +37,36 @@ export function StatusIcon({ status, className }: { status: string; className?: 
 export function statusColor(status: string): string {
   switch (status) {
     case "pass":
-      return "text-emerald-600 dark:text-emerald-400";
+      return "text-emerald-700 dark:text-emerald-400";
     case "warning":
-      return "text-yellow-600 dark:text-yellow-400";
+      return "text-yellow-800 dark:text-yellow-400";
     case "fail":
-      return "text-red-600 dark:text-red-400";
+      return "text-red-700 dark:text-red-400";
     default:
       return "text-[color:var(--text-secondary)]";
+  }
+}
+
+/** A findings count reads in its control's status family: a failing control's count is never green. */
+export function findingCountColor(status: string): string {
+  switch (status) {
+    case "fail":
+      return "text-red-700 dark:text-red-400";
+    case "warning":
+      return "text-amber-700 dark:text-amber-300";
+    default:
+      return "text-[color:var(--foreground)]";
   }
 }
 
 export function postureLabel(status: string): string {
   switch (status) {
     case "pass":
-      return "Compliant";
+      return "Evaluated checks pass";
     case "warning":
       return "Needs attention";
     case "fail":
-      return "Non-compliant";
+      return "Failing checks need review";
     case "not_evaluated":
     case "no_data":
       return "Not evaluated";
@@ -109,6 +121,8 @@ const EVIDENCE_REASON_LABEL: Record<string, string> = {
   fresh_scan_evidence: "Fresh scan evidence",
   stale_scan_evidence: "Stale scan evidence",
   future_scan_evidence: "Scan timestamp in the future",
+  detective_evidence_not_collected: "Scan lane not run",
+  vulnerability_coverage_incomplete: "Vulnerability scan incomplete",
   // Corrective controls (attested by the absence of an open finding).
   no_mapped_finding: "No mapped finding",
   unrated_severity_finding: "Unrated-severity finding",
@@ -137,6 +151,8 @@ export function evidenceReasonCta(reason: string | null | undefined): EvidenceRe
   switch (reason) {
     case "no_completed_scan":
     case "scan_evidence_age_unknown":
+    case "detective_evidence_not_collected":
+    case "vulnerability_coverage_incomplete":
       return { label: "New Scan", href: "/scan" };
     case "no_observed_signal":
       return { label: "Connect a source", href: "/connections" };

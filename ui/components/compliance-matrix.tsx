@@ -39,6 +39,7 @@ import {
 
 interface MatrixRow {
   framework: string;
+  frameworkId: string;
   code: string;
   name: string;
   status: "pass" | "warning" | "fail";
@@ -59,6 +60,7 @@ interface MatrixRow {
 export interface ComplianceMatrixSelection {
   control: ComplianceControl;
   frameworkLabel: string;
+  frameworkId: string;
   catalog: Record<string, string>;
 }
 
@@ -66,24 +68,26 @@ export interface ComplianceMatrixSelection {
 
 const FRAMEWORK_MAP: Array<{
   key: keyof ComplianceResponse;
+  id: string;
   label: string;
   catalog: Record<string, string>;
 }> = [
-  { key: "owasp_llm_top10", label: "OWASP LLM", catalog: OWASP_LLM_TOP10 },
-  { key: "owasp_mcp_top10", label: "OWASP MCP", catalog: OWASP_MCP_TOP10 },
-  { key: "owasp_agentic_top10", label: "OWASP Agentic", catalog: OWASP_AGENTIC_TOP10 },
-  { key: "mitre_atlas", label: "MITRE ATLAS", catalog: MITRE_ATLAS },
-  { key: "nist_ai_rmf", label: "NIST AI RMF", catalog: NIST_AI_RMF },
-  { key: "eu_ai_act", label: "EU AI Act", catalog: EU_AI_ACT },
+  { key: "owasp_llm_top10", id: "owasp-llm", label: "OWASP LLM", catalog: OWASP_LLM_TOP10 },
+  { key: "owasp_mcp_top10", id: "owasp-mcp", label: "OWASP MCP", catalog: OWASP_MCP_TOP10 },
+  { key: "owasp_agentic_top10", id: "owasp-agentic", label: "OWASP Agentic", catalog: OWASP_AGENTIC_TOP10 },
+  { key: "mitre_atlas", id: "atlas", label: "MITRE ATLAS", catalog: MITRE_ATLAS },
+  { key: "nist_ai_rmf", id: "nist-ai-rmf", label: "NIST AI RMF", catalog: NIST_AI_RMF },
+  { key: "eu_ai_act", id: "eu-ai-act", label: "EU AI Act", catalog: EU_AI_ACT },
 ];
 
 function flattenControls(data: ComplianceResponse): MatrixRow[] {
   const rows: MatrixRow[] = [];
-  for (const { key, label, catalog } of FRAMEWORK_MAP) {
+  for (const { key, id, label, catalog } of FRAMEWORK_MAP) {
     const controls = data[key] as ComplianceControl[];
     for (const c of controls) {
       rows.push({
         framework: label,
+        frameworkId: id,
         code: c.code,
         name: catalog[c.code] ?? c.name,
         status: c.status,
@@ -143,9 +147,9 @@ const columns = [
       // an EMPTY pill with the literal string "undefined" in its class list.
       const styles: Record<string, string> = {
         pass: "bg-emerald-950 text-emerald-300 border-emerald-800",
-        warning: "bg-yellow-950 text-yellow-300 border-yellow-800",
-        fail: "bg-red-950 text-red-300 border-red-800",
-        error: "bg-yellow-950 text-yellow-300 border-yellow-800",
+        warning: "bg-[color:var(--severity-medium-bg)] text-[color:var(--severity-medium)] border-[color:var(--severity-medium-border)]",
+        fail: "bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)]",
+        error: "bg-[color:var(--severity-medium-bg)] text-[color:var(--severity-medium)] border-[color:var(--severity-medium-border)]",
         applicable: "bg-cyan-950 text-cyan-300 border-cyan-800",
         not_applicable: "bg-[color:var(--surface-muted)] text-[color:var(--text-tertiary)] border-[color:var(--border-subtle)]",
         not_evaluated: "bg-[color:var(--surface-muted)] text-[color:var(--text-tertiary)] border-[color:var(--border-subtle)]",
@@ -163,7 +167,7 @@ const columns = [
       // cell hides that the API sent something this table does not model.
       const label = labels[status] ?? status.replace(/_/g, " ") ?? "Unknown";
       const style = styles[status] ?? styles.not_evaluated;
-      return <span className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${style}`}>{label}</span>;
+      return <span className={`text-xs px-2 py-0.5 rounded-full border font-medium ${style}`}>{label}</span>;
     },
     filterFn: "equals",
   }),
@@ -362,9 +366,9 @@ export function ComplianceMatrix({
                   return s ? [...without, { id: "status", value: s }] : without;
                 });
               }}
-              className={`px-2.5 py-1 rounded-lg text-[10px] font-medium border transition-colors ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
                 activeStatus === s
-                  ? "bg-emerald-600 text-white border-emerald-600"
+                  ? "bg-[color:var(--accent)] text-[color:var(--accent-contrast)] border-emerald-600"
                   : "bg-[color:var(--surface)] text-[color:var(--text-secondary)] border-[color:var(--border-subtle)] hover:border-[color:var(--border-strong)]"
               }`}
             >
@@ -406,7 +410,7 @@ export function ComplianceMatrix({
                   {hg.headers?.map((header) => (
                     <th
                       key={header.id}
-                      className="text-left px-3 py-2.5 text-[10px] font-medium text-[color:var(--text-tertiary)] uppercase tracking-wider whitespace-nowrap"
+                      className="text-left px-3 py-2.5 text-xs font-medium text-[color:var(--text-tertiary)] uppercase tracking-wider whitespace-nowrap"
                     >
                       {header.isPlaceholder ? null : (
                         <button
@@ -446,6 +450,7 @@ export function ComplianceMatrix({
                       onSelectControl({
                         control: row.original.control,
                         frameworkLabel: row.original.framework,
+                        frameworkId: row.original.frameworkId,
                         catalog: row.original.catalog,
                       })
                   : undefined;

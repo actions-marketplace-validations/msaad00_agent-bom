@@ -9,6 +9,8 @@ import anyio.to_thread
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_bom.api.read_models import IntelSourcesResponse, documented
+from agent_bom.api.read_models.governance_b import IntelAdvisoryResponse
 from agent_bom.backpressure import BackpressureRejectedError, adaptive_backpressure
 from agent_bom.intel_lookup import build_daily_brief, list_intel_sources, lookup_advisory, match_packages
 from agent_bom.security import sanitize_error
@@ -36,7 +38,7 @@ class IntelDailyBriefRequest(BaseModel):
     limit: int = Field(default=100, ge=1, le=500)
 
 
-@router.get("/intel/sources", tags=["intel"])
+@router.get("/intel/sources", **documented(IntelSourcesResponse), tags=["intel"])
 async def get_intel_sources() -> dict[str, Any]:
     """Return canonical threat-intel source and feed-run metadata."""
 
@@ -52,7 +54,7 @@ def _backpressure_429(exc: BackpressureRejectedError) -> HTTPException:
     return HTTPException(status_code=429, detail=exc.to_dict(), headers={"Retry-After": str(exc.retry_after_seconds)})
 
 
-@router.get("/intel/advisories/{advisory_id}", tags=["intel"])
+@router.get("/intel/advisories/{advisory_id}", **documented(IntelAdvisoryResponse), tags=["intel"])
 async def get_intel_advisory(advisory_id: str) -> dict[str, Any]:
     """Look up one CVE/GHSA/OSV advisory from local intel."""
 

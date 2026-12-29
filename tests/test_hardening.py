@@ -70,6 +70,26 @@ def test_compact_terminal_job_preserves_scan_timestamp_metadata():
     assert "agents" not in compact.result
 
 
+def test_job_summary_graph_locator_preserves_identity_without_serializing_report():
+    import json
+
+    from agent_bom.api.routes.scan import _job_summary_payload
+    from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
+
+    job = ScanJob(job_id="job-reference", created_at="2026-09-23T00:00:00Z", request=ScanRequest())
+    job.result = {"scan_id": "snapshot-from-source", "agents": [{"payload": "x" * 500_000}]}
+    assert _job_summary_payload(job)["graph_scan_id"] is None
+    job.status = JobStatus.DONE
+    payload = _job_summary_payload(job)
+    assert payload["graph_scan_id"] == "snapshot-from-source"
+    assert "result" not in payload and "agents" not in payload
+    assert len(json.dumps(payload)) < 4096
+    job.result.pop("scan_id")
+    assert _job_summary_payload(job)["graph_scan_id"] == job.job_id
+    job.status = JobStatus.FAILED
+    assert _job_summary_payload(job)["graph_scan_id"] is None
+
+
 def test_job_summary_payload_aliases_generated_at_to_scan_timestamp():
     from agent_bom.api.routes.scan import _job_summary_payload
     from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
@@ -90,6 +110,38 @@ def test_job_summary_payload_aliases_generated_at_to_scan_timestamp():
     assert payload["generated_at"] == "2026-01-01T00:00:00+00:00"
     assert payload["scan_timestamp"] == "2026-01-01T00:00:00+00:00"
     assert payload["scan_run"]["scan_id"] == "scan-123"
+
+
+def test_job_summary_payload_exposes_bounded_auto_correlation_handoff():
+    from agent_bom.api.routes.scan import _job_summary_payload
+    from agent_bom.api.server import JobStatus, ScanJob, ScanRequest
+
+    job = ScanJob(
+        job_id="summary-correlation",
+        created_at="2026-09-03T00:00:00Z",
+        request=ScanRequest(),
+        correlation_cohort_id="2cbf4a4f-f7d6-5c85-b009-e6ad4cbf341a",
+        correlation_cohort_manifest_hash="a" * 64,
+        correlation_max_age_hours=24,
+    )
+    job.status = JobStatus.DONE
+    job.result = {
+        "auto_correlation": {
+            "schema_version": "agent-bom.auto-correlation/v1",
+            "status": "complete",
+            "reason": "completed",
+            "correlation_id": "corr-output",
+            "output_scan_id": "corr-output",
+            "input_scan_ids": ["scan-a", "scan-b"],
+        }
+    }
+
+    payload = _job_summary_payload(job)
+
+    assert payload["auto_correlation"] == job.result["auto_correlation"]
+    assert payload["correlation_cohort_id"] == job.correlation_cohort_id
+    assert payload["correlation_cohort_manifest_hash"] == "a" * 64
+    assert payload["correlation_max_age_hours"] == 24
 
 
 def test_jobs_bounded_eviction():
@@ -119,7 +171,7 @@ def test_jobs_bounded_eviction():
         # Cleanup
         with _jobs_lock:
             for k in list(_jobs.keys()):
-                if k.startswith("evict-"):
+                if k[1].startswith("evict-"):
                     del _jobs[k]
 
 
@@ -151,14 +203,14 @@ def test_jobs_bounded_eviction_keeps_none_completed_at_until_real_oldest_removed
         _jobs_put("evict-new", newest)
 
         with _jobs_lock:
-            assert "evict-old" not in _jobs
-            assert "evict-missing" in _jobs
-            assert "evict-new" in _jobs
+            assert ("default", "evict-old") not in _jobs
+            assert ("default", "evict-missing") in _jobs
+            assert ("default", "evict-new") in _jobs
     finally:
         _stores._MAX_IN_MEMORY_JOBS = original_max
         with _jobs_lock:
             for k in list(_jobs.keys()):
-                if k.startswith("evict-"):
+                if k[1].startswith("evict-"):
                     del _jobs[k]
 
 
@@ -186,13 +238,13 @@ def test_jobs_bounded_eviction_removes_evicted_job_locks():
         _jobs_put("lock-new", new)
 
         with _jobs_lock:
-            assert "lock-old" not in _jobs
+            assert ("default", "lock-old") not in _jobs
             assert "lock-old" not in _stores._job_locks
     finally:
         _stores._MAX_IN_MEMORY_JOBS = original_max
         with _jobs_lock:
             for k in list(_jobs.keys()):
-                if k.startswith("lock-"):
+                if k[1].startswith("lock-"):
                     del _jobs[k]
             for k in list(_stores._job_locks.keys()):
                 if k.startswith("lock-"):
@@ -222,6 +274,53 @@ def test_jobs_concurrent_access():
         t.join()
 
     assert errors == [], f"Concurrent access errors: {errors}"
+
+
+def test_stuck_job_persistence_does_not_hold_the_global_jobs_lock():
+    """A slow durable store must not block unrelated in-memory job access."""
+    from datetime import datetime, timezone
+
+    from agent_bom.api.server import (
+        JobStatus,
+        ScanJob,
+        ScanRequest,
+        _fail_stuck_running_jobs,
+        _jobs_lock,
+        _jobs_pop,
+        _jobs_put,
+    )
+
+    persistence_started = threading.Event()
+    release_persistence = threading.Event()
+
+    class BlockingStore:
+        def put(self, job: ScanJob) -> None:
+            persistence_started.set()
+            release_persistence.wait(timeout=2)
+
+    job = ScanJob(job_id="stuck-lock", created_at="2020-01-01T00:00:00Z", request=ScanRequest())
+    job.status = JobStatus.RUNNING
+    _jobs_put(job.job_id, job)
+    worker = threading.Thread(
+        target=_fail_stuck_running_jobs,
+        args=(BlockingStore(), datetime(2026, 1, 1, tzinfo=timezone.utc)),
+    )
+
+    lock_available = False
+    try:
+        worker.start()
+        assert persistence_started.wait(timeout=1)
+        lock_available = _jobs_lock.acquire(timeout=0.2)
+        if lock_available:
+            _jobs_lock.release()
+    finally:
+        release_persistence.set()
+        worker.join(timeout=2)
+        _jobs_pop(job.job_id)
+
+    assert lock_available, "durable persistence held the global in-memory jobs lock"
+    assert not worker.is_alive()
+    assert job.status == JobStatus.FAILED
 
 
 # ── Store locking ───────────────────────────────────────────────────────────
@@ -363,7 +462,7 @@ def test_scheduler_backoff_on_failure():
         try:
             asyncio.run(scheduler_loop(store, run_fn, interval_seconds=10, max_backoff=300))
         except (asyncio.CancelledError, KeyboardInterrupt):
-            pass
+            pass  # stopping the loop by cancellation is the expected exit
 
     # First failure: 10 * 2^1 = 20, second: 10 * 2^2 = 40
     assert len(sleep_calls) >= 2
@@ -450,7 +549,7 @@ def test_docker_rm_failure_logged(caplog):
         try:
             _scan_with_docker("test:latest")
         except Exception:
-            pass
+            pass  # the call's own failure is not under test; the assertions below check side effects
         # docker rm was called even though export failed (finally block)
         rm_calls = [c for c in mock_run.call_args_list if "rm" in str(c)]
         assert len(rm_calls) >= 1

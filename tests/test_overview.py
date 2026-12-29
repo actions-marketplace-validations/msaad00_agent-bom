@@ -5,10 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
+from agent_bom.api import overview_cache
 from agent_bom.api.server import JobStatus, _get_store, app, configure_api
 from agent_bom.api.store import InMemoryJobStore
+from tests._clock_helpers import recent
 from tests.auth_helpers import disable_trusted_proxy_env, enable_trusted_proxy_env, proxy_headers
 
 _AUTH_HEADERS = proxy_headers(tenant="default")
@@ -218,7 +221,9 @@ def test_overview_reads_compacted_scan_summary() -> None:
     assert data["posture"]["score"] <= 42.0
     assert data["headline"]["critical"] == 0
     assert data["headline"]["high"] == 0
-    assert data["domains"]["vuln"]["metric"] == 87
+    assert data["domains"]["vuln"]["metric"] == 0
+    assert data["domains"]["vuln"]["count_exact"] is False
+    assert data["domains"]["vuln"]["status"] == "unknown"
 
 
 def _ingest_hub_findings(findings: list[dict], *, tenant_id: str = "default") -> None:
@@ -254,6 +259,25 @@ def test_overview_counts_bulk_ingested_findings() -> None:
     """Findings ingested via the hub (POST /v1/findings/bulk) move headline + grade."""
     _clear_jobs()
     from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    get_compliance_hub_store().clear("default")
+    _ingest_hub_findings(
+        [
+            {"finding_id": "H-med-1", "severity": "medium", "cvss_score": 6.5, "title": "m1"},
+            {"finding_id": "H-med-2", "severity": "medium", "cvss_score": 5.0, "title": "m2"},
+            {"finding_id": "H-high-1", "severity": "high", "cvss_score": 8.8, "title": "h1"},
+        ]
+    )
+
+    data = client_get_overview()
+    top = data["top_risks"]
+    assert top, "hub-ingested findings must surface in the exec top-risk strip"
+    ids = {r["vulnerability_id"] for r in top}
+    assert {"H-med-1", "H-med-2", "H-high-1"} & ids, ids
+    for row in top:
+        # Each entry carries the fields the strip drills on (severity + score).
+        assert row["severity"] in {"critical", "high", "medium", "low", "unknown", "unrated"}
+        assert isinstance(row["risk_score"], (int, float))
 
     get_compliance_hub_store().clear("default")
 
@@ -296,25 +320,54 @@ def test_overview_top_risks_include_hub_ingested_findings() -> None:
     from agent_bom.api.compliance_hub_store import get_compliance_hub_store
 
     get_compliance_hub_store().clear("default")
-    _ingest_hub_findings(
-        [
-            {"finding_id": "H-med-1", "severity": "medium", "cvss_score": 6.5, "title": "m1"},
-            {"finding_id": "H-med-2", "severity": "medium", "cvss_score": 5.0, "title": "m2"},
-            {"finding_id": "H-high-1", "severity": "high", "cvss_score": 8.8, "title": "h1"},
-        ]
+
+
+@pytest.mark.parametrize("hub_backend", ["memory", "sqlite"])
+def test_overview_top_risks_use_current_open_bulk_window_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    hub_backend: str,
+) -> None:
+    """Resolved, aged, and non-bulk rows cannot leak into the live risk strip."""
+    from agent_bom.api.compliance_hub_store import (
+        InMemoryComplianceHubStore,
+        SQLiteComplianceHubStore,
+        set_compliance_hub_store,
+    )
+    from agent_bom.api.routes import overview
+
+    store = InMemoryComplianceHubStore() if hub_backend == "memory" else SQLiteComplianceHubStore(str(tmp_path / "hub-top-risks.db"))
+    recent = _recent_stamp()
+    rows = [
+        {"id": "keep", "severity": "high", "origin": "bulk_ingest", "title": "live"},
+        {"id": "resolved", "severity": "critical", "origin": "bulk_ingest", "title": "closed"},
+        {"id": "aged", "severity": "critical", "origin": "bulk_ingest", "title": "old"},
+        {"id": "foreign", "severity": "critical", "origin": "scan", "title": "other lane"},
+    ]
+    store.add("default", rows)
+    for row in rows:
+        observed_at = "2020-01-01T00:00:00Z" if row["id"] == "aged" else recent
+        store.upsert_current_batch(
+            "default",
+            [row],
+            observed_at=observed_at,
+            batch_id=f"batch-{row['id']}",
+            source="test",
+        )
+    store.reconcile_current_absent(
+        "default",
+        present_canonical_ids={"keep", "aged", "foreign"},
+        observed_at=recent,
     )
 
-    data = client_get_overview()
-    top = data["top_risks"]
-    assert top, "hub-ingested findings must surface in the exec top-risk strip"
-    ids = {r["vulnerability_id"] for r in top}
-    assert {"H-med-1", "H-med-2", "H-high-1"} & ids, ids
-    for row in top:
-        # Each entry carries the fields the strip drills on (severity + score).
-        assert row["severity"] in {"critical", "high", "medium", "low", "unknown", "unrated"}
-        assert isinstance(row["risk_score"], (int, float))
+    set_compliance_hub_store(store)
+    monkeypatch.setattr(overview, "_tenant_id", lambda request: "default")
+    try:
+        ids = {row["vulnerability_id"] for row in overview._hub_top_risks(Request({"type": "http", "state": {"tenant_id": "default"}}))}
+    finally:
+        set_compliance_hub_store(None)
 
-    get_compliance_hub_store().clear("default")
+    assert ids == {"keep"}
 
 
 def test_overview_medium_dominant_estate_surfaces_risks_and_honest_summary() -> None:
@@ -441,6 +494,30 @@ def test_overview_hub_kev_finding_moves_exec_kev_count() -> None:
     from agent_bom.api.compliance_hub_store import get_compliance_hub_store
 
     get_compliance_hub_store().clear("default")
+
+
+def test_overview_resolved_hub_kev_does_not_inflate_live_headline() -> None:
+    """The executive KEV count uses the same open lifecycle basis as findings."""
+    _clear_jobs()
+    from datetime import datetime, timezone
+
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    store = get_compliance_hub_store()
+    store.clear("default")
+    _ingest_hub_findings([{"finding_id": "K-resolved", "severity": "critical", "is_kev": True}])
+    store.reconcile_current_absent(
+        "default",
+        present_canonical_ids=set(),
+        observed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    client = TestClient(app)
+    assert client.get("/v1/findings", headers=_AUTH_HEADERS).json()["total"] == 0
+    assert client.get("/v1/overview", headers=_AUTH_HEADERS).json()["headline"]["kev"] == 0
+    assert client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()["kev"] == 0
+
+    store.clear("default")
     _ingest_hub_findings(
         [
             {"finding_id": "K-1", "severity": "high", "title": "kev bug", "is_kev": True},
@@ -482,7 +559,7 @@ def test_overview_vuln_tile_ok_when_only_low_severity() -> None:
     from agent_bom.api.compliance_hub_store import get_compliance_hub_store
 
     get_compliance_hub_store().clear("default")
-    _ingest_hub_findings([{"finding_id": "L-1", "severity": "low", "title": "cve", "vulnerability_id": "CVE-2025-low"}])
+    _ingest_hub_findings([{"finding_id": "L-1", "severity": "low", "title": "cve", "finding_type": "CVE", "cve_id": "CVE-2025-1234"}])
     data = client_get_overview()
     vuln = data["domains"]["vuln"]
     assert vuln["metric"] > 0
@@ -500,8 +577,8 @@ def test_overview_vuln_tile_reflects_pushed_findings_without_scan() -> None:
     get_compliance_hub_store().clear("default")
     _ingest_hub_findings(
         [
-            {"finding_id": "V-1", "severity": "high", "title": "cve", "vulnerability_id": "CVE-2025-1"},
-            {"finding_id": "V-2", "severity": "critical", "title": "cve2", "vulnerability_id": "CVE-2025-2"},
+            {"finding_id": "V-1", "severity": "high", "title": "cve", "finding_type": "CVE", "cve_id": "CVE-2025-1"},
+            {"finding_id": "V-2", "severity": "critical", "title": "cve2", "finding_type": "CVE", "cve_id": "CVE-2025-2"},
         ]
     )
     data = client_get_overview()
@@ -523,9 +600,9 @@ def test_overview_severity_sum_equals_unique_cves_with_unknown_severity() -> Non
     _clear_jobs()
     _add_done_job(
         [
-            {"vulnerability_id": "CVE-A", "severity": "critical", "risk_score": 9},
-            {"vulnerability_id": "CVE-B", "severity": "unknown", "risk_score": 5},
-            {"vulnerability_id": "CVE-C", "severity": "", "risk_score": 4},
+            {"vulnerability_id": "CVE-2026-1111", "severity": "critical", "risk_score": 9},
+            {"vulnerability_id": "CVE-2026-2222", "severity": "unknown", "risk_score": 5},
+            {"vulnerability_id": "CVE-2026-3333", "severity": "", "risk_score": 4},
         ]
     )
     data = client_get_overview()
@@ -749,8 +826,11 @@ def test_posture_counts_reconcile_with_overview_headline() -> None:
     _get_store().put(job)
 
     client = TestClient(app)
-    headline = client.get("/v1/overview", headers=_AUTH_HEADERS).json()["headline"]
+    overview = client.get("/v1/overview", headers=_AUTH_HEADERS).json()
+    headline = overview["headline"]
     counts = client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()
+    for bucket in ("critical", "high", "medium", "low", "unrated", "total", "kev"):
+        assert overview["finding_counts"][bucket] == counts[bucket]
 
     assert counts["critical"] == headline["critical"] == 1, (counts, headline)
     assert counts["high"] == headline["high"] == 1, (counts, headline)
@@ -763,6 +843,145 @@ def test_posture_counts_reconcile_with_overview_headline() -> None:
     get_compliance_hub_store().clear("default")
 
 
+@pytest.mark.parametrize("reverse_put_order", [False, True])
+def test_overview_uses_newest_current_snapshot_independent_of_store_order(
+    tmp_path,
+    reverse_put_order: bool,
+) -> None:
+    """Severity, KEV, framework failures and top risk share newest-wins truth."""
+    from agent_bom.api.routes.overview import _reset_overview_cache
+    from agent_bom.api.server import ScanJob, ScanRequest, set_job_store
+    from agent_bom.api.store import SQLiteJobStore
+
+    def _job(job_id: str, generated_at: str, finding: dict) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="default",
+            created_at=generated_at,
+            request=ScanRequest(repo_url="https://example.test/acme/service.git"),
+        )
+        job.status = JobStatus.DONE
+        job.completed_at = generated_at
+        job.result = {
+            "generated_at": generated_at,
+            "scan_sources": ["repo_tree"],
+            "findings": [finding],
+            "agents": [],
+        }
+        return job
+
+    old = _job(
+        "old-critical",
+        recent("2026-08-20T00:00:00Z"),
+        {
+            "id": "same-finding",
+            "finding_type": "CVE",
+            "cve_id": "CVE-2026-1234",
+            "severity": "critical",
+            "is_kev": True,
+            "applicable_frameworks": ["soc2"],
+        },
+    )
+    new = _job(
+        "new-low",
+        recent("2026-08-21T00:00:00Z"),
+        {
+            "id": "same-finding",
+            "finding_type": "CVE",
+            "cve_id": "CVE-2026-1234",
+            "severity": "low",
+            "is_kev": False,
+            "applicable_frameworks": [],
+        },
+    )
+    jobs = [new, old] if reverse_put_order else [old, new]
+
+    snapshots = []
+    try:
+        stores = (
+            InMemoryJobStore(),
+            SQLiteJobStore(str(tmp_path / f"overview-order-{reverse_put_order}.db")),
+        )
+        for store in stores:
+            set_job_store(store)
+            for job in jobs:
+                store.put(job)
+            _reset_overview_cache()
+            response = TestClient(app).get("/v1/overview", headers=_AUTH_HEADERS)
+            assert response.status_code == 200, response.text
+            data = response.json()
+            snapshots.append(
+                {
+                    "severity": data["domains"]["vuln"]["detail"]["severity"],
+                    "kev": data["headline"]["kev"],
+                    "top_risks": data["top_risks"],
+                    "compliance_failing": next(row["count"] for row in data["posture"]["breakdown"] if row["driver"] == "compliance"),
+                }
+            )
+    finally:
+        _clear_jobs()
+
+    assert snapshots[0] == snapshots[1]
+    assert snapshots[0]["severity"] == {"critical": 0, "high": 0, "medium": 0, "low": 1, "unrated": 0}
+    assert snapshots[0]["kev"] == 0
+    assert snapshots[0]["compliance_failing"] == 0
+    assert [row["severity"] for row in snapshots[0]["top_risks"]] == ["low"]
+
+
+def test_estate_latest_scan_normalizes_offsets_before_comparison() -> None:
+    from agent_bom.api.routes.overview import _estate_rollup
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    later = ScanJob(
+        job_id="later-utc",
+        tenant_id="default",
+        created_at=recent("2026-08-21T00:00:00+00:00"),
+        completed_at=recent("2026-08-21T00:00:00+00:00"),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/later.git"),
+        result={"findings": []},
+    )
+    earlier = ScanJob(
+        job_id="earlier-offset",
+        tenant_id="default",
+        created_at=recent("2026-08-21T01:00:00+02:00"),
+        completed_at=recent("2026-08-21T01:00:00+02:00"),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/earlier.git"),
+        result={"findings": []},
+    )
+
+    estate = _estate_rollup([later, earlier])
+
+    assert estate["latest_scan_at"] == recent("2026-08-21T00:00:00+00:00")
+
+
+def test_overview_excludes_skipped_pushed_findings_from_current_evidence() -> None:
+    from agent_bom.api.routes.overview import _current_scan_severity, _estate_rollup
+    from agent_bom.api.server import ScanJob, ScanRequest
+
+    skipped = ScanJob(
+        job_id="skipped-push",
+        tenant_id="default",
+        created_at=recent("2026-08-27T01:00:00Z"),
+        completed_at=recent("2026-08-27T01:00:00Z"),
+        status=JobStatus.DONE,
+        request=ScanRequest(repo_url="https://example.test/acme/repo.git", dry_run=True),
+        result={
+            "scan_skipped": True,
+            "dry_run": True,
+            "findings": [{"id": "fake", "severity": "critical", "soc2_tags": ["CC6.1"]}],
+        },
+    )
+
+    estate = _estate_rollup([skipped])
+
+    assert estate["unique_findings"] == 0
+    assert estate["severity"]["critical"] == 0
+    assert estate["latest_scan_at"] is None
+    assert _current_scan_severity([skipped])["critical"] == 0
+
+
 def test_overview_compliance_failing_moves_grade() -> None:
     """A failing compliance framework feeds the exec grade (was hardcoded 0) (#3962)."""
     _clear_jobs()
@@ -772,7 +991,7 @@ def test_overview_compliance_failing_moves_grade() -> None:
 
     get_compliance_hub_store().clear("default")
 
-    def _put_job(frameworks: list[str]) -> None:
+    def _put_job(tags: dict[str, list[str]]) -> None:
         job = ScanJob(
             job_id="cmp-job",
             tenant_id="default",
@@ -785,20 +1004,21 @@ def test_overview_compliance_failing_moves_grade() -> None:
             "agents": [],
             "scan_sources": ["cloud"],
             "findings": [
-                {"id": "f-crit", "security_domain": "cspm", "severity": "critical", "applicable_frameworks": frameworks},
+                # Control tags are the evidence a framework fails on; applicability alone is not.
+                {"id": "f-crit", "security_domain": "cspm", "severity": "critical", "applicable_frameworks": ["soc2", "iso_27001"], **tags},
             ],
         }
         _get_store().put(job)
 
     # Baseline: identical critical, no framework mapping — compliance driver == 0.
-    _put_job([])
+    _put_job({})
     base = client_get_overview()
     base_cmp = next(r for r in base["posture"]["breakdown"] if r["driver"] == "compliance")
     assert base_cmp["count"] == 0
 
     # Same critical, now mapped to two failing frameworks — the grade drops further.
     _clear_jobs()
-    _put_job(["soc2", "iso_27001"])
+    _put_job({"soc2_tags": ["CC6.1"], "iso_27001_tags": ["A.8.8"]})
     failing = client_get_overview()
     cmp_row = next(r for r in failing["posture"]["breakdown"] if r["driver"] == "compliance")
     assert cmp_row["count"] >= 1
@@ -807,6 +1027,105 @@ def test_overview_compliance_failing_moves_grade() -> None:
     assert failing["posture"]["score"] < base["posture"]["score"]
     _reset_score_config()
     get_compliance_hub_store().clear("default")
+
+
+def test_overview_hub_frameworks_move_compliance_driver_and_dedupe_scan_overlap() -> None:
+    """Live high/critical hub mappings contribute once alongside scan mappings."""
+    _clear_jobs()
+    _reset_score_config()
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    store = get_compliance_hub_store()
+    finding = {
+        "id": "hub-critical",
+        "severity": "critical",
+        "origin": "bulk_ingest",
+        "applicable_frameworks": ["soc2", "iso_27001", "SOC2"],
+    }
+    store.add("default", [finding])
+    store.upsert_current_batch(
+        "default",
+        [finding],
+        observed_at=_recent_stamp(),
+        batch_id="hub-frameworks",
+        source="connector",
+    )
+
+    hub_only = client_get_overview()
+    hub_row = next(row for row in hub_only["posture"]["breakdown"] if row["driver"] == "compliance")
+    assert hub_row["count"] == 2
+    assert hub_row["contribution"] > 0
+
+    _add_done_job(
+        [],
+        result_extra={
+            "findings": [
+                {
+                    "id": "scan-critical",
+                    "security_domain": "cspm",
+                    "severity": "critical",
+                    "applicable_frameworks": ["soc2"],
+                }
+            ]
+        },
+    )
+    combined = client_get_overview()
+    combined_row = next(row for row in combined["posture"]["breakdown"] if row["driver"] == "compliance")
+    assert combined_row["count"] == 2
+    _reset_score_config()
+    store.clear("default")
+
+
+def test_overview_applicability_overlays_never_count_as_failing_frameworks() -> None:
+    """Risk/technique applicability must not become a compliance failure."""
+    _clear_jobs()
+    _reset_score_config()
+    _add_done_job(
+        [],
+        result_extra={
+            "findings": [
+                {
+                    "id": "overlay-critical",
+                    "security_domain": "aispm",
+                    "severity": "critical",
+                    "applicable_frameworks": ["owasp-agentic", "atlas", "attack"],
+                },
+                {
+                    "id": "scored-critical",
+                    "security_domain": "cspm",
+                    "severity": "critical",
+                    "applicable_frameworks": ["soc2"],
+                    "soc2_tags": ["CC6.1"],
+                },
+            ]
+        },
+    )
+
+    data = client_get_overview()
+    row = next(item for item in data["posture"]["breakdown"] if item["driver"] == "compliance")
+    assert row["count"] == 1
+    _clear_jobs()
+
+
+def test_overview_hub_applicability_overlays_do_not_move_compliance_driver() -> None:
+    _clear_jobs()
+    _reset_score_config()
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    store = get_compliance_hub_store()
+    finding = {
+        "id": "hub-overlay",
+        "severity": "critical",
+        "origin": "bulk_ingest",
+        "applicable_frameworks": ["owasp-mcp", "owasp-agentic", "atlas"],
+    }
+    store.add("default", [finding])
+    store.upsert_current_batch("default", [finding], observed_at=_recent_stamp(), batch_id="hub-overlay", source="connector")
+
+    data = client_get_overview()
+    row = next(item for item in data["posture"]["breakdown"] if item["driver"] == "compliance")
+    assert row["count"] == 0
+    store.clear("default")
 
 
 def test_overview_sheds_with_429_when_backpressure_opens(monkeypatch) -> None:
@@ -955,4 +1274,448 @@ def test_overview_is_read_only() -> None:
     _clear_jobs()
     client = TestClient(app)
     assert client.post("/v1/overview", headers=_AUTH_HEADERS).status_code in (403, 405)
-    assert client.delete("/v1/overview", headers=_AUTH_HEADERS).status_code in (403, 405)
+    response = client.delete("/v1/overview", headers=_AUTH_HEADERS)
+    assert response.status_code in (403, 405)
+
+
+def test_top_risk_projects_package_evidence_not_server_asset() -> None:
+    from agent_bom.api.routes.overview import _finding_top_risk
+
+    row = {
+        "canonical_id": "finding-runtime-a",
+        "cve_id": "CVE-2020-14343",
+        "asset": {"name": "shell-runner-server", "asset_type": "mcp_server", "stable_id": "runtime-a"},
+        "evidence": {"package_name": "pyyaml", "package_version": "5.3"},
+        "affected_agents": ["cursor"],
+    }
+    projected = _finding_top_risk(row)
+    assert projected["package"] == "pyyaml@5.3"
+    assert projected["canonical_id"] == "finding-runtime-a"
+    assert projected["asset_id"] == "runtime-a"
+    assert projected["affected_servers"] == ["shell-runner-server"]
+    row["package"] = "pyyaml"
+    assert _finding_top_risk(row)["package"] == "pyyaml@5.3"
+    row["package"] = "pyyaml@5.2"
+    assert _finding_top_risk(row)["package"] == "pyyaml@5.2"
+    row["package"] = None
+    row["evidence"] = {}
+    assert _finding_top_risk(row)["package"] is None
+
+
+def test_top_risk_merge_preserves_occurrences_and_unknown_identity() -> None:
+    from agent_bom.api.routes.overview import _merge_top_risks
+
+    base = {
+        "vulnerability_id": "CVE-2020-14343",
+        "canonical_id": "finding-a",
+        "asset_id": "runtime-a",
+        "package": "pyyaml@5.3",
+        "affected_agents": ["cursor"],
+        "risk_score": 9.0,
+    }
+    distinct = [
+        dict(base, asset_id="runtime-b"),
+        dict(base, package="pyyaml@5.2"),
+        dict(base, affected_agents=["other-agent"]),
+        dict(base, canonical_id="finding-b"),
+    ]
+    unknown = {"vulnerability_id": "CVE-2020-14343", "risk_score": 8.0}
+    merged = _merge_top_risks([base, dict(base, risk_score=9.5), *distinct, unknown, dict(unknown)])
+    assert len(merged) == 7
+    assert merged[0]["risk_score"] == 9.5
+    malformed = dict(base, asset_id=["not-an-identity"])
+    assert len(_merge_top_risks([malformed, dict(malformed)])) == 2
+
+
+def test_overview_disciplines_include_open_hub_findings() -> None:
+    _clear_jobs()
+    _ingest_hub_findings(
+        [
+            {
+                "id": "ai-critical",
+                "title": "Untrusted tool declaration",
+                "severity": "critical",
+                "security_domain": "aispm",
+                "source": "mcp_scan",
+                "finding_type": "tool_drift",
+            },
+        ]
+    )
+    overview = client_get_overview()
+    lane = next(row for row in overview["coverage"] if row["domain"] == "aispm")
+    response = TestClient(app).get("/v1/findings?domain=aispm", headers=_AUTH_HEADERS)
+    assert response.status_code == 200
+    assert lane["count"] == len(response.json()["findings"]) == overview["headline"]["critical"] == 1
+    assert lane["severity"]["critical"] == 1
+    assert lane["evidence_status"] == "complete"
+
+
+def test_overview_disciplines_exclude_resolved_scan_findings() -> None:
+    _clear_jobs()
+    _add_done_job(
+        [],
+        result_extra={
+            "findings": [
+                {
+                    "id": "resolved-ai",
+                    "severity": "critical",
+                    "security_domain": "aispm",
+                    "source": "mcp_scan",
+                    "finding_type": "tool_drift",
+                    "status": "resolved",
+                },
+            ]
+        },
+    )
+    overview = client_get_overview()
+    lane = next(row for row in overview["coverage"] if row["domain"] == "aispm")
+    response = TestClient(app).get("/v1/findings?domain=aispm", headers=_AUTH_HEADERS)
+    assert response.status_code == 200
+    assert lane["count"] == len(response.json()["findings"]) == overview["headline"]["critical"] == 0
+    assert lane["evidence_status"] == "complete"
+
+
+def test_overview_disciplines_disclose_exhausted_hub_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_jobs()
+    monkeypatch.setenv("AGENT_BOM_SCOPE_FILTER_SCAN_BUDGET", "1")
+    _ingest_hub_findings(
+        [
+            {"id": "ai-one", "severity": "critical", "security_domain": "aispm", "source": "mcp_scan", "finding_type": "tool_drift"},
+            {"id": "cloud-two", "severity": "high", "security_domain": "cspm", "source": "aws", "finding_type": "cis"},
+        ]
+    )
+    overview = client_get_overview()
+    assert overview["headline"]["critical_high"] == 2
+    assert sum(row["count"] for row in overview["coverage"]) == 1
+    assert all(row["evidence_status"] == "partial" for row in overview["coverage"])
+    assert all(row["count_exact"] is False for row in overview["coverage"])
+
+
+def test_overview_disciplines_page_and_cache_current_hub_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    _clear_jobs()
+    store = get_compliance_hub_store()
+    _ingest_hub_findings(
+        [{"id": f"ai-{idx}", "severity": "high", "source": "mcp_scan", "finding_type": "tool_drift"} for idx in range(205)]
+    )
+    _ingest_hub_findings(
+        [
+            {"id": "other-tenant", "severity": "critical", "source": "mcp_scan", "finding_type": "tool_drift"},
+        ],
+        tenant_id="coverage-other",
+    )
+    original = store.list_current_page
+    calls = []
+
+    def pager(tenant_id, **kwargs):
+        if kwargs.get("sort") == "ordinal":
+            calls.append((tenant_id, kwargs))
+        return original(tenant_id, **kwargs)
+
+    monkeypatch.setattr(store, "list_current_page", pager)
+    try:
+        for _ in range(2):
+            lane = next(row for row in client_get_overview()["coverage"] if row["domain"] == "aispm")
+            assert lane["count"] == 205
+            assert lane["severity"]["critical"] == 0
+            assert lane["count_exact"] is True
+        assert len(calls) == 2  # two bounded pages, then revision cache reuse
+        assert all(tenant == "default" and kwargs["status"] == "open" and kwargs["origin"] == "bulk_ingest" for tenant, kwargs in calls)
+        _ingest_hub_findings(
+            [
+                {"id": "ai-new", "severity": "high", "source": "mcp_scan", "finding_type": "tool_drift"},
+            ]
+        )
+        lane = next(row for row in client_get_overview()["coverage"] if row["domain"] == "aispm")
+        assert lane["count"] == 206
+        assert len(calls) == 4
+    finally:
+        store.clear("coverage-other")
+
+
+def test_overview_disciplines_keep_scan_lower_bound_when_hub_paging_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    _clear_jobs()
+    _add_done_job([], result_extra={"findings": [{"id": "ai", "severity": "high", "security_domain": "aispm"}]})
+    store = get_compliance_hub_store()
+    original = store.list_current_page
+
+    def pager(tenant_id, **kwargs):
+        if kwargs.get("sort") == "ordinal":
+            raise RuntimeError("private-backend-detail")
+        return original(tenant_id, **kwargs)
+
+    monkeypatch.setattr(store, "list_current_page", pager)
+    data = client_get_overview()
+    lane = next(row for row in data["coverage"] if row["domain"] == "aispm")
+    assert lane["count"] == 1
+    assert lane["evidence_status"] == "unavailable"
+    assert lane["count_exact"] is False
+    assert "private-backend-detail" not in str(data)
+
+
+def test_overview_disciplines_deadline_never_claims_empty_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api import compliance_hub_store
+
+    _clear_jobs()
+    _ingest_hub_findings([{"id": "ai", "severity": "critical", "source": "mcp_scan", "finding_type": "tool_drift"}])
+    monkeypatch.setattr(compliance_hub_store, "scope_filter_deadline_seconds", lambda: 0)
+    overview = client_get_overview()
+    assert overview["headline"]["critical"] == 1
+    assert all(lane["count"] == 0 and lane["evidence_status"] == "partial" for lane in overview["coverage"])
+
+
+def test_overview_disciplines_exclude_resolved_hub_findings() -> None:
+    from agent_bom.api.compliance_hub_store import get_compliance_hub_store
+
+    _clear_jobs()
+    _ingest_hub_findings([{"id": "ai", "severity": "critical", "source": "mcp_scan", "finding_type": "tool_drift"}])
+    get_compliance_hub_store().reconcile_current_absent("default", present_canonical_ids=set(), observed_at=_recent_stamp())
+    overview = client_get_overview()
+    lane = next(row for row in overview["coverage"] if row["domain"] == "aispm")
+    assert lane["count"] == overview["headline"]["critical"] == 0
+    assert lane["evidence_status"] == "complete"
+
+
+def test_overview_preserves_impact_and_fix_from_its_authoritative_finding():
+    from agent_bom.api.routes.overview import _finding_top_risk, _rollup_from_blast_radius
+
+    evidence = {
+        "cve_id": "CVE-2023-36258",
+        "vulnerability_id": "CVE-2023-36258",
+        "severity": "critical",
+        "impact_category": "code-execution",
+        "fixed_version": "0.0.247",
+        "affected_agents": ["claims-assistant", "support-assistant"],
+        "affected_servers": ["reasoning-service"],
+    }
+    for projected in [_finding_top_risk(evidence), _rollup_from_blast_radius([evidence])["top_risks"][0]]:
+        assert projected["impact_category"] == "code-execution"
+        assert projected["fixed_version"] == "0.0.247"
+        assert projected["affected_agents"] == evidence["affected_agents"]
+        assert projected["affected_servers"] == ["reasoning-service"]
+    # No severity- or CVE-based fallback may invent an effect or a fix.
+    assert _finding_top_risk({"severity": "critical"})["impact_category"] is None
+    assert _finding_top_risk({"severity": "critical"})["fixed_version"] is None
+
+
+def test_dual_source_occurrences_reconcile_overview_pagination_and_exports():
+    from agent_bom.export.runner import iter_current_findings
+
+    _clear_jobs()
+    shared = {
+        "id": "dual-source-ai",
+        "canonical_id": "dual-source-ai",
+        "is_kev": True,
+        "title": "Untrusted tool",
+        "severity": "critical",
+        "security_domain": "aispm",
+        "source": "mcp_scan",
+        "finding_type": "tool_drift",
+    }
+    scan_only = {**shared, "id": "scan-only-ai", "canonical_id": "scan-only-ai"}
+    hub_only = {**shared, "id": "hub-only-ai", "canonical_id": "hub-only-ai"}
+    _add_done_job([], result_extra={"findings": [shared, scan_only]})
+    _ingest_hub_findings([shared, hub_only])
+    client = TestClient(app)
+    rows = []
+    cursor = None
+    first_total = None
+    for _ in range(5):
+        params = {"limit": 1, "status": "all"}
+        if cursor:
+            params["cursor"] = cursor
+        response = client.get("/v1/findings", params=params, headers=_AUTH_HEADERS)
+        assert response.status_code == 200
+        payload = response.json()
+        if first_total is None:
+            first_total = payload["total"]
+        rows.extend(payload["findings"])
+        cursor = payload.get("next_cursor")
+        if not cursor:
+            break
+    assert not cursor
+    assert first_total == len(rows) == 3
+    assert len({row["id"] for row in rows}) == 3
+    overview = client_get_overview()
+    assert overview["headline"]["critical"] == 3
+    assert overview["headline"]["kev"] == 3
+    assert client.get("/v1/posture/counts", headers=_AUTH_HEADERS).json()["kev"] == 3
+    assert next(row for row in overview["coverage"] if row["domain"] == "aispm")["count"] == 3
+    exported = list(iter_current_findings("default", status="all", page_size=1))
+    assert len(exported) == len({row["id"] for row in exported}) == 3
+
+
+def test_revision_aggregate_survives_response_expiry_without_retaining_reports(tmp_path, monkeypatch):
+    from agent_bom.api.routes import overview
+    from agent_bom.api.store import SQLiteJobStore
+    from agent_bom.api.stores import set_job_store
+
+    _clear_jobs()
+    _add_done_job(
+        [], result_extra={"findings": [{"id": "exact-occurrence", "severity": "high", "source": "sca"}], "unused_report": "x" * 1_000_000}
+    )
+    persisted = SQLiteJobStore(str(tmp_path / "jobs.db"))
+    persisted.put(_get_store().list_all(tenant_id="default")[0])
+    set_job_store(persisted)
+    monkeypatch.setattr(overview_cache, "_overview_cache_ttl", lambda: 0)
+    live = {"active_surfaces": 0}
+    monkeypatch.setattr(overview, "_runtime_snapshot", lambda *args: dict(live))
+    client = TestClient(app)
+    first = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert first.status_code == 200
+    assert overview._scan_aggregate_cache
+    assert all(entry[2] < 20_000 for entry in overview._scan_aggregate_cache.values())
+    read_jobs = persisted.list_all
+    monkeypatch.setattr(persisted, "list_all", lambda **kwargs: pytest.fail("unchanged reports hydrated after response expiry"))
+    live["active_surfaces"] = 2
+    second = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert second.status_code == 200
+    assert second.json()["finding_counts"] == first.json()["finding_counts"]
+    assert second.json()["coverage"] == first.json()["coverage"]
+    assert second.json()["domains"]["runtime"]["metric"] == 2
+    monkeypatch.setattr(persisted, "list_all", read_jobs)
+    changed = read_jobs(tenant_id="default")[0]
+    changed.result["findings"][0]["severity"] = "low"
+    persisted.put(changed)
+    third = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert third.status_code == 200
+    assert third.json()["finding_counts"]["high"] == 0
+    assert third.json()["finding_counts"]["low"] == 1
+    _clear_jobs()
+
+
+def test_scan_aggregate_cache_enforces_budget_expiry_and_tenant_keys(monkeypatch):
+    from agent_bom.api.routes import overview
+
+    overview._reset_overview_cache()
+    monkeypatch.setattr(overview_cache, "_SCAN_AGGREGATE_MAX_BYTES", 100)
+    overview._scan_aggregate_put("tenant-a|revision-1|hub-1|90", {"count": 1}, [])
+    assert overview._scan_aggregate_get("tenant-b|revision-1|hub-1|90") is None
+    overview._scan_aggregate_put("large", {"payload": "x" * 101}, [])
+    assert overview._scan_aggregate_get("large") is None
+    assert sum(entry[2] for entry in overview._scan_aggregate_cache.values()) <= 100
+    monkeypatch.setattr(overview_cache.time, "monotonic", lambda: float("inf"))
+    assert overview._scan_aggregate_get("tenant-a|revision-1|hub-1|90") is None
+    overview._reset_overview_cache()
+
+
+def test_scan_aggregate_expires_at_next_window_boundary(monkeypatch):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from agent_bom.api import time_window
+    from agent_bom.api.routes import overview
+
+    overview._reset_overview_cache()
+    monkeypatch.setattr(time_window, "default_window_days", lambda: 90)
+    now = datetime(2026, 9, 28, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    clock = [100.0]
+    monkeypatch.setattr(overview_cache, "datetime", FixedDatetime)
+    monkeypatch.setattr(overview_cache.time, "monotonic", lambda: clock[0])
+    job = SimpleNamespace(completed_at=(now - timedelta(days=90) + timedelta(seconds=2)).isoformat())
+    overview._scan_aggregate_put("boundary", {"count": 1}, [job])
+    assert overview._scan_aggregate_cache["boundary"][0] == 102.0
+    clock[0] = 101.999
+    assert overview._scan_aggregate_get("boundary") == {"count": 1}
+    clock[0] = 102.0
+    assert overview._scan_aggregate_get("boundary") is None
+    overview._reset_overview_cache()
+
+
+def test_overview_cve_metric_excludes_non_cve_findings():
+    _clear_jobs()
+    _ingest_hub_findings(
+        [
+            {"id": "config", "severity": "critical", "finding_type": "CIS_FAIL", "cve_id": "CIS-1", "is_kev": True},
+            {"id": "code", "severity": "critical", "finding_type": "SAST", "cve_id": "B105"},
+            {"id": "advisory", "severity": "high", "finding_type": "CVE", "cve_id": "CVE-2026-1234", "is_kev": True},
+            {"id": "ghsa", "severity": "high", "finding_type": "CVE", "cve_id": "GHSA-aaaa-bbbb-cccc"},
+            {
+                "id": "alias",
+                "severity": "low",
+                "finding_type": "CVE",
+                "cve_id": "GHSA-dddd-eeee-ffff",
+                "aliases": ["CVE-2026-5678"],
+            },
+        ]
+    )
+    data = client_get_overview()
+    vuln = data["domains"]["vuln"]
+    # The card counts what its drill (/findings?issue=vulnerability&domain=vuln)
+    # lists: CVE and GHSA advisories, not the CIS check or the bandit rule.
+    assert vuln["metric"] == 3
+    assert vuln["detail"]["critical"] == 0
+    assert vuln["detail"]["high"] == 2
+    assert vuln["detail"]["kev"] == 1
+    assert data["finding_counts"]["critical"] == 2
+    assert data["finding_counts"]["high"] == 2
+    assert client_get_overview()["domains"]["vuln"] == vuln
+
+
+def test_overview_cve_zero_is_unknown_when_hub_budget_is_exhausted(monkeypatch):
+    from agent_bom.api import compliance_hub_store
+
+    _clear_jobs()
+    _ingest_hub_findings(
+        [
+            {"id": "config-first", "severity": "high", "finding_type": "CIS_FAIL"},
+            {"id": "later-cve", "severity": "high", "finding_type": "CVE", "cve_id": "CVE-2026-1234"},
+        ]
+    )
+    monkeypatch.setattr(compliance_hub_store, "scope_filter_scan_budget", lambda: 1)
+    vuln = client_get_overview()["domains"]["vuln"]
+    assert vuln["metric"] == 0
+    assert vuln["count_exact"] is False
+    assert vuln["evidence_status"] == "partial"
+    assert vuln["status"] == "unknown"
+
+
+def test_job_writes_that_change_no_completed_scan_reuse_the_scan_aggregate(tmp_path, monkeypatch):
+    """Admitting a push or a job failing must not refold every retained report; the Ops counters still move."""
+    import hashlib
+
+    from agent_bom.api.server import ScanJob, ScanRequest
+    from agent_bom.api.store import SQLiteJobStore
+    from agent_bom.api.stores import set_job_store
+
+    class VersionedSQLiteJobStore(SQLiteJobStore):
+        def done_job_versions(self, tenant_id):
+            rows = self._conn.execute("SELECT job_id, data FROM jobs WHERE tenant_id = ? AND status = 'done'", (tenant_id,)).fetchall()
+            return [(str(job_id), hashlib.sha256(str(data).encode()).hexdigest()) for job_id, data in rows]
+
+    _clear_jobs()
+    _add_done_job([], result_extra={"findings": [{"id": "occurrence", "severity": "high", "source": "sca"}]})
+    persisted = VersionedSQLiteJobStore(str(tmp_path / "jobs.db"))
+    persisted.put(_get_store().list_all(tenant_id="default")[0])
+    set_job_store(persisted)
+    monkeypatch.setattr(overview_cache, "_overview_cache_ttl", lambda: 0)
+    client = TestClient(app)
+    first = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert first.status_code == 200 and first.json()["domains"]["ops"]["detail"]["failed"] == 0
+
+    read_jobs = persisted.list_all
+    stamp = "2026-09-21T00:00:00Z"
+    persisted.put(ScanJob(job_id="admitted", tenant_id="default", created_at=stamp, request=ScanRequest(), status=JobStatus.PENDING))
+    persisted.put(ScanJob(job_id="broken", tenant_id="default", created_at=stamp, request=ScanRequest(), status=JobStatus.FAILED))
+    monkeypatch.setattr(persisted, "list_all", lambda **kwargs: pytest.fail("a write that changed no completed scan refolded the reports"))
+    second = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert second.status_code == 200
+    assert second.json()["finding_counts"] == first.json()["finding_counts"]
+    assert second.json()["domains"]["ops"]["detail"]["failed"] == 1
+
+    monkeypatch.setattr(persisted, "list_all", read_jobs)
+    changed = next(job for job in read_jobs(tenant_id="default") if job.status == JobStatus.DONE)
+    changed.result["findings"][0]["severity"] = "low"
+    persisted.put(changed)
+    third = client.get("/v1/overview", headers=_AUTH_HEADERS)
+    assert third.json()["finding_counts"]["high"] == 0 and third.json()["finding_counts"]["low"] == 1
+    _clear_jobs()

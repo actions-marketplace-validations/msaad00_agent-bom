@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import agent_bom
-from agent_bom import sdk
+import agent_bom.sdk as sdk
 from agent_bom.models import AIBOMReport, Package, Severity, Vulnerability
 
 
@@ -112,12 +112,18 @@ def test_inventory_returns_counts(tmp_path):
 
 def test_diff_accepts_report_dicts():
     baseline = {
+        "generated_at": "2026-12-01T00:00:00Z",
+        "scan_run": {"outcome": "complete"},
+        "project_inventory": {"repository_context": {"scope_id": "test-project"}},
         "blast_radius": [
             {"vulnerability_id": "CVE-2026-OLD", "package": "oldpkg", "ecosystem": "pypi"},
         ],
         "agents": [],
     }
     current = {
+        "generated_at": "2026-12-02T00:00:00Z",
+        "scan_run": {"outcome": "complete"},
+        "project_inventory": {"repository_context": {"scope_id": "test-project"}},
         "blast_radius": [
             {"vulnerability_id": "CVE-2026-NEW", "package": "newpkg", "ecosystem": "pypi"},
         ],

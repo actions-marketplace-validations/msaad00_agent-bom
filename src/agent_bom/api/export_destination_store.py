@@ -9,7 +9,7 @@ the API (see :meth:`ExportDestinationRecord.to_public_dict`). The non-secret
 ``config`` (bucket/prefix/region, or url/user/database/table) is safe to return.
 
 Backends mirror the connection store: in-memory for tests, SQLite as the durable
-single-node default. Postgres (tenant RLS) is a tracked follow-up.
+single-node default, and Postgres with tenant RLS for shared deployments.
 """
 
 from __future__ import annotations
@@ -18,10 +18,13 @@ import json
 import sqlite3
 import threading
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Protocol
 
+from agent_bom.api.postgres_common import _tenant_connection
 from agent_bom.api.storage_schema import ensure_sqlite_schema_version
+from agent_bom.core.tenancy import require_explicit_tenant_id
 from agent_bom.export.destinations import SUPPORTED_EXPORT_KINDS
 
 STATUS_PENDING = "pending"
@@ -35,8 +38,8 @@ VALID_STATUSES: tuple[str, ...] = (STATUS_PENDING, STATUS_ACTIVE, STATUS_ERROR, 
 class ExportDestinationRecord:
     """One connect-once export destination for a tenant.
 
-    ``secret_encrypted`` holds the Fernet ciphertext of the destination secret
-    (the warehouse access token) — never plaintext. :meth:`to_public_dict` omits
+    ``secret_encrypted`` holds the destination secret (the warehouse access
+    token) sealed to this tenant and record id — never plaintext. :meth:`to_public_dict` omits
     it. ``config`` is non-secret and is returned in API responses.
     """
 
@@ -61,11 +64,23 @@ class ExportDestinationRecord:
         return data
 
 
+def open_destination_secret(record: ExportDestinationRecord) -> str | None:
+    """Decrypt the destination secret under its own tenant and record id; None when it has none."""
+    if not record.secret_encrypted:
+        return None
+    from agent_bom.api.stored_secrets.binding import EXPORT_DESTINATION, open_stored_secret
+
+    return open_stored_secret(record.secret_encrypted, kind=EXPORT_DESTINATION, tenant_id=record.tenant_id, record_id=record.id)
+
+
 class ExportDestinationStore(Protocol):
     """Tenant-scoped CRUD contract for export destinations."""
 
+    def record_run(
+        self, observed: ExportDestinationRecord, *, tenant_id: str, status: str, detail: str, run_status: str, completed_at: str
+    ) -> bool: ...
     def init_schema(self) -> None: ...
-    def put(self, record: ExportDestinationRecord) -> None: ...
+    def put(self, record: ExportDestinationRecord, *, tenant_id: str) -> None: ...
     def get(self, tenant_id: str, destination_id: str) -> ExportDestinationRecord | None: ...
     def list_for_tenant(self, tenant_id: str) -> list[ExportDestinationRecord]: ...
     def delete(self, tenant_id: str, destination_id: str) -> bool: ...
@@ -76,7 +91,15 @@ def is_supported_kind(kind: str) -> bool:
 
 
 def _copy(record: ExportDestinationRecord) -> ExportDestinationRecord:
-    return replace(record, config=dict(record.config))
+    return replace(record, config=deepcopy(record.config))
+
+
+def destination_write_tenant(record: ExportDestinationRecord, tenant_id: str) -> str:
+    """Require the record owner to match the tenant authorized by its caller."""
+    tenant = require_explicit_tenant_id(tenant_id)
+    if record.tenant_id != tenant:
+        raise ValueError("Export destination tenant does not match the authorized tenant")
+    return tenant
 
 
 def _decode_config(raw: Any) -> dict[str, Any]:
@@ -133,28 +156,51 @@ class InMemoryExportDestinationStore:
     def init_schema(self) -> None:
         """No-op: the in-memory backend has no persistent schema."""
 
-    def put(self, record: ExportDestinationRecord) -> None:
+    def put(self, record: ExportDestinationRecord, *, tenant_id: str) -> None:
+        tenant = destination_write_tenant(record, tenant_id)
         with self._lock:
+            previous = self._rows.get(record.id)
+            if previous is not None and previous.tenant_id != tenant:
+                raise ValueError("Export destination identity belongs to a different tenant")
             self._rows[record.id] = _copy(record)
 
     def get(self, tenant_id: str, destination_id: str) -> ExportDestinationRecord | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
             record = self._rows.get(destination_id)
-            if record is None or record.tenant_id != tenant_id:
+            if record is None or record.tenant_id != tenant:
                 return None
             return _copy(record)
 
     def list_for_tenant(self, tenant_id: str) -> list[ExportDestinationRecord]:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
-            records = [_copy(r) for r in self._rows.values() if r.tenant_id == tenant_id]
+            records = [_copy(r) for r in self._rows.values() if r.tenant_id == tenant]
         return sorted(records, key=lambda r: (r.created_at, r.id))
 
     def delete(self, tenant_id: str, destination_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
         with self._lock:
             record = self._rows.get(destination_id)
-            if record is None or record.tenant_id != tenant_id:
+            if record is None or record.tenant_id != tenant:
                 return False
             del self._rows[destination_id]
+            return True
+
+    def record_run(
+        self, observed: ExportDestinationRecord, *, tenant_id: str, status: str, detail: str, run_status: str, completed_at: str
+    ) -> bool:
+        """Update only outcomes of an unchanged destination; never insert."""
+        tenant = destination_write_tenant(observed, tenant_id)
+        with self._lock:
+            current = self._rows.get(observed.id)
+            if current is None or current.tenant_id != tenant or not _same_destination_revision(current, observed):
+                return False
+            if current.last_run_at and current.last_run_at > completed_at:
+                return False
+            self._rows[observed.id] = replace(
+                current, status=status, status_detail=detail, last_run_status=run_status, last_run_at=completed_at
+            )
             return True
 
 
@@ -192,9 +238,15 @@ class SQLiteExportDestinationStore:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_export_dest_tenant ON export_destinations(tenant_id, created_at)")
         self._conn.commit()
 
-    def put(self, record: ExportDestinationRecord) -> None:
-        self._conn.execute(
-            f"INSERT OR REPLACE INTO export_destinations ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' for _ in _COLUMNS)})",
+    def put(self, record: ExportDestinationRecord, *, tenant_id: str) -> None:
+        destination_write_tenant(record, tenant_id)
+        cursor = self._conn.execute(
+            f"INSERT INTO export_destinations ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' for _ in _COLUMNS)}) "  # nosec B608 — columns are static and values are bound parameters
+            "ON CONFLICT (id) DO UPDATE SET tenant_id=excluded.tenant_id, kind=excluded.kind, "
+            "display_name=excluded.display_name, config=excluded.config, secret_encrypted=excluded.secret_encrypted, "
+            "status=excluded.status, status_detail=excluded.status_detail, created_at=excluded.created_at, "
+            "updated_at=excluded.updated_at, last_run_at=excluded.last_run_at, last_run_status=excluded.last_run_status "
+            "WHERE export_destinations.tenant_id=excluded.tenant_id",
             (
                 record.id,
                 record.tenant_id,
@@ -211,28 +263,140 @@ class SQLiteExportDestinationStore:
             ),
         )
         self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError("Export destination identity belongs to a different tenant")
 
     def get(self, tenant_id: str, destination_id: str) -> ExportDestinationRecord | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         row = self._conn.execute(
             f"{_SELECT} WHERE tenant_id = ? AND id = ?",
-            (tenant_id, destination_id),
+            (tenant, destination_id),
         ).fetchone()
         return _row_to_record(row) if row else None
 
     def list_for_tenant(self, tenant_id: str) -> list[ExportDestinationRecord]:
+        tenant = require_explicit_tenant_id(tenant_id)
         rows = self._conn.execute(
             f"{_SELECT} WHERE tenant_id = ? ORDER BY created_at, id",
-            (tenant_id,),
+            (tenant,),
         ).fetchall()
         return [_row_to_record(row) for row in rows]
 
     def delete(self, tenant_id: str, destination_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
         cursor = self._conn.execute(
             "DELETE FROM export_destinations WHERE tenant_id = ? AND id = ?",
-            (tenant_id, destination_id),
+            (tenant, destination_id),
         )
         self._conn.commit()
-        return cursor.rowcount > 0
+        return bool(cursor.rowcount > 0)
+
+    def record_run(
+        self, observed: ExportDestinationRecord, *, tenant_id: str, status: str, detail: str, run_status: str, completed_at: str
+    ) -> bool:
+        tenant = destination_write_tenant(observed, tenant_id)
+        cursor = self._conn.execute(
+            "UPDATE export_destinations SET status=?, status_detail=?, last_run_status=?, last_run_at=? "
+            "WHERE tenant_id=? AND id=? AND created_at=? AND updated_at=? "
+            "AND (last_run_at IS NULL OR last_run_at<=?)",
+            (status, detail, run_status, completed_at, tenant, observed.id, observed.created_at, observed.updated_at, completed_at),
+        )
+        self._conn.commit()
+        return bool(cursor.rowcount == 1)
+
+
+class PostgresExportDestinationStore:
+    """Durable shared destinations; tenant context and SQL predicates both apply."""
+
+    def __init__(self, pool: Any = None) -> None:
+        from agent_bom.api.postgres_common import _get_pool
+
+        self._pool = pool or _get_pool()
+        self.init_schema()
+
+    def init_schema(self) -> None:
+        from agent_bom.api.postgres_common import _ensure_tenant_rls
+        from agent_bom.api.storage_schema import ensure_postgres_schema_version
+
+        with self._pool.connection() as conn:
+            if not ensure_postgres_schema_version(conn, "export_destinations"):
+                return
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS export_destinations ("
+                "id TEXT NOT NULL, tenant_id TEXT NOT NULL, kind TEXT NOT NULL, "
+                "display_name TEXT NOT NULL, config JSONB NOT NULL DEFAULT '{}'::jsonb, "
+                "secret_encrypted TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', "
+                "status_detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                "last_run_at TEXT, last_run_status TEXT, PRIMARY KEY (tenant_id, id))"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_export_dest_tenant ON export_destinations(tenant_id, created_at)")
+            _ensure_tenant_rls(conn, "export_destinations", "tenant_id")
+            conn.commit()
+
+    def put(self, record: ExportDestinationRecord, *, tenant_id: str) -> None:
+        destination_write_tenant(record, tenant_id)
+        with _tenant_connection(self._pool) as conn:
+            conn.execute(
+                "INSERT INTO export_destinations (id, tenant_id, kind, display_name, config, secret_encrypted, "
+                "status, status_detail, created_at, updated_at, last_run_at, last_run_status) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (tenant_id, id) DO UPDATE SET kind=excluded.kind, display_name=excluded.display_name, "
+                "config=excluded.config, secret_encrypted=excluded.secret_encrypted, status=excluded.status, "
+                "status_detail=excluded.status_detail, created_at=excluded.created_at, updated_at=excluded.updated_at, "
+                "last_run_at=excluded.last_run_at, last_run_status=excluded.last_run_status",
+                (
+                    record.id,
+                    record.tenant_id,
+                    record.kind,
+                    record.display_name,
+                    json.dumps(record.config),
+                    record.secret_encrypted,
+                    record.status,
+                    record.status_detail,
+                    record.created_at,
+                    record.updated_at,
+                    record.last_run_at,
+                    record.last_run_status,
+                ),
+            )
+            conn.commit()
+
+    def get(self, tenant_id: str, destination_id: str) -> ExportDestinationRecord | None:
+        tenant = require_explicit_tenant_id(tenant_id)
+        with _tenant_connection(self._pool) as conn:
+            row = conn.execute(f"{_SELECT} WHERE tenant_id = %s AND id = %s", (tenant, destination_id)).fetchone()
+        return _row_to_record(row) if row else None
+
+    def list_for_tenant(self, tenant_id: str) -> list[ExportDestinationRecord]:
+        tenant = require_explicit_tenant_id(tenant_id)
+        with _tenant_connection(self._pool) as conn:
+            rows = conn.execute(f"{_SELECT} WHERE tenant_id = %s ORDER BY created_at, id", (tenant,)).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def delete(self, tenant_id: str, destination_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
+        with _tenant_connection(self._pool) as conn:
+            deleted = conn.execute("DELETE FROM export_destinations WHERE tenant_id = %s AND id = %s", (tenant, destination_id))
+            conn.commit()
+            return bool(deleted.rowcount > 0)
+
+    def record_run(
+        self, observed: ExportDestinationRecord, *, tenant_id: str, status: str, detail: str, run_status: str, completed_at: str
+    ) -> bool:
+        tenant = destination_write_tenant(observed, tenant_id)
+        with _tenant_connection(self._pool) as conn:
+            cursor = conn.execute(
+                "UPDATE export_destinations SET status=%s, status_detail=%s, last_run_status=%s, last_run_at=%s "
+                "WHERE tenant_id=%s AND id=%s AND created_at=%s AND updated_at=%s "
+                "AND (last_run_at IS NULL OR last_run_at<=%s)",
+                (status, detail, run_status, completed_at, tenant, observed.id, observed.created_at, observed.updated_at, completed_at),
+            )
+            conn.commit()
+            return bool(cursor.rowcount == 1)
+
+
+def _same_destination_revision(current: ExportDestinationRecord, observed: ExportDestinationRecord) -> bool:
+    return current.created_at == observed.created_at and current.updated_at == observed.updated_at
 
 
 _DESTINATION_STORE: ExportDestinationStore | None = None
@@ -249,9 +413,9 @@ def get_export_destination_store() -> ExportDestinationStore:
     selection = resolve_backend(mode="env")
     if selection.backend is BackendKind.SQLITE and selection.sqlite_path:
         _DESTINATION_STORE = SQLiteExportDestinationStore(selection.sqlite_path)
+    elif selection.backend is BackendKind.POSTGRES:
+        _DESTINATION_STORE = PostgresExportDestinationStore()
     else:
-        # Postgres backend is a tracked follow-up; fall back to in-memory so the
-        # slice never silently persists to the wrong tier.
         _DESTINATION_STORE = InMemoryExportDestinationStore()
     return _DESTINATION_STORE
 

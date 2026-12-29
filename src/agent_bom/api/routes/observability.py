@@ -1,584 +1,136 @@
-"""Observability and data ingestion API routes.
-
-Endpoints:
-    POST /v1/traces                          ingest OpenTelemetry traces
-    POST /v1/traces/attack-paths             per-span trace -> attack-path join
-    GET  /v1/traces/connectors               list native trace-pull connectors
-    POST /v1/traces/connectors/{provider}/pull  pull + correlate Langfuse/LangSmith traces
-    POST /v1/results/push                    receive pushed scan results from CLI
-    POST /v1/ocsf/ingest                     receive OCSF interoperability events
-"""
+"""Tenant-scoped observability and evidence ingestion routes; see generated OpenAPI."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import uuid
 from collections import defaultdict
-from copy import deepcopy
-from datetime import datetime, timezone
-from typing import Any, cast
+from functools import partial
+from importlib import import_module
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 from starlette.responses import Response
 
+from agent_bom.api import findings_first_page_prewarm
+from agent_bom.api.current_graph_builds import schedule_current_rebuild
 from agent_bom.api.demo_refresh import demo_daily_evidence_dependency
+from agent_bom.api.exec_read_prewarm import schedule_exec_prewarm
+from agent_bom.api.experimental_gate import require_experimental
+from agent_bom.api.hub_ingest import ingest_runtime_findings
+from agent_bom.api.idempotency_store import (
+    IdempotencyConflictError,
+    IdempotencyReservationHeartbeat,
+    deterministic_batch_id,
+    idempotency_owner_token,
+    idempotency_request_fingerprint,
+    idempotency_reservation_lease_seconds,
+)
+from agent_bom.api.managed_trace_pull import managed_trace_pull
 from agent_bom.api.models import JobStatus, PushPayload, ScanJob, ScanRequest
+from agent_bom.api.observability_costs import _render_prometheus_metrics
+from agent_bom.api.observability_events import (
+    _dep,
+    _extract_ocsf_events,
+    _finish_ocsf_ingest,
+    _logger,
+    _normalize_ocsf_event,
+    _now,
+    _persist_runtime_observations,
+    _tenant_id,
+)
+from agent_bom.api.observability_push_receipts import (
+    _prepare_push_endpoint,
+    _pushed_job_has_persisted_graph,
+    _pushed_job_receipt,
+    _release_push_idempotency_claim,
+)
+from agent_bom.api.observability_trace_read import (
+    _blast_radius_views_for_tenant,
+    _build_trace_explorer_payload_sync,
+    _ingest_traces_sync,
+    _nhi_by_credential_for_tenant,
+    _screen_content_enabled,
+    _screen_trace_content_events,
+    _trace_explorer_payload_for_tenant,
+)
 from agent_bom.api.pipeline import _persist_graph_snapshot
-from agent_bom.api.runtime_event_store import (
-    RuntimeObservationRecord,
-    get_runtime_event_store,
-    sanitize_runtime_metadata,
+from agent_bom.api.push_cohort_receive import receive_cohort_push
+from agent_bom.api.push_evidence import audit_push_admission
+from agent_bom.api.push_evidence import normalize_pushed_report as _normalize_pushed_report
+from agent_bom.api.push_ingest import RequestPushLease, accepted_push_receipt, admit_pushed_job, push_ingest_mode
+from agent_bom.api.push_ingest_worker import (
+    _graph_snapshot_exists,
+    _record_push_trend,
+    admitted_push_result,
+    register_push_commit_listener,
 )
-from agent_bom.api.stores import _get_analytics_store, _get_fleet_store, _get_store
-from agent_bom.api.tenancy import require_request_tenant_id
+from agent_bom.api.push_receive import (
+    PUSH_ACCEPTED_RESPONSES,
+    PUSH_REQUEST_BODY_OPENAPI,
+    accepted_response,
+    committed_push_response,
+    in_flight_response,
+    parse_push_payload,
+    push_status_receipt,
+)
+from agent_bom.api.read_models import documented, observability
+from agent_bom.api.routes.observability_finops import router as finops_router
+from agent_bom.api.runtime_event_store import get_runtime_event_store
+from agent_bom.api.stores import _get_graph_store, _get_idempotency_store, _get_store
 from agent_bom.api.tenant_quota import enforce_retained_jobs_quota, tenant_quota_guard
-from agent_bom.canonical_ids import canonical_id
+from agent_bom.api.trace_collection.routes import router as trace_collection_router
+from agent_bom.api.trace_connection_broker import public_connections, pull_credentials
 from agent_bom.config import API_MAX_OCSF_INGEST_EVENTS
-from agent_bom.graph.severity import ocsf_to_severity
-from agent_bom.mcp_blocklist import sanitize_security_intelligence_entry
 from agent_bom.rbac import require_authenticated_permission
-from agent_bom.security import (
-    sanitize_command_args,
-    sanitize_env_vars,
-    sanitize_error,
-    sanitize_security_warnings,
-    sanitize_sensitive_payload,
-    sanitize_text,
-    sanitize_url,
-)
+from agent_bom.security import sanitize_error, sanitize_text
+
+_MAX_RUNTIME_OFFSET = 1_000_000_000
+
+
+# Every committed push (synchronous or worker-run) warms the exec reads.
+
+
+def schedule_current_graph_rebuild(tenant_id: str) -> bool:
+    """Start the tenant's current-graph rebuild at commit, ahead of the exec warm-up."""
+    return schedule_current_rebuild(_get_graph_store(), tenant_id)
+
+
+register_push_commit_listener(schedule_current_graph_rebuild)
+register_push_commit_listener(schedule_exec_prewarm)
+register_push_commit_listener(findings_first_page_prewarm.schedule)
 
 router = APIRouter(dependencies=[Depends(demo_daily_evidence_dependency)])
+
+
+router.include_router(
+    trace_collection_router,
+    dependencies=[cast(Any, require_authenticated_permission("runtime_ingest")), require_experimental("traces")],
+)
+
+
 infra_router = APIRouter()
-_logger = logging.getLogger(__name__)
 
 
-def _dep(permission: str) -> Any:
-    return cast(Any, require_authenticated_permission(permission))
+_RUNTIME_READ: dict[str, Any] = {"tags": ["runtime", "observability"], "dependencies": [require_authenticated_permission("read")]}
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _tenant_id(request: Request) -> str:
-    return require_request_tenant_id(request)
+_CONNECTOR_READ: dict[str, Any] = {
+    "tags": ["observability", "connectors"],
+    "dependencies": [require_authenticated_permission("read"), require_experimental("traces")],
+}
 
 
 def _triggered_by(request: Request) -> str:
     return getattr(request.state, "api_key_name", "") or getattr(request.state, "auth_method", "") or "push"
 
 
-def _normalize_pushed_report(body: PushPayload, *, fallback_scan_id: str) -> dict:
-    """Coerce pushed payloads onto the canonical scan report contract.
-
-    The main scan pipeline emits `blast_radius` and agent `type`, while some
-    push clients still send `blast_radii` and `agent_type`. Normalizing here
-    keeps graph persistence, UI pages, and downstream exporters aligned.
-    """
-    report = body.model_dump()
-    blast_radius = deepcopy(report.get("blast_radius") or report.get("blast_radii") or [])
-    report["blast_radius"] = blast_radius
-    if "blast_radii" not in report:
-        report["blast_radii"] = deepcopy(blast_radius)
-    report["scan_id"] = str(report.get("scan_id") or fallback_scan_id)
-
-    normalized_agents: list[dict] = []
-    for raw_agent in report.get("agents", []):
-        agent = dict(raw_agent)
-        agent_type = str(agent.get("type") or agent.get("agent_type") or "").strip()
-        if agent_type:
-            agent["type"] = agent_type
-            agent["agent_type"] = agent_type
-        sanitized_servers: list[dict] = []
-        for raw_server in agent.get("mcp_servers", []) or agent.get("servers", []) or []:
-            if not isinstance(raw_server, dict):
-                continue
-            server = dict(raw_server)
-            server["command"] = sanitize_text(server.get("command", ""), max_len=200)
-            server["args"] = sanitize_command_args(list(server.get("args", []) or []))
-            server["url"] = sanitize_url(str(server.get("url") or "")) if server.get("url") else None
-            server["env"] = sanitize_env_vars(dict(server.get("env", {}) or {}))
-            server["security_warnings"] = sanitize_security_warnings(list(server.get("security_warnings", []) or []))
-            server["security_intelligence"] = [
-                sanitize_security_intelligence_entry(item)
-                for item in (server.get("security_intelligence", []) or [])
-                if isinstance(item, dict)
-            ]
-            sanitized_servers.append(server)
-        if "mcp_servers" in agent:
-            agent["mcp_servers"] = sanitized_servers
-        elif sanitized_servers:
-            agent["servers"] = sanitized_servers
-        normalized_agents.append(agent)
-    report["agents"] = normalized_agents
-    from agent_bom.evidence.scan_run import ScanIssue, ScanOutcome, ScanRun, ScanScope, ScanScopeStatus
-
-    raw_scan_run_value = report.get("scan_run")
-    raw_scan_run: dict[str, Any] = raw_scan_run_value if isinstance(raw_scan_run_value, dict) else {}
-    issues: list[ScanIssue] = []
-    for raw_issue in raw_scan_run.get("issues", []) or []:
-        if not isinstance(raw_issue, dict):
-            continue
-        issues.append(
-            ScanIssue(
-                code=str(raw_issue.get("code") or "scan_issue"),
-                stage=str(raw_issue.get("stage") or "scan"),
-                source=str(raw_issue.get("source") or "push"),
-                message=str(raw_issue.get("message") or "Scan execution issue"),
-                severity="error" if raw_issue.get("severity") == "error" else "warning",
-                affects_coverage=bool(raw_issue.get("affects_coverage", True)),
-            )
-        )
-    existing_messages = {issue.message for issue in issues}
-    for warning in report.get("warnings", []) or []:
-        if isinstance(warning, dict):
-            message = str(warning.get("message") or warning.get("detail") or "Scan warning")
-        else:
-            message = str(warning)
-        issue = ScanIssue(
-            code="legacy_scan_warning",
-            stage="scan",
-            source="push",
-            message=message,
-            affects_coverage=True,
-        )
-        if issue.message not in existing_messages:
-            issues.append(issue)
-            existing_messages.add(issue.message)
-    raw_outcome = str(raw_scan_run.get("outcome") or "complete")
-    outcome = ScanOutcome(raw_outcome)
-    scopes: list[ScanScope] = []
-    for raw_scope in raw_scan_run.get("scopes", []) or []:
-        if not isinstance(raw_scope, dict):
-            continue
-        scopes.append(
-            ScanScope(
-                name=str(raw_scope.get("name") or "unknown"),
-                status=ScanScopeStatus(str(raw_scope.get("status") or "skipped")),
-                requested=bool(raw_scope.get("requested", True)),
-                item_count=raw_scope.get("item_count") if isinstance(raw_scope.get("item_count"), int) else None,
-                message=str(raw_scope.get("message") or ""),
-            )
-        )
-    scan_run = ScanRun(outcome=outcome, issues=issues, scopes=scopes)
-    report["scan_run"] = {**raw_scan_run, **scan_run.to_dict()}
-    report["warnings"] = scan_run.warnings
-    return report
-
-
-def _extract_ocsf_events(body: dict | list[dict]) -> list[dict]:
-    if isinstance(body, list):
-        events = body
-    elif isinstance(body, dict):
-        if isinstance(body.get("events"), list):
-            events = body["events"]
-        elif "class_uid" in body or "class_name" in body:
-            events = [body]
-        else:
-            raise ValueError("OCSF ingest expects a single event, a list of events, or an object with an 'events' array")
-    else:
-        raise ValueError("OCSF ingest payload must be an object or array")
-
-    normalized_events = [event for event in events if isinstance(event, dict)]
-    if len(normalized_events) != len(events):
-        raise ValueError("OCSF ingest events must be JSON objects")
-    return normalized_events
-
-
-def _slug(value: str) -> str:
-    return "_".join(part for part in value.lower().replace("/", " ").replace("-", " ").split() if part)
-
-
-def _ocsf_timestamp(value: object) -> str:
-    if isinstance(value, (int, float)):
-        seconds = float(value)
-        if seconds > 1_000_000_000_000:
-            seconds /= 1000.0
-        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
-    if isinstance(value, str) and value.strip().isdigit():
-        return _ocsf_timestamp(int(value.strip()))
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return _now()
-
-
-def _resource_name(event: dict) -> str:
-    resources = event.get("resources")
-    if isinstance(resources, list):
-        for resource in resources:
-            if isinstance(resource, dict) and str(resource.get("name", "")).strip():
-                return str(resource["name"]).strip()
-    for key in ("resource", "tool_name", "tool"):
-        candidate = str(event.get(key, "")).strip()
-        if candidate:
-            return candidate
-    return ""
-
-
-def _ocsf_finding_message(event: dict) -> str:
-    if message := str(event.get("message", "")).strip():
-        return message
-    finding_info = event.get("finding_info")
-    if isinstance(finding_info, dict):
-        for key in ("title", "desc", "uid"):
-            candidate = str(finding_info.get(key, "")).strip()
-            if candidate:
-                return candidate
-    return str(event.get("class_name", "OCSF event")).strip() or "OCSF event"
-
-
-def _ocsf_finding_detector(event: dict) -> str:
-    finding_info = event.get("finding_info")
-    if isinstance(finding_info, dict):
-        analytic = finding_info.get("analytic")
-        if isinstance(analytic, dict):
-            for key in ("uid", "name", "type"):
-                candidate = str(analytic.get(key, "")).strip()
-                if candidate:
-                    return candidate
-        types = finding_info.get("types")
-        if isinstance(types, list):
-            for item in types:
-                candidate = str(item).strip()
-                if candidate:
-                    return candidate
-        if uid := str(finding_info.get("uid", "")).strip():
-            return uid
-    return _slug(str(event.get("class_name", "ocsf_event")).strip() or "ocsf_event")
-
-
-def _normalize_ocsf_event(event: dict, *, tenant_id: str) -> dict:
-    class_name = str(event.get("class_name", "")).strip() or "OCSF Event"
-    class_uid = event.get("class_uid")
-    class_slug = _slug(class_name) or "ocsf_event"
-    source_meta = event.get("metadata")
-    metadata_uid = ""
-    source_id = ""
-    if isinstance(source_meta, dict):
-        product = source_meta.get("product")
-        if isinstance(product, dict):
-            source_id = str(product.get("name", "")).strip()
-            if not source_id:
-                source_id = str(product.get("vendor_name", "")).strip()
-        if not source_id:
-            source_id = str(source_meta.get("log_name", "")).strip()
-        metadata_uid = str(source_meta.get("uid", "")).strip()
-    event_id = ""
-    finding_info = event.get("finding_info")
-    if isinstance(finding_info, dict):
-        event_id = str(finding_info.get("uid", "")).strip()
-    if not event_id:
-        event_id = metadata_uid
-    severity = str(event.get("severity", "")).strip().lower()
-    if not severity:
-        try:
-            severity = ocsf_to_severity(int(event.get("severity_id", 0)))
-        except Exception:
-            severity = "unknown"
-    event_timestamp = _ocsf_timestamp(event.get("time") or event.get("start_time") or event.get("event_time"))
-    detector = _ocsf_finding_detector(event)
-    tool_name = _resource_name(event)
-    message = _ocsf_finding_message(event)
-    if not event_id:
-        # Deterministic content-derived ID so retries of an id-less OCSF event
-        # collapse on the runtime observation PK (tenant_id, observation_id)
-        # instead of leaking a fresh uuid4 per ingest (audit item J).
-        event_id = canonical_id(
-            "ocsf_event",
-            tenant_id,
-            source_id,
-            event_timestamp,
-            class_uid,
-            class_name,
-            detector,
-            tool_name,
-            message,
-        )
-    normalized = {
-        "event_id": event_id,
-        "event_timestamp": event_timestamp,
-        "tenant_id": tenant_id,
-        "event_type": f"ocsf_{class_slug}",
-        "detector": detector,
-        "severity": severity or "unknown",
-        "tool_name": tool_name,
-        "message": message,
-        "agent_name": "",
-        "session_id": "",
-        "trace_id": "",
-        "request_id": "",
-        "source_id": source_id,
-        "ocsf_class_uid": class_uid,
-        "ocsf_class_name": class_name,
-    }
-    observables = event.get("observables")
-    if isinstance(observables, list):
-        for observable in observables:
-            if isinstance(observable, dict):
-                trace_id = str(observable.get("trace_id", "")).strip()
-                if trace_id:
-                    normalized["trace_id"] = trace_id
-                    break
-    return normalized
-
-
-def _bounded(value: object, *, max_len: int = 200) -> str:
-    return sanitize_text(value, max_len=max_len)
-
-
-def _event_session_id(payload: dict[str, Any]) -> str:
-    for key in ("session_id", "trace_id", "request_id"):
-        value = str(payload.get(key) or "").strip()
-        if value:
-            return _bounded(value)
-    return f"runtime-{uuid.uuid4()}"
-
-
-def _runtime_observation_from_event(event: dict[str, Any], *, tenant_id: str, source: str = "api") -> RuntimeObservationRecord:
-    observed_at = str(event.get("event_timestamp") or event.get("observed_at") or event.get("timestamp") or _now())
-    event_id = str(event.get("event_id") or event.get("observation_id") or "").strip()
-    if not event_id:
-        # Deterministic content-derived ID so a retried id-less runtime event
-        # dedups on the observation PK instead of leaking uuid4 (audit item J).
-        event_id = canonical_id(
-            "runtime_event",
-            tenant_id,
-            event.get("source_id") or event.get("source") or source,
-            event.get("session_id") or event.get("trace_id") or event.get("request_id") or "",
-            observed_at,
-            event.get("event_type") or event.get("type") or "runtime_event",
-            event.get("tool_name") or event.get("tool") or "",
-            event.get("message") or event.get("reason") or event.get("decision") or "",
-        )
-    summary: dict[str, Any] = {}
-    for key in ("message", "reason", "decision", "risk", "policy", "blocked"):
-        if key in event:
-            summary[key] = sanitize_sensitive_payload(event[key], key=key, max_str_len=500)
-    metadata_source = event.get("metadata") if isinstance(event.get("metadata"), dict) else event
-    return RuntimeObservationRecord(
-        tenant_id=tenant_id,
-        observation_id=_bounded(event_id),
-        session_id=_event_session_id(event),
-        observed_at=_bounded(observed_at, max_len=80),
-        source=_bounded(event.get("source_id") or event.get("source") or source, max_len=120),
-        surface=_bounded(event.get("surface") or "runtime", max_len=80),
-        event_type=_bounded(event.get("event_type") or event.get("type") or "runtime_event", max_len=120),
-        severity=_bounded(str(event.get("severity") or "unknown").lower(), max_len=40),
-        verdict=_bounded(event.get("verdict") or event.get("action_taken") or event.get("decision") or "observed", max_len=80),
-        tool_name=_bounded(event.get("tool_name") or event.get("tool") or "", max_len=200),
-        agent_name=_bounded(event.get("agent_name") or event.get("agent_id") or "", max_len=200),
-        trace_id=_bounded(event.get("trace_id") or "", max_len=200),
-        span_id=_bounded(event.get("span_id") or "", max_len=200),
-        request_id=_bounded(event.get("request_id") or "", max_len=200),
-        summary=sanitize_runtime_metadata(summary),
-        metadata=sanitize_runtime_metadata(metadata_source),
-    )
-
-
-def _persist_runtime_observations(events: list[dict[str, Any]], *, tenant_id: str, source: str = "api") -> int:
-    if not events:
-        return 0
-    store = get_runtime_event_store()
-    records = [_runtime_observation_from_event(event, tenant_id=tenant_id, source=source) for event in events]
-    persisted = store.put_observations_batch(records)
-    # Opt-in runtime emitter plugins receive a redacted routing envelope per
-    # persisted observation (off by default; see plugin_activation). Never lets
-    # a third-party emitter failure affect the persisted ingest result.
-    from agent_bom.plugin_activation import fan_out_runtime_event, runtime_emitter_activation_enabled
-
-    if runtime_emitter_activation_enabled():
-        for record in records:
-            fan_out_runtime_event(record)
-    return persisted
-
-
-def _finish_ocsf_ingest(normalized_events: list[dict[str, Any]], *, tenant_id: str) -> None:
-    try:
-        if normalized_events:
-            _get_analytics_store().record_events(normalized_events, tenant_id=tenant_id)
-    except Exception as exc:  # noqa: BLE001
-        _logger.warning("OCSF analytics ingest skipped: %s", sanitize_text(exc))
-    _persist_runtime_observations(normalized_events, tenant_id=tenant_id, source="ocsf")
-
-
-# OTel attribute keys carrying the chargeback/showback allocation (#2925).
-# ``agent.cost_center`` / ``gen_ai.cost_center`` name the budget unit; any
-# ``allocation.tag.<name>`` attribute becomes a freeform showback tag.
-_COST_CENTER_KEYS = ("agent.cost_center", "gen_ai.cost_center", "cost_center")
-_ALLOCATION_TAG_PREFIX = "allocation.tag."
-_MAX_ALLOCATION_TAGS = 16
-
-
-def _attr_str(attr_value: Any) -> str:
-    if not isinstance(attr_value, dict):
-        return ""
-    return str(attr_value.get("stringValue") or attr_value.get("intValue") or attr_value.get("doubleValue") or "").strip()
-
-
-def _allocation_for_spans(body: dict) -> dict[str, tuple[str, dict[str, str]]]:
-    """Map ``trace_id:span_id`` -> (cost_center, allocation_tags) from OTLP attrs.
-
-    Span-level attributes win over resource-level ones, so a per-call override
-    beats a service-wide default. Tolerant of any non-OTLP shape (returns {}).
-    """
-    out: dict[str, tuple[str, dict[str, str]]] = {}
-    try:
-        resource_spans = body.get("resourceSpans") if isinstance(body, dict) else None
-        if not isinstance(resource_spans, list):
-            return out
-        for rs in resource_spans:
-            res_cc, res_tags = _read_allocation_attrs(rs.get("resource", {}).get("attributes", []) if isinstance(rs, dict) else [])
-            for ss in rs.get("scopeSpans", []) if isinstance(rs, dict) else []:
-                for span in ss.get("spans", []) if isinstance(ss, dict) else []:
-                    if not isinstance(span, dict):
-                        continue
-                    span_cc, span_tags = _read_allocation_attrs(span.get("attributes", []))
-                    merged_tags = {**res_tags, **span_tags}
-                    cost_center = span_cc or res_cc
-                    call_id = f"{span.get('traceId', '')}:{span.get('spanId', '')}"
-                    out[call_id] = (cost_center, merged_tags)
-    except Exception:  # noqa: BLE001
-        return {}
-    return out
-
-
-def _read_allocation_attrs(attributes: Any) -> tuple[str, dict[str, str]]:
-    cost_center = ""
-    tags: dict[str, str] = {}
-    if not isinstance(attributes, list):
-        return cost_center, tags
-    for attr in attributes:
-        if not isinstance(attr, dict):
-            continue
-        key = str(attr.get("key", "")).strip()
-        value = _attr_str(attr.get("value", {}))
-        if not key or not value:
-            continue
-        if key in _COST_CENTER_KEYS and not cost_center:
-            cost_center = _bounded(value, max_len=120)
-        elif key.startswith(_ALLOCATION_TAG_PREFIX) and len(tags) < _MAX_ALLOCATION_TAGS:
-            tag_name = _bounded(key[len(_ALLOCATION_TAG_PREFIX) :], max_len=60)
-            if tag_name:
-                tags[tag_name] = _bounded(value, max_len=120)
-    return cost_center, tags
-
-
-def _persist_llm_costs(body: dict, *, tenant_id: str) -> dict[str, Any]:
-    """Price GenAI spans in an OTLP payload and persist per-call cost records.
-
-    Token counts come from OTel GenAI semantic conventions; cost is the open
-    price model in agent_bom.cost_model. Chargeback allocation (cost_center +
-    allocation tags) is read from span/resource attributes. Failures never
-    block trace ingest.
-    """
-    try:
-        from agent_bom.api.cost_store import LLMCostRecord, get_cost_store
-        from agent_bom.cost_model import compute_cost_usd, is_priced
-        from agent_bom.otel_ingest import parse_ml_api_spans
-
-        calls = parse_ml_api_spans(body)
-    except Exception:  # noqa: BLE001
-        _logger.warning("LLM cost ingest skipped", exc_info=False)
-        return {"calls": 0, "cost_usd": 0.0}
-
-    allocation = _allocation_for_spans(body)
-    store = get_cost_store()
-    total = 0.0
-    observed = _now()
-    for call in calls:
-        cost = compute_cost_usd(call.provider, call.model_name, call.input_tokens, call.output_tokens)
-        total += cost
-        agent = _bounded(getattr(call, "agent", "") or "", max_len=120)
-        call_id = f"{call.trace_id}:{call.span_id}"
-        cost_center, allocation_tags = allocation.get(call_id, ("", {}))
-        store.record_cost(
-            LLMCostRecord(
-                tenant_id=tenant_id,
-                call_id=call_id,
-                agent=agent,
-                session_id=call.trace_id,
-                provider=_bounded(call.provider, max_len=60),
-                model=_bounded(call.model_name, max_len=120),
-                input_tokens=max(0, int(call.input_tokens)),
-                output_tokens=max(0, int(call.output_tokens)),
-                cost_usd=cost,
-                priced=is_priced(call.provider, call.model_name),
-                observed_at=observed,
-                cost_center=cost_center,
-                allocation_tags=allocation_tags,
-            )
-        )
-    return {"calls": len(calls), "cost_usd": round(total, 6)}
-
-
-def _screen_content_enabled(explicit: bool | None) -> bool:
-    """Resolve whether opt-in trace-content screening runs for this request.
-
-    Off by default and preserves the metadata-only privacy posture: content is
-    only screened when the request explicitly opts in, or the deployment set the
-    ``AGENT_BOM_TRACE_CONTENT_SCREENING`` default.
-    """
-    if explicit is not None:
-        return bool(explicit)
-    from agent_bom.config import trace_content_screening_enabled
-
-    return trace_content_screening_enabled()
-
-
-def _screen_trace_content_events(body: dict, *, tenant_id: str) -> list[dict[str, Any]]:
-    """Run Shield over trace content (opt-in) and return redacted finding events.
-
-    Raw content is screened in-memory and never stored — only the redacted
-    detector/severity/summary per span is returned/persisted.
-    """
-    from agent_bom.trace_content import screen_trace_content
-
-    try:
-        findings = screen_trace_content(body)
-    except Exception:  # noqa: BLE001 — screening never blocks metadata ingest
-        _logger.warning("Trace content screening skipped", exc_info=False)
-        return []
-    events: list[dict[str, Any]] = []
-    for finding in findings:
-        events.append(
-            {
-                "event_id": f"{finding.trace_id}:{finding.span_id}:{finding.detector}",
-                "event_timestamp": _now(),
-                "event_type": "trace_content_finding",
-                "detector": f"shield_{finding.detector}",
-                "severity": finding.severity,
-                "tool_name": finding.tool_name,
-                "message": finding.message,
-                "session_id": finding.trace_id,
-                "trace_id": finding.trace_id,
-                "span_id": finding.span_id,
-                "source_id": "otel_content",
-            }
-        )
-    if events:
-        try:
-            _get_analytics_store().record_events(events, tenant_id=tenant_id)
-        except Exception:  # noqa: BLE001
-            _logger.warning("Trace content analytics sync skipped", exc_info=False)
-        _persist_runtime_observations(events, tenant_id=tenant_id, source="otel_content")
-    return events
-
-
 @router.post("/traces", tags=["observability"])
 async def ingest_traces(request: Request, body: dict, screen_content: bool | None = None) -> dict:
-    """Ingest OpenTelemetry trace data and flag vulnerable tool calls.
+    """Ingest OTLP metadata and flag candidate vulnerable tool calls.
 
-    Accepts OTLP JSON format traces containing `adk.tool.*` spans.
-    Cross-references tool calls against completed scan results to flag
-    any calls that touch packages with known CVEs.
-
-    Span *metadata* is parsed by default; content is never read or stored.
-    Pass ``screen_content=true`` (opt-in; default follows
-    ``AGENT_BOM_TRACE_CONTENT_SCREENING``) to additionally run Shield over trace
-    content and surface injection / PII / credential-leak findings. Raw content
-    is screened in-memory and never persisted.
+    Opt-in Shield content screening stays in memory; raw content is never persisted.
     """
     tenant_id = _tenant_id(request)
     try:
@@ -593,198 +145,12 @@ async def ingest_traces(request: Request, body: dict, screen_content: bool | Non
         raise HTTPException(status_code=500, detail=sanitize_error(exc)) from exc
 
 
-def _ingest_traces_sync(body: dict, tenant_id: str, screen: bool) -> dict:
-    from agent_bom.otel_ingest import flag_vulnerable_tool_calls, parse_otel_traces
+@router.post("/traces/attack-paths", tags=["observability"], dependencies=[_dep("read"), require_experimental("traces")])
+def correlate_trace_attack_paths(request: Request, body: dict, span_id: str | None = None) -> dict[str, object]:
+    """Return name-based finding candidates for traced tool calls.
 
-    # GenAI cost spans are independent of tool-call traces — price them first
-    # so spend is captured even for payloads with no adk.tool.* spans.
-    llm_cost = _persist_llm_costs(body, tenant_id=tenant_id)
-
-    # Opt-in, privacy-safe content screening (off by default).
-    content_findings: list[dict[str, Any]] = []
-    if screen:
-        content_findings = _screen_trace_content_events(body, tenant_id=tenant_id)
-
-    traces = parse_otel_traces(body)
-    if not traces:
-        return {
-            "traces": 0,
-            "flagged": [],
-            "llm_calls": llm_cost["calls"],
-            "llm_cost_usd": llm_cost["cost_usd"],
-            "content_findings": content_findings,
-            "content_screened": screen,
-            "message": "No tool call traces found",
-        }
-
-    # Gather vulnerable packages and servers from scan history
-    vuln_packages: dict[str, set[str]] = defaultdict(set)
-    vuln_servers: dict[str, set[str]] = defaultdict(set)
-    for job in _get_store().list_all(tenant_id=tenant_id):
-        if job.status == JobStatus.DONE and job.result:
-            for br in job.result.get("blast_radius", []):
-                cve_id = br.get("vulnerability_id", "")
-                pkg = br.get("package", "")
-                if pkg:
-                    if cve_id:
-                        vuln_packages[pkg].add(cve_id)
-                    else:
-                        vuln_packages[pkg]
-                for srv in br.get("affected_servers", []):
-                    name = srv if isinstance(srv, str) else srv.get("name", "")
-                    if name:
-                        if cve_id:
-                            vuln_servers[name].add(cve_id)
-                        else:
-                            vuln_servers[name]
-
-    flagged = flag_vulnerable_tool_calls(
-        traces,
-        {pkg: sorted(cves) for pkg, cves in vuln_packages.items()},
-        {server: sorted(cves) for server, cves in vuln_servers.items()},
-    )
-
-    if flagged:
-        analytics_events = [
-            {
-                "event_id": f"{flag.trace.trace_id}:{flag.trace.span_id}",
-                "event_timestamp": _now(),
-                "event_type": "vulnerable_tool_call",
-                "detector": "otel_vulnerable_tool_call",
-                "severity": flag.severity,
-                "tool_name": flag.trace.tool_name,
-                "message": flag.reason,
-                "agent_name": "",
-                "session_id": flag.trace.trace_id,
-                "trace_id": flag.trace.trace_id,
-                "span_id": flag.trace.span_id,
-                "source_id": "otel",
-            }
-            for flag in flagged
-        ]
-        try:
-            _get_analytics_store().record_events(analytics_events, tenant_id=tenant_id)
-        except Exception:  # noqa: BLE001
-            _logger.warning("Trace analytics sync skipped", exc_info=False)
-        _persist_runtime_observations(analytics_events, tenant_id=tenant_id, source="otel")
-
-    return {
-        "traces": len(traces),
-        "persisted_events": len(flagged),
-        "llm_calls": llm_cost["calls"],
-        "llm_cost_usd": llm_cost["cost_usd"],
-        "content_findings": content_findings,
-        "content_screened": screen,
-        "flagged": [
-            {
-                "tool_name": f.trace.tool_name,
-                "server": f.server or f.trace.server_name,
-                "package_name": f.package_name or f.trace.package_name,
-                "cve_ids": f.matched_cves,
-                "reason": f.reason,
-                "severity": f.severity,
-                "span_id": f.trace.span_id,
-            }
-            for f in flagged
-        ],
-    }
-
-
-# ─── Per-span attack-path correlation (#3898) ─────────────────────────────
-#
-# Resolve each traced tool-call span to the exact BlastRadius it hit (the precise
-# reachable CVE + exposed credential + NHI + blast radius), rather than an
-# aggregate "run_shell called 12x". The submitted trace is correlated in-memory
-# against the tenant's scan blast radii; no raw span content is stored.
-
-
-def _blast_radius_views_for_tenant(tenant_id: str) -> list[Any]:
-    """Adapt persisted scan blast-radius dicts into objects the correlation reads."""
-    from types import SimpleNamespace
-
-    views: list[Any] = []
-    for job in _get_store().list_all(tenant_id=tenant_id):
-        if job.status != JobStatus.DONE or not job.result:
-            continue
-        for br in job.result.get("blast_radius", []) or []:
-            if not isinstance(br, dict):
-                continue
-            pkg_spec = str(br.get("package", "") or "")
-            pkg_name = pkg_spec.split("@", 1)[0] if pkg_spec else ""
-            servers = [s if isinstance(s, str) else str(s.get("name", "")) for s in br.get("affected_servers", []) or []]
-            agents = [a if isinstance(a, str) else str(a.get("name", "")) for a in br.get("affected_agents", []) or []]
-            tools = [t if isinstance(t, str) else str(t.get("name", "")) for t in br.get("exposed_tools", []) or []]
-            vuln = SimpleNamespace(
-                id=str(br.get("vulnerability_id", "") or ""),
-                severity=str(br.get("severity", "unknown") or "unknown"),
-                cvss_score=br.get("cvss_score"),
-                epss_score=br.get("epss_score"),
-                is_kev=bool(br.get("is_kev", False)),
-            )
-            views.append(
-                SimpleNamespace(
-                    vulnerability=vuln,
-                    package=SimpleNamespace(name=pkg_name),
-                    affected_servers=servers,
-                    affected_agents=agents,
-                    exposed_tools=tools,
-                    exposed_credentials=[str(c) for c in br.get("exposed_credentials", []) or []],
-                    risk_score=float(br.get("risk_score", 0.0) or 0.0),
-                )
-            )
-    return views
-
-
-def _nhi_by_credential_for_tenant(tenant_id: str) -> dict[str, list[dict[str, Any]]]:
-    """Best-effort map of exposed credential name -> the NHIs that hold it.
-
-    Reads the tenant's unified graph: for each managed-identity node, the
-    credential nodes it reaches (1-2 hops) index that identity. Never raises —
-    returns an empty map when no graph/identity data is available.
-    """
-    out: dict[str, list[dict[str, Any]]] = {}
-    try:
-        from agent_bom.api.stores import _get_graph_store
-        from agent_bom.graph.nhi_governance import evaluate_identity_governance
-        from agent_bom.graph.types import EntityType
-
-        graph = _get_graph_store().load_graph(tenant_id=tenant_id)
-        identities = [n for n in graph.nodes.values() if n.entity_type == EntityType.MANAGED_IDENTITY]
-        if not identities:
-            return out
-        verdicts = {v.node_id: v.to_dict() for v in evaluate_identity_governance(graph)}
-        for node in identities[:5000]:
-            verdict = verdicts.get(node.id, {"node_id": node.id, "name": str(node.attributes.get("name") or node.id)})
-            # Walk up to 2 hops for reachable credential nodes.
-            frontier = [node.id]
-            seen: set[str] = set()
-            for _hop in range(2):
-                next_frontier: list[str] = []
-                for nid in frontier:
-                    for edge in graph.edges_from(nid):
-                        target = graph.nodes.get(edge.target)
-                        if target is None or edge.target in seen:
-                            continue
-                        seen.add(edge.target)
-                        if target.entity_type == EntityType.CREDENTIAL:
-                            cred_name = str(target.attributes.get("name") or target.attributes.get("env_var") or target.id)
-                            out.setdefault(cred_name.lower(), []).append(verdict)
-                        else:
-                            next_frontier.append(edge.target)
-                frontier = next_frontier
-    except Exception:  # noqa: BLE001
-        _logger.warning("NHI credential resolution skipped", exc_info=False)
-        return out
-    return out
-
-
-@router.post("/traces/attack-paths", tags=["observability"], dependencies=[_dep("read")])
-async def correlate_trace_attack_paths(request: Request, body: dict, span_id: str | None = None) -> dict[str, object]:
-    """Resolve each traced tool-call span to its exact attack path (#3898).
-
-    Accepts an OTLP JSON trace and correlates every vulnerable tool-call span
-    against the tenant's scan blast radii, returning per-span the exact reachable
-    CVE, exposed credentials, resolved non-human identities, and blast radius.
+    These legacy associations are not exact inventory joins or execution proof.
+    They relate reported tool/server names to the tenant's scan blast radii.
     Correlation is in-memory; raw span content is never stored. Pass ``span_id``
     to scope the answer to a single span.
     """
@@ -813,27 +179,26 @@ async def correlate_trace_attack_paths(request: Request, body: dict, span_id: st
     }
 
 
-@router.get("/traces/connectors", tags=["observability", "connectors"], dependencies=[_dep("read")])
-async def list_trace_connectors_route() -> dict[str, object]:
+@router.get("/traces/connectors", **documented(observability.TraceConnectorsResponse), **_CONNECTOR_READ)
+def list_trace_connectors_route(request: Request) -> dict[str, object]:
     """List native trace-pull connectors (Langfuse, LangSmith)."""
     from agent_bom.trace_connectors import list_trace_connectors
 
-    return {"schema_version": "observability.trace_connectors.v1", "connectors": list_trace_connectors()}
+    return {
+        "schema_version": "observability.trace_connectors.v1",
+        "connectors": list_trace_connectors(),
+        "connections": public_connections(_tenant_id(request)),
+    }
 
 
 @router.post(
     "/traces/connectors/{provider}/pull",
     tags=["observability", "connectors"],
-    dependencies=[_dep("runtime_ingest")],
+    dependencies=[_dep("runtime_ingest"), require_experimental("traces")],
 )
-async def pull_trace_connector(request: Request, provider: str, body: dict) -> dict[str, object]:
-    """Pull traces from an LLM-observability platform and correlate them (#3899).
-
-    Body: ``{"credentials": {...}, "limit": int, "screen_content": bool}``. The
-    provider's credentials (Langfuse public/secret key or LangSmith API key) are
-    used for auth only and never logged. Pulled traces feed the same parser +
-    per-span correlation pipeline as pushed OTLP. ``screen_content`` opts in to
-    Shield content screening (off by default; raw content is never stored).
+def pull_trace_connector(request: Request, provider: str, body: dict) -> dict[str, object]:
+    """Import via a managed connection or correlate one-shot provider credentials.
+    Screening is opt-in; provider responses may still contain content.
     """
     from agent_bom.otel_ingest import parse_otel_traces
     from agent_bom.runtime_correlation import correlate_spans_to_attack_paths
@@ -844,23 +209,37 @@ async def pull_trace_connector(request: Request, provider: str, body: dict) -> d
     )
 
     tenant_id = _tenant_id(request)
-    credentials = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
-    if not credentials:
-        raise HTTPException(status_code=400, detail="connector credentials are required")
+    credentials = pull_credentials(tenant_id, provider, body, actor=_triggered_by(request))
     try:
         limit = max(1, min(int(body.get("limit", 50) or 50), 1000))
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="'limit' must be an integer") from exc
     raw_screen = body.get("screen_content")
-    screen_content = _screen_content_enabled(None if raw_screen is None else bool(raw_screen))
+    if raw_screen is not None and not isinstance(raw_screen, bool):
+        raise HTTPException(status_code=400, detail="'screen_content' must be a boolean")
+    screen_content = _screen_content_enabled(raw_screen)
+
+    if "connection_id" in body:
+        return managed_trace_pull(
+            provider=provider,
+            body=body,
+            credentials=credentials,
+            tenant_id=tenant_id,
+            actor=_triggered_by(request),
+            store=get_runtime_event_store(),
+            limit=limit,
+            screen_content=screen_content,
+            screen=lambda payload: _screen_trace_content_events(payload, tenant_id=tenant_id),
+            findings=lambda: _blast_radius_views_for_tenant(tenant_id),
+            identities=lambda: _nhi_by_credential_for_tenant(tenant_id),
+            finding_sink=ingest_runtime_findings,
+        )
 
     try:
         otlp = fetch_traces(provider, credentials, limit=limit, include_content=screen_content)
     except TraceConnectorValidationError as exc:
-        # Invalid/unsafe caller input (e.g. SSRF-blocked host) — a client error.
         raise HTTPException(status_code=400, detail=sanitize_error(exc)) from exc
     except TraceConnectorError as exc:
-        # sanitize_error keeps credentials out of the response/logs.
         raise HTTPException(status_code=502, detail=sanitize_error(exc)) from exc
 
     traces = parse_otel_traces(otlp)
@@ -879,11 +258,6 @@ async def pull_trace_connector(request: Request, provider: str, body: dict) -> d
     }
 
 
-# Extra (non-declared) keys that still mark a payload as a real pushed report.
-# ``PushPayload`` is ``extra="allow"`` so the full scan report rides through, but
-# that also let arbitrary junk validate into an empty ScanJob. A genuine push
-# always sets at least one declared field (source_id/agents/blast_radii/…) or
-# carries one of these canonical report keys.
 _RECOGNIZED_PUSH_EXTRA_KEYS = frozenset(
     {
         "blast_radius",
@@ -900,12 +274,35 @@ _RECOGNIZED_PUSH_EXTRA_KEYS = frozenset(
 )
 
 
-@router.post("/results/push", tags=["push"], status_code=201)
-async def receive_push(request: Request, body: PushPayload) -> dict:
+@router.post(
+    "/results/push",
+    tags=["push"],
+    status_code=201,
+    summary="Receive Push",
+    operation_id="receive_push_v1_results_push_post",
+    openapi_extra=PUSH_REQUEST_BODY_OPENAPI,
+    responses=PUSH_ACCEPTED_RESPONSES,
+)
+async def receive_push_endpoint(request: Request) -> dict:
     """Receive pushed scan results from a CLI instance.
 
-    Stores as a completed ScanJob with source metadata.
+    Stores as a completed ScanJob with source metadata. With
+    ``Prefer: respond-async`` (or ``AGENT_BOM_PUSH_INGEST_MODE=async``) the
+    report is admitted durably and ``202`` returns ``job_id`` and ``status_url``
+    while a worker persists the graph. A key another request is still
+    committing also answers ``202`` with ``Retry-After``.
     """
+    return cast(dict, await receive_push(request, await parse_push_payload(request)))
+
+
+@router.get("/results/push/{job_id}", tags=["push"], dependencies=[_dep("read")])
+async def get_push_status(request: Request, job_id: str) -> dict:
+    """Return the receipt of one pushed result: accepted, running, stored or failed."""
+    return await push_status_receipt(job_id, tenant_id=_tenant_id(request))
+
+
+async def receive_push(request: Request, body: PushPayload) -> dict | Response:
+    """Validate, fence and commit one pushed result (see ``receive_push_endpoint``)."""
     # ``model_fields_set`` includes ``extra="allow"`` keys, so intersect with the
     # declared fields to see whether the client set a real push field.
     provided_declared = body.model_fields_set & set(type(body).model_fields)
@@ -920,54 +317,290 @@ async def receive_push(request: Request, body: PushPayload) -> dict:
     if body.endpoint_inventory is not None and not body.source_id:
         raise HTTPException(status_code=422, detail="endpoint_inventory requires a stable source_id")
     tenant_id = _tenant_id(request)
-    job = ScanJob(
-        job_id=str(uuid.uuid4()),
+    cohort_id = (body.correlation_cohort_id or "").strip()
+    if bool(cohort_id) != bool(body.correlation_child_receipt):
+        raise HTTPException(status_code=422, detail="Correlation cohort id and child receipt must be provided together")
+    if cohort_id:
+        if not body.source_id:
+            raise HTTPException(status_code=422, detail="Correlation cohort result requires source_id")
+        return await receive_cohort_push(
+            body, tenant_id=tenant_id, cohort_id=cohort_id, actor=_triggered_by(request), persist_graph=_persist_graph_snapshot
+        )
+
+    request_headers = getattr(request, "headers", {})
+    header_idempotency_key = str(request_headers.get("Idempotency-Key") or "").strip()
+    body_idempotency_key = str(body.idempotency_key or "").strip()
+    if header_idempotency_key and body_idempotency_key and header_idempotency_key != body_idempotency_key:
+        raise HTTPException(status_code=409, detail="Idempotency key header and payload do not match")
+    idempotency_key = header_idempotency_key or body_idempotency_key
+    idempotency_source = body.source_id or "push"
+    # Endpoint inventory carries raw rows that never enter the job record, so
+    # those (bounded) pushes always commit synchronously.
+    mode = "sync" if body.endpoint_inventory is not None else push_ingest_mode(request_headers.get("Prefer"))
+    request_hash = await asyncio.to_thread(idempotency_request_fingerprint, body)
+    if mode == "async" and not idempotency_key:
+        # The content hash is the dedupe fence for an async push without a key.
+        idempotency_key = f"content:{request_hash}"
+    idempotency_store = _get_idempotency_store()
+    claimed = False
+    idempotency_owner = idempotency_owner_token()
+    idempotency_heartbeat: IdempotencyReservationHeartbeat | None = None
+    reserved_job_id = ""
+    if idempotency_key:
+        reserved_job_id = deterministic_batch_id(f"/v1/results/push:{tenant_id}:{idempotency_source}:{idempotency_key}:{request_hash}")
+        try:
+            receipt, claimed = await asyncio.to_thread(
+                partial(
+                    idempotency_store.claim,
+                    "/v1/results/push",
+                    tenant_id,
+                    idempotency_source,
+                    idempotency_key,
+                    {"job_id": reserved_job_id, "committed": False},
+                    request_hash=request_hash,
+                    reservation_lease_seconds=idempotency_reservation_lease_seconds(),
+                    owner_token=idempotency_owner,
+                )
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=sanitize_error(exc)) from exc
+        if not claimed:
+            return await _replay_push(request, body, tenant_id, str(receipt.get("job_id") or reserved_job_id), receipt, request_hash)
+        existing = await asyncio.to_thread(
+            _get_store().get,
+            str(receipt.get("job_id") or reserved_job_id),
+            tenant_id,
+        )
+        if existing is not None and _pushed_job_has_persisted_graph(existing):
+            existing = cast(
+                ScanJob,
+                await asyncio.to_thread(
+                    idempotency_store.commit_claim,
+                    "/v1/results/push",
+                    tenant_id,
+                    idempotency_source,
+                    idempotency_key,
+                    {"job_id": existing.job_id, "committed": True},
+                    action=lambda: existing,
+                    request_hash=request_hash,
+                    owner_token=idempotency_owner,
+                ),
+            )
+            return _pushed_job_receipt(existing)
+        if mode == "async":
+            return await _admit_async_push(
+                request, body, tenant_id, reserved_job_id, idempotency_key, idempotency_source, request_hash, idempotency_owner
+            )
+        idempotency_heartbeat = IdempotencyReservationHeartbeat(
+            idempotency_store,
+            "/v1/results/push",
+            tenant_id,
+            idempotency_source,
+            idempotency_key,
+            request_hash=request_hash,
+            owner_token=idempotency_owner,
+            lease_seconds=idempotency_reservation_lease_seconds(),
+        )
+        idempotency_heartbeat.__enter__()
+    job = _new_pushed_job(request, body, tenant_id, reserved_job_id or str(uuid.uuid4()))
+    job.status = JobStatus.RUNNING
+
+    def _persist() -> dict:
+        if idempotency_heartbeat is not None:
+            idempotency_heartbeat.ensure_owned()
+        job_result = _pushed_job_result(body, job)
+        job.result = job_result
+        fleet_store, previous_endpoint, endpoint = _prepare_push_endpoint(body, job, job_result, tenant_id)
+        job_store = _get_store()
+        job_persisted = False
+        endpoint_persisted = False
+        graph_scan_id = str(job_result.get("scan_id") or job.job_id)
+        # A rollback may only remove what this push wrote. Resolve up front
+        # whether a snapshot with this id already existed (another push, or an
+        # older client that reused a content-derived id): that snapshot is not
+        # ours to delete. Unknown (backend cannot answer) is treated as
+        # pre-existing so a failure can never destroy someone else's graph.
+        graph_snapshot_preexisted = _graph_snapshot_exists(tenant_id, graph_scan_id)
+        # This server-generated token is committed with the graph. A stale
+        # absence check cannot authorize deleting another writer's generation.
+        graph_write_generation = uuid.uuid4().hex
+        # Keep quota admission and all three durable projections in one
+        # compensating transaction. Graph persistence is last and atomic within
+        # its backend; a failure restores the prior endpoint and removes the job,
+        # so retained-job quota cannot diverge from visible evidence.
+        with tenant_quota_guard(tenant_id, lambda: enforce_retained_jobs_quota(tenant_id)), RequestPushLease(job_store, job) as lease:
+            audit_push_admission(job, job_result, actor=_triggered_by(request), request_hash=request_hash)
+            try:
+                lease.store_job()
+                job_persisted = True
+                if endpoint is not None:
+                    fleet_store.put_endpoint(endpoint)
+                    endpoint_persisted = True
+                _persist_graph_snapshot(job, job_result, write_generation=graph_write_generation)
+                # Completion is visible only after the graph commit succeeds.
+                job.status = JobStatus.DONE
+                job.completed_at = _now()
+                lease.store_job()
+                lease.release()
+                _record_push_trend(job, job_result, source_id=body.source_id, target_scope=body.target_scope)
+            except Exception:
+                if graph_snapshot_preexisted:
+                    _logger.warning(
+                        "Graph rollback skipped for scan=%s tenant=%s: snapshot existed before this push",
+                        sanitize_text(graph_scan_id),
+                        sanitize_text(tenant_id),
+                    )
+                else:
+                    try:
+                        _get_graph_store().delete_snapshot(
+                            tenant_id=tenant_id, scan_id=graph_scan_id, expected_generation=graph_write_generation
+                        )
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        _logger.error(
+                            "Graph rollback failed (%s): %s", type(rollback_exc).__name__, sanitize_text(sanitize_error(rollback_exc))
+                        )
+                if endpoint_persisted and body.source_id:
+                    try:
+                        if previous_endpoint is None:
+                            fleet_store.delete_endpoint(body.source_id, tenant_id=tenant_id)
+                        else:
+                            fleet_store.put_endpoint(previous_endpoint)
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        _logger.error(
+                            "Endpoint rollback failed (%s): %s", type(rollback_exc).__name__, sanitize_text(sanitize_error(rollback_exc))
+                        )
+                if job_persisted:
+                    try:
+                        job_store.delete(job.job_id, tenant_id=tenant_id)
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        _logger.error(
+                            "Job rollback failed (%s): %s", type(rollback_exc).__name__, sanitize_text(sanitize_error(rollback_exc))
+                        )
+                raise
+        return job_result
+
+    try:
+        if claimed:
+            if idempotency_heartbeat is not None:
+                idempotency_heartbeat.ensure_owned()
+                idempotency_heartbeat.__exit__()
+                idempotency_heartbeat = None
+            await asyncio.to_thread(
+                idempotency_store.commit_claim,
+                "/v1/results/push",
+                tenant_id,
+                idempotency_source,
+                idempotency_key,
+                {"job_id": job.job_id, "committed": True},
+                action=_persist,
+                request_hash=request_hash,
+                owner_token=idempotency_owner,
+            )
+        else:
+            await asyncio.to_thread(_persist)
+    except HTTPException:
+        if claimed:
+            _release_push_idempotency_claim(
+                idempotency_store,
+                tenant_id=tenant_id,
+                source_id=idempotency_source,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                owner_token=idempotency_owner,
+            )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if claimed:
+            _release_push_idempotency_claim(
+                idempotency_store,
+                tenant_id=tenant_id,
+                source_id=idempotency_source,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                owner_token=idempotency_owner,
+            )
+        _logger.error("Pushed-result commit failed (%s): %s", type(exc).__name__, sanitize_text(sanitize_error(exc)))
+        raise HTTPException(status_code=503, detail="Pushed result could not be committed") from exc
+    finally:
+        if idempotency_heartbeat is not None:
+            idempotency_heartbeat.__exit__()
+    return _pushed_job_receipt(job, prewarm_tenant=tenant_id)
+
+
+def _new_pushed_job(request: Request, body: PushPayload, tenant_id: str, job_id: str) -> ScanJob:
+    return ScanJob(
+        job_id=job_id,
         tenant_id=tenant_id,
         source_id=body.source_id or None,
         triggered_by=f"{_triggered_by(request)}:{body.source_id}" if body.source_id else _triggered_by(request),
         created_at=_now(),
         request=ScanRequest(),
     )
-    job.status = JobStatus.DONE
-    job.completed_at = _now()
 
-    def _persist() -> dict:
-        job_result = _normalize_pushed_report(body, fallback_scan_id=job.job_id)
-        job_result["pushed"] = True
-        job.result = job_result
-        job.progress.append(f"Received via push from source={body.source_id}")
-        if body.source_id and body.endpoint_inventory:
-            from agent_bom.api.fleet_store import endpoint_inventory_evidence, endpoint_summary_from_inventory
 
-            endpoint = endpoint_summary_from_inventory(
-                endpoint_id=body.source_id,
-                tenant_id=tenant_id,
-                inventory=body.endpoint_inventory,
-                scan_id=str(job_result.get("scan_id") or job.job_id),
-                observed_at=str(job_result.get("observed_at") or job_result.get("scan_timestamp") or job.created_at),
-            )
-            _get_fleet_store().put_endpoint(endpoint)
-            # Store and graph only the bounded evidence summary. Raw process,
-            # application, service, listener, container, and image rows remain
-            # on the source endpoint and never enter the control-plane job.
-            job_result["endpoint_inventory"] = endpoint_inventory_evidence(endpoint)
-        try:
-            _persist_graph_snapshot(job, job_result)
-        except Exception as exc:  # noqa: BLE001
-            _logger.warning("Pushed-result graph persistence failed: %s", sanitize_text(exc))
-            job.progress.append(f"Graph persistence skipped: {sanitize_error(exc)}")
-        # Per-tenant quota lock keeps (check + insert) atomic (audit-4 P1).
-        with tenant_quota_guard(tenant_id, lambda: enforce_retained_jobs_quota(tenant_id)):
-            _get_store().put(job)
-        return job_result
+def _pushed_job_result(body: PushPayload, job: ScanJob) -> dict:
+    job_result = _normalize_pushed_report(body, fallback_scan_id=job.job_id)
+    job_result["pushed"] = True
+    job.progress.append(f"Received via push from source={sanitize_text(body.source_id)}")
+    return job_result
 
-    job_result = await asyncio.to_thread(_persist)
-    return {
-        "job_id": job.job_id,
-        "source_id": body.source_id,
-        "status": "stored",
-        "scan_outcome": job_result["scan_run"]["outcome"],
-    }
+
+async def _replay_push(
+    request: Request, body: PushPayload, tenant_id: str, job_id: str, receipt: dict, request_hash: str
+) -> dict | Response:
+    """Answer a key this request does not own: in flight, committed, or a failed ingest to re-admit."""
+    source_id = body.source_id or ""
+    if receipt.get("committed") is not True:
+        return in_flight_response(job_id, source_id=source_id)
+    replay = await committed_push_response(job_id, tenant_id=tenant_id, source_id=source_id)
+    if replay is not None:
+        return replay
+    job = _new_pushed_job(request, body, tenant_id, job_id)
+    job_result = await asyncio.to_thread(admitted_push_result, body)
+    await asyncio.to_thread(partial(admit_pushed_job, job, job_result, actor=_triggered_by(request), request_hash=request_hash))
+    return accepted_response(accepted_push_receipt(job.job_id, source_id=source_id))
+
+
+async def _admit_async_push(
+    request: Request,
+    body: PushPayload,
+    tenant_id: str,
+    job_id: str,
+    idempotency_key: str,
+    idempotency_source: str,
+    request_hash: str,
+    owner_token: str,
+) -> Response:
+    """Write the admitted report once and enqueue it; the key commits with the durable admission."""
+    idempotency_store = _get_idempotency_store()
+    job = _new_pushed_job(request, body, tenant_id, job_id)
+    try:
+        job_result = await asyncio.to_thread(admitted_push_result, body)
+        await asyncio.to_thread(
+            idempotency_store.commit_claim,
+            "/v1/results/push",
+            tenant_id,
+            idempotency_source,
+            idempotency_key,
+            {"job_id": job.job_id, "committed": True},
+            action=lambda: admit_pushed_job(job, job_result, actor=_triggered_by(request), request_hash=request_hash),
+            request_hash=request_hash,
+            owner_token=owner_token,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _release_push_idempotency_claim(
+            idempotency_store,
+            tenant_id=tenant_id,
+            source_id=idempotency_source,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            owner_token=owner_token,
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        _logger.error("Pushed-result admission failed (%s): %s", type(exc).__name__, sanitize_text(sanitize_error(exc)))
+        raise HTTPException(status_code=503, detail="Pushed result could not be committed") from exc
+    return accepted_response(accepted_push_receipt(job.job_id, source_id=body.source_id or ""))
 
 
 @router.post("/ocsf/ingest", tags=["observability"], status_code=202)
@@ -1013,7 +646,7 @@ async def ingest_ocsf(request: Request, body: dict | list[dict]) -> dict:
 
 
 @router.post("/runtime/events", tags=["runtime", "observability"], status_code=202, dependencies=[_dep("runtime_ingest")])
-async def ingest_runtime_events(request: Request, body: dict | list[dict]) -> dict[str, object]:
+def ingest_runtime_events(request: Request, body: dict | list[dict]) -> dict[str, object]:
     """Persist metadata-only runtime observations for tenant-scoped querying."""
     tenant_id = _tenant_id(request)
     if isinstance(body, list):
@@ -1034,11 +667,11 @@ async def ingest_runtime_events(request: Request, body: dict | list[dict]) -> di
     }
 
 
-@router.get("/runtime/sessions", tags=["runtime", "observability"], dependencies=[_dep("read")])
-async def list_runtime_sessions(
+@router.get("/runtime/sessions", **documented(observability.RuntimeSessionsResponse), **_RUNTIME_READ)
+def list_runtime_sessions(
     request: Request,
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0, le=_MAX_RUNTIME_OFFSET)] = 0,
 ) -> dict[str, object]:
     """List tenant-scoped runtime sessions derived from persisted observations."""
     tenant_id = _tenant_id(request)
@@ -1055,12 +688,12 @@ async def list_runtime_sessions(
     }
 
 
-@router.get("/runtime/observations", tags=["runtime", "observability"], dependencies=[_dep("read")])
-async def list_runtime_observations(
+@router.get("/runtime/observations", **documented(observability.RuntimeObservationsResponse), **_RUNTIME_READ)
+def list_runtime_observations(
     request: Request,
     session_id: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0, le=_MAX_RUNTIME_OFFSET)] = 0,
 ) -> dict[str, object]:
     """List metadata-only runtime observations for the active tenant."""
     tenant_id = _tenant_id(request)
@@ -1082,78 +715,58 @@ async def list_runtime_observations(
     }
 
 
-@router.get("/runtime/trace-explorer", tags=["runtime", "observability"], dependencies=[_dep("read")])
+@router.get("/runtime/observation-revisions", **documented(observability.RuntimeObservationsResponse), **_RUNTIME_READ)
+def list_runtime_observation_revisions(
+    request: Request,
+    observation_id: Annotated[str, Query(min_length=1, max_length=512)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0, le=_MAX_RUNTIME_OFFSET)] = 0,
+) -> dict[str, object]:
+    """Read tenant-scoped metadata history; it is not independent provider proof."""
+    tenant_id = _tenant_id(request)
+    rows = get_runtime_event_store().list_observation_revisions(tenant_id, observation_id, limit=limit, offset=offset)
+    return {
+        "schema_version": "runtime.observability.v1",
+        "tenant_id": tenant_id,
+        "count": len(rows),
+        "limit": limit,
+        "offset": offset,
+        "observations": [row.to_dict() for row in rows],
+    }
+
+
+@router.get("/runtime/trace-explorer", **documented(observability.RuntimeTraceExplorerResponse), **_RUNTIME_READ)
 async def trace_explorer(
     request: Request,
-    limit: int = 100,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    scan_id: Annotated[str | None, Query(max_length=512)] = None,
+    offset: Annotated[int, Query(ge=0, le=_MAX_RUNTIME_OFFSET)] = 0,
+    session_id: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    source: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    agent_name: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    connection_id: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
 ) -> dict[str, object]:
-    """Langfuse-style trace explorer joined to findings and policy decisions (#3608).
-
-    Fuses gateway/proxy feed events and persisted runtime observations into
-    session-grouped spans. Each span carries correlated findings (CVE, reach
-    band, compliance controls) and blocked/observed verdict metadata.
-
-    The whole assembly — unbounded findings iteration, synchronous psycopg
-    session/observation reads, and CPU-bound serialization — is offloaded via
-    ``asyncio.to_thread`` so it never blocks the event loop under scale.
-    """
+    """Read bounded runtime traces off-loop; name matches remain candidates."""
     tenant_id = _tenant_id(request)
     bounded_limit = max(1, min(limit, 200))
-    return await asyncio.to_thread(_build_trace_explorer_payload_sync, tenant_id, limit=bounded_limit)
-
-
-def _build_trace_explorer_payload_sync(tenant_id: str, *, limit: int = 100) -> dict[str, object]:
-    """Heavy trace-explorer assembly; always run off the event loop.
-
-    Findings iteration is bounded by ``limit`` so a large estate can never fold
-    an unbounded number of scan findings into one request.
-    """
-    from agent_bom.api.cost_store import get_cost_store
-    from agent_bom.api.routes.gateway_feed import _load_tenant_alerts, build_gateway_feed
-    from agent_bom.api.routes.scan import _completed_jobs_for_tenant, _iter_scan_findings
-    from agent_bom.api.trace_explorer import build_trace_explorer_payload
-
-    bounded_limit = max(1, min(limit, 200))
-    alerts = _load_tenant_alerts(tenant_id)
-    llm_records = list(get_cost_store().list_records(tenant_id, limit=bounded_limit))
-    feed = build_gateway_feed(
-        tenant_id=tenant_id,
-        alerts=alerts,
-        llm_records=llm_records,
+    return await asyncio.to_thread(
+        _build_trace_explorer_payload_sync,
+        tenant_id,
         limit=bounded_limit,
-    )
-    findings: list[dict[str, Any]] = []
-    for job in _completed_jobs_for_tenant(tenant_id):
-        for finding in _iter_scan_findings(job):
-            findings.append(finding)
-            if len(findings) >= bounded_limit:
-                break
-        if len(findings) >= bounded_limit:
-            break
-    store = get_runtime_event_store()
-    sessions = [session.to_dict() for session in store.list_sessions(tenant_id, limit=bounded_limit, offset=0)]
-    observations = [observation.to_dict() for observation in store.list_observations(tenant_id, limit=bounded_limit, offset=0)]
-    return build_trace_explorer_payload(
-        tenant_id=tenant_id,
-        feed_events=cast(list[dict[str, Any]], feed.get("events", [])),
-        findings=findings,
-        sessions=sessions,
-        observations=observations,
-        limit=bounded_limit,
+        scan_id=scan_id,
+        offset=offset,
+        session_id=session_id,
+        source=source,
+        agent_name=agent_name,
+        connection_id=connection_id,
     )
 
 
-async def _trace_explorer_payload_for_tenant(tenant_id: str, *, limit: int = 100) -> dict[str, object]:
-    """Shared trace explorer builder for runtime surfaces (offloaded off-loop)."""
-    bounded_limit = max(1, min(limit, 200))
-    return await asyncio.to_thread(_build_trace_explorer_payload_sync, tenant_id, limit=bounded_limit)
-
-
-@router.get("/runtime/approval-queue", tags=["runtime", "observability"], dependencies=[_dep("read")])
+@router.get("/runtime/approval-queue", **documented(observability.RuntimeApprovalQueueResponse), **_RUNTIME_READ)
 async def runtime_approval_queue(
     request: Request,
     status: str | None = None,
-    limit: int = 100,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> dict[str, object]:
     """List blocked runtime spans awaiting or after human approval (#3617)."""
     from agent_bom.api.hitl_approval_queue import build_hitl_queue_items
@@ -1243,12 +856,12 @@ async def runtime_approval_decision(request: Request, item_id: str, body: _HitlD
     }
 
 
-@router.get("/runtime/sessions/{session_id}/observations", tags=["runtime", "observability"], dependencies=[_dep("read")])
-async def list_runtime_session_observations(
+@router.get("/runtime/sessions/{session_id}/observations", **documented(observability.RuntimeSessionObservationsResponse), **_RUNTIME_READ)
+def list_runtime_session_observations(
     request: Request,
     session_id: str,
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0, le=_MAX_RUNTIME_OFFSET)] = 0,
 ) -> dict[str, object]:
     """List observations for one runtime session in the active tenant."""
     tenant_id = _tenant_id(request)
@@ -1271,7 +884,7 @@ async def list_runtime_session_observations(
 
 
 @router.post("/ui/errors", tags=["observability"], dependencies=[_dep("read")])
-async def ingest_ui_error(request: Request, body: dict) -> dict:
+def ingest_ui_error(request: Request, body: dict) -> dict:
     """Ingest a sanitized client-side dashboard error report."""
     from agent_bom.api.audit_log import log_action
 
@@ -1308,237 +921,40 @@ async def ingest_ui_error(request: Request, body: dict) -> dict:
     return {"ok": True}
 
 
-async def _render_prometheus_metrics(request: Request | None = None) -> Response:
-    """Prometheus scrape endpoint — exposes control-plane and pilot metrics.
-
-    Catalog lives in docs/OBSERVABILITY_METRICS.md — keep that doc in sync
-    when adding or renaming series here.
-    """
-    from starlette.responses import Response
-
-    try:
-        from agent_bom.api.metrics import render_prometheus_lines
-        from agent_bom.api.oidc import oidc_decode_failure_count
-
-        store = _get_fleet_store()
-        tenant_id = getattr(getattr(request, "state", None), "tenant_id", "").strip() if request is not None else ""
-        # /metrics may be scraped without a tenant-bound auth context. Avoid
-        # aggregating fleet gauges across every tenant in that case.
-        agents = store.list_by_tenant(tenant_id) if tenant_id else []
-        lines = [
-            "# HELP agent_bom_fleet_total Total agents in fleet",
-            "# TYPE agent_bom_fleet_total gauge",
-            f"agent_bom_fleet_total {len(agents)}",
-            "# HELP agent_bom_fleet_quarantined Quarantined agents",
-            "# TYPE agent_bom_fleet_quarantined gauge",
-            f"agent_bom_fleet_quarantined {sum(1 for a in agents if getattr(a, 'lifecycle_state', '') == 'quarantined')}",
-            "# HELP agent_bom_oidc_decode_failures_total Failed OIDC decode or verification attempts",
-            "# TYPE agent_bom_oidc_decode_failures_total counter",
-            f"agent_bom_oidc_decode_failures_total {oidc_decode_failure_count()}",
-        ]
-        lines.extend(render_prometheus_lines())
-        return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
-    except Exception:  # noqa: BLE001
-        return Response("# No metrics available\n", media_type="text/plain; version=0.0.4; charset=utf-8")
-
-
 @infra_router.get("/metrics", tags=["observability"], dependencies=[_dep("read")])
 async def prometheus_metrics(request: Request) -> Response:
     return await _render_prometheus_metrics(request)
 
 
-@router.get("/observability/costs", tags=["observability", "finops"], dependencies=[_dep("read")])
-async def get_llm_costs(
-    request: Request,
-    agent: str | None = None,
-    cost_center: str | None = None,
-    tag: str | None = None,
-    limit: int = 1000,
-) -> dict[str, object]:
-    """Per-agent / per-model / per-provider / per-cost-center LLM spend.
+router.include_router(finops_router)
 
-    Spend is derived from token counts on ingested OTel GenAI spans priced via
-    the open cost model (agent_bom.cost_model). Includes budget posture and the
-    chargeback/showback rollup ``by_cost_center`` (#2925). Pass ``cost_center``
-    to scope the report (and budget) to one allocation unit, or ``tag`` to add a
-    ``by_tag`` showback slice for a freeform allocation tag.
-    """
-    tenant_id = _tenant_id(request)
-    bounded_limit = max(1, min(limit, 10000))
-    # The fetch (up to 10k records) plus the summarize / owner-report / budget /
-    # forecast CPU work is all synchronous; offload it in one hop so a large cost
-    # ledger can never block the event loop.
-    return await asyncio.to_thread(
-        _build_llm_costs_report_sync,
-        tenant_id,
-        agent=agent,
-        cost_center=cost_center,
-        tag=tag,
-        limit=bounded_limit,
-    )
+_EXPORTS = {
+    "_bounded": "agent_bom.api.observability_events",
+    "_build_llm_costs_report_sync": "agent_bom.api.observability_costs",
+    "_slug": "agent_bom.api.observability_events",
+    "_ocsf_timestamp": "agent_bom.api.observability_events",
+    "_ocsf_finding_detector": "agent_bom.api.observability_events",
+    "_event_session_id": "agent_bom.api.observability_events",
+    "_runtime_observation_from_event": "agent_bom.api.observability_events",
+    "_COST_CENTER_KEYS": "agent_bom.api.observability_costs",
+    "_ALLOCATION_TAG_PREFIX": "agent_bom.api.observability_costs",
+    "_MAX_ALLOCATION_TAGS": "agent_bom.api.observability_costs",
+    "_attr_str": "agent_bom.api.observability_costs",
+    "_allocation_for_spans": "agent_bom.api.observability_costs",
+    "_read_allocation_attrs": "agent_bom.api.observability_costs",
+    "_persist_llm_costs": "agent_bom.api.observability_costs",
+    "get_llm_cost_budget": "agent_bom.api.routes.observability_finops",
+    "get_anomalies": "agent_bom.api.routes.observability_finops",
+    "get_llm_cost_forecast": "agent_bom.api.routes.observability_finops",
+    "set_llm_cost_budget": "agent_bom.api.routes.observability_finops",
+    "get_llm_costs": "agent_bom.api.routes.observability_finops",
+}
 
 
-def _build_llm_costs_report_sync(
-    tenant_id: str,
-    *,
-    agent: str | None,
-    cost_center: str | None,
-    tag: str | None,
-    limit: int,
-) -> dict[str, object]:
-    """Fetch + compute the LLM cost report off the event loop."""
-    from agent_bom.api.cost_forecast import forecast_spend
-    from agent_bom.api.cost_owner import owner_cost_report
-    from agent_bom.api.cost_store import budget_status, get_cost_store, summarize, summarize_by_tag
-
-    store = get_cost_store()
-    records = store.list_records(tenant_id, limit=limit)
-    if agent:
-        records = [r for r in records if r.agent == agent]
-    if cost_center:
-        records = [r for r in records if (r.cost_center or "") == cost_center]
-    report = summarize(records)
-    # Owner-attributed rollup (#3909): spend grouped by the accountable owner
-    # recorded on the blueprint governing each agent. Spend from an ungoverned
-    # agent rolls up under "unattributed" so nothing is silently dropped.
-    report["by_owner"] = owner_cost_report(store, tenant_id, records)["by_owner"]
-    if tag:
-        report["tag_rollup"] = summarize_by_tag(records, _bounded(tag, max_len=60))
-    if cost_center:
-        spend = store.total_spend_by_cost_center(tenant_id, cost_center)
-        budget = store.get_budget(tenant_id, "", cost_center=cost_center)
-    else:
-        spend = store.total_spend(tenant_id, agent=agent)
-        budget = store.get_budget(tenant_id, agent or "")
-        if budget is None and agent:
-            budget = store.get_budget(tenant_id, "")
-    report["budget"] = budget_status(spend, budget)
-    # Forward-looking companion to the point-in-time budget posture: burn rate +
-    # projected runway derived from the same records. Reference only.
-    report["forecast"] = forecast_spend(records, budget=budget)
-    report["schema_version"] = "observability.costs.v1"
-    report["tenant_id"] = tenant_id
-    report["price_model_captured"] = __import__("agent_bom.cost_model", fromlist=["PRICE_TABLE_CAPTURED"]).PRICE_TABLE_CAPTURED
-    return report
-
-
-@router.get("/observability/costs/budget", tags=["observability", "finops"], dependencies=[_dep("read")])
-async def get_llm_cost_budget(
-    request: Request, agent: str = "", cost_center: str = "", owner: str = "", workflow: str = ""
-) -> dict[str, object]:
-    """Return the configured spend budget and current utilization.
-
-    Pass ``cost_center`` to read a chargeback budget scoped to one allocation
-    unit (#2925), or ``owner`` (optionally with ``workflow``) to read an
-    accountable-owner budget (#3909), instead of the per-agent / tenant-wide cap.
-    """
-    from agent_bom.api.cost_store import budget_status, get_cost_store
-
-    tenant_id = _tenant_id(request)
-    store = get_cost_store()
-    if owner:
-        from agent_bom.api.cost_owner import agent_owner_index, owner_spend
-
-        budget = store.get_budget(tenant_id, "", owner=owner, workflow=workflow)
-        spend = owner_spend(store, agent_owner_index(tenant_id), tenant_id, owner, workflow)
-    elif cost_center:
-        budget = store.get_budget(tenant_id, "", cost_center=cost_center)
-        spend = store.total_spend_by_cost_center(tenant_id, cost_center)
-    else:
-        budget = store.get_budget(tenant_id, agent)
-        spend = store.total_spend(tenant_id, agent=agent or None)
-    return {"schema_version": "observability.costs.v1", "tenant_id": tenant_id, **budget_status(spend, budget)}
-
-
-@router.put("/observability/costs/budget", tags=["observability", "finops"], dependencies=[_dep("config")])
-async def set_llm_cost_budget(request: Request, body: dict) -> dict[str, object]:
-    """Set a USD spend cap. Body: {limit_usd, agent?, cost_center?, owner?, workflow?, mode?}.
-
-    A ``cost_center`` scopes the cap to one chargeback unit (#2925); ``agent``
-    scopes it to one agent; ``owner`` scopes it to an accountable human/team as
-    recorded on the governing blueprint (#3909), optionally narrowed to one
-    governing blueprint via ``workflow``; none set means tenant-wide. ``agent`` /
-    ``cost_center`` / ``owner`` are mutually exclusive, and ``workflow`` requires
-    ``owner``.
-    """
-    from agent_bom.api.cost_owner import owner_spend as _owner_spend
-    from agent_bom.api.cost_store import CostBudget, budget_status, get_cost_store
-
-    tenant_id = _tenant_id(request)
-    raw_limit = body.get("limit_usd")
-    if raw_limit is None:
-        raise HTTPException(status_code=400, detail="'limit_usd' is required and must be a number")
-    try:
-        limit_usd = float(raw_limit)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="'limit_usd' is required and must be a number") from exc
-    if limit_usd < 0:
-        raise HTTPException(status_code=400, detail="'limit_usd' must be non-negative")
-    agent = _bounded(str(body.get("agent", "") or ""), max_len=120)
-    cost_center = _bounded(str(body.get("cost_center", "") or ""), max_len=120)
-    owner = _bounded(str(body.get("owner", "") or ""), max_len=200)
-    workflow = _bounded(str(body.get("workflow", "") or ""), max_len=120)
-    if sum(1 for scope in (agent, cost_center, owner) if scope) > 1:
-        raise HTTPException(status_code=400, detail="'agent', 'cost_center' and 'owner' budgets are mutually exclusive")
-    if workflow and not owner:
-        raise HTTPException(status_code=400, detail="'workflow' requires an 'owner' scope")
-    mode = str(body.get("mode", "report") or "report").strip().lower()
-    if mode not in ("report", "enforce"):
-        raise HTTPException(status_code=400, detail="'mode' must be 'report' or 'enforce'")
-    store = get_cost_store()
-    store.set_budget(
-        CostBudget(
-            tenant_id=tenant_id,
-            agent=agent,
-            limit_usd=limit_usd,
-            updated_at=_now(),
-            mode=mode,
-            cost_center=cost_center,
-            owner=owner,
-            workflow=workflow,
-        )
-    )
-    if owner:
-        from agent_bom.api.cost_owner import agent_owner_index
-
-        spend = _owner_spend(store, agent_owner_index(tenant_id), tenant_id, owner, workflow)
-        stored = store.get_budget(tenant_id, "", owner=owner, workflow=workflow)
-    elif cost_center:
-        spend = store.total_spend_by_cost_center(tenant_id, cost_center)
-        stored = store.get_budget(tenant_id, "", cost_center=cost_center)
-    else:
-        spend = store.total_spend(tenant_id, agent=agent or None)
-        stored = store.get_budget(tenant_id, agent)
-    return {
-        "schema_version": "observability.costs.v1",
-        "tenant_id": tenant_id,
-        "updated": True,
-        **budget_status(spend, stored),
-    }
-
-
-@router.get("/observability/costs/forecast", tags=["observability", "finops"], dependencies=[_dep("read")])
-async def get_llm_cost_forecast(request: Request, agent: str | None = None, limit: int = 10000) -> dict[str, object]:
-    """Project LLM spend burn rate and budget runway for the active tenant.
-
-    Derives a recent burn rate (trailing 24h / 7d) from ``observed_at`` on
-    persisted cost records and extrapolates to the configured budget — returning
-    projected period spend, days of runway, and an exhaustion date. Reference
-    only: a forecast never blocks a call (enforcement stays in the relay) and
-    returns a clear ``status`` with null projections on sparse/empty history.
-    """
-    from agent_bom.api.cost_forecast import forecast_for_tenant
-
-    bounded_limit = max(1, min(limit, 10000))
-    scoped_agent = _bounded(agent, max_len=120) if agent else None
-    return forecast_for_tenant(_tenant_id(request), agent=scoped_agent, limit=bounded_limit)
-
-
-@router.get("/observability/anomalies", tags=["observability", "finops"], dependencies=[_dep("read")])
-async def get_anomalies(request: Request, z_threshold: float = 3.0) -> dict[str, object]:
-    """Detect cost and behavior anomalies (per-agent spend + per-session call-rate
-    z-scores) for the active tenant. Proactive surfacing of runaway agents."""
-    from agent_bom.api.anomaly import scan_anomalies
-
-    bounded = max(1.0, min(z_threshold, 10.0))
-    return scan_anomalies(_tenant_id(request), z_threshold=bounded)
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value

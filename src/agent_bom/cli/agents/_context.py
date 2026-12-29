@@ -16,10 +16,16 @@ class ScanContext:
     agents: list = field(default_factory=list)
     blast_radii: list = field(default_factory=list)
     report: Any = None
+    target_scope: str | None = None
     # Canonical JSON projection built once after the report is finalized. JSON
     # and agent-mode renderers consume this instead of rebuilding the complete
     # finding/inventory graph for the same scan.
     report_json: Optional[dict[str, Any]] = None
+    # JSON report schema for file and stdout output: "v2" (2.0); "v1"/"legacy" (1.0).
+    report_format: str = "v1"
+    # This host's endpoint scope, stamped on the saved JSON's unscoped agents and
+    # handed to graph exports so their agent ids match; empty for --demo.
+    graph_endpoint_scope: str = ""
     # benchmark reports
     cis_benchmark_report: Any = None
     sf_cis_benchmark_report: Any = None
@@ -41,9 +47,21 @@ class ScanContext:
     model_hash_verification_data: Any = None
     model_supply_chain_data: Any = None
     iac_findings_data: Any = None
+    # Operator controls the IaC step reads: ignore file (None = default .agent-bom-ignore.yaml) and policy file.
+    ignore_file: Any = None
+    policy_path: Any = None
+    # Kubernetes workload inventories (live cluster and/or manifests), one per source.
+    kubernetes_inventories: list = field(default_factory=list)
+    # Findings imported from --external-scan that are not package evidence
+    # (code-level results, dependency results with no resolvable package).
+    external_findings: list = field(default_factory=list)
+    # Non-fatal discovery notices projected into the report's scan_run warnings.
+    scan_notices: list = field(default_factory=list)
     delta_result: Any = None
     policy_passed: bool = True
     exit_code: int = 0
+    # Plain-text reasons for a non-zero exit, kept under -q so the quiet summary can name them.
+    exit_reasons: list = field(default_factory=list)
     # Cloud providers that were explicitly requested but hard-failed discovery or
     # benchmarking (missing SDK / absent / invalid credentials → CloudDiscoveryError).
     # Recorded per provider+stage; a non-empty list forces a non-zero exit so a

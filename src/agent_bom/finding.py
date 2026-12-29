@@ -1,927 +1,49 @@
-"""Unified Finding model — single stream for all finding types.
-
-Phase 1 (issue #566): core dataclasses + BlastRadius migration shim.
-Later phases will add cloud CIS, proxy alerts, SAST, and skill findings.
-"""
+"""Unified finding model and source-specific evidence projections."""
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any
 
-from agent_bom.canonical_ids import canonical_finding_id, canonical_id, source_ids
+from agent_bom.advisory_ids import severity_provenance_fields, vulnerability_enrichment_metadata
+from agent_bom.ast.flow_scoring import flow_cwe_ids, flow_owasp_llm_tags, flow_severity, is_security_flow_category
+from agent_bom.canonical_ids import agent_graph_id_for, mcp_server_graph_id_for
+from agent_bom.core.exploitability import fused_triage_priority
+from agent_bom.core.packages import synthesize_purl
+from agent_bom.core.versions.prerelease_fix import upgrade_remediation
+from agent_bom.domain.finding_evidence import _evidence_key_looks_like_path as _evidence_key_looks_like_path
+from agent_bom.domain.finding_evidence import _evidence_key_looks_like_url as _evidence_key_looks_like_url
+from agent_bom.domain.finding_evidence import _evidence_key_looks_sensitive as _evidence_key_looks_sensitive
+from agent_bom.domain.finding_evidence import _evidence_payload as _evidence_payload
+from agent_bom.domain.finding_evidence import _sanitized_evidence_value as _sanitized_evidence_value
+from agent_bom.domain.finding_model import Asset as Asset
+from agent_bom.domain.finding_model import Finding as Finding
+from agent_bom.domain.finding_types import _CIS_BENCHMARK_FRAMEWORKS as _CIS_BENCHMARK_FRAMEWORKS
+from agent_bom.domain.finding_types import _LEGACY_CONTROL_VERSION_BY_FRAMEWORK as _LEGACY_CONTROL_VERSION_BY_FRAMEWORK
+from agent_bom.domain.finding_types import _OCCURRENCE_EVIDENCE_KEYS as _OCCURRENCE_EVIDENCE_KEYS
+from agent_bom.domain.finding_types import EXTERNAL_SOURCE_PREFIX as EXTERNAL_SOURCE_PREFIX
+from agent_bom.domain.finding_types import FINDING_SCHEMA_VERSION as FINDING_SCHEMA_VERSION
+from agent_bom.domain.finding_types import LEGACY_CONTROL_FIELDS as LEGACY_CONTROL_FIELDS
+from agent_bom.domain.finding_types import ControlTag as ControlTag
+from agent_bom.domain.finding_types import FindingSource as FindingSource
+from agent_bom.domain.finding_types import FindingType as FindingType
+from agent_bom.domain.finding_types import _control_tag_from_compliance_tag as _control_tag_from_compliance_tag
+from agent_bom.domain.finding_types import _dedupe_control_tags as _dedupe_control_tags
+from agent_bom.domain.finding_types import _occurrence_evidence_qualifier as _occurrence_evidence_qualifier
+from agent_bom.domain.finding_types import _stable_id as _stable_id
+from agent_bom.domain.finding_types import cites_cis_control
+from agent_bom.domain.finding_types import stable_id as stable_id
+from agent_bom.evidence.malicious_basis import malicious_basis, malicious_evidence_fields, malicious_label, malicious_remediation
+from agent_bom.security import sanitize_text
 
 if TYPE_CHECKING:
-    from agent_bom.remediation import Remediation
+    from collections.abc import Callable
 
-FINDING_SCHEMA_VERSION = "1"
 
+# Provenance label prefix for evidence imported from an external scanner report.
 
-def _stable_id(*parts: str) -> str:
-    """Compute a deterministic UUID v5 from content parts.
 
-    Same inputs always produce the same UUID. Use this for asset IDs
-    and finding IDs so the same entity is tracked consistently across scans.
-    """
-    return canonical_id(*parts)
-
-
-def stable_id(*parts: str) -> str:
-    """Public alias for _stable_id — importable for use across modules."""
-    return _stable_id(*parts)
-
-
-class FindingType(str, Enum):
-    """What category of issue this finding represents."""
-
-    CVE = "CVE"  # Legacy software-vulnerability value (from OSV/GHSA/NVIDIA)
-    CIS_FAIL = "CIS_FAIL"  # CIS benchmark control failure
-    CIS_ERROR = "CIS_ERROR"  # CIS control could not be evaluated reliably
-    CLOUD_BEST_PRACTICE_FAIL = "CLOUD_BEST_PRACTICE_FAIL"
-    CLOUD_BEST_PRACTICE_ERROR = "CLOUD_BEST_PRACTICE_ERROR"
-    CREDENTIAL_EXPOSURE = "CREDENTIAL_EXPOSURE"  # Credential found in environment/config
-    TOOL_DRIFT = "TOOL_DRIFT"  # MCP tool description changed (rug pull)
-    INJECTION = "INJECTION"  # Prompt/argument injection in MCP tool
-    PROMPT_SECURITY = "PROMPT_SECURITY"  # Prompt template or prompt content security finding
-    EXFILTRATION = "EXFILTRATION"  # Data exfiltration pattern detected by proxy
-    CLOAKING = "CLOAKING"  # Invisible chars / SVG cloaking in response
-    SAST = "SAST"  # Static analysis finding (CWE-mapped)
-    SKILL_RISK = "SKILL_RISK"  # Behavioral risk in AI skill file
-    BROWSER_EXT = "BROWSER_EXT"  # Suspicious browser extension
-    LICENSE = "LICENSE"  # License compliance violation
-    RATE_LIMIT = "RATE_LIMIT"  # Rate limit abuse by MCP tool
-    MCP_BLOCKLIST = "MCP_BLOCKLIST"  # Curated malicious/suspicious MCP server match
-    COMBINATION = "COMBINATION"  # Toxic combination — multiple signals chained into one exploitable path
-    MALICIOUS_PACKAGE = "MALICIOUS_PACKAGE"  # Known-malicious / typosquat package with no CVE row
-    MALICIOUS_MODEL = "MALICIOUS_MODEL"  # Content-confirmed executable payload in a model artifact
-    MODEL_INTEGRITY = "MODEL_INTEGRITY"  # Model artifact provenance/integrity gap (tampered, unsigned, unscanned)
-    CIEM_OVER_PRIVILEGE = "CIEM_OVER_PRIVILEGE"  # Cloud identity granted permissions it never uses (right-sizing)
-    SENSITIVE_DATA = "SENSITIVE_DATA"  # Content-confirmed sensitive data at rest (DSPM object/database sampling)
-    PII_EXPOSURE = "PII_EXPOSURE"  # Personal data literal committed in source/config (not a credential)
-
-
-class FindingSource(str, Enum):
-    """Which scanner or subsystem produced this finding."""
-
-    MCP_SCAN = "MCP_SCAN"  # agent discovery + CVE scanner
-    CONTAINER = "CONTAINER"  # container image scan (Syft/Grype/Trivy ingestion)
-    SBOM = "SBOM"  # SBOM ingest (CycloneDX / SPDX)
-    CLOUD_CIS = "CLOUD_CIS"  # cloud CIS benchmark (AWS/Azure/GCP/Snowflake)
-    CLOUD_SECURITY = "CLOUD_SECURITY"  # vendor-authored cloud security best practices
-    PROXY = "PROXY"  # runtime proxy detector
-    SAST = "SAST"  # static analysis (Semgrep)
-    SKILL = "SKILL"  # skill file auditor
-    BROWSER_EXT = "BROWSER_EXT"  # browser extension scanner
-    EXTERNAL = "EXTERNAL"  # ingested from external scanner (Trivy/Grype/Syft JSON)
-    FILESYSTEM = "FILESYSTEM"  # filesystem mount scan
-    PROMPT_SCAN = "PROMPT_SCAN"  # prompt template/content scanner
-    SECRET_SCAN = "SECRET_SCAN"  # hardcoded secret / PII scanner
-    GRAPH_ANALYSIS = "GRAPH_ANALYSIS"  # graph-level correlation (toxic combinations, attack-path fusion)
-    DSPM = "DSPM"  # data security posture content classifier (S3/GCS/Azure Blob/database sampling)
-    MODEL_SCAN = "MODEL_SCAN"  # static model-artifact safety scanner
-
-
-@dataclass(frozen=True)
-class ControlTag:
-    """Normalized framework control attached to a finding.
-
-    Legacy finding payloads expose framework-specific arrays such as
-    ``owasp_tags`` and ``soc2_tags``. ``ControlTag`` gives new consumers one
-    structured list while those legacy arrays remain serialized for backward
-    compatibility.
-    """
-
-    framework: str
-    control: str
-    version: Optional[str] = None
-    confidence: Optional[float] = None
-    source: Optional[str] = None
-    via: Optional[str] = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "framework": self.framework,
-            "control": self.control,
-            "version": self.version,
-            "confidence": self.confidence,
-            "source": self.source,
-            "via": self.via,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, object]) -> "ControlTag":
-        raw_confidence = payload.get("confidence")
-        confidence: Optional[float] = None
-        if isinstance(raw_confidence, (int, float, str)):
-            try:
-                confidence = float(raw_confidence)
-            except ValueError:
-                confidence = None
-        raw_source = payload.get("source") or payload.get("via")
-        raw_via = payload.get("via")
-
-        return cls(
-            framework=str(payload.get("framework") or ""),
-            control=str(payload.get("control") or ""),
-            version=str(payload["version"]) if payload.get("version") is not None else None,
-            confidence=confidence,
-            source=str(raw_source) if raw_source else None,
-            via=str(raw_via) if raw_via else None,
-        )
-
-
-LEGACY_CONTROL_FIELDS: tuple[tuple[str, str], ...] = (
-    ("compliance_tags", "generic"),
-    ("owasp_tags", "owasp_llm"),
-    ("atlas_tags", "mitre_atlas"),
-    ("attack_tags", "mitre_attack"),
-    ("nist_ai_rmf_tags", "nist_ai_rmf"),
-    ("owasp_mcp_tags", "owasp_mcp"),
-    ("owasp_agentic_tags", "owasp_agentic"),
-    ("eu_ai_act_tags", "eu_ai_act"),
-    ("nist_csf_tags", "nist_csf"),
-    ("iso_27001_tags", "iso_27001"),
-    ("soc2_tags", "soc2"),
-    ("cis_tags", "cis"),
-    ("cmmc_tags", "cmmc"),
-    ("nist_800_53_tags", "nist_800_53"),
-    ("fedramp_tags", "fedramp"),
-    ("pci_dss_tags", "pci_dss"),
-)
-
-_LEGACY_CONTROL_VERSION_BY_FRAMEWORK: dict[str, str] = {
-    "generic": "legacy",
-    "owasp_llm": "2025",
-    "mitre_atlas": "bundled",
-    "mitre_attack": "enterprise-bundled",
-    "nist_ai_rmf": "1.0",
-    "owasp_mcp": "2025",
-    "owasp_agentic": "2026",
-    "eu_ai_act": "2024",
-    "nist_csf": "2.0",
-    "iso_27001": "2022",
-    "soc2": "2017",
-    "cis": "v8",
-    "cmmc": "2.0",
-    "nist_800_53": "rev5",
-    "fedramp": "moderate",
-    "pci_dss": "4.0",
-}
-
-
-def _dedupe_control_tags(tags: list[ControlTag]) -> list[ControlTag]:
-    seen: set[tuple[str, str]] = set()
-    out: list[ControlTag] = []
-    for tag in tags:
-        if not tag.framework or not tag.control:
-            continue
-        key = (tag.framework, tag.control)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(tag)
-    return out
-
-
-_CIS_BENCHMARK_FRAMEWORKS: dict[str, str] = {
-    "AWS": "cis_aws_foundations",
-    "AZURE": "cis_azure_foundations",
-    "GCP": "cis_gcp_foundations",
-    "DOCKER": "cis_docker_benchmark",
-    "K8S": "cis_kubernetes_benchmark",
-    "KUBERNETES": "cis_kubernetes_benchmark",
-}
-
-
-def _control_tag_from_compliance_tag(value: str) -> ControlTag:
-    """Type one legacy compliance identifier without inventing a crosswalk.
-
-    IaC scanners historically placed every identifier in ``compliance_tags``.
-    Treating that mixed array as one ``generic`` framework made real NIST
-    controls unjoinable and, worse, could make a cloud Foundations benchmark
-    look like CIS Controls v8.  Prefix parsing preserves the identifier's own
-    namespace only; it does not claim equivalence between frameworks.
-    """
-    source = "legacy:compliance_tags"
-    upper = value.upper()
-    if upper.startswith("NIST-CSF-"):
-        return ControlTag(
-            framework="nist_csf",
-            control=value[len("NIST-CSF-") :],
-            version="2.0",
-            confidence=1.0,
-            source=source,
-            via="compliance_tags",
-        )
-    if upper.startswith("NIST-AI-RMF-"):
-        return ControlTag(
-            framework="nist_ai_rmf",
-            control=value[len("NIST-AI-RMF-") :],
-            version="1.0",
-            confidence=1.0,
-            source=source,
-            via="compliance_tags",
-        )
-    # Only the two-letter 800-53 family shape claims 800-53. A looser ``NIST-``
-    # prefix match would file NIST-AI-RMF and other NIST publications under a
-    # catalog that never contained them.
-    if nist_match := re.fullmatch(r"NIST-([A-Z]{2})-(.+)", upper):
-        return ControlTag(
-            framework="nist_800_53",
-            control=f"{nist_match.group(1)}-{nist_match.group(2)}",
-            version="rev5",
-            confidence=1.0,
-            source=source,
-            via="compliance_tags",
-        )
-    if upper.startswith("SOC2-"):
-        return ControlTag(
-            framework="soc2",
-            control=value[len("SOC2-") :],
-            version="2017",
-            confidence=1.0,
-            source=source,
-            via="compliance_tags",
-        )
-    cis_match = re.fullmatch(r"CIS-([A-Za-z0-9]+)-(.+)", value)
-    if cis_match:
-        provider, control = cis_match.groups()
-        framework = _CIS_BENCHMARK_FRAMEWORKS.get(provider.upper())
-        if framework:
-            return ControlTag(
-                framework=framework,
-                control=control,
-                version="benchmark",
-                confidence=1.0,
-                source=source,
-                via="compliance_tags",
-            )
-    return ControlTag(
-        framework="generic",
-        control=value,
-        version="legacy",
-        confidence=0.75,
-        source=source,
-        via="compliance_tags",
-    )
-
-
-@dataclass
-class Asset:
-    """What is affected by this finding."""
-
-    name: str  # human-readable name (server name, package name, cloud resource ID)
-    asset_type: str  # "mcp_server" | "package" | "container" | "cloud_resource" | "agent"
-    identifier: Optional[str] = None  # purl, ARN, image digest, etc.
-    location: Optional[str] = None  # file path, URL, cloud region
-
-    # Explicit scope — where this asset lives. Optional/nullable so non-cloud
-    # assets (packages, files) serialize unchanged. ``account_ref`` is a single
-    # normalized string (e.g. ``aws:123456789012``) built by finding_scope.
-    provider: Optional[str] = None  # aws | azure | gcp | snowflake | ...
-    account_ref: Optional[str] = None  # normalized ``<provider>:<account>``
-    region: Optional[str] = None
-    environment: Optional[str] = None  # prod | staging | dev | ...
-
-    @property
-    def stable_id(self) -> str:
-        """Deterministic UUID derived from asset content.
-
-        Same asset type + identifier always produces the same ID across scans.
-        This enables tracking: first seen, last seen, resolved, re-emerged.
-        """
-        identifier = self.identifier or f"{self.name}:{self.location or ''}"
-        return _stable_id(self.asset_type, identifier)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for stable_id used by reports and graph joins."""
-        return self.stable_id
-
-    @property
-    def source_ids(self) -> dict[str, str]:
-        """Original source identifiers retained as provenance."""
-        return source_ids(identifier=self.identifier, location=self.location)
-
-
-_OCCURRENCE_EVIDENCE_KEYS: tuple[str, ...] = (
-    "occurrence_id",
-    "occurrence_key",
-    "source_finding_id",
-    "path",
-    "file",
-    "file_path",
-    "manifest_path",
-    "config_path",
-    "location",
-    "source_location",
-    "line",
-    "line_number",
-    "start_line",
-    "column",
-    "column_number",
-    "start_column",
-    "rule",
-    "rule_id",
-    "check_id",
-    "control_id",
-    "resource_id",
-    "resource_arn",
-    "resource_uri",
-    "uri",
-    "symbol",
-    "function",
-    "method",
-    "server_name",
-    "tool_name",
-    "model_id",
-    "dataset_id",
-    "indicator_ref",
-)
-
-
-def _occurrence_evidence_qualifier(evidence: object) -> dict[str, object]:
-    """Return stable location/source fields that distinguish one occurrence.
-
-    Findings deliberately ignore volatile evidence such as confidence, score,
-    timestamps, and remediation state so repeated scans preserve identity. The
-    allowlist contains source-native locators that identify *where* the issue
-    occurred; when present, those locators prevent two occurrences on the same
-    canonical asset from silently collapsing.
-    """
-    if not isinstance(evidence, dict):
-        return {}
-    return {key: value for key in _OCCURRENCE_EVIDENCE_KEYS if (value := evidence.get(key)) not in (None, "", [], {})}
-
-
-@dataclass
-class Finding:
-    """Unified finding — one model for all issue types across all sources.
-
-    Phase 1 covers CVE findings (migrated from BlastRadius).
-    Phase 2 will add cloud CIS, proxy, SAST, skill findings.
-    """
-
-    # Core identity
-    finding_type: FindingType
-    source: FindingSource
-    asset: Asset
-    severity: str  # mirrors Severity enum value; str for forward-compat
-
-    # Explicit scope (issue #3946) — carried on the finding for query/filter
-    # convenience and mirrored onto the asset at ingest. All optional/nullable
-    # so existing findings serialize unchanged.
-    provider: Optional[str] = None  # aws | azure | gcp | snowflake | ...
-    account_ref: Optional[str] = None  # normalized ``<provider>:<account>``
-    region: Optional[str] = None
-    environment: Optional[str] = None  # prod | staging | dev | ...
-
-    # Vendor severity (from source scanner) vs normalised CVSS severity
-    vendor_severity: Optional[str] = None  # severity as reported by vendor/scanner
-    cvss_severity: Optional[str] = None  # normalised from CVSS base score
-
-    # Finding content
-    title: str = ""
-    description: str = ""
-    cve_id: Optional[str] = None  # e.g. "CVE-2024-1234"
-    cwe_ids: list[str] = field(default_factory=list)  # e.g. ["CWE-79"]
-    cvss_score: Optional[float] = None
-    cvss_vector: Optional[str] = None
-    attack_vector: Optional[str] = None
-    attack_complexity: Optional[str] = None
-    privileges_required: Optional[str] = None
-    user_interaction: Optional[str] = None
-    network_exploitable: bool = False
-    epss_score: Optional[float] = None
-    is_kev: bool = False  # CISA Known Exploited Vulnerability
-    is_malicious: bool = False  # Known-malicious package (MAL- IDs, typosquat, etc.)
-    malicious_reason: Optional[str] = None
-
-    # Remediation
-    fixed_version: Optional[str] = None
-    remediation_guidance: Optional[str] = None
-    # Structured advisory remediation (fix + least-privilege-to-apply + optional
-    # artifact). Additive + optional: findings without it serialize unchanged.
-    # Read-only forever — agent-bom recommends, the user applies.
-    remediation: Optional["Remediation"] = None
-
-    # Compliance mappings (same tags as BlastRadius for parity)
-    compliance_tags: list[str] = field(default_factory=list)  # all framework tags combined
-    # Framework slugs that govern this finding (set by compliance_hub.apply_hub_classification).
-    # Distinct from the per-framework `*_tags` fields below, which hold control codes.
-    applicable_frameworks: list[str] = field(default_factory=list)
-    controls: list[ControlTag] = field(default_factory=list)
-    owasp_tags: list[str] = field(default_factory=list)
-    atlas_tags: list[str] = field(default_factory=list)
-    attack_tags: list[str] = field(default_factory=list)
-    nist_ai_rmf_tags: list[str] = field(default_factory=list)
-    owasp_mcp_tags: list[str] = field(default_factory=list)
-    owasp_agentic_tags: list[str] = field(default_factory=list)
-    eu_ai_act_tags: list[str] = field(default_factory=list)
-    nist_csf_tags: list[str] = field(default_factory=list)
-    iso_27001_tags: list[str] = field(default_factory=list)
-    soc2_tags: list[str] = field(default_factory=list)
-    cis_tags: list[str] = field(default_factory=list)
-    cmmc_tags: list[str] = field(default_factory=list)
-    nist_800_53_tags: list[str] = field(default_factory=list)
-    fedramp_tags: list[str] = field(default_factory=list)
-    pci_dss_tags: list[str] = field(default_factory=list)
-
-    # Graph / correlation
-    related_findings: list[str] = field(default_factory=list)  # IDs of related findings
-    evidence: dict = field(default_factory=dict)  # raw evidence payload
-    # First-class graph FKs (optional, additive). ``node_id`` is the estate /
-    # asset UnifiedNode this finding attaches to; ``finding_node_id`` is the
-    # vulnerability/misconfiguration node (e.g. ``vuln:CVE-…``) when materialised.
-    # ``entity_type`` mirrors EntityType.value for the asset node when known.
-    node_id: Optional[str] = None
-    finding_node_id: Optional[str] = None
-    entity_type: Optional[str] = None
-
-    # Risk
-    risk_score: float = 0.0  # 0-10 unified risk score
-    reachability: Optional[str] = None
-    graph_reachable: Optional[bool] = None
-    graph_min_hop_distance: Optional[int] = None
-    graph_reachable_from_agents: list[str] = field(default_factory=list)
-    is_actionable: Optional[bool] = None
-    impact_category: Optional[str] = None
-
-    # Suppression state (mirrors BlastRadius; preserved through the unified stream
-    # so a suppressed finding never appears unsuppressed downstream)
-    suppressed: bool = False
-    suppression_id: Optional[str] = None
-    suppression_state: Optional[str] = None
-    suppression_reason: Optional[str] = None
-    unsuppressed_risk_score: Optional[float] = None
-
-    # AI-native risk context (mirrors BlastRadius)
-    ai_risk_context: Optional[str] = None
-    ai_summary: Optional[str] = None
-    attack_vector_summary: Optional[str] = None
-
-    # Reach / blast-radius lists — kept structured rather than collapsed to counts
-    affected_servers: list[str] = field(default_factory=list)  # MCP server names on the impacted path
-    affected_agents: list[str] = field(default_factory=list)  # agent names reachable along the path
-    exposed_credentials: list[str] = field(default_factory=list)  # credential env-var names at risk
-    exposed_tools: list[str] = field(default_factory=list)  # tool names accessible through the path
-
-    # CWPP runtime/EDR workload evidence (optional, additive). Never implies the
-    # workload is clean — summaries carry clean_workload_assertion=False.
-    workload_runtime_evidence: Optional[dict] = None
-
-    # Ownership + remediation SLA (additive, optional). ``first_seen`` anchors
-    # the SLA window (scan-observation time for a fresh scan); ``owner`` surfaces
-    # the triage assignee when one exists; ``sla_due_at`` is severity-derived
-    # from ``first_seen`` with a KEV override. All left None by default so
-    # existing findings serialize unchanged and to_dict() derives on demand.
-    first_seen: Optional[str] = None
-    owner: Optional[str] = None
-    sla_due_at: Optional[str] = None
-
-    # Unique ID — deterministic UUID v5 based on content (computed in __post_init__)
-    # Pass an explicit id= to override (e.g. when ingesting from external scanner)
-    id: str = field(default="")
-
-    # Appended after the long-standing explicit-ID slot so additive workflow
-    # state does not shift legacy positional construction of this public model.
-    lifecycle_status: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        """Compute stable ID from finding content if not explicitly set."""
-        from agent_bom.graph.severity import normalize_severity
-
-        self.severity = normalize_severity(self.severity)
-        # Keep finding scope and asset scope consistent: mirror finding-level
-        # scope down to the asset when the asset does not already carry it (and
-        # lift asset scope up when only the asset was populated). Non-cloud
-        # findings leave every field None, so this is a no-op for them.
-        for _scope_field in ("provider", "account_ref", "region", "environment"):
-            finding_val = getattr(self, _scope_field)
-            asset_val = getattr(self.asset, _scope_field, None)
-            if finding_val is not None and asset_val is None:
-                setattr(self.asset, _scope_field, finding_val)
-            elif finding_val is None and asset_val is not None:
-                setattr(self, _scope_field, asset_val)
-        if self.vendor_severity is not None:
-            self.vendor_severity = normalize_severity(self.vendor_severity)
-        if self.cvss_severity is not None:
-            self.cvss_severity = normalize_severity(self.cvss_severity)
-        self.controls = _dedupe_control_tags(
-            [
-                *(tag if isinstance(tag, ControlTag) else ControlTag.from_dict(tag) for tag in self.controls),
-                *self._legacy_control_tags(),
-            ]
-        )
-        # Derive entity_type from asset_type aliases without mutating asset_type
-        # (asset_type feeds stable_id / finding id — must stay byte-stable).
-        if not self.entity_type:
-            try:
-                from agent_bom.graph.asset_entity import entity_type_for_asset_type
-
-                mapped = entity_type_for_asset_type(self.asset.asset_type)
-                if mapped is not None:
-                    self.entity_type = mapped.value
-            except Exception:  # noqa: BLE001 — finding construction must stay resilient
-                pass
-        if not self.id:
-            # Deterministic occurrence ID: the same issue at the same location
-            # on one asset stays stable, while distinct source-native locations
-            # cannot silently collapse into one workflow record.
-            cve_part = self.vulnerability_id or self.title
-            pkg_name = ""
-            pkg_version = ""
-            if self.asset.asset_type == "package" and self.asset.identifier:
-                # purl like "pkg:pypi/torch@2.3.0" — extract name/version
-                purl = self.asset.identifier
-                pkg_part = purl.split("/")[-1] if "/" in purl else purl
-                if "@" in pkg_part:
-                    pkg_name, pkg_version = pkg_part.rsplit("@", 1)
-            elif isinstance(self.evidence, dict):
-                # Asset is a server/container/etc — the affected package lives in
-                # evidence. Fold it into the discriminator so two CVEs on distinct
-                # packages under one asset don't collide on the same id.
-                pkg_name = str(self.evidence.get("package_name") or self.evidence.get("package") or "")
-                pkg_version = str(self.evidence.get("package_version") or "")
-                # Several scanners expose the affected component as the compact
-                # ``package=name@version`` form. Normalise that public evidence
-                # shape before deriving the occurrence identity; otherwise two
-                # packages attached to one container/server silently collapse.
-                if pkg_name and not pkg_version and "@" in pkg_name:
-                    pkg_name, pkg_version = pkg_name.rsplit("@", 1)
-            qualifiers: list[object] = [pkg_name, pkg_version]
-            occurrence_qualifier = _occurrence_evidence_qualifier(self.evidence)
-            if occurrence_qualifier:
-                qualifiers.append(occurrence_qualifier)
-            self.id = canonical_finding_id(self.asset.stable_id, cve_part, *qualifiers)
-
-    @property
-    def canonical_id(self) -> str:
-        """Canonical alias for id used by report and graph consumers."""
-        return self.id
-
-    @property
-    def occurrence_id(self) -> str:
-        """Workflow identity for this finding on this exact asset occurrence."""
-        return self.id
-
-    @property
-    def finding_group_key(self) -> str:
-        """Asset-independent issue identity used only for aggregate/expand views.
-
-        The occurrence id remains authoritative for triage, lifecycle, evidence,
-        and persistence.  Vulnerability groups intentionally omit the asset and
-        installed version so repeated occurrences can be presented together
-        without destroying their distinct workflow records.
-        """
-        vulnerability_id = str(self.vulnerability_id or "").strip().lower()
-        if self.finding_type is not FindingType.CVE or not vulnerability_id:
-            return f"occurrence:{self.occurrence_id}"
-        package_name = self.asset.name if self.asset.asset_type == "package" else ""
-        if not package_name and isinstance(self.evidence, dict):
-            package_name = str(self.evidence.get("package_name") or "")
-        package_name = package_name.strip().lower()
-        return f"vulnerability:{vulnerability_id}:{package_name}"
-
-    @property
-    def finding_group_id(self) -> str:
-        """Deterministic identifier for a grouped issue queue row."""
-        return stable_id("finding-group", self.finding_group_key)
-
-    @property
-    def vulnerability_id(self) -> Optional[str]:
-        """Canonical advisory identity, regardless of CVE/GHSA/OSV namespace.
-
-        ``cve_id`` remains the wire-compatible legacy field. New producers may
-        populate ``evidence.vulnerability_id`` and consumers should prefer this
-        namespace-neutral alias when joining findings to advisories.
-        """
-        if self.cve_id:
-            return self.cve_id
-        raw = self.evidence.get("vulnerability_id") if isinstance(self.evidence, dict) else None
-        return str(raw).strip() or None if raw is not None else None
-
-    @property
-    def advisory_ids(self) -> list[str]:
-        """Return deterministic, de-duplicated CVE/GHSA/OSV advisory aliases."""
-        raw: list[object] = [self.vulnerability_id]
-        if isinstance(self.evidence, dict):
-            raw.extend(self.evidence.get("cve_ids") or [])
-            raw.extend(self.evidence.get("advisory_aliases") or [])
-            raw.extend(self.evidence.get("advisory_ids") or [])
-        seen: set[str] = set()
-        result: list[str] = []
-        for value in raw:
-            item = str(value or "").strip()
-            if item and item not in seen:
-                seen.add(item)
-                result.append(item)
-        return result
-
-    @property
-    def finding_category(self) -> str:
-        """Stable category for consumers while legacy finding types remain intact."""
-        if self.finding_type is FindingType.CVE:
-            return "vulnerability"
-        if self.finding_type in {FindingType.CIS_FAIL, FindingType.CIS_ERROR}:
-            return "compliance"
-        return self.finding_type.value.lower()
-
-    def _legacy_control_tags(self) -> list[ControlTag]:
-        """Return normalized controls derived from legacy tag arrays."""
-        tags: list[ControlTag] = []
-        for field_name, framework in LEGACY_CONTROL_FIELDS:
-            values = getattr(self, field_name)
-            for value in values:
-                if value:
-                    if field_name == "compliance_tags":
-                        tags.append(_control_tag_from_compliance_tag(str(value)))
-                        continue
-                    tags.append(
-                        ControlTag(
-                            framework=framework,
-                            control=str(value),
-                            version=_LEGACY_CONTROL_VERSION_BY_FRAMEWORK.get(framework, "legacy"),
-                            confidence=0.75,
-                            source=f"legacy:{field_name}",
-                            via=field_name,
-                        )
-                    )
-        return tags
-
-    def normalized_controls(self) -> list[ControlTag]:
-        """Return deduplicated structured controls for this finding."""
-        return _dedupe_control_tags([*self.controls, *self._legacy_control_tags()])
-
-    def all_compliance_tags(self) -> list[str]:
-        """Return deduplicated union of all compliance tag lists."""
-        seen: set[str] = set()
-        result: list[str] = []
-        for tag in (
-            self.compliance_tags
-            + self.owasp_tags
-            + self.atlas_tags
-            + self.attack_tags
-            + self.nist_ai_rmf_tags
-            + self.owasp_mcp_tags
-            + self.owasp_agentic_tags
-            + self.eu_ai_act_tags
-            + self.nist_csf_tags
-            + self.iso_27001_tags
-            + self.soc2_tags
-            + self.cis_tags
-            + self.cmmc_tags
-            + self.nist_800_53_tags
-            + self.fedramp_tags
-            + self.pci_dss_tags
-            + [tag.control for tag in self.normalized_controls()]
-        ):
-            if tag not in seen:
-                seen.add(tag)
-                result.append(tag)
-        return result
-
-    def effective_severity(self) -> str:
-        """Return the best severity value: vendor > cvss > base severity."""
-        return self.vendor_severity or self.cvss_severity or self.severity
-
-    @property
-    def security_domain(self) -> str:
-        """Derived posture lane: one of cspm/vuln/aspm/dspm/aispm.
-
-        A pure function of source + finding type (+ evidence for the cloud
-        data-vs-config split), so the overview and findings surfaces route each
-        finding to exactly one coverage lane without double counting.
-        """
-        from agent_bom.finding_scope import security_domain_for
-
-        return security_domain_for(self.source, self.finding_type, self.evidence)
-
-    def to_dict(self) -> dict:
-        """Return a JSON-serializable finding payload."""
-        from agent_bom.graph.sla import finding_owner, sla_due_at
-
-        kev_due_date = self.evidence.get("kev_due_date") if isinstance(self.evidence, dict) else None
-        resolved_sla = self.sla_due_at or sla_due_at(
-            self.effective_severity(),
-            self.first_seen,
-            kev_due_date=kev_due_date,
-        )
-        return {
-            "schema_version": FINDING_SCHEMA_VERSION,
-            "id": self.id,
-            "canonical_id": self.canonical_id,
-            "finding_id": self.occurrence_id,
-            "occurrence_id": self.occurrence_id,
-            "finding_group_id": self.finding_group_id,
-            "finding_group_key": self.finding_group_key,
-            "finding_type": self.finding_type.value,
-            "finding_category": self.finding_category,
-            "source": self.source.value,
-            "asset": {
-                "name": self.asset.name,
-                "asset_type": self.asset.asset_type,
-                "identifier": self.asset.identifier,
-                "location": self.asset.location,
-                "stable_id": self.asset.stable_id,
-                "canonical_id": self.asset.canonical_id,
-                "source_ids": self.asset.source_ids,
-                "provider": self.asset.provider,
-                "account_ref": self.asset.account_ref,
-                "region": self.asset.region,
-                "environment": self.asset.environment,
-            },
-            # First-class scope + taxonomy (issue #3946)
-            "provider": self.provider,
-            "account_ref": self.account_ref,
-            "region": self.region,
-            "environment": self.environment,
-            "security_domain": self.security_domain,
-            "severity": self.severity,
-            "effective_severity": self.effective_severity(),
-            "vendor_severity": self.vendor_severity,
-            "cvss_severity": self.cvss_severity,
-            "title": self.title,
-            "description": self.description,
-            "cve_id": self.cve_id,
-            "vulnerability_id": self.vulnerability_id,
-            "advisory_ids": self.advisory_ids,
-            "cve_ids": self.evidence.get("cve_ids") or ([self.cve_id] if self.cve_id else []),
-            "match_confidence_tier": self.evidence.get("match_confidence_tier"),
-            "advisory_aliases": self.evidence.get("advisory_aliases") or [],
-            "cwe_ids": self.cwe_ids,
-            "cvss_score": self.cvss_score,
-            "cvss_vector": self.cvss_vector,
-            "attack_vector": self.attack_vector,
-            "attack_complexity": self.attack_complexity,
-            "privileges_required": self.privileges_required,
-            "user_interaction": self.user_interaction,
-            "network_exploitable": self.network_exploitable,
-            "epss_score": self.epss_score,
-            "is_kev": self.is_kev,
-            "is_malicious": self.is_malicious,
-            "malicious_reason": self.malicious_reason,
-            "fixed_version": self.fixed_version,
-            "remediation_guidance": self.remediation_guidance,
-            # Structured advisory remediation — emitted only when populated so
-            # findings without it keep their existing serialization shape.
-            **({"remediation": self.remediation.to_dict()} if self.remediation is not None else {}),
-            "compliance_tags": self.all_compliance_tags(),
-            "applicable_frameworks": list(self.applicable_frameworks),
-            "controls": [tag.to_dict() for tag in self.normalized_controls()],
-            "owasp_tags": self.owasp_tags,
-            "atlas_tags": self.atlas_tags,
-            "attack_tags": self.attack_tags,
-            "nist_ai_rmf_tags": self.nist_ai_rmf_tags,
-            "owasp_mcp_tags": self.owasp_mcp_tags,
-            "owasp_agentic_tags": self.owasp_agentic_tags,
-            "eu_ai_act_tags": self.eu_ai_act_tags,
-            "nist_csf_tags": self.nist_csf_tags,
-            "iso_27001_tags": self.iso_27001_tags,
-            "soc2_tags": self.soc2_tags,
-            "cis_tags": self.cis_tags,
-            "cmmc_tags": self.cmmc_tags,
-            "nist_800_53_tags": self.nist_800_53_tags,
-            "fedramp_tags": self.fedramp_tags,
-            "pci_dss_tags": self.pci_dss_tags,
-            "related_findings": self.related_findings,
-            "evidence": self.evidence,
-            "node_id": self.node_id,
-            "finding_node_id": self.finding_node_id,
-            "entity_type": self.entity_type,
-            "risk_score": self.risk_score,
-            "reachability": self.reachability,
-            "graph_reachable": self.graph_reachable,
-            "graph_min_hop_distance": self.graph_min_hop_distance,
-            "graph_reachable_from_agents": list(self.graph_reachable_from_agents),
-            "is_actionable": self.is_actionable,
-            "impact_category": self.impact_category,
-            # Ownership + remediation SLA (derived, single source of truth in
-            # agent_bom.graph.sla). ``owner`` is an explicit None when nobody is
-            # assigned (an honest absence for the API/exports; the CLI/UI render
-            # it as "Unassigned"); ``sla_due_at`` is None when no deadline can be
-            # derived (unrated severity + no anchor/KEV date).
-            "first_seen": self.first_seen,
-            "owner": finding_owner(self.owner),
-            "sla_due_at": resolved_sla,
-            "status": self.lifecycle_status,
-            "lifecycle_status": self.lifecycle_status,
-            # Suppression state — a suppressed finding must never surface as
-            # unsuppressed downstream (mirrors BlastRadius / SARIF suppressions[]).
-            "suppressed": self.suppressed,
-            "suppression_id": self.suppression_id,
-            "suppression_state": self.suppression_state,
-            "suppression_reason": self.suppression_reason,
-            "unsuppressed_risk_score": self.unsuppressed_risk_score,
-            # AI-native risk context
-            "ai_risk_context": self.ai_risk_context,
-            "ai_summary": self.ai_summary,
-            "attack_vector_summary": self.attack_vector_summary,
-            # Structured reach / blast-radius lists (not collapsed to counts)
-            "affected_servers": list(self.affected_servers),
-            "affected_agents": list(self.affected_agents),
-            "exposed_credentials": list(self.exposed_credentials),
-            "exposed_tools": list(self.exposed_tools),
-            # CWPP runtime/EDR — omit when unset so plain findings stay unchanged
-            **(
-                {"workload_runtime_evidence": dict(self.workload_runtime_evidence)}
-                if isinstance(self.workload_runtime_evidence, dict)
-                else {}
-            ),
-        }
-
-
-def _package_occurrence_evidence(occurrence: object) -> dict[str, object]:
-    """Return layer/package provenance in a stable dict shape."""
-    if hasattr(occurrence, "to_dict"):
-        raw = occurrence.to_dict()
-        if isinstance(raw, dict):
-            return raw
-    return {
-        "layer_index": getattr(occurrence, "layer_index", None),
-        "layer_id": getattr(occurrence, "layer_id", None),
-        "layer_path": getattr(occurrence, "layer_path", None),
-        "package_path": getattr(occurrence, "package_path", None),
-        "created_by": getattr(occurrence, "created_by", None),
-        "dockerfile_instruction": getattr(occurrence, "dockerfile_instruction", None),
-    }
-
-
-def _evidence_payload(value: object) -> object:
-    """Normalize common model objects before recursive evidence sanitization."""
-    if isinstance(value, dict):
-        return {str(key): _evidence_payload(child) for key, child in value.items()}
-    if isinstance(value, list | tuple | set):
-        return [_evidence_payload(item) for item in value]
-    if hasattr(value, "to_dict"):
-        raw = value.to_dict()
-        if isinstance(raw, dict):
-            return _evidence_payload(raw)
-    if hasattr(value, "name"):
-        payload: dict[str, object] = {"name": getattr(value, "name", None)}
-        for attr in ("version", "ecosystem", "hop", "id", "transport", "url", "command", "args"):
-            if hasattr(value, attr):
-                payload[attr] = getattr(value, attr)
-        return payload
-    return value
-
-
-def _evidence_key_looks_sensitive(key: object | None) -> bool:
-    if key is None:
-        return False
-    from agent_bom.security import SENSITIVE_PATTERNS
-
-    return any(re.search(pattern, str(key).lower()) for pattern in SENSITIVE_PATTERNS)
-
-
-def _evidence_key_looks_like_url(key: object | None) -> bool:
-    if key is None:
-        return False
-    key_text = str(key).lower()
-    return key_text in {"url", "uri", "endpoint", "webhook"} or key_text.endswith(("_url", "_uri", "_endpoint", "_webhook"))
-
-
-def _evidence_key_looks_like_path(key: object | None) -> bool:
-    if key is None:
-        return False
-    key_text = str(key).lower()
-    return (
-        "path" in key_text
-        or key_text in {"cwd", "workspace", "dir", "directory"}
-        or key_text.endswith(("_dir", "_directory", "_cwd", "_workspace"))
-    )
-
-
-def _sanitized_evidence_value(value: object, *, key: object | None = None, depth: int = 0) -> object:
-    from agent_bom.security import sanitize_path_label, sanitize_sensitive_payload, sanitize_text, sanitize_url
-
-    if depth >= 8:
-        return "[truncated]"
-    if value is None or isinstance(value, bool | int | float):
-        return value
-    if isinstance(value, str):
-        if _evidence_key_looks_sensitive(key):
-            return "***REDACTED***"
-        if _evidence_key_looks_like_url(key):
-            return sanitize_url(value)
-        if _evidence_key_looks_like_path(key):
-            return sanitize_path_label(value)
-        return sanitize_text(value)
-    if isinstance(value, dict):
-        sanitized: dict[str, object] = {}
-        for raw_key, raw_value in value.items():
-            clean_key = sanitize_text(raw_key, max_len=200)
-            sanitized[clean_key] = _sanitized_evidence_value(raw_value, key=clean_key, depth=depth + 1)
-        return sanitized
-    if isinstance(value, list | tuple | set):
-        return [_sanitized_evidence_value(item, key=key, depth=depth + 1) for item in list(value)]
-    return sanitize_sensitive_payload(value)
-
-
-def _sanitized_evidence_field(value: object) -> object:
-    return _sanitized_evidence_value(_evidence_payload(value))
+from agent_bom.domain.finding_evidence import _package_occurrence_evidence as _package_occurrence_evidence
+from agent_bom.domain.finding_evidence import _sanitized_evidence_field as _sanitized_evidence_field
 
 
 def _source_for_blast_radius(br: object) -> FindingSource:
@@ -938,13 +60,37 @@ def _source_for_blast_radius(br: object) -> FindingSource:
         return FindingSource.CONTAINER
     if "filesystem" in surface_values:
         return FindingSource.FILESYSTEM
-    if "external-scan" in surface_values:
+    native_surfaces = surface_values - {"external-scan"}
+    if "external-scan" in surface_values and not native_surfaces:
         return FindingSource.EXTERNAL
     if "sast" in surface_values:
         return FindingSource.SAST
     if {"sbom", "os-packages"} & surface_values:
         return FindingSource.SBOM
     return FindingSource.SBOM
+
+
+def _provenance_labels_for_blast_radius(br: object) -> list[str]:
+    """Return producer labels when external evidence contributed to a finding.
+
+    Native-only findings return an empty list so their payload shape is
+    unchanged; any external contribution keeps both the native label and the
+    external tool label instead of relabelling the finding as external.
+    """
+    surfaces = {
+        str(getattr(getattr(server, "surface", None), "value", getattr(server, "surface", "")) or "")
+        for server in getattr(br, "affected_servers", []) or []
+    }
+    vuln = getattr(br, "vulnerability", None)
+    external_labels = [str(label) for label in getattr(vuln, "advisory_sources", []) or [] if str(label).startswith(EXTERNAL_SOURCE_PREFIX)]
+    has_external_surface = "external-scan" in surfaces
+    if not external_labels and not has_external_surface:
+        return []
+    labels: list[str] = []
+    if surfaces - {"external-scan", ""}:
+        labels.append("native")
+    labels.extend(external_labels or ["external"])
+    return labels
 
 
 def _remediation_guidance_for_vulnerability(vuln: object, pkg: object) -> str:
@@ -961,17 +107,12 @@ def _remediation_guidance_for_vulnerability(vuln: object, pkg: object) -> str:
 
     package_name = getattr(pkg, "name", "the affected package") or "the affected package"
     if getattr(pkg, "is_malicious", False):
-        reason = getattr(pkg, "malicious_reason", None)
-        detail = f" ({reason})" if isinstance(reason, str) and reason.strip() else ""
-        return f"Remove {package_name} from all environments immediately{detail}."
+        return malicious_remediation(package_name, getattr(pkg, "malicious_reason", None))
 
-    fixed_version = _forward_fixed_version(
-        getattr(vuln, "fixed_version", None),
-        getattr(pkg, "version", None),
-        getattr(pkg, "ecosystem", None),
-    )
+    ecosystem = getattr(pkg, "ecosystem", None)
+    fixed_version = _forward_fixed_version(getattr(vuln, "fixed_version", None), getattr(pkg, "version", None), ecosystem)
     if isinstance(fixed_version, str) and fixed_version.strip():
-        return f"Upgrade {package_name} to {fixed_version.strip()}."
+        return upgrade_remediation(package_name, fixed_version.strip(), ecosystem, bool(getattr(vuln, "fix_is_prerelease", False)))
 
     vuln_id = getattr(vuln, "id", None)
     if getattr(vuln, "is_kev", False):
@@ -1013,30 +154,12 @@ def _safe_secret_preview(value: object) -> str:
     return "***REDACTED***"
 
 
-_AST_FLOW_CRITICAL_MARKERS = ("command_execution", "unsafe_deserialization", "dynamic_code_execution")
-_AST_FLOW_HIGH_MARKERS = (
-    "credential_file_access",
-    "dangerous",
-    "unguarded_tool_sink",
-    "command_string",
-    "dynamic_require",
-    "path_access",
-    "path_traversal",
-    "privilege_escalation",
-    "sql",
-    "ssrf",
-    "xss",
-)
-_AST_SECURITY_FLOW_MARKERS = (*_AST_FLOW_CRITICAL_MARKERS, *_AST_FLOW_HIGH_MARKERS)
-_AST_FLOW_CWE_BY_MARKER = {
-    "command_execution": "CWE-78",
-    "unsafe_deserialization": "CWE-502",
-    "path_access": "CWE-22",
-    "path_traversal": "CWE-22",
-    "sql": "CWE-89",
-    "ssrf": "CWE-918",
-    "xss": "CWE-79",
-}
+_AST_FLOW_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+__all__ = ["Asset", "ControlTag", "EXTERNAL_SOURCE_PREFIX", "FINDING_SCHEMA_VERSION", "Finding", "FindingSource",
+    "FindingType", "LEGACY_CONTROL_FIELDS", "_CIS_BENCHMARK_FRAMEWORKS", "_LEGACY_CONTROL_VERSION_BY_FRAMEWORK",
+    "_OCCURRENCE_EVIDENCE_KEYS", "_control_tag_from_compliance_tag", "_dedupe_control_tags", "_evidence_key_looks_like_path",
+    "_evidence_key_looks_like_url", "_evidence_key_looks_sensitive", "_evidence_payload", "_occurrence_evidence_qualifier",
+    "_package_occurrence_evidence", "_sanitized_evidence_field", "_sanitized_evidence_value", "_stable_id", "stable_id"]  # fmt: skip
 
 
 def is_ast_security_flow(raw: dict) -> bool:
@@ -1044,11 +167,27 @@ def is_ast_security_flow(raw: dict) -> bool:
     from agent_bom.security import sanitize_text
 
     category = sanitize_text(raw.get("category", "") or "", max_len=120).lower()
-    return any(marker in category for marker in _AST_SECURITY_FLOW_MARKERS)
+    return is_security_flow_category(category)
+
+
+def _path_context_evidence(raw: dict) -> dict[str, str]:
+    """Carry the documentation/example/test label (and its downgrade reason) into evidence."""
+    context = raw.get("path_context")
+    if context not in {"documentation", "example", "test"}:
+        return {}
+    reason = raw.get("downgrade_reason")
+    return {
+        "path_context": context,
+        **({"downgrade_reason": sanitize_text(reason, max_len=200)} if isinstance(reason, str) and reason else {}),
+    }
 
 
 def ast_flow_dict_to_finding(raw: dict) -> "Finding":
-    """Promote one native AST flow result into the unified finding stream."""
+    """Promote one native AST flow result into the unified finding stream.
+
+    Rows written by the current analyzer already carry ``severity`` and
+    ``cwe_ids``; older side blocks are scored from the category with the same table.
+    """
     from agent_bom.security import sanitize_text
 
     category = sanitize_text(raw.get("category", "ast_flow") or "ast_flow", max_len=120).lower()
@@ -1057,10 +196,11 @@ def ast_flow_dict_to_finding(raw: dict) -> "Finding":
     sink = sanitize_text(raw.get("sink", "") or "", max_len=200)
     raw_line = raw.get("line")
     line = raw_line if isinstance(raw_line, int) and raw_line > 0 else 1
-    severity = "critical" if any(marker in category for marker in _AST_FLOW_CRITICAL_MARKERS) else "high"
-    if not any(marker in category for marker in _AST_SECURITY_FLOW_MARKERS):
-        severity = "medium"
-    cwe_ids = sorted({cwe for marker, cwe in _AST_FLOW_CWE_BY_MARKER.items() if marker in category})
+    row_severity = str(raw.get("severity") or "").lower()
+    severity = row_severity if row_severity in _AST_FLOW_SEVERITIES else flow_severity(category)
+    row_cwes = raw.get("cwe_ids")
+    cwe_ids = sorted({str(c) for c in row_cwes if str(c).startswith("CWE-")}) if isinstance(row_cwes, list) and row_cwes else []
+    cwe_ids = cwe_ids or flow_cwe_ids(category, sink)
     title = sanitize_text(raw.get("title", "") or f"Unsafe flow reaches {sink or 'a sensitive sink'}", max_len=300)
     detail = sanitize_text(raw.get("detail", "") or title, max_len=2_000)
     call_path = [sanitize_text(item, max_len=200) for item in raw.get("call_path", []) if isinstance(item, str)][:20]
@@ -1078,6 +218,7 @@ def ast_flow_dict_to_finding(raw: dict) -> "Finding":
         title=title,
         description=detail,
         cwe_ids=cwe_ids,
+        owasp_tags=flow_owasp_llm_tags(category),
         remediation_guidance=(
             "Validate and constrain tool-controlled input before it reaches the sensitive sink; "
             "prefer structured APIs over shell, path, query, or deserialization string construction."
@@ -1090,6 +231,7 @@ def ast_flow_dict_to_finding(raw: dict) -> "Finding":
             "sink": sink,
             "source": sanitize_text(raw.get("source", "") or "", max_len=200),
             "call_path": call_path,
+            **_path_context_evidence(raw),
         },
         risk_score=9.5 if severity == "critical" else 8.0 if severity == "high" else 6.0,
         exposed_tools=[entrypoint] if entrypoint else [],
@@ -1101,40 +243,10 @@ def ast_flow_dict_to_finding(raw: dict) -> "Finding":
 
 
 def enforcement_dict_to_finding(raw: dict) -> "Finding":
-    """Promote a passive/full MCP enforcement row to the unified stream."""
-    from agent_bom.security import sanitize_text
+    """Promote MCP audit rows through the owning evidence adapter."""
+    from agent_bom.parsers.mcp_audit_findings import enforcement_dict_to_finding as convert
 
-    category = sanitize_text(raw.get("category", "injection") or "injection", max_len=80).lower()
-    server_name = sanitize_text(raw.get("server_name", "unknown-server") or "unknown-server", max_len=200)
-    tool_name = sanitize_text(raw.get("tool_name", "") or "", max_len=200)
-    reason = sanitize_text(raw.get("reason", "MCP description security finding") or "", max_len=2_000)
-    recommendation = sanitize_text(raw.get("recommendation", "") or "", max_len=1_000)
-    severity = sanitize_text(raw.get("severity", "high") or "high", max_len=40)
-    finding_type = FindingType.TOOL_DRIFT if "drift" in category else FindingType.INJECTION
-    surface_name = tool_name or server_name
-
-    return Finding(
-        finding_type=finding_type,
-        source=FindingSource.MCP_SCAN,
-        asset=Asset(
-            name=f"{surface_name} on {server_name}" if tool_name else server_name,
-            asset_type="mcp_tool" if tool_name else "mcp_server",
-            identifier=f"{server_name}:{tool_name or category}",
-        ),
-        severity=severity,
-        title=f"MCP {category.replace('_', ' ')} on {surface_name}",
-        description=reason,
-        remediation_guidance=recommendation or None,
-        evidence={
-            "category": category,
-            "server_name": server_name,
-            "tool_name": tool_name or None,
-            "detector": "mcp_enforcement",
-        },
-        risk_score=9.0 if severity.lower() == "critical" else 8.0 if severity.lower() == "high" else 6.0,
-        affected_servers=[server_name],
-        exposed_tools=[tool_name] if tool_name else [],
-    )
+    return convert(raw)
 
 
 def secret_dict_to_finding(secret: dict) -> "Finding":
@@ -1177,6 +289,7 @@ def secret_dict_to_finding(secret: dict) -> "Finding":
             "secret manager — never committed in code."
         )
         remediation = "Remove the hardcoded value, rotate it, and load it from an environment variable or secret manager."
+    reason = secret.get("downgrade_reason")
     finding = Finding(
         finding_type=FindingType.PII_EXPOSURE if is_pii else FindingType.CREDENTIAL_EXPOSURE,
         source=FindingSource.SECRET_SCAN,
@@ -1194,8 +307,15 @@ def secret_dict_to_finding(secret: dict) -> "Finding":
             "file": file_path,
             "line": line,
             "secret_type": secret_type,
+            **(
+                {"validation_status": secret["validation_status"]}
+                if isinstance(secret.get("validation_status"), str) and secret["validation_status"] in {"valid", "invalid", "unknown"}
+                else {}
+            ),
             "category": category,
             "redacted_preview": _safe_secret_preview(secret.get("preview")),
+            **({"downgrade_reason": sanitize_text(reason, max_len=200)} if isinstance(reason, str) and reason else {}),
+            **_path_context_evidence({"path_context": secret.get("path_context")}),
         },
         id=stable_id("secret", file_path, str(line or ""), secret_type, category),
     )
@@ -1217,18 +337,15 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
 
     check_id = sanitize_text(str(check.get("check_id", "") or "unknown"), max_len=40)
     title = sanitize_text(str(check.get("title", "") or check_id), max_len=300)
-    # A control that reports no severity is unrated, not medium. Defaulting to a
-    # rated band published a judgement the evidence does not support and folded
-    # unevaluable controls into the medium tile; ``unknown`` normalizes to the
-    # explicit ``unrated`` bucket, still counted and still visible (#4631).
+    # A control that reports no severity is unrated, not medium. Defaulting to a rated band published a judgement the evidence does not
+    # support and folded unevaluable controls into the medium tile; ``unknown`` normalizes to the explicit ``unrated`` bucket, still counted
+    # and still visible (#4631).
     severity = sanitize_text(str(check.get("severity") or "unknown"), max_len=40)
     evidence_text = sanitize_text(str(check.get("evidence", "") or ""), max_len=600)
     recommendation = sanitize_text(str(check.get("recommendation", "") or ""), max_len=600)
-    # A benchmark check carries its fix under "remediation" (a structured block)
-    # while the prose summary lives under "recommendation". The live scanner
-    # emits both; the demo overlay and several vendor payloads emit only the
-    # former, so reading "recommendation" alone left every one of those findings
-    # with no guidance at all and no copy-pasteable command.
+    # A benchmark check carries its fix under "remediation" (a structured block) while the prose summary lives under "recommendation". The
+    # live scanner emits both; the demo overlay and several vendor payloads emit only the former, so reading "recommendation" alone left
+    # every one of those findings with no guidance at all and no copy-pasteable command.
     check_fix = check.get("remediation")
     check_fix = check_fix if isinstance(check_fix, dict) else {}
     if not recommendation:
@@ -1252,9 +369,8 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
         finding_type = FindingType.CIS_ERROR if status == "ERROR" else FindingType.CIS_FAIL
     benchmark_label = "Security best-practice" if is_vendor_best_practice else "CIS benchmark"
 
-    # Explicit scope (issue #3946): the converter already knows the provider and
-    # the resource id/ARN — parse the account/region out of the ARN, prefer an
-    # explicit ``account_id`` on the check, and normalize into one account ref.
+    # Explicit scope (issue #3946): the converter already knows the provider and the resource id/ARN — parse the account/region out of the
+    # ARN, prefer an explicit ``account_id`` on the check, and normalize into one account ref.
     from agent_bom.finding_scope import account_ref_from_arn, normalize_account_ref, region_from_arn
 
     raw_account = str(check.get("account_id") or "").strip() or account_ref_from_arn(primary)
@@ -1276,20 +392,15 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
             environment=environment,
         ),
         severity=severity,
+        severity_source="vendor" if is_vendor_best_practice else "benchmark-mapped",
         provider=provider,
         account_ref=account_ref,
         region=region,
         environment=environment,
-        # CIS phrases controls as assertions of the desired state ("No root
-        # account access keys"), which is right for a control name and wrong for
-        # a finding title: the finding exists because the assertion is false.
-        # Titling a critical FAIL with the state it failed to reach put 1,581
-        # findings on screen headlined as though nothing were wrong. "not met"
-        # rather than a negated control name, because every CIS title is an
-        # assertion and mechanical negation is not grammatical across them.
+        # Prefix the outcome: the control title describes the expected state.
         title=(
-            f"{'Databricks best practice' if is_vendor_best_practice else 'CIS'} {check_id} "
-            f"{'not evaluated' if status == 'ERROR' else 'not met'}: {title}"
+            f"{'Unevaluated' if status == 'ERROR' else 'Failed'} "
+            f"{'Databricks best practice' if is_vendor_best_practice else 'CIS'} {check_id} — {title}"
         ),
         description=evidence_text
         or (
@@ -1318,8 +429,7 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
             "provider": provider,
             "check_id": check_id,
             "control_title": title,
-            # The check's own fix outranks a generic catalog entry keyed only by
-            # check id: it names this resource, in this account.
+            # The check's own fix outranks a generic catalog entry keyed only by check id: it names this resource, in this account.
             **({"remediation_fix": check_fix} if check_fix else {}),
             "status": status,
             "cis_section": cis_section,
@@ -1328,19 +438,16 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
             "benchmark": "Databricks Security Best Practices" if is_vendor_best_practice else "CIS",
         },
     )
-    # Populate applicable_frameworks via the hub selection table, consistent with
-    # every other finding generator (blast_radius/malicious/auth). Previously this
-    # converter set only compliance_tags, leaving applicable_frameworks empty so
-    # the finding was invisible in the hub posture aggregation. CIS providers
-    # resolve to the CIS framework only (no fabricated SOC2/ISO/NIST crosswalk);
+    # Populate applicable_frameworks via the hub selection table, consistent with every other finding generator
+    # (blast_radius/malicious/auth). Previously this converter set only compliance_tags, leaving applicable_frameworks empty so the finding
+    # was invisible in the hub posture aggregation. CIS providers resolve to the CIS framework only (no fabricated SOC2/ISO/NIST crosswalk);
     # vendor best-practice providers keep their source baseline.
     from agent_bom.compliance_hub import apply_hub_classification
 
     apply_hub_classification(finding)
 
-    # Reference pattern for the advisory-remediation foundation: attach the
-    # structured fix + least-privilege-to-apply + runbook artifact. Advisory
-    # only — agent-bom recommends, the user applies.
+    # Reference pattern for the advisory-remediation foundation: attach the structured fix + least-privilege-to-apply + runbook artifact.
+    # Advisory only — agent-bom recommends, the user applies.
     from agent_bom.remediation import build_remediation as _build_remediation
 
     finding.remediation = _build_remediation(finding)
@@ -1350,15 +457,15 @@ def cloud_cis_check_to_finding(check: dict, provider: str) -> "Finding":
 def iac_finding_to_finding(iac: dict) -> "Finding":
     """Convert one IaC misconfiguration into a unified Finding.
 
-    IaC scanning (Terraform / CloudFormation / K8s / Dockerfile) previously
-    reached only the JSON side block and SARIF's dedicated IaC loop, never the
-    unified stream — so exec ``total_findings``, ``--fail-on-severity``, and the
-    severity rollups under-counted it. Modeled as a ``CIS_FAIL`` carrying the
+    IaC (Terraform / CloudFormation / K8s / Dockerfile) joins the unified stream so
+    totals, ``--fail-on-severity`` and rollups count it. Typed ``CIS_FAIL`` only when the rule
+    cites a CIS benchmark control id, otherwise ``IAC_MISCONFIGURATION``; both carry the
     ``iac`` evidence marker so :func:`agent_bom.finding_scope.security_domain_for`
     keeps its primary CSPM lane while :func:`_is_iac_misconfig` also adds the ASPM
-    lens (IaC is a code-layer config concern). SARIF keeps rendering it via the
-    richer dedicated loop; the unified SARIF loop skips it to avoid duplicates.
+    lens. The rule's declared 800-53 controls become scored tags; SARIF renders it
+    via its dedicated IaC loop, which the unified SARIF loop skips.
     """
+    from agent_bom.evidence.iac_identity import iac_occurrence_id
     from agent_bom.security import sanitize_text
 
     rule_id = sanitize_text(str(iac.get("rule_id", "") or "unknown"), max_len=80)
@@ -1377,8 +484,8 @@ def iac_finding_to_finding(iac: dict) -> "Finding":
     attack = [str(t) for t in (iac.get("attack_techniques") or []) if str(t).strip()]
 
     finding = Finding(
-        finding_type=FindingType.CIS_FAIL,
-        source=FindingSource.CLOUD_SECURITY,
+        finding_type=FindingType.CIS_FAIL if cites_cis_control(compliance) else FindingType.IAC_MISCONFIGURATION,
+        source=FindingSource.IAC_SCAN,
         asset=Asset(
             name=file_path,
             asset_type="iac_resource",
@@ -1386,6 +493,7 @@ def iac_finding_to_finding(iac: dict) -> "Finding":
             location=file_path,
         ),
         severity=severity,
+        severity_source="rule",
         title=f"IaC misconfiguration {rule_id}: {title}" if title != rule_id else f"IaC misconfiguration {rule_id}",
         description=message or f"IaC rule {rule_id} failed for {file_path}.",
         remediation_guidance=remediation or None,
@@ -1393,20 +501,24 @@ def iac_finding_to_finding(iac: dict) -> "Finding":
         attack_tags=sorted(set(attack)),
         evidence={
             "iac": True,
+            "occurrence_id": iac_occurrence_id(iac),
             "rule_id": rule_id,
             "category": category,
             "scan_type": "iac",
             "file_path": file_path,
+            "repository_relative_path": iac.get("repository_relative_path"),
             "line_number": line_number,
             "compliance": compliance,
         },
         is_actionable=True,
         impact_category="iac_misconfiguration",
-        id=stable_id("iac", rule_id, file_path, str(line_number)),
+        # One rule can fire several times per line (``add: [NET_RAW, SYS_ADMIN]``);
+        # title/message carry the matched value, so they are part of the identity.
+        id=iac_occurrence_id(iac),
     )
-    from agent_bom.compliance_hub import apply_hub_classification
+    from agent_bom.evidence.iac_controls import classify_iac_finding
 
-    return apply_hub_classification(finding)
+    return classify_iac_finding(finding, compliance)
 
 
 def snowflake_governance_finding_to_finding(finding: dict, account: str) -> "Finding":
@@ -1503,6 +615,38 @@ def cloud_org_architecture_finding_to_finding(finding: dict, *, provider: str, o
     )
 
 
+def _tool_name(tool: Any) -> str:
+    return str(tool.get("name", "") if isinstance(tool, dict) else getattr(tool, "name", "") or "")
+
+
+def _agent_server_graph_links(br: Any, entity_name: "Callable[[object], str]") -> tuple[list[dict[str, str]], list[str], list[str]]:
+    """Observed agent→server pairs plus the graph ids every surface shares.
+
+    Refs are derived from the same canonical helpers the graph builder uses, so
+    an exposure path names graph nodes rather than display labels.
+    """
+    affected = {getattr(server, "stable_id", ""): server.name for server in br.affected_servers}
+    tools = {_tool_name(tool) for tool in br.exposed_tools}
+    credentials = set(br.exposed_credentials)
+    links: list[dict[str, str]] = []
+    tool_refs: dict[str, None] = {}
+    credential_refs: dict[str, None] = {}
+    for agent in br.affected_agents:
+        for server in getattr(agent, "mcp_servers", []) or []:
+            server_name = affected.get(getattr(server, "stable_id", ""))
+            if not server_name:
+                continue
+            server_ref = mcp_server_graph_id_for(server, agent)
+            links.append(
+                {"agent": entity_name(agent), "server": server_name, "agent_ref": agent_graph_id_for(agent), "server_ref": server_ref}
+            )
+            tool_names = (_tool_name(tool) for tool in getattr(server, "tools", []) or [])
+            tool_refs.update((f"tool:{server_ref}:{name}", None) for name in tool_names if name and name in tools)
+            credential_names = getattr(server, "credential_names", []) or []
+            credential_refs.update((f"cred:{server_ref}:{name}", None) for name in credential_names if name in credentials)
+    return links, list(tool_refs), list(credential_refs)
+
+
 def blast_radius_to_finding(br: object) -> "Finding":
     """Convert a BlastRadius instance to a unified Finding.
 
@@ -1521,7 +665,6 @@ def blast_radius_to_finding(br: object) -> "Finding":
 
     def entity_name(entity: object) -> str:
         """Return the cheap display name without eagerly rendering dataclasses."""
-
         name = getattr(entity, "name", None)
         return str(name) if name else str(entity)
 
@@ -1529,23 +672,10 @@ def blast_radius_to_finding(br: object) -> "Finding":
         server.name: str(getattr(getattr(server, "surface", None), "value", None) or getattr(server, "surface", ""))
         for server in br.affected_servers
     }
-    affected_server_ids = {getattr(server, "stable_id", ""): server.name for server in br.affected_servers}
-    agent_server_links: list[dict[str, str]] = []
-    for agent in br.affected_agents:
-        for server in getattr(agent, "mcp_servers", []) or []:
-            server_name = affected_server_ids.get(getattr(server, "stable_id", ""))
-            if server_name:
-                agent_server_links.append(
-                    {
-                        "agent": entity_name(agent),
-                        "server": server_name,
-                    }
-                )
+    agent_server_links, graph_tool_refs, graph_credential_refs = _agent_server_graph_links(br, entity_name)
 
-    # Asset: a real MCP server when the vulnerable package is installed behind
-    # one; otherwise the package itself. Filesystem, SBOM, image, repository,
-    # and AI-inventory wrappers share the server-shaped storage model but must
-    # not be published as MCP server assets.
+    # Asset: a real MCP server when the vulnerable package is installed behind one; otherwise the package itself. Filesystem, SBOM, image,
+    # repository, and AI-inventory wrappers share the server-shaped storage model but must not be published as MCP server assets.
     primary_server = next(
         (server for server in br.affected_servers if getattr(server, "is_mcp_surface", False)),
         None,
@@ -1563,10 +693,9 @@ def blast_radius_to_finding(br: object) -> "Finding":
         asset = Asset(
             name=pkg.name,
             asset_type="package",
-            identifier=f"pkg:{pkg.ecosystem}/{pkg.name}@{pkg.version}" if pkg.version else None,
+            identifier=pkg.purl or synthesize_purl(pkg.name, pkg.version, pkg.ecosystem),
         )
 
-    # Collect evidence
     evidence: dict = {
         "package_name": pkg.name,
         "package_version": pkg.version,
@@ -1579,7 +708,11 @@ def blast_radius_to_finding(br: object) -> "Finding":
         "affected_server_count": len(br.affected_servers),
         "affected_server_surfaces": _sanitized_evidence_field(affected_server_surfaces),
         "agent_server_links": _sanitized_evidence_field(agent_server_links),
+        "graph_tool_refs": _sanitized_evidence_field(graph_tool_refs),
+        "graph_credential_refs": _sanitized_evidence_field(graph_credential_refs),
+        "package_purl": pkg.purl,
         "exposed_credential_count": len(br.exposed_credentials),
+        "server_credentials": _sanitized_evidence_field(sorted(set(getattr(br, "all_server_credentials", []) or []))),
         "exposed_tool_count": len(br.exposed_tools),
         "hop_depth": getattr(br, "hop_depth", 1),
         "delegation_chain": _sanitized_evidence_field(getattr(br, "delegation_chain", [])),
@@ -1601,16 +734,14 @@ def blast_radius_to_finding(br: object) -> "Finding":
         "layer_attribution": _sanitized_evidence_field([_package_occurrence_evidence(occ) for occ in br.layer_attribution]),
         "published_at": getattr(vuln, "published_at", None),
         "modified_at": getattr(vuln, "modified_at", None),
-        "severity_source": getattr(vuln, "severity_source", None),
+        **severity_provenance_fields(vuln),
         "cvss_vector": getattr(vuln, "cvss_vector", None),
         "attack_vector": getattr(vuln, "attack_vector", None),
         "attack_complexity": getattr(vuln, "attack_complexity", None),
         "privileges_required": getattr(vuln, "privileges_required", None),
         "user_interaction": getattr(vuln, "user_interaction", None),
         "network_exploitable": getattr(vuln, "network_exploitable", False),
-        "epss_percentile": getattr(vuln, "epss_percentile", None),
-        "kev_date_added": getattr(vuln, "kev_date_added", None),
-        "kev_due_date": getattr(vuln, "kev_due_date", None),
+        **vulnerability_enrichment_metadata(vuln),
         "vulnerability_compliance_tags": _sanitized_evidence_field(getattr(vuln, "compliance_tags", {}) or {}),
     }
     package_provenance = package_discovery_provenance(pkg)
@@ -1627,9 +758,7 @@ def blast_radius_to_finding(br: object) -> "Finding":
             evidence[f"package_{key}"] = value
     if getattr(pkg, "is_malicious", False):
         evidence["package_is_malicious"] = True
-        reason = getattr(pkg, "malicious_reason", None)
-        if isinstance(reason, str) and reason.strip():
-            evidence["malicious_reason"] = reason.strip()
+        evidence.update(malicious_evidence_fields(getattr(pkg, "malicious_reason", None)))
     if vuln.references:
         evidence["references"] = _sanitized_evidence_field(vuln.references[:5])
 
@@ -1640,11 +769,13 @@ def blast_radius_to_finding(br: object) -> "Finding":
         evidence["vex_status"] = vuln.vex_status
     if getattr(vuln, "vex_justification", None):
         evidence["vex_justification"] = vuln.vex_justification
+    if getattr(vuln, "vex_source", None):
+        evidence["vex_source"] = vuln.vex_source
     if getattr(vuln, "aliases", None):
         evidence["advisory_aliases"] = _sanitized_evidence_field(list(vuln.aliases))
     from agent_bom.advisory_ids import all_cve_identifiers
 
-    cve_ids = all_cve_identifiers(vuln.id, getattr(vuln, "aliases", []) or [])
+    cve_ids = all_cve_identifiers(vuln.id, [*(getattr(vuln, "aliases", []) or []), *(getattr(vuln, "upstream_ids", []) or [])])
     if cve_ids:
         evidence["cve_ids"] = cve_ids
     if getattr(br, "symbol_reachability", None):
@@ -1657,8 +788,6 @@ def blast_radius_to_finding(br: object) -> "Finding":
             evidence["reachability_advisory_cpe_ids"] = list(reach_ids.cpe_ids)
 
     sev = vuln.severity.value if hasattr(vuln.severity, "value") else str(vuln.severity)
-    from agent_bom.exploitability import fused_triage_priority
-
     evidence["triage_priority"] = fused_triage_priority(
         severity=sev,
         is_kev=bool(vuln.is_kev),
@@ -1676,13 +805,15 @@ def blast_radius_to_finding(br: object) -> "Finding":
     # Deterministic graph FKs — package/vuln node ids match builder conventions
     # so investigation can join without CVE-label heuristics alone.
     from agent_bom.package_utils import canonical_package_key
-    from agent_bom.vex import is_vex_suppressed
+    from agent_bom.vex import is_vex_suppressed, vex_suppression_reason
 
     package_node_id = f"pkg:{canonical_package_key(pkg.name, pkg.version or '', pkg.ecosystem or '', getattr(pkg, 'purl', None))}"
     finding_node_id = f"vuln:{vuln.id}" if vuln.id else None
 
+    from agent_bom.evidence.finding_response_fields import frozen_atlas_mapping_fields
     from agent_bom.framework_mapping import iso_control_provenance_for_cwes
 
+    evidence.update(frozen_atlas_mapping_fields(br))
     iso_provenance = iso_control_provenance_for_cwes(getattr(vuln, "cwe_ids", []) or [])
     iso_controls = []
     for control in br.iso_27001_tags:
@@ -1762,8 +893,8 @@ def blast_radius_to_finding(br: object) -> "Finding":
         impact_category=getattr(br, "impact_category", None),
         suppressed=bool(getattr(br, "suppressed", False)) or is_vex_suppressed(vuln),
         suppression_id=getattr(br, "suppression_id", None),
-        suppression_state=getattr(br, "suppression_state", None),
-        suppression_reason=getattr(br, "suppression_reason", None),
+        suppression_state=getattr(br, "suppression_state", None) or ("vex" if is_vex_suppressed(vuln) else None),
+        suppression_reason=getattr(br, "suppression_reason", None) or (vex_suppression_reason(vuln) if is_vex_suppressed(vuln) else None),
         unsuppressed_risk_score=getattr(br, "unsuppressed_risk_score", None),
         ai_risk_context=getattr(br, "ai_risk_context", None),
         ai_summary=getattr(br, "ai_summary", None),
@@ -1772,6 +903,7 @@ def blast_radius_to_finding(br: object) -> "Finding":
         affected_agents=[entity_name(a) for a in br.affected_agents],
         exposed_credentials=list(br.exposed_credentials),
         exposed_tools=[entity_name(t) for t in br.exposed_tools],
+        sources=_provenance_labels_for_blast_radius(br),
     )
     return apply_hub_classification(finding)
 
@@ -1797,6 +929,7 @@ def malicious_package_to_finding(
         "ecosystem": ecosystem,
         "package_is_malicious": True,
         "malicious_reason": reason,
+        "malicious_basis": malicious_basis(reason),
         "finding_kind": "malicious-package",
     }
     finding = Finding(
@@ -1804,7 +937,7 @@ def malicious_package_to_finding(
         source=FindingSource.MCP_SCAN,
         asset=Asset(name=name, asset_type="package", identifier=identifier),
         severity="critical",
-        title=f"Malicious package: {name}@{version}",
+        title=f"{malicious_label(reason).capitalize()} package: {name}@{version}",
         description=reason,
         is_malicious=True,
         malicious_reason=reason,

@@ -8,7 +8,9 @@ unnoticed for months (root cause of the 3-month Smithery drift).
 
 Surfaces probed:
     pypi      — https://pypi.org/pypi/agent-bom/json  -> info.version
-    docker    — ghcr.io / Docker Hub latest tag       -> resolved via registry API
+    mcp       — official MCP Registry identity, version and installation contract
+    docker    — API image on ghcr.io and Docker Hub, plus the MCP stdio and
+                HTTP images                            -> registry tags API
     glama     — public marketplace listing            -> scripts/check_glama_listing.py
     smithery  — public Smithery catalog API            -> api.smithery.ai
 
@@ -18,9 +20,10 @@ Each surface reports one of:
     not_configured — required URL/var missing (treated as a MISCONFIGURATION, not skipped)
     unreachable    — configured but probe failed
 
-The script always exits 0 — the workflow inspects the JSON and decides whether to
-open/refresh/close the tracking issue. This keeps the scheduled run itself green
-while still surfacing drift through the issue tracker.
+The default mode writes an observational report. With --fail-on-stale, any
+unhealthy required surface returns 1 after preserving the JSON report. The
+scheduled workflow updates evidence and the tracking issue before enforcing
+that health result.
 """
 
 from __future__ import annotations
@@ -44,8 +47,15 @@ PYPROJECT = ROOT / "pyproject.toml"
 GLAMA_SCRIPT = ROOT / "scripts" / "check_glama_listing.py"
 
 PYPI_PACKAGE = "agent-bom"
-DEFAULT_DOCKER_IMAGE = "ghcr.io/msaad00/agent-bom"
-DEFAULT_SMITHERY_SERVER = "agent-bom/agent-bom"
+DEFAULT_DOCKER_IMAGE = "ghcr.io/koda-ai-studio/agent-bom"
+# Every other image family docs/RELEASE_VERIFICATION.md promises per release.
+# Each is its own surface so one stale family cannot hide behind a fresh one.
+RELEASE_IMAGE_SURFACES: tuple[tuple[str, str], ...] = (
+    ("Docker Hub", "agentbom/agent-bom"),
+    ("MCP image (stdio)", "ghcr.io/koda-ai-studio/agent-bom-mcp"),
+    ("MCP image (HTTP)", "ghcr.io/koda-ai-studio/agent-bom-sse"),
+)
+DEFAULT_SMITHERY_SERVER = "agentbom/agent-bom"
 # Requests to this origin carry an anonymous-pull bearer token, so pagination
 # links must never move off it.
 GHCR_ORIGIN = "https://ghcr.io"
@@ -54,7 +64,11 @@ DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 5.0
 
 OK_STATUSES = {"fresh"}
-ALERT_STATUSES = {"stale", "not_configured", "unreachable"}
+
+# Smithery retired its API and proxy on 2026-10-31. Scheduled callers report
+# retirement without probing it. Explicit legacy diagnostics stay advisory;
+# active distribution surfaces remain required and fail closed on drift.
+NON_BLOCKING_SURFACES = {"Smithery"}
 
 
 def expected_tool_count() -> int:
@@ -71,6 +85,167 @@ def expected_tool_count() -> int:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return int(module._load_readme_tool_count())
+
+
+def _load_expected_tool_names(path: Path) -> list[str]:
+    """Load a release-bound tool-name contract from a JSON list."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"could not read expected tool-name contract: {exc}") from exc
+    if not isinstance(payload, list) or not payload or not all(isinstance(name, str) and name for name in payload):
+        raise SystemExit("expected tool-name contract must be a non-empty JSON string list")
+    if len(payload) != len(set(payload)):
+        raise SystemExit("expected tool-name contract contains duplicate names")
+    return sorted(payload)
+
+
+def _load_tool_contract(path: Path) -> list[dict[str, Any]]:
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("tool contract exceeds bounded input size")
+    return _validate_tool_contract(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _validate_tool_contract(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("tool contract must be a non-empty list")
+    tools = []
+    for tool in payload:
+        if not isinstance(tool, dict):
+            raise ValueError("tool contract contains a malformed tool")
+        name = tool.get("name")
+        if not isinstance(name, str) or not name or name != name.strip() or not isinstance(tool.get("inputSchema"), dict):
+            raise ValueError("tool contract contains an invalid name or schema")
+        tools.append({"name": name, "inputSchema": tool["inputSchema"]})
+    if len({tool["name"] for tool in tools}) != len(tools):
+        raise ValueError("tool contract contains duplicate names")
+    return sorted(tools, key=lambda tool: tool["name"])
+
+
+def _released_server_card(url: str, expected: str, names: list[str], **kw: Any) -> list[dict[str, Any]]:
+    """Read observed schemas after checking the card's version/name claims.
+
+    This does not prove artifact identity. Publication expectations must come
+    from export_release_mcp_contract.py, not from this mutable origin.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("server-card URL must be HTTPS without credentials, query, or fragment")
+    data = _http_json(url, **kw)
+    if not isinstance(data, dict) or not isinstance(data.get("serverInfo"), dict) or data["serverInfo"].get("version") != expected:
+        raise ValueError("server-card version does not match the released version")
+    tools = _validate_tool_contract(data.get("tools"))
+    if [tool["name"] for tool in tools] != names:
+        raise ValueError("server-card tool names do not match the immutable release contract")
+    return tools
+
+
+def _contract_json(value: Any) -> str:
+    """Canonical JSON comparison: preserve types, equate JSON numeric spellings."""
+
+    def normalize(item: Any) -> Any:
+        if isinstance(item, float) and item.is_integer():
+            return int(item)
+        if isinstance(item, dict):
+            return {key: normalize(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [normalize(child) for child in item]
+        return item
+
+    return json.dumps(normalize(value), sort_keys=True, allow_nan=False)
+
+
+def _extract_smithery_public_contract(page: str, qualified_name: str) -> list[dict[str, Any]]:
+    """Read complete schemas from Smithery's public RSC data, without execution."""
+    if len(page.encode("utf-8")) > 2 * 1024 * 1024:
+        raise ValueError("Smithery public page exceeds bounded input size")
+    decoder = json.JSONDecoder()
+    chunks = []
+    for match in re.finditer(r"self\.__next_f\.push\(", page):
+        payload, _ = decoder.raw_decode(page, match.end())
+        if isinstance(payload, list) and len(payload) == 2 and payload[0] == 1 and isinstance(payload[1], str):
+            chunks.append(payload[1])
+    stream = "".join(chunks).encode("utf-8")
+    pos = 0
+    records = []
+    seen_ids: set[str] = set()
+    while pos < len(stream):
+        record_match = re.match(rb"([0-9a-f]*):", stream[pos:])
+        if record_match is None:
+            raise ValueError("invalid Smithery public data record")
+        ident = record_match[1].decode()
+        pos += record_match.end()
+        if ident:
+            if ident in seen_ids:
+                raise ValueError("duplicate Smithery public data record")
+            seen_ids.add(ident)
+        if len(seen_ids) > 10000:
+            raise ValueError("Smithery public data has too many records")
+        if stream[pos : pos + 1] == b"T":
+            end = stream.find(b",", pos)
+            if end < 0 or not re.fullmatch(rb"[0-9a-f]+", stream[pos + 1 : end]):
+                raise ValueError("invalid Smithery text record")
+            pos = end + 1 + int(stream[pos + 1 : end], 16)
+            if pos > len(stream):
+                raise ValueError("truncated Smithery text record")
+            continue
+        end = stream.find(b"\n", pos)
+        if end < 0:
+            raise ValueError("truncated Smithery public data record")
+        raw = stream[pos:end]
+        pos = end + 1
+        if raw[:1] in (b"{", b"["):
+            records.append(json.loads(raw))
+    candidates = []
+    visited = 0
+
+    def visit(value: Any, depth: int = 0) -> None:
+        nonlocal visited
+        visited += 1
+        if visited > 100000 or depth > 64:
+            raise ValueError("Smithery public data exceeds traversal bounds")
+        if isinstance(value, dict):
+            if value.get("qualifiedName") == qualified_name and isinstance(value.get("tools"), list):
+                namespace, slug = qualified_name.split("/", 1)
+                if value.get("namespace") != namespace or value.get("slug") != slug or value.get("remote") is not True:
+                    raise ValueError("Smithery public data has inconsistent server identity")
+                candidates.append(_validate_tool_contract(value["tools"]))
+            for child in value.values():
+                visit(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, depth + 1)
+
+    for record in records:
+        visit(record)
+    if len(candidates) != 1:
+        raise ValueError("Smithery public data lacks one unambiguous server contract")
+    return candidates[0]
+
+
+def _smithery_public_contract(qualified_name: str, catalog_tools: Any, **kw: Any) -> list[dict[str, Any]]:
+    namespace, slug = qualified_name.split("/", 1)
+    url = "https://smithery.ai/servers/" + urllib.parse.quote(namespace, safe="") + "/" + urllib.parse.quote(slug, safe="")
+    req = urllib.request.Request(url, headers={"Accept": "text/html", "User-Agent": "agent-bom-freshness-probe"})
+    with urllib.request.urlopen(req, timeout=kw.get("timeout", DEFAULT_TIMEOUT)) as response:
+        payload = response.read(2 * 1024 * 1024 + 1)
+    if len(payload) > 2 * 1024 * 1024:
+        raise ValueError("Smithery public page exceeds bounded input size")
+    full = _extract_smithery_public_contract(payload.decode("utf-8"), qualified_name)
+    catalog = _validate_tool_contract(catalog_tools)
+    if [tool["name"] for tool in catalog] != [tool["name"] for tool in full]:
+        raise ValueError("Smithery public page and catalog tool names disagree")
+    # The catalog API projects root schemas to type/properties. Only its known
+    # omitted fields may differ; never mask a changed type/property/constraint.
+    for reduced, complete in zip(catalog, full):
+        schema = complete["inputSchema"].copy()
+        for key in ("title", "required", "additionalProperties"):
+            if key not in reduced["inputSchema"]:
+                schema.pop(key, None)
+        if _contract_json(schema) != _contract_json(reduced["inputSchema"]):
+            raise ValueError("Smithery public page and catalog schema values disagree")
+    return full
 
 
 def _env_or(name: str, default: str) -> str:
@@ -179,6 +354,47 @@ def probe_pypi(expected: str, **kw: Any) -> dict[str, Any]:
         return _classify("PyPI", None, expected, error=str(exc))
 
 
+def _registry_defaults(value: Any) -> Any:
+    """The registry omits false optional flags when serializing a manifest."""
+    if isinstance(value, dict):
+        return {
+            key: _registry_defaults(child)
+            for key, child in value.items()
+            if not (key in {"isRequired", "isRepeated", "isSecret"} and child is False)
+        }
+    if isinstance(value, list):
+        return [_registry_defaults(child) for child in value]
+    return value
+
+
+def probe_mcp_registry(expected: str, manifest: dict[str, Any], **kw: Any) -> dict[str, Any]:
+    """Verify discovery metadata; this is not runtime or tool-schema proof."""
+    surface = "MCP Registry"
+    try:
+        if manifest["version"] != expected or any(package["version"] != expected for package in manifest["packages"]):
+            raise ValueError("expected manifest is from a different release")
+        name = manifest["name"]
+        url = f"https://registry.modelcontextprotocol.io/v0.1/servers/{urllib.parse.quote(name, safe='')}/versions/latest"
+        data = _http_json(url, **kw)
+        server = data["server"]
+        official = data["_meta"]["io.modelcontextprotocol.registry/official"]
+        if not isinstance(server, dict) or not isinstance(official, dict) or not isinstance(server.get("version"), str):
+            raise ValueError("malformed official registry response")
+        fields = ("name", "title", "description", "version", "repository", "packages")
+        mismatches = [key for key in fields if _registry_defaults(server.get(key)) != _registry_defaults(manifest.get(key))]
+        if official.get("status") != "active" or official.get("isLatest") is not True:
+            mismatches.append("active/latest status")
+        result = _classify(surface, server["version"], expected)
+        result.update({"name": name, "url": url, "installation_contract_matches": "packages" not in mismatches})
+        if mismatches:
+            result.update({"status": "stale", "error": "registry metadata differs: " + ", ".join(mismatches)})
+        return result
+    except RuntimeError as exc:
+        return _classify(surface, None, expected, error=str(exc))
+    except (KeyError, TypeError, ValueError):
+        return _classify(surface, None, expected, error="malformed official registry response or expected manifest")
+
+
 def _require_origin(url: str, origin: str) -> str:
     """Return ``url`` only if it stays on ``origin``.
 
@@ -192,7 +408,7 @@ def _require_origin(url: str, origin: str) -> str:
     return url
 
 
-def probe_docker(expected: str, image: str, **kw: Any) -> dict[str, Any]:
+def probe_docker(expected: str, image: str, *, surface: str = "Docker", **kw: Any) -> dict[str, Any]:
     """Confirm the expected tag exists on the registry.
 
     For ghcr we query the package-tags listing (anonymous for public packages);
@@ -237,25 +453,48 @@ def probe_docker(expected: str, image: str, **kw: Any) -> dict[str, Any]:
         # normalize so the comparison is prefix-insensitive.
         norm = {t.lstrip("v") for t in tags}
         if expected in norm:
-            return _classify("Docker", expected, expected)
+            return _classify(surface, expected, expected)
         # The expected tag is missing — report the surface as stale, naming the
         # newest semver tag we did find so the issue is actionable.
         semver = sorted(
             (t for t in norm if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", t)),
             key=lambda v: [int(p) for p in v.split(".")],
         )
-        return _classify("Docker", semver[-1] if semver else None, expected)
+        return _classify(surface, semver[-1] if semver else None, expected)
     except RuntimeError as exc:
-        return _classify("Docker", None, expected, error=str(exc))
+        return _classify(surface, None, expected, error=str(exc))
     except ValueError as exc:
-        return _classify("Docker", None, expected, error=str(exc))
+        return _classify(surface, None, expected, error=str(exc))
 
 
-def probe_glama(expected: str, *, expected_tool_count: int | None = None, **kw: Any) -> dict[str, Any]:
+def probe_glama(
+    expected: str,
+    *,
+    expected_tool_count: int | None = None,
+    expected_tool_names_file: Path | None = None,
+    expected_tool_contract_file: Path | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
     """Delegate to check_glama_listing.py so the probe logic stays in one place."""
-    command = [sys.executable, str(GLAMA_SCRIPT), "--expected", expected, "--json"]
+    command = [
+        sys.executable,
+        str(GLAMA_SCRIPT),
+        "--expected",
+        expected,
+        "--json",
+        "--timeout",
+        str(kw.get("timeout", DEFAULT_TIMEOUT)),
+        "--retries",
+        str(kw.get("attempts", DEFAULT_ATTEMPTS)),
+        "--delay-seconds",
+        str(kw.get("backoff", DEFAULT_BACKOFF)),
+    ]
     if expected_tool_count is not None:
         command.extend(["--expected-tool-count", str(expected_tool_count)])
+    if expected_tool_names_file is not None:
+        command.extend(["--expected-tool-names-file", str(expected_tool_names_file)])
+    if expected_tool_contract_file is not None:
+        command.extend(["--expected-tool-contract-file", str(expected_tool_contract_file)])
     proc = subprocess.run(
         command,
         capture_output=True,
@@ -274,21 +513,38 @@ def probe_glama(expected: str, *, expected_tool_count: int | None = None, **kw: 
     return {
         "surface": "Glama",
         "status": status,
-        "version": payload.get("listing_version", "—"),
+        "version": payload.get("profile_version") or payload.get("listing_version", "—"),
+        "listing_version": payload.get("listing_version"),
+        "release_metadata_source": payload.get("release_metadata_source"),
+        "inventory_source": payload.get("inventory_source"),
+        "directory_api": payload.get("directory_api"),
         "expected": expected,
         "tool_count": payload.get("tool_count"),
         "expected_tool_count": payload.get("expected_tool_count"),
+        "exact_tool_set": payload.get("exact_tool_set"),
+        "exact_input_schemas": payload.get("exact_input_schemas"),
+        "degraded_reason": payload.get("degraded_reason"),
         "error": payload.get("error"),
     }
 
 
-def probe_smithery(expected: str, qualified_name: str, *, expected_tool_count: int | None = None, **kw: Any) -> dict[str, Any]:
+def probe_smithery(
+    expected: str,
+    qualified_name: str,
+    *,
+    expected_tool_count: int | None = None,
+    expected_tool_names: list[str] | None = None,
+    expected_tool_contract: list[dict[str, Any]] | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
     """Probe Smithery's public catalog listing.
 
     Smithery-hosted remote servers are OAuth-gated and do not expose agent-bom's
     raw `/health` route. Freshness for this surface is therefore the catalog
     contract: the listing exists, is remote, has a deployment URL, and advertises
-    the full shipped tool inventory. Version freshness is covered by PyPI/Docker
+    the full shipped tool inventory. When supplied, the release-bound input-schema
+    contract must match exactly, including required fields and unknown-argument
+    rejection. Version freshness is covered by PyPI/Docker
     plus the protected Railway health check.
 
     The tool count is part of that contract. A listing that advertises a strict
@@ -316,11 +572,41 @@ def probe_smithery(expected: str, qualified_name: str, *, expected_tool_count: i
             "deployment_url": deployment_url,
             "tool_count": len(tools),
         }
+        actual_tool_names = sorted(str(tool["name"]) for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str))
         if expected_tool_count is not None:
             result["expected_tool_count"] = expected_tool_count
             if len(tools) != expected_tool_count:
                 result["status"] = "stale"
                 result["error"] = f"catalog advertises {len(tools)} tools; expected {expected_tool_count}"
+        if expected_tool_names is not None:
+            exact_tool_set = actual_tool_names == expected_tool_names
+            result["exact_tool_set"] = exact_tool_set
+            if not exact_tool_set:
+                result["status"] = "stale"
+                missing = sorted(set(expected_tool_names) - set(actual_tool_names))
+                unexpected = sorted(set(actual_tool_names) - set(expected_tool_names))
+                result["error"] = (
+                    "catalog tool-name set differs from the immutable release contract"
+                    f"; missing={missing or 'none'}; unexpected={unexpected or 'none'}"
+                )
+        result["exact_input_schemas"] = None
+        if expected_tool_contract is not None:
+            try:
+                actual_contract = _validate_tool_contract(tools)
+            except ValueError:
+                actual_contract = []
+            result["inventory_source"] = "catalog-api"
+            result["catalog_exact_input_schemas"] = _contract_json(actual_contract) == _contract_json(expected_tool_contract)
+            if not result["catalog_exact_input_schemas"]:
+                try:
+                    actual_contract = _smithery_public_contract(qualified_name, tools, **kw)
+                    result["inventory_source"] = "public-page"
+                except (OSError, ValueError, RecursionError):
+                    result["schema_evidence_error"] = "complete Smithery schema evidence is unavailable or inconsistent"
+            result["exact_input_schemas"] = _contract_json(actual_contract) == _contract_json(expected_tool_contract)
+            if not result["exact_input_schemas"]:
+                result["status"] = "stale"
+                result["error"] = "catalog input schemas differ from the release-bound server-card contract"
         return result
     except (RuntimeError, ValueError) as exc:
         return _classify("Smithery", None, expected, error=str(exc))
@@ -332,6 +618,26 @@ def main(argv: list[str] | None = None) -> int:
     # One shipped tool inventory, so one expectation. The Glama-specific spelling
     # stays accepted because the workflow passes it.
     parser.add_argument("--expected-tool-count", "--expected-glama-tool-count", dest="expected_tool_count", type=int, default=None)
+    parser.add_argument(
+        "--expected-tool-names-file",
+        type=Path,
+        default=None,
+        help="JSON list of immutable released MCP tool names required from marketplace inventories.",
+    )
+    parser.add_argument("--expected-tool-contract-file", type=Path, help="Release-bound tool names and input schemas.")
+    parser.add_argument("--server-card-url", help="Public HTTPS server card used to extract observed deployment schemas.")
+    parser.add_argument(
+        "--write-tool-contract", type=Path, help="Write version/name-checked observed server-card schemas; not a published artifact oracle."
+    )
+    parser.add_argument(
+        "--write-smithery-tool-contract", type=Path, help="Write complete public schemas after checking catalog consistency."
+    )
+    parser.add_argument("--compare-tool-contract-files", type=Path, nargs=2, metavar=("EXPECTED", "ACTUAL"))
+    parser.add_argument(
+        "--retired-smithery", action="store_true", help="Report the 2026-10-31 provider retirement without network requests."
+    )
+    parser.add_argument("--surface", choices=["all", "smithery"], default="all")
+    parser.add_argument("--mcp-registry-manifest", type=Path, default=ROOT / "integrations/mcp-registry/server.json")
     parser.add_argument("--docker-image", default=_env_or("DOCKER_IMAGE", DEFAULT_DOCKER_IMAGE))
     parser.add_argument("--smithery-server", default=_env_or("SMITHERY_SERVER_QUALIFIED_NAME", DEFAULT_SMITHERY_SERVER))
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
@@ -348,6 +654,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.retired_smithery and args.write_smithery_tool_contract:
+        parser.error("retired Smithery cannot export a live provider contract")
+
+    if args.compare_tool_contract_files:
+        try:
+            left, right = (_load_tool_contract(path) for path in args.compare_tool_contract_files)
+            return 0 if _contract_json(left) == _contract_json(right) else 1
+        except (OSError, ValueError, RecursionError) as exc:
+            raise SystemExit("could not compare complete tool contracts") from exc
 
     expected = (args.expected or _expected_version()).lstrip("v").strip()
     # Default it rather than leaving it None. An unset expectation used to turn
@@ -355,19 +670,95 @@ def main(argv: list[str] | None = None) -> int:
     # reported a catalog advertising 36 of 77 tools as fresh — the drift this
     # monitor exists to catch, invisible to the person most likely to look.
     tool_count = args.expected_tool_count if args.expected_tool_count is not None else expected_tool_count()
+    expected_tool_names = _load_expected_tool_names(args.expected_tool_names_file) if args.expected_tool_names_file else None
+    if expected_tool_names is not None and len(expected_tool_names) != tool_count:
+        raise SystemExit("expected tool-name contract and tool count do not match")
     kw = {"timeout": args.timeout, "attempts": args.attempts, "backoff": args.backoff_seconds}
 
-    surfaces = [
-        probe_pypi(expected, **kw),
-        probe_docker(expected, args.docker_image, **kw),
-        probe_glama(expected, expected_tool_count=tool_count, **kw),
-        probe_smithery(expected, args.smithery_server, expected_tool_count=tool_count, **kw),
-    ]
+    if args.write_smithery_tool_contract:
+        try:
+            data = _http_json(_smithery_catalog_url(args.smithery_server), **kw)
+            if data.get("qualifiedName") != args.smithery_server or data.get("remote") is not True or not data.get("deploymentUrl"):
+                raise ValueError("Smithery catalog identity or remote metadata is invalid")
+            observed = _smithery_public_contract(args.smithery_server, data.get("tools"), **kw)
+        except (OSError, RuntimeError, ValueError, RecursionError) as exc:
+            reason = " ".join(f"{type(exc).__name__}: {exc}".split())[:200]
+            raise SystemExit(f"complete Smithery schema evidence is unavailable or inconsistent ({reason})") from exc
+        args.write_smithery_tool_contract.write_text(
+            json.dumps(observed, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return 0
 
-    drift = [s for s in surfaces if s["status"] in ALERT_STATUSES]
+    if args.write_tool_contract:
+        if not args.server_card_url or expected_tool_names is None:
+            raise SystemExit("schema extraction requires a server-card URL and immutable released tool names")
+        try:
+            extracted_contract = _released_server_card(args.server_card_url, expected, expected_tool_names, **kw)
+        except (RuntimeError, ValueError) as exc:
+            raise SystemExit(f"could not establish released schema contract: {exc}") from exc
+        args.write_tool_contract.write_text(json.dumps(extracted_contract, indent=2) + "\n", encoding="utf-8")
+        return 0
+    try:
+        contract = _load_tool_contract(args.expected_tool_contract_file) if args.expected_tool_contract_file else None
+    except (OSError, ValueError) as exc:
+        raise SystemExit("could not load expected schema contract") from exc
+    if contract is not None:
+        contract_names = [tool["name"] for tool in contract]
+        if len(contract_names) != tool_count or (expected_tool_names is not None and contract_names != expected_tool_names):
+            raise SystemExit("schema contract differs from expected tool names or count")
+        expected_tool_names = contract_names
+
+    surfaces = []
+    if args.surface == "all":
+        try:
+            registry_manifest = json.loads(args.mcp_registry_manifest.read_text())
+        except (OSError, ValueError) as exc:
+            raise SystemExit("could not load expected official MCP Registry manifest") from exc
+        surfaces.extend(
+            [
+                probe_pypi(expected, **kw),
+                probe_mcp_registry(expected, registry_manifest, **kw),
+                probe_docker(expected, args.docker_image, **kw),
+                *(probe_docker(expected, image, surface=name, **kw) for name, image in RELEASE_IMAGE_SURFACES),
+                probe_glama(
+                    expected,
+                    expected_tool_count=tool_count,
+                    expected_tool_names_file=args.expected_tool_names_file,
+                    expected_tool_contract_file=args.expected_tool_contract_file,
+                    **kw,
+                ),
+            ]
+        )
+    if args.retired_smithery:
+        surfaces.append(
+            {
+                "surface": "Smithery",
+                "status": "retired",
+                "expected": expected,
+                "retired_at": "2026-10-31",
+                "notice_url": "https://www.smithery.ai/future",
+                "reason": "Provider API, accounts, proxy, and CLI retired; use the direct MCP origin.",
+            }
+        )
+    else:
+        surfaces.append(
+            probe_smithery(
+                expected,
+                args.smithery_server,
+                expected_tool_count=tool_count,
+                expected_tool_names=expected_tool_names,
+                expected_tool_contract=contract,
+                **kw,
+            )
+        )
+
+    for surface in surfaces:
+        surface["required"] = surface["surface"] not in NON_BLOCKING_SURFACES
+    drift = [s for s in surfaces if s["status"] not in OK_STATUSES and s["required"]]
     report = {
         "expected": expected,
-        "all_fresh": len(drift) == 0,
+        "all_fresh": all(s["status"] in OK_STATUSES for s in surfaces),
+        "all_required_fresh": len(drift) == 0,
         "surfaces": surfaces,
     }
 

@@ -11,7 +11,7 @@
  * on any node.
  */
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ReactFlow,
   Background,
@@ -19,13 +19,15 @@ import {
   Handle,
   Position,
   ReactFlowProvider,
+  useReactFlow,
+  getNodesBounds,
+  getViewportForBounds,
   type Edge,
   type Node,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
   Search,
-  Package,
   Bug,
   Zap,
   Shield,
@@ -42,6 +44,8 @@ import {
   Move,
 } from "lucide-react";
 import { useGraphLayout } from "@/lib/use-graph-layout";
+import { usePipelineNodeMeasurements } from "@/lib/use-pipeline-node-measurements";
+import { ASSET_KINDS } from "@/lib/asset-icon-registry";
 import type { StepStatus, StepEvent } from "@/lib/api";
 import {
   buildPipelineGraph,
@@ -49,13 +53,18 @@ import {
   type PipelineNodeKind,
   type ScannerDomain,
 } from "@/lib/scan-pipeline-graph";
-import { graphNodeDisplayLabels, readableGraphEdges } from "@/lib/graph-utils";
+import {
+  CONTROLS_CLASS,
+  graphNodeDisplayLabels,
+  readableGraphEdges,
+} from "@/lib/graph-utils";
 
 // ── Step node component ─────────────────────────────────────────────────────
 
 interface PipelineNodeData {
   [key: string]: unknown;
   nodeId: string;
+  compact?: boolean;
   stepId: string;
   label: string;
   description: string;
@@ -72,12 +81,16 @@ interface PipelineNodeData {
   detail?: string | undefined;
   summarized?: boolean | undefined;
   selected?: boolean | undefined;
+  onActivate?: (() => void) | undefined;
 }
+
+// Frames at least this wide open fitted to every stage.
+const FIT_ALL_MIN_WIDTH_PX = 960;
 
 // Icons keyed by DAG node id, falling back to the backend stage id.
 const NODE_ICONS: Record<string, React.ElementType> = {
   discovery: Search,
-  extraction: Package,
+  extraction: ASSET_KINDS.package.icon,
   scanning: Bug,
   enrichment: Zap,
   analysis: Shield,
@@ -105,19 +118,19 @@ const STATUS_STYLES: Record<
     border: "border-emerald-500 animate-pulse",
     bg: "bg-emerald-500/15",
     icon: Loader2,
-    iconColor: "text-emerald-400 animate-spin",
+    iconColor: "text-[color:var(--status-success)] animate-spin",
   },
   done: {
     border: "border-emerald-500/80",
     bg: "bg-emerald-500/10",
     icon: CheckCircle,
-    iconColor: "text-emerald-400",
+    iconColor: "text-[color:var(--status-success)]",
   },
   failed: {
     border: "border-red-500/80",
     bg: "bg-red-500/12",
     icon: XCircle,
-    iconColor: "text-red-400",
+    iconColor: "text-[color:var(--status-danger)]",
   },
   skipped: {
     border: "border-dashed border-[var(--border-subtle)]",
@@ -129,12 +142,12 @@ const STATUS_STYLES: Record<
 
 function LaneFindings({ data }: { data: PipelineNodeData }) {
   if (data.status === "skipped" || data.ran === false) {
-    return <p className="text-[10px] text-[var(--text-tertiary)]">not run</p>;
+    return <p className="text-xs text-[var(--text-tertiary)]">not run</p>;
   }
   if (data.findings == null) {
     return (
-      <p className="text-[10px] text-[var(--text-tertiary)]">
-        {data.status === "running" ? "scanning…" : data.detail ?? "—"}
+      <p className="text-xs text-[var(--text-tertiary)]">
+        {data.status === "running" ? "scanning…" : (data.detail ?? "—")}
       </p>
     );
   }
@@ -142,13 +155,13 @@ function LaneFindings({ data }: { data: PipelineNodeData }) {
   return (
     <div className="flex items-center gap-1.5">
       <span
-        className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${
+        className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-xs ${
           hasFindings
             ? "border-[var(--severity-high-border)] bg-[var(--severity-high-bg)] text-[color:var(--severity-high)]"
             : "border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[color:var(--status-success)]"
         }`}
       >
-        {data.detail ?? (hasFindings ? `${data.findings} findings` : "clean")}
+        {data.detail ?? (hasFindings ? `${data.findings.toLocaleString()} findings` : "clean")}
       </span>
     </div>
   );
@@ -160,34 +173,89 @@ function PipelineNode({ data }: { data: PipelineNodeData }) {
   const StepIcon = NODE_ICONS[data.nodeId] ?? NODE_ICONS[data.stepId] ?? Shield;
   const isScanner = data.kind === "scanner";
 
+  if (data.compact)
+    return (
+      <div
+        role={data.onActivate ? "button" : undefined}
+        tabIndex={data.onActivate ? 0 : undefined}
+        aria-label={data.onActivate ? `Inspect ${data.label}` : undefined}
+        onKeyDown={(event) => {
+          if (data.onActivate && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            event.stopPropagation();
+            data.onActivate();
+          }
+        }}
+        className={`flex h-14 w-40 items-center gap-2 rounded-xl border-2 px-2 ${style.border} ${style.bg}`}
+      >
+        <Handle
+          type="target"
+          position={Position.Left}
+          className="!bg-[var(--border-strong)]"
+        />
+        <StepIcon className="h-4 w-4 shrink-0" />
+        <span
+          data-pipeline-label
+          className="min-w-0 flex-1 text-sm font-semibold leading-tight"
+        >
+          {data.label}
+        </span>
+        <StatusIcon
+          aria-label={data.status}
+          className={`h-3.5 w-3.5 shrink-0 ${style.iconColor}`}
+        />
+        <Handle
+          type="source"
+          position={Position.Right}
+          className="!bg-[var(--border-strong)]"
+        />
+      </div>
+    );
+
   const duration =
     data.completedAt && data.startedAt
       ? (
-          (new Date(data.completedAt).getTime() - new Date(data.startedAt).getTime()) /
+          (new Date(data.completedAt).getTime() -
+            new Date(data.startedAt).getTime()) /
           1000
         ).toFixed(1)
       : null;
 
   return (
     <div
-      className={`rounded-2xl border-2 ${style.border} ${style.bg} ${
-        isScanner ? "min-w-[150px] max-w-[178px]" : "min-w-[176px] max-w-[208px]"
-      } cursor-pointer overflow-hidden shadow-lg shadow-[var(--shadow-color)] transition-shadow ${
-        data.selected ? "ring-2 ring-emerald-400/70 ring-offset-1 ring-offset-transparent" : ""
+      role={data.onActivate ? "button" : undefined}
+      tabIndex={data.onActivate ? 0 : undefined}
+      aria-label={data.onActivate ? `Inspect ${data.label}` : undefined}
+      aria-pressed={data.onActivate ? Boolean(data.selected) : undefined}
+      onKeyDown={(event) => {
+        if (data.onActivate && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          event.stopPropagation();
+          data.onActivate();
+        }
+      }}
+      className={`rounded-2xl border-2 ${style.border} ${style.bg} w-[240px] cursor-pointer overflow-hidden shadow-lg shadow-[var(--shadow-color)] transition-shadow ${
+        data.selected
+          ? "ring-2 ring-emerald-400/70 ring-offset-1 ring-offset-transparent"
+          : ""
       }`}
     >
-      <Handle type="target" position={Position.Left} className="!bg-[var(--border-strong)]" />
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!bg-[var(--border-strong)]"
+      />
 
       <div className="border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-2">
         <div className="flex items-center gap-2">
           <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-[var(--surface)] ring-1 ring-[var(--border-subtle)]">
             <StepIcon className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
           </div>
-          <div className="min-w-0">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-[var(--text-tertiary)]">
-              {isScanner ? "scanner" : data.nodeId}
-            </div>
-            <span className="block truncate text-sm font-semibold text-[var(--foreground)]">
+          <div className="min-w-0 flex-1">
+            <span
+              data-pipeline-label
+              className="block truncate text-sm font-semibold text-[var(--foreground)]"
+            >
               {data.label}
             </span>
           </div>
@@ -200,8 +268,10 @@ function PipelineNode({ data }: { data: PipelineNodeData }) {
           <LaneFindings data={data} />
         ) : (
           <>
-            <p className="text-[10px] leading-tight text-[var(--text-tertiary)]">
-              {data.status !== "pending" && data.message ? data.message : data.description}
+            <p className="text-xs leading-tight text-[var(--text-tertiary)]">
+              {data.status !== "pending" && data.message
+                ? data.message
+                : data.description}
             </p>
 
             {data.stats && Object.keys(data.stats).length > 0 && (
@@ -209,7 +279,7 @@ function PipelineNode({ data }: { data: PipelineNodeData }) {
                 {Object.entries(data.stats).map(([k, v]) => (
                   <span
                     key={k}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-secondary)]"
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
                   >
                     {v} {k}
                   </span>
@@ -227,13 +297,19 @@ function PipelineNode({ data }: { data: PipelineNodeData }) {
             )}
 
             {duration && (
-              <p className="mt-1 font-mono text-[9px] text-[var(--text-tertiary)]">{duration}s</p>
+              <p className="mt-1 font-mono text-[11px] text-[var(--text-tertiary)]">
+                {duration}s
+              </p>
             )}
           </>
         )}
       </div>
 
-      <Handle type="source" position={Position.Right} className="!bg-[var(--border-strong)]" />
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="!bg-[var(--border-strong)]"
+      />
     </div>
   );
 }
@@ -263,19 +339,35 @@ function ScanPipelineInner({
   onStepClick,
   interactive = true,
 }: ScanPipelineProps) {
+  const [overview, setOverview] = useState(false);
   const { rawNodes, rawEdges } = useMemo(() => {
-    const built = buildPipelineGraph({ steps, lanes, selectedNodeId: selectedStepId });
-    return { rawNodes: built.nodes, rawEdges: built.edges };
-  }, [steps, lanes, selectedStepId]);
+    const built = buildPipelineGraph({
+      steps,
+      lanes,
+      selectedNodeId: selectedStepId,
+    });
+    return {
+      rawNodes: built.nodes.map((node) => ({
+        ...node,
+        data: {
+          ...node.data,
+          compact: overview,
+          onActivate: onStepClick ? () => onStepClick(node.id) : undefined,
+        },
+      })),
+      rawEdges: built.edges,
+    };
+  }, [steps, lanes, selectedStepId, onStepClick, overview]);
 
   const { nodes, edges } = useGraphLayout("sankey", rawNodes, rawEdges, {
     sankey: {
-      nodeWidth: 180,
-      nodeHeight: 78,
-      columnGap: 64,
+      nodeWidth: overview ? 160 : 240,
+      nodeHeight: overview ? 56 : 150,
+      columnGap: overview ? 24 : 64,
       rowGap: 16,
     },
   });
+  const { measuredNodes, onNodesChange } = usePipelineNodeMeasurements(nodes, overview);
   const displayEdges = useMemo(
     () =>
       readableGraphEdges(edges as Edge[], undefined, {
@@ -285,6 +377,70 @@ function ScanPipelineInner({
     [edges, nodes],
   );
 
+  const { fitView, getNode, setViewport, viewportInitialized } = useReactFlow();
+  const frameRef = useRef<HTMLDivElement>(null);
+  const focusedStageRef = useRef<string | null>(null);
+  const framingRequestRef = useRef(0);
+  const focusReadable = useCallback(async () => {
+    const request = ++framingRequestRef.current;
+    setOverview(false);
+    // fitView waits for controlled nodes to be measured before reading bounds.
+    await fitView({
+      nodes: [{ id: selectedStepId ?? "discovery" }],
+      minZoom: 1,
+      maxZoom: 1,
+      padding: 0.2,
+      duration: selectedStepId ? 200 : 0,
+    });
+    if (selectedStepId || request !== framingRequestRef.current) return;
+    const start = getNode("discovery");
+    if (!start || !frameRef.current) return;
+    // Start at the left edge so the remaining width explains the forward flow.
+    // Later selected stages remain centered for inspection.
+    void setViewport(
+      {
+        x: 24 - start.position.x,
+        y:
+          (frameRef.current.clientHeight - (start.measured?.height ?? 150)) /
+            2 -
+          start.position.y,
+        zoom: 1,
+      },
+      { duration: 200 },
+    );
+  }, [fitView, getNode, selectedStepId, setViewport]);
+  const fitOverview = useCallback(() => {
+    framingRequestRef.current++;
+    setOverview(true);
+  }, []);
+  useEffect(() => {
+    const stage = selectedStepId ?? "start";
+    if (!viewportInitialized || focusedStageRef.current === stage) return;
+    const frame = requestAnimationFrame(() => {
+      focusedStageRef.current = stage;
+      // Wide frames open on every stage; narrow frames keep labels legible.
+      const wide = (frameRef.current?.clientWidth ?? 0) >= FIT_ALL_MIN_WIDTH_PX;
+      if (!selectedStepId && wide) fitOverview();
+      else void focusReadable();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [viewportInitialized, selectedStepId, focusReadable, fitOverview]);
+
+  // Overview cards have fixed dimensions. Fit their new layout directly so
+  // an earlier React Flow measurement cannot restore the expanded-card bounds.
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!overview || !viewportInitialized || !frame) return;
+    const bounds = getNodesBounds(nodes.map(node => ({ ...node, width: 160, height: 56 })));
+    const fit = () => {
+      void setViewport(getViewportForBounds(bounds, frame.clientWidth, frame.clientHeight, 0.1, 1, 0.06));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, [overview, nodes, viewportInitialized, setViewport]);
+
   const handleNodeClick = useCallback(
     (_event: React.MouseEvent, node: Node) => {
       onStepClick?.(node.id);
@@ -293,21 +449,26 @@ function ScanPipelineInner({
   );
 
   return (
-    <div className={`relative h-[180px] ${className ?? ""}`}>
+    <div ref={frameRef} className={`relative h-[180px] ${className ?? ""}`}>
       <ReactFlow
-        nodes={nodes}
+        nodes={measuredNodes}
+        onNodesChange={onNodesChange}
         edges={displayEdges}
         nodeTypes={nodeTypes}
-        fitView
-        // Re-fit whenever the node set changes so a live pipeline that grows
-        // scanner lanes mid-run always frames the whole DAG in the container
-        // instead of clipping the tail off-screen.
-        fitViewOptions={{ padding: 0.16, maxZoom: 1 }}
-        minZoom={0.25}
+        // The default viewport is framed after node measurement above.
+        // An explicitly selected initial stage can use React Flow's queued fit.
+        fitView={Boolean(selectedStepId)}
+        fitViewOptions={{
+          nodes: [{ id: selectedStepId ?? "discovery" }],
+          minZoom: 1,
+          maxZoom: 1,
+          padding: 0.2,
+        }}
+        minZoom={0.1}
         maxZoom={1.5}
         panOnDrag={interactive}
         zoomOnScroll={interactive}
-        nodesDraggable={interactive}
+        nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={interactive}
         onNodeClick={handleNodeClick}
@@ -317,14 +478,24 @@ function ScanPipelineInner({
         {interactive ? (
           <Controls
             showInteractive={false}
-            className="!border !border-[var(--border-subtle)] !bg-[var(--surface)] !shadow-md"
+            showFitView={false}
+            className={CONTROLS_CLASS}
           />
         ) : null}
       </ReactFlow>
       {interactive ? (
-        <div className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface)]/90 px-2.5 py-1 text-[10px] font-medium text-[var(--text-tertiary)] backdrop-blur">
-          <Move className="h-3 w-3" aria-hidden="true" />
-          Drag to pan · scroll to zoom · click a stage
+        <div className="absolute inset-x-2 top-2 flex flex-wrap items-center justify-end gap-2 text-xs">
+          <span className="pointer-events-none hidden items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] px-2.5 py-1 text-[var(--text-secondary)] sm:inline-flex">
+            <Move className="h-3 w-3" aria-hidden="true" />
+            Pan to explore · select a stage to inspect
+          </span>
+          <button
+            type="button"
+            onClick={overview ? focusReadable : () => fitOverview()}
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-elevated)]"
+          >
+            {overview ? "Readable view" : "Fit overview"}
+          </button>
         </div>
       ) : null}
     </div>

@@ -170,7 +170,23 @@ def test_streaming_snapshot_tally_matches_nodes(monkeypatch):
 
     # graph_snapshots row: counts plus serialized analysis execution state.
     assert conn.snapshot_params is not None
-    scan, tenant, _now, node_count, edge_count, risk_summary, node_type_counts, analysis_status = conn.snapshot_params
+    (
+        scan,
+        tenant,
+        _now,
+        node_count,
+        edge_count,
+        risk_summary,
+        node_type_counts,
+        analysis_status,
+        snapshot_kind,
+        correlation_id,
+        evidence_manifest_sha256,
+        snapshot_generation,
+        read_revision,
+    ) = conn.snapshot_params
+    assert len(read_revision) == 32
+    assert len(snapshot_generation) == 32
     assert (scan, tenant, node_count, edge_count) == ("scan-2", "t1", 4, 0)
     import json
 
@@ -185,6 +201,9 @@ def test_streaming_snapshot_tally_matches_nodes(monkeypatch):
         "limits": {"max_nodes": 5000},
         "observed": {"node_count": 5001},
     }
+    assert snapshot_kind == "scan"
+    assert correlation_id is None
+    assert evidence_manifest_sha256 == ""
     # The DML-only runtime role performs one durable snapshot commit. Planner
     # maintenance runs separately under a table-owner role.
     assert conn.committed == 1
@@ -216,13 +235,58 @@ def test_streaming_serializes_and_replaces_same_snapshot(monkeypatch):
 
     assert conn.advisory_locks == [("t1\x1fscan-retry",)]
     assert conn.deleted_tables == [
+        "graph_drill_children",
+        "graph_drill_scopes",
+        "graph_drill_finding_ids",
+        "graph_drill_findings",
+        "graph_drill_contributions",
         "graph_node_search",
+        "graph_attack_paths",
         "attack_paths",
         "interaction_risks",
         "graph_edges",
         "graph_nodes",
+        "graph_node_aliases",
         "graph_snapshots",
     ]
+
+
+def test_streaming_cannot_replace_a_correlation_snapshot(monkeypatch):
+    class _CorrelationSnapshotConn(_RecordingConn):
+        def execute(self, sql, params=None):
+            low = " ".join(sql.strip().lower().split())
+            recorded = super().execute(sql, params)
+            if low.startswith("select snapshot_kind from graph_snapshots"):
+                return _FakeCursor([("correlation",)])
+            return recorded
+
+    conn = _CorrelationSnapshotConn()
+    store = _make_store(conn, monkeypatch)
+
+    with pytest.raises(ValueError, match="correlation snapshot is immutable"):
+        store.save_graph_streaming(scan_id="corr-1", tenant_id="t1", nodes=_nodes(1), edges=iter(()))
+
+    assert conn.deleted_tables == []
+    assert conn.node_rows == []
+
+
+def test_streaming_cannot_claim_an_id_reserved_by_a_correlation_run(monkeypatch):
+    class _ReservedCorrelationConn(_RecordingConn):
+        def execute(self, sql, params=None):
+            low = " ".join(sql.strip().lower().split())
+            recorded = super().execute(sql, params)
+            if low.startswith("select correlation_id from graph_correlation_runs"):
+                return _FakeCursor([("corr-1",)])
+            return recorded
+
+    conn = _ReservedCorrelationConn()
+    store = _make_store(conn, monkeypatch)
+
+    with pytest.raises(ValueError, match="correlation output identifier is reserved"):
+        store.save_graph_streaming(scan_id="corr-1", tenant_id="t1", nodes=_nodes(1), edges=iter(()))
+
+    assert conn.deleted_tables == []
+    assert conn.node_rows == []
 
 
 def test_same_scan_retry_does_not_checkout_nested_connection(monkeypatch):
@@ -302,16 +366,14 @@ def test_prior_edges_reconcile_in_postgres_without_python_materialization(monkey
         edges=iter([edge]),
     )
 
-    retirement_at = next(i for i, sql in enumerate(conn.sql_calls) if "update graph_edges as previous" in sql)
     assert conn.edge_sql is not None
     assert "left join graph_edges as previous" in conn.edge_sql
     assert conn.edge_rows[0][-1] == "prior-scan"
     assert not any("update graph_edges as current" in sql for sql in conn.sql_calls)
-    assert conn.sql_params[retirement_at][:4] == ("tenant-a", "current-scan", "tenant-a", "prior-scan")
-    assert conn.sql_params[retirement_at][5:] == ("tenant-a", "prior-scan")
+    assert not any("update graph_edges as previous" in sql for sql in conn.sql_calls)
 
 
-def test_prior_edge_continuity_is_resolved_during_insert_before_retirement(monkeypatch):
+def test_prior_edge_continuity_is_scoped_during_insert(monkeypatch):
     class _PreviousSnapshotConn(_RecordingConn):
         def execute(self, sql, params=None):
             low = " ".join(sql.strip().lower().split())
@@ -334,17 +396,18 @@ def test_prior_edge_continuity_is_resolved_during_insert_before_retirement(monke
 
     assert conn.edge_sql is not None
     continuity_sql = conn.edge_sql
-    retirement_sql = next(sql for sql in conn.sql_calls if "update graph_edges as previous" in sql)
     assert continuity_sql.startswith("insert into graph_edges")
     assert "coalesce(nullif(previous.first_seen, ''), incoming.first_seen)" in continuity_sql
     assert "incoming.evidence::jsonb" in continuity_sql
     assert "left join graph_edges as previous" in continuity_sql
     assert "previous.scan_id = %s" in continuity_sql
     assert "update graph_edges as current" not in continuity_sql
-    assert retirement_sql.startswith("with current_edge_keys as materialized")
-    assert "from current_edge_keys as current" in retirement_sql
-    assert "except select source_id, target_id, relationship from current_edge_keys as current" in retirement_sql
-    assert "from graph_edges as current" not in retirement_sql
+    assert "scope_ps.id = previous.source_id" in continuity_sql
+    assert "scope_ct.id = incoming.target_id" in continuity_sql
+    assert "'account_id'" in continuity_sql
+    assert "'cloud_provider'" in continuity_sql
+    assert "previous.valid_to is null or previous.valid_to = ''" in continuity_sql
+    assert not any("update graph_edges as previous" in sql for sql in conn.sql_calls)
 
 
 @pytest.mark.parametrize(
@@ -376,7 +439,7 @@ def test_snapshot_history_accepts_psycopg_jsonb_objects_and_text(monkeypatch, ri
         def execute(self, sql, params=None):
             low = " ".join(sql.strip().lower().split())
             if low.startswith("select scan_id, created_at, node_count, edge_count, risk_summary, analysis_status"):
-                return _FakeCursor([("scan-json", "2026-07-17T00:00:00Z", 3, 2, risk_summary, analysis_status)])
+                return _FakeCursor([("scan-json", "2026-07-17T00:00:00Z", 3, 2, risk_summary, analysis_status, "scan", None, "")])
             return super().execute(sql, params)
 
     store = _make_store(_SnapshotConn(), monkeypatch)
@@ -512,6 +575,9 @@ def test_edge_and_attack_path_reads_accept_native_jsonb_and_preserve_tenant(monk
         "confirmed",
         ["graph_path"],
         [],
+        [],
+        {},
+        ["F-native"],
     )
 
     class _NativeJsonbRelatedConn(_RecordingConn):
@@ -550,6 +616,7 @@ def test_edge_and_attack_path_reads_accept_native_jsonb_and_preserve_tenant(monk
     assert paths[0].tool_exposure == ["run_shell"]
     assert paths[0].reachability == "confirmed"
     assert paths[0].reachability_basis == ["graph_path"]
+    assert paths[0].finding_ids == ["F-native"]
     assert ("paths", ("tenant-alpha", "scan-jsonb", "agent:native")) in conn.read_params
     edge_params = next(params for kind, params in conn.read_params if kind == "edges")
     assert edge_params[:2] == ("tenant-alpha", "scan-jsonb")
@@ -591,8 +658,8 @@ def test_node_read_rejects_malformed_persisted_json(row_index, malformed, messag
         PostgresGraphStore._node_from_row(row)
 
 
-def test_retired_edge_update_records_ocsf_close_activity(monkeypatch):
-    """Postgres retirement matches SQLite's canonical OCSF Close activity."""
+def test_empty_snapshot_does_not_synthesize_ocsf_close_activity(monkeypatch):
+    """Missing collection evidence cannot retire prior relationships."""
 
     class _RetirementConn(_RecordingConn):
         def __init__(self):
@@ -618,8 +685,7 @@ def test_retired_edge_update_records_ocsf_close_activity(monkeypatch):
         created_at="2026-07-17T00:00:00Z",
     )
 
-    assert "set valid_to = coalesce(previous.valid_to, %s)" in conn.retirement_sql
-    assert "activity_id = case when previous.activity_id = 1 then 3 else previous.activity_id end" in conn.retirement_sql
+    assert conn.retirement_sql == ""
 
 
 def test_streaming_does_not_run_privileged_analyze_as_runtime_role(monkeypatch):
@@ -644,3 +710,57 @@ def test_streaming_save_stays_dml_only(monkeypatch):
     assert counts == {"nodes": 2, "edges": 0}
     assert conn.committed >= 1
     assert conn.rolled_back == 0
+
+
+def test_postgres_written_receipts_and_node_types_decode_without_loss(monkeypatch):
+    """Exercise SQL adapters both ways; connection is fake, not a live PG claim."""
+    from agent_bom.graph import AttackPath, UnifiedGraph
+
+    class ReceiptConn(_RecordingConn):
+        def __init__(self):
+            super().__init__()
+            self.path_rows = []
+
+        def executemany(self, sql, rows):
+            rows = list(rows)
+            if " ".join(sql.lower().split()).startswith("insert into attack_paths"):
+                self.path_rows.extend(rows)
+                return _FakeCursor()
+            return super().executemany(sql, rows)
+
+        def execute(self, sql, params=None):
+            normalized = " ".join(sql.lower().split())
+            if normalized.startswith("select source_node, target_node, path_nodes"):
+                assert params[:2] == ["receipt-tenant", "receipt-scan"]
+                return _FakeCursor(
+                    [tuple(row[index] for index in (0, 1, 5, 6, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 18)) for row in self.path_rows]
+                )
+            if normalized.startswith("select id, entity_type, label"):
+                assert params[:2] == ["receipt-tenant", "receipt-scan"]
+                return _FakeCursor([row[:16] for row in self.node_rows])
+            return super().execute(sql, params)
+
+    conn = ReceiptConn()
+    store = _make_store(conn, monkeypatch)
+    graph = UnifiedGraph(scan_id="receipt-scan", tenant_id="receipt-tenant")
+    for entity_type in (EntityType.AGENT, EntityType.SERVICE_ACCOUNT, EntityType.DATA_STORE):
+        graph.add_node(UnifiedNode(id=f"{entity_type.value}:raw", entity_type=entity_type, label=f"Raw_{entity_type.value}"))
+    receipt = {
+        "source_node_id": "agent:raw",
+        "target_node_id": "data_store:raw",
+        "relationship": "accessed",
+        "runtime_observed_state": "blocked",
+        "runtime_references": [{"event_id": "evt-123", "trace_id": "trace-456"}],
+    }
+    graph.attack_paths = [
+        AttackPath(
+            source="agent:raw", target="data_store:raw", hops=["agent:raw", "data_store:raw"], edges=["accessed"], hop_evidence=[receipt]
+        )
+    ]
+    store.save_graph(graph)
+    paths = store.attack_paths_for_sources(tenant_id="receipt-tenant", scan_id="receipt-scan", source_ids={"agent:raw"})
+    assert paths[0].hop_evidence == [receipt]
+    nodes = store.nodes_by_ids(tenant_id="receipt-tenant", scan_id="receipt-scan", node_ids=set(graph.nodes))
+    assert {node.id: (node.entity_type, node.label) for node in nodes} == {
+        node.id: (node.entity_type, node.label) for node in graph.nodes.values()
+    }

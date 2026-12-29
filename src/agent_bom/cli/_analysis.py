@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Optional
 import click
 from rich.console import Console
 
-from agent_bom.cli._common import PORT_RANGE, read_json_file_for_cli
+from agent_bom.cli._common import read_json_file_for_cli
 from agent_bom.constants import is_credential_key
+from agent_bom.output.report_packing import load_report_document
 
 if TYPE_CHECKING:
     from agent_bom.mcp_introspect import IntrospectionReport, ServerIntrospection
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 def _load_mesh_source(scan_file: Optional[str], project_dir: Optional[str]) -> tuple[list[dict], list[dict] | None, str]:
     """Load agent topology from either a saved report or live discovery."""
     if scan_file:
-        data = read_json_file_for_cli(scan_file, label="scan file")
+        data = load_report_document(read_json_file_for_cli(scan_file, label="scan file"))
         agents_data = data.get("agents", [])
         blast_radius = data.get("blast_radius")
         if not isinstance(agents_data, list):
@@ -298,7 +299,7 @@ def graph_cmd(
     from agent_bom.graph.evaluation import evaluate_graph, load_expected_graph_spec
     from agent_bom.output.graph_export import load_graph_from_scan, to_cypher, to_dot, to_graphml, to_json, to_mermaid
 
-    _con = _Console()
+    _con = _Console(soft_wrap=True)
     _err_con = _Console(stderr=True)
 
     try:
@@ -322,7 +323,7 @@ def graph_cmd(
         output = json.dumps(to_json(graph), indent=2)
 
     if output_path:
-        Path(output_path).write_text(output)
+        Path(output_path).write_text(output, encoding="utf-8")
         if not quiet:
             _con.print(f"[green]Graph exported[/green] ({graph.node_count()} nodes, {graph.edge_count()} edges) → {output_path}")
     else:
@@ -337,7 +338,7 @@ def graph_cmd(
 
         evaluation_json = json.dumps(evaluation.to_dict(), indent=2, sort_keys=True)
         if eval_output_path:
-            Path(eval_output_path).write_text(evaluation_json)
+            Path(eval_output_path).write_text(evaluation_json, encoding="utf-8")
             if not quiet:
                 _err_con.print(
                     "[green]Graph evaluated[/green] "
@@ -396,12 +397,7 @@ def graph_evidence_cmd(
         if mode == "history":
             payload = graph_history(conn, tenant_id=tenant_id, limit=limit)
         else:
-            payload = graph_evidence_manifest(
-                conn,
-                tenant_id=tenant_id,
-                scan_id=scan_id,
-                baseline_scan_id=baseline_scan_id,
-            )
+            payload = graph_evidence_manifest(conn, tenant_id=tenant_id, scan_id=scan_id, baseline_scan_id=baseline_scan_id)
             if not payload.get("scan_id"):
                 raise click.ClickException("Graph snapshot not found for tenant.")
 
@@ -495,70 +491,20 @@ def mesh_cmd(scan_file: Optional[str], project_dir: Optional[str], fmt: str, out
     if fmt == "json":
         output = json.dumps(mesh, indent=2)
         if output_path:
-            Path(output_path).write_text(output)
+            Path(output_path).write_text(output, encoding="utf-8")
             if not quiet:
-                con.print(f"[green]Mesh exported[/green] → {output_path}")
+                con.print(f"[green]Mesh exported[/green] → {output_path}", soft_wrap=True)
         else:
             click.echo(output)
         return
 
     if output_path:
-        Path(output_path).write_text(_mesh_summary_text(agents_data, mesh, scope_label=scope_label, quiet=quiet))
+        Path(output_path).write_text(_mesh_summary_text(agents_data, mesh, scope_label=scope_label, quiet=quiet), encoding="utf-8")
         if not quiet:
-            con.print(f"[green]Mesh summary exported[/green] → {output_path}")
+            con.print(f"[green]Mesh summary exported[/green] → {output_path}", soft_wrap=True)
         return
 
     _render_mesh_summary(con, agents_data, mesh, scope_label=scope_label, quiet=quiet)
-
-
-@click.command("dashboard")
-@click.option("--report", type=click.Path(exists=True), default=None, help="Path to agent-bom JSON report file.")
-@click.option("--port", default=8501, show_default=True, type=PORT_RANGE, help="Legacy Streamlit server port.")
-def dashboard_cmd(report: Optional[str], port: int):
-    """Launch the legacy Streamlit compatibility dashboard.
-
-    The bundled Next.js dashboard is served by `agent-bom serve`.
-
-    \b
-    Requires:  pip install 'agent-bom[dashboard]'
-
-    \b
-    Usage:
-      agent-bom dashboard                        # Upload or live-scan from UI
-      agent-bom dashboard --report scan.json     # Pre-load a report
-      agent-bom scan -f json -o r.json && agent-bom dashboard --report r.json
-    """
-    import shutil
-    import subprocess
-
-    if not shutil.which("streamlit"):
-        click.echo("Error: streamlit not found. Install with: pip install 'agent-bom[dashboard]'", err=True)
-        sys.exit(1)
-
-    app_path = Path(__file__).parent.parent.parent / "dashboard" / "app.py"
-    if not app_path.exists():
-        # Fallback: installed package location
-        import importlib.resources
-
-        try:
-            ref = importlib.resources.files("dashboard") / "app.py"
-            app_path = Path(str(ref))
-        except (ModuleNotFoundError, TypeError):
-            click.echo("Error: dashboard/app.py not found. Run from the agent-bom repo root.", err=True)
-            sys.exit(1)
-
-    cmd = ["streamlit", "run", str(app_path), "--server.port", str(port)]
-    if report:
-        cmd += ["--", "--report", report]
-
-    try:
-        # Foreground server command: intentionally runs until the operator stops it.
-        subprocess.run(cmd, check=True, timeout=None)
-    except KeyboardInterrupt:
-        pass
-    except subprocess.CalledProcessError as exc:
-        click.echo(f"Dashboard exited with code {exc.returncode}", err=True)
-        sys.exit(exc.returncode)
 
 
 @click.command("introspect")

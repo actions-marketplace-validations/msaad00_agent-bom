@@ -1,11 +1,11 @@
 import type { ElementType } from "react";
 import {
-  Container,
   ExternalLink,
   FileText,
-  Layers,
   Server,
 } from "lucide-react";
+
+import { ASSET_KINDS } from "@/lib/asset-icon-registry";
 
 import type { Agent, BlastRadius, OverviewTopRisk, ScanJob, ScanResult } from "@/lib/api";
 import type {
@@ -15,6 +15,7 @@ import type {
 } from "@/components/charts";
 import type { ExposurePathView } from "@/components/overview-cockpit";
 import { buildFindingsHref, buildSecurityGraphHref } from "@/lib/attack-paths";
+import { entityNames } from "@/lib/entity-names";
 import { severityRank } from "@/lib/severity";
 
 // ─── Shared dashboard aggregation ───────────────────────────────────────────
@@ -100,15 +101,15 @@ export interface ScanSource {
 
 const SOURCE_META: Record<string, { label: string; icon: ElementType }> = {
   agent_discovery: { label: "MCP Agents", icon: Server },
-  image: { label: "Container Images", icon: Container },
-  k8s: { label: "Kubernetes", icon: Layers },
+  image: { label: "Container Images", icon: ASSET_KINDS.image.icon },
+  k8s: { label: "Kubernetes", icon: ASSET_KINDS.cluster.icon },
   sbom: { label: "SBOM Imports", icon: FileText },
   filesystem: { label: "Filesystem", icon: FileText },
-  terraform: { label: "Terraform", icon: Layers },
-  github_actions: { label: "GitHub Actions", icon: Layers },
+  terraform: { label: "Terraform", icon: ASSET_KINDS.config_file.icon },
+  github_actions: { label: "GitHub Actions", icon: ASSET_KINDS.ci_job.icon },
   browser_extensions: { label: "Browser Extensions", icon: ExternalLink },
   jupyter: { label: "Jupyter Notebooks", icon: FileText },
-  gpu_infra: { label: "GPU Infrastructure", icon: Server },
+  gpu_infra: { label: "GPU Infrastructure", icon: ASSET_KINDS.gpu_compute.icon },
 };
 
 export function aggregateSources(jobs: ScanJob[]): ScanSource[] {
@@ -143,7 +144,7 @@ export function aggregateSources(jobs: ScanJob[]): ScanSource[] {
       // Legacy fallback: infer from request
       const req = job.request;
       if (req.images && req.images.length > 0) {
-        const e = srcMap.get("image") ?? { label: "Container Images", icon: Container, count: 0, vulns: 0, critical: 0 };
+        const e = srcMap.get("image") ?? { label: "Container Images", icon: ASSET_KINDS.image.icon, count: 0, vulns: 0, critical: 0 };
         e.count += req.images.length;
         e.vulns += blast.length;
         e.critical += blast.filter((b) => b.severity === "critical").length;
@@ -234,7 +235,11 @@ export function blastCredentials(blast: BlastRadius): string[] {
 }
 
 export function blastAgents(blast: BlastRadius): string[] {
-  return blast.affected_agents ?? [];
+  return entityNames(blast.affected_agents);
+}
+
+function blastServers(blast: Pick<BlastRadius, "affected_servers">): string[] {
+  return entityNames(blast.affected_servers);
 }
 
 function execExposureSemanticKey(
@@ -247,12 +252,29 @@ function execExposureSemanticKey(
   return dimensions.map((value) => encodeURIComponent(value.trim().toLowerCase())).join("::");
 }
 
-function execExposureAggregateKey(
-  finding: string,
-  packageName?: string | null,
-  agent?: string | null,
-): string {
-  return execExposureSemanticKey(finding, packageName, agent, null);
+function occurrenceNames(names: string[] | undefined): string {
+  return JSON.stringify([...new Set(names ?? [])].sort());
+}
+
+function canonicalOccurrenceKey(id: string, assetId?: string | null): string {
+  return `::canonical:${encodeURIComponent(id)}::asset:${encodeURIComponent(assetId ?? "unknown")}`;
+}
+
+/** An overview aggregate is covered only by one unambiguous richer occurrence. */
+function coversOverviewRisk(blast: BlastRadius, risk: OverviewTopRisk): boolean {
+  if (blast.vulnerability_id !== risk.vulnerability_id || !blast.package || blast.package !== risk.package) return false;
+  const agents = blastAgents(blast);
+  if (!agents.length || occurrenceNames(agents) !== occurrenceNames(entityNames(risk.affected_agents))) return false;
+  const riskServers = blastServers(risk);
+  if (riskServers.length && occurrenceNames(blastServers(blast)) !== occurrenceNames(riskServers)) return false;
+  if (blast.canonical_id || risk.canonical_id) {
+    if (!blast.canonical_id || blast.canonical_id !== risk.canonical_id) return false;
+    const assetId = blast.asset?.canonical_id ?? blast.asset?.stable_id;
+    return (assetId ?? null) === (risk.asset_id ?? null);
+  }
+  // Legacy responses lack canonical identity. Exact package/version and agent
+  // evidence can cover one candidate, but never resolve several runtimes.
+  return true;
 }
 
 /**
@@ -270,13 +292,12 @@ export function buildExposurePathView(
   void _index; // Retain call compatibility; identity must not depend on fetch order.
   const agents = blastAgents(blast);
   const credentials = blastCredentials(blast);
+  const servers = blastServers(blast);
   const nodes: ExposurePathView["nodes"] = [
     { type: "cve", label: blast.vulnerability_id, severity: blast.severity?.toLowerCase() },
   ];
   if (blast.package) nodes.push({ type: "package", label: blast.package });
-  if (blast.affected_servers && blast.affected_servers.length > 0) {
-    nodes.push({ type: "server", label: blast.affected_servers[0]! });
-  }
+  if (servers.length > 0) nodes.push({ type: "server", label: servers[0]! });
   if (agents.length > 0) nodes.push({ type: "agent", label: agents[0]! });
   if (credentials.length > 0) nodes.push({ type: "credential", label: credentials[0]! });
   return {
@@ -284,10 +305,17 @@ export function buildExposurePathView(
       blast.vulnerability_id,
       blast.package,
       agents[0],
-      blast.affected_servers?.[0],
-    ),
+      servers[0],
+    ) + (blast.canonical_id
+      ? canonicalOccurrenceKey(blast.canonical_id, blast.asset?.canonical_id ?? blast.asset?.stable_id)
+      : `::snapshot:${encodeURIComponent(scanId ?? "unknown")}`)
+      + `::package:${encodeURIComponent(blast.package ?? "")}::agents:${encodeURIComponent(occurrenceNames(agents))}::servers:${encodeURIComponent(occurrenceNames(servers))}`,
     nodes,
     riskScore: blast.risk_score ?? blast.blast_score / 10,
+    ...(blast.impact_category ? { impactCategory: blast.impact_category } : {}),
+    affectedWorkloads: agents,
+    affectedServices: servers,
+    ...(blast.fixed_version ? { fixedVersion: blast.fixed_version } : {}),
     href: buildSecurityGraphHref({
       scanId,
       cve: blast.vulnerability_id,
@@ -324,19 +352,33 @@ export function buildTopRiskExposurePath(
       : { type: "cve", label: risk.vulnerability_id },
   ];
   if (risk.package) nodes.push({ type: "package", label: risk.package });
-  const agent = risk.affected_agents?.[0];
+  const riskAgents = entityNames(risk.affected_agents);
+  const riskServers = blastServers(risk);
+  const agent = riskAgents[0];
   if (agent) nodes.push({ type: "agent", label: agent });
+  else if (riskServers[0]) nodes.push({ type: "server", label: riskServers[0] });
 
-  const href = CVE_ID_PATTERN.test(risk.vulnerability_id)
+  // The canonical id names this exact occurrence; a CVE filter would open the
+  // CVE's first row, which may be a different asset than the one ranked here.
+  const href = risk.canonical_id?.trim()
+    ? `/findings?${new URLSearchParams({ finding: risk.canonical_id.trim() })}`
+    : CVE_ID_PATTERN.test(risk.vulnerability_id)
     ? buildFindingsHref({ cve: risk.vulnerability_id })
     : severity && severity !== "unrated"
       ? `/findings?severity=${encodeURIComponent(severity)}`
       : "/findings";
 
   return {
-    key: execExposureSemanticKey(risk.vulnerability_id, risk.package, agent),
+    key: execExposureSemanticKey(risk.vulnerability_id, risk.package, agent, riskServers[0])
+      + (risk.canonical_id ? canonicalOccurrenceKey(risk.canonical_id, risk.asset_id)
+        + `::package:${encodeURIComponent(risk.package ?? "")}::agents:${encodeURIComponent(occurrenceNames(riskAgents))}::servers:${encodeURIComponent(occurrenceNames(riskServers))}` : ""),
     nodes,
     riskScore: risk.risk_score ?? 0,
+    ...(risk.impact_category ? { impactCategory: risk.impact_category } : {}),
+    ...(risk.fixed_version ? { fixedVersion: risk.fixed_version } : {}),
+    affectedWorkloads: riskAgents,
+    affectedServices: riskServers,
+    ownership: { owner: risk.owner ?? null, sla_due_at: risk.sla_due_at ?? null, sla_due_at_source: risk.sla_due_at_source ?? null },
     href,
   };
 }
@@ -348,9 +390,9 @@ export function buildTopRiskExposurePath(
  * the server-reconciled `overview.top_risks` — the authoritative source that also
  * covers hub/bulk-ingested findings, which never create scan jobs — contributes
  * any risk not already represented by a scan blast. Presentation rows dedupe
- * by finding + package + agent + asset; the aggregate overview copy is removed
- * when a richer scan occurrence covers its finding/package/agent. Different
- * agents or assets remain distinct. Ranked worst-first and capped.
+ * by canonical occurrence and package/version/agent/asset scope, falling back
+ * to snapshot-scoped presentations for legacy scans. An aggregate copy is
+ * removed only when exactly one richer occurrence covers it. Ranked and capped.
  */
 export function buildExecExposurePaths(
   allBlast: (BlastRadius & { scanId?: string })[],
@@ -363,24 +405,22 @@ export function buildExecExposurePaths(
   const seen = new Set<string>();
   const blastViews = blastRanked.flatMap((blast, index) => {
     const view = buildExposurePathView(blast, blast.scanId, index);
+    if (!blast.canonical_id && !blast.scanId) view.key += `::unresolved:${index}`;
     if (seen.has(view.key)) return [];
     seen.add(view.key);
     return [view];
   });
-  const covered = new Set(
-    blastRanked.map((blast) =>
-      execExposureAggregateKey(blast.vulnerability_id, blast.package, blastAgents(blast)[0]),
-    ),
-  );
   const topRiskViews = (topRisks ?? [])
     .filter(
       (risk) =>
         risk.vulnerability_id &&
-        !covered.has(execExposureAggregateKey(risk.vulnerability_id, risk.package, risk.affected_agents?.[0])),
+        new Set(blastRanked.filter((blast) => coversOverviewRisk(blast, risk))
+          .map((blast) => buildExposurePathView(blast, blast.scanId).key)).size !== 1,
     )
     .flatMap((risk, index) => {
       const view = buildTopRiskExposurePath(risk, blastViews.length + index);
-      if (seen.has(view.key)) return [];
+      if (seen.has(view.key) && risk.canonical_id) return [];
+      if (seen.has(view.key)) view.key += `::unresolved:${index}`;
       seen.add(view.key);
       return [view];
     });

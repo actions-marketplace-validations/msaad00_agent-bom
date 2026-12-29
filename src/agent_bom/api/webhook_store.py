@@ -6,8 +6,10 @@ identity lifecycle, JIT grants, conditional-access denials, and behavioral
 drift. Matching events are enqueued into the durable, HMAC-signed, retry-aware
 ``WebhookOutbox`` (``posture_streaming``). An operator-run worker must invoke
 ``deliver_due_webhooks`` to ship them; the API does not create hidden egress.
-Signing secrets are stored as-is (needed to sign at delivery) but never returned
-after creation. Destination URLs are SSRF-validated at registration.
+Signing secrets are needed in clear at delivery time, so they are sealed with the
+connection at-rest key (``connection_crypto``) when one is configured and never
+returned after creation; legacy plaintext rows stay readable and are re-sealed on
+their next write. Destination URLs are SSRF-validated at registration.
 """
 
 from __future__ import annotations
@@ -16,16 +18,18 @@ import builtins
 import hashlib
 import json
 import logging
-import os
 import secrets
-import sqlite3
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from agent_bom.api.storage_schema import ensure_sqlite_schema_version
+from agent_bom.api.connection_crypto import ConnectionSecretError, connections_key_configured, encrypt_secret
+from agent_bom.api.storage.registry_sqlite import SQLiteRegistryStore
+from agent_bom.api.stored_secrets.binding import WEBHOOK_SIGNING_SECRET, open_stored_secret
 from agent_bom.security import redact_secret_url
+from agent_bom.storage.base import BackendKind
+from agent_bom.storage.factory import resolve_backend
 
 logger = logging.getLogger(__name__)
 
@@ -84,16 +88,62 @@ class WebhookSubscription:
         return d
 
 
+_SEALED_PREFIX = "enc:v1:"
+_plaintext_warning_emitted = False
+
+
+def seal_signing_secret(secret: str, *, tenant_id: str, record_id: str) -> str:
+    """Encrypt a signing secret bound to its subscription; plaintext only when no at-rest key is configured."""
+    global _plaintext_warning_emitted
+    if not secret or secret.startswith(_SEALED_PREFIX):
+        return secret
+    if not connections_key_configured():
+        if not _plaintext_warning_emitted:
+            _plaintext_warning_emitted = True
+            logger.warning("Webhook signing secrets are stored unencrypted; configure AGENT_BOM_CONNECTIONS_KEY to seal them at rest")
+        return secret
+    return _SEALED_PREFIX + encrypt_secret(secret, tenant_id=tenant_id, record_id=record_id)
+
+
+def storage_payload(subscription: WebhookSubscription) -> dict[str, Any]:
+    payload = asdict(subscription)
+    payload["signing_secret"] = seal_signing_secret(
+        subscription.signing_secret, tenant_id=subscription.tenant_id, record_id=subscription.subscription_id
+    )
+    return payload
+
+
+def unseal_subscription(subscription: WebhookSubscription) -> WebhookSubscription:
+    """Decrypt a stored signing secret in place; an undecryptable one is dropped, never surfaced."""
+    if subscription.signing_secret.startswith(_SEALED_PREFIX):
+        try:
+            subscription.signing_secret = open_stored_secret(
+                subscription.signing_secret[len(_SEALED_PREFIX) :],
+                kind=WEBHOOK_SIGNING_SECRET,
+                tenant_id=subscription.tenant_id,
+                record_id=subscription.subscription_id,
+            )
+        except ConnectionSecretError:
+            logger.warning("webhook subscription %s signing secret could not be decrypted", subscription.subscription_id)
+            subscription.signing_secret = ""
+    return subscription
+
+
 class WebhookSubscriptionStore(Protocol):
-    def put(self, subscription: WebhookSubscription) -> None: ...
+    def put(self, subscription: WebhookSubscription) -> None:
+        """Insert or replace a subscription within its tenant."""
 
-    def get(self, subscription_id: str) -> WebhookSubscription | None: ...
+    def get(self, subscription_id: str, *, tenant_id: str) -> WebhookSubscription | None:
+        """Return one subscription, or None when it is absent for the tenant."""
 
-    def list(self, tenant_id: str, *, include_disabled: bool = False, limit: int = 200) -> builtins.list[WebhookSubscription]: ...
+    def list(self, tenant_id: str, *, include_disabled: bool = False, limit: int = 200) -> builtins.list[WebhookSubscription]:
+        """Return up to ``limit`` subscriptions for the tenant."""
 
-    def delete(self, subscription_id: str) -> bool: ...
+    def delete(self, subscription_id: str, *, tenant_id: str) -> bool:
+        """Delete a subscription; return whether one was removed."""
 
-    def matching(self, tenant_id: str, event_type: str) -> builtins.list[WebhookSubscription]: ...
+    def matching(self, tenant_id: str, event_type: str) -> builtins.list[WebhookSubscription]:
+        """Return the tenant's subscriptions that want ``event_type``."""
 
 
 class InMemoryWebhookSubscriptionStore:
@@ -105,42 +155,35 @@ class InMemoryWebhookSubscriptionStore:
         with self._lock:
             self._by_id[subscription.subscription_id] = subscription
 
-    def get(self, subscription_id: str) -> WebhookSubscription | None:
+    def get(self, subscription_id: str, *, tenant_id: str) -> WebhookSubscription | None:
         with self._lock:
-            return self._by_id.get(subscription_id)
+            subscription = self._by_id.get(subscription_id)
+            return subscription if subscription is not None and subscription.tenant_id == tenant_id else None
 
     def list(self, tenant_id: str, *, include_disabled: bool = False, limit: int = 200) -> builtins.list[WebhookSubscription]:
         with self._lock:
             rows = [s for s in self._by_id.values() if s.tenant_id == tenant_id and (include_disabled or s.status == "active")]
             return sorted(rows, key=lambda s: s.created_at, reverse=True)[:limit]
 
-    def delete(self, subscription_id: str) -> bool:
+    def delete(self, subscription_id: str, *, tenant_id: str) -> bool:
         with self._lock:
-            return self._by_id.pop(subscription_id, None) is not None
+            subscription = self._by_id.get(subscription_id)
+            if subscription is None or subscription.tenant_id != tenant_id:
+                return False
+            del self._by_id[subscription_id]
+            return True
 
     def matching(self, tenant_id: str, event_type: str) -> builtins.list[WebhookSubscription]:
         with self._lock:
             return [s for s in self._by_id.values() if s.tenant_id == tenant_id and s.wants(event_type)]
 
 
-class SQLiteWebhookSubscriptionStore:
-    def __init__(self, db_path: str = "agent_bom.db") -> None:
-        self._db_path = db_path
-        self._local = threading.local()
-        self._init_db()
+class SQLiteWebhookSubscriptionStore(SQLiteRegistryStore[WebhookSubscription]):
+    table = "webhook_subscriptions"
+    columns = ("subscription_id", "tenant_id", "status", "created_at")
 
-    @property
-    def _conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            self._local.conn = sqlite3.connect(self._db_path, check_same_thread=False)
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-        conn: sqlite3.Connection = self._local.conn
-        return conn
-
-    def _init_db(self) -> None:
-        ensure_sqlite_schema_version(self._conn, "webhook_subscriptions")
-        self._conn.execute(
-            """
+    ddl = (
+        """
             CREATE TABLE IF NOT EXISTS webhook_subscriptions (
                 subscription_id TEXT PRIMARY KEY,
                 tenant_id TEXT NOT NULL,
@@ -148,42 +191,34 @@ class SQLiteWebhookSubscriptionStore:
                 created_at TEXT NOT NULL,
                 data TEXT NOT NULL
             )
-            """
-        )
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_webhook_subs_tenant ON webhook_subscriptions(tenant_id, status)")
-        self._conn.commit()
+            """,
+        "CREATE INDEX IF NOT EXISTS idx_webhook_subs_tenant ON webhook_subscriptions(tenant_id, status)",
+    )
+
+    def _decode(self, raw: str) -> WebhookSubscription:
+        return unseal_subscription(WebhookSubscription(**json.loads(raw)))
 
     def put(self, subscription: WebhookSubscription) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO webhook_subscriptions (subscription_id, tenant_id, status, created_at, data) VALUES (?, ?, ?, ?, ?)",
-            (
-                subscription.subscription_id,
-                subscription.tenant_id,
-                subscription.status,
-                subscription.created_at,
-                json.dumps(asdict(subscription), sort_keys=True),
-            ),
+        self._put_payload(
+            (subscription.subscription_id, subscription.tenant_id, subscription.status, subscription.created_at),
+            storage_payload(subscription),
         )
-        self._conn.commit()
 
-    def get(self, subscription_id: str) -> WebhookSubscription | None:
-        row = self._conn.execute("SELECT data FROM webhook_subscriptions WHERE subscription_id = ?", (subscription_id,)).fetchone()
-        return WebhookSubscription(**json.loads(row[0])) if row else None
+    def get(self, subscription_id: str, *, tenant_id: str) -> WebhookSubscription | None:
+        return self._get("subscription_id = ? AND tenant_id = ?", (subscription_id, tenant_id))
 
     def list(self, tenant_id: str, *, include_disabled: bool = False, limit: int = 200) -> builtins.list[WebhookSubscription]:
-        if include_disabled:
-            rows = self._conn.execute(
-                "SELECT data FROM webhook_subscriptions WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?", (tenant_id, limit)
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT data FROM webhook_subscriptions WHERE tenant_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT ?",
-                (tenant_id, limit),
-            ).fetchall()
-        return [WebhookSubscription(**json.loads(r[0])) for r in rows]
+        return self._list(
+            "tenant_id = ?" + ("" if include_disabled else " AND status = 'active'"),
+            (tenant_id,),
+            order="created_at DESC",
+            limit=limit,
+        )
 
-    def delete(self, subscription_id: str) -> bool:
-        cur = self._conn.execute("DELETE FROM webhook_subscriptions WHERE subscription_id = ?", (subscription_id,))
+    def delete(self, subscription_id: str, *, tenant_id: str) -> bool:
+        cur = self._conn.execute(
+            "DELETE FROM webhook_subscriptions WHERE subscription_id = ? AND tenant_id = ?", (subscription_id, tenant_id)
+        )
         self._conn.commit()
         return cur.rowcount > 0
 
@@ -237,10 +272,12 @@ def create_subscription(
     return subscription
 
 
-def set_subscription_status(store: WebhookSubscriptionStore, subscription_id: str, *, status: str) -> WebhookSubscription | None:
+def set_subscription_status(
+    store: WebhookSubscriptionStore, subscription_id: str, *, tenant_id: str, status: str
+) -> WebhookSubscription | None:
     if status not in ("active", "disabled"):
         raise ValueError("status must be 'active' or 'disabled'")
-    subscription = store.get(subscription_id)
+    subscription = store.get(subscription_id, tenant_id=tenant_id)
     if subscription is None:
         return None
     subscription.status = status
@@ -324,6 +361,7 @@ def deliver_subscription_event(
         kind="webhook",
         signing_secret=subscription.signing_secret,
         allow_private_networks=subscription.allow_private_networks,
+        require_operator_private_opt_in=True,
         headers={
             "x-agent-bom-tenant-id": subscription.tenant_id,
         },
@@ -344,8 +382,13 @@ def get_webhook_subscription_store() -> WebhookSubscriptionStore:
     global _WEBHOOK_SUBSCRIPTION_STORE
     if _WEBHOOK_SUBSCRIPTION_STORE is not None:
         return _WEBHOOK_SUBSCRIPTION_STORE
-    if os.environ.get("AGENT_BOM_DB"):
-        _WEBHOOK_SUBSCRIPTION_STORE = SQLiteWebhookSubscriptionStore(os.environ["AGENT_BOM_DB"])
+    selection = resolve_backend()
+    if selection.backend is BackendKind.POSTGRES:
+        from agent_bom.api.storage.registry_stores import PostgresWebhookSubscriptionStore
+
+        _WEBHOOK_SUBSCRIPTION_STORE = PostgresWebhookSubscriptionStore()
+    elif selection.backend is BackendKind.SQLITE:
+        _WEBHOOK_SUBSCRIPTION_STORE = SQLiteWebhookSubscriptionStore(selection.sqlite_path or "")
     else:
         _WEBHOOK_SUBSCRIPTION_STORE = InMemoryWebhookSubscriptionStore()
     return _WEBHOOK_SUBSCRIPTION_STORE

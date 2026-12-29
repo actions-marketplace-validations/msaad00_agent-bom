@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Activity, CircleAlert, Search } from "lucide-react";
 
+import { producerEvidenceLabel, PRODUCER_EVIDENCE_HINT } from "@/lib/gateway-feed";
 import { Drawer } from "@/components/drawer";
 import {
   api,
@@ -29,6 +30,8 @@ interface ActivityEvent {
   cost: string | null;
   traceId: string | null;
   provenance: string | null;
+  producerEvidence: string | null;
+  producerKnown: boolean;
   detail: string | null;
   blocked: boolean;
 }
@@ -59,6 +62,8 @@ function normalizeGatewayEvent(event: GatewayFeedEvent, index: number): Activity
     cost: costUsd === null ? null : `$${costUsd.toFixed(4)}`,
     traceId: event.trace_id?.trim() || null,
     provenance: event.source?.trim() || null,
+    producerEvidence: producerEvidenceLabel(event.producer_assurance),
+    producerKnown: event.producer_assurance === "caller_asserted",
     detail: event.detail?.trim() || null,
     blocked: event.action_type === "tool_call_blocked",
   };
@@ -84,6 +89,8 @@ function normalizeObservabilityEvent(event: ObservabilityEvent): ActivityEvent {
     cost: null,
     traceId: event.trace_id?.trim() || null,
     provenance: event.trace_id?.trim() ? "Trace telemetry" : null,
+    producerEvidence: null,
+    producerKnown: false,
     detail: null,
     blocked: event.status === "FAILED" || event.status === "DENIED",
   };
@@ -95,10 +102,17 @@ function timestampValue(value: string): number {
 }
 
 function healthLabel(health: GatewayFeedHealth | null): string {
-  if (health?.state === "live" && health.live === true) return "Live gateway";
+  if (health?.state === "live" && health.live === true) return "Live transport";
   if (health?.state === "sample") return "Sample gateway";
   if (health?.state === "stale") return "Stale gateway";
   return "Gateway unavailable";
+}
+
+function eventTone(event: ActivityEvent): "blocked" | "allowed" | "unknown" {
+  const decision = event.decision?.toLowerCase();
+  if (event.blocked || ["deny", "denied", "blocked", "failed", "error"].includes(decision ?? "")) return "blocked";
+  if (["allow", "allowed", "success", "successful"].includes(decision ?? "")) return "allowed";
+  return "unknown";
 }
 
 function display(value: string | number | null): string {
@@ -108,10 +122,13 @@ function display(value: string | number | null): string {
 
 export interface ActivityEventStreamProps {
   observabilityEvents: ObservabilityEvent[];
+  /** Reports how many events the stream holds (before search) so headers agree with it. */
+  onEventCountChange?: ((count: number) => void) | undefined;
 }
 
 export function ActivityEventStream({
   observabilityEvents,
+  onEventCountChange,
 }: ActivityEventStreamProps) {
   const [gatewayEvents, setGatewayEvents] = useState<GatewayFeedEvent[]>([]);
   const [gatewayHealth, setGatewayHealth] = useState<GatewayFeedHealth | null>(null);
@@ -146,11 +163,21 @@ export function ActivityEventStream({
     };
   }, []);
 
+  const allEvents = useMemo(
+    () =>
+      [
+        ...gatewayEvents.map(normalizeGatewayEvent),
+        ...observabilityEvents.map(normalizeObservabilityEvent),
+      ].sort((left, right) => timestampValue(right.timestamp) - timestampValue(left.timestamp)),
+    [gatewayEvents, observabilityEvents],
+  );
+
+  useEffect(() => {
+    if (!gatewayLoading) onEventCountChange?.(allEvents.length);
+  }, [allEvents.length, gatewayLoading, onEventCountChange]);
+
   const events = useMemo(() => {
-    const normalized = [
-      ...gatewayEvents.map(normalizeGatewayEvent),
-      ...observabilityEvents.map(normalizeObservabilityEvent),
-    ].sort((left, right) => timestampValue(right.timestamp) - timestampValue(left.timestamp));
+    const normalized = allEvents;
     const query = search.trim().toLowerCase();
     if (!query) return normalized;
     return normalized.filter((event) =>
@@ -164,7 +191,7 @@ export function ActivityEventStream({
         event.traceId,
       ].some((value) => value?.toLowerCase().includes(query)),
     );
-  }, [gatewayEvents, observabilityEvents, search]);
+  }, [allEvents, search]);
 
   const liveGateway = gatewayHealth?.state === "live" && gatewayHealth.live === true;
 
@@ -187,9 +214,12 @@ export function ActivityEventStream({
             >
               {healthLabel(gatewayHealth)}
             </span>
+            <span className="text-xs text-[var(--text-tertiary)]" title={PRODUCER_EVIDENCE_HINT}>
+              {producerEvidenceLabel(gatewayHealth?.producer_assurance)}
+            </span>
           </div>
           <p className="mt-1 text-xs text-[var(--text-tertiary)]">
-            Gateway decisions and AI telemetry ordered by recorded observation time.
+            Gateway decisions and AI telemetry ordered by recorded observation time. Gateway refreshes every 15 seconds; up to 100 recent gateway records.
           </p>
         </div>
         <label className="relative w-full md:w-72">
@@ -211,7 +241,9 @@ export function ActivityEventStream({
       ) : events.length === 0 ? (
         <div className="flex items-center justify-center gap-2 px-4 py-8 text-xs text-[var(--text-tertiary)]">
           <CircleAlert className="h-4 w-4" />
-          No observed activity matches this view.
+          {gatewayHealth === null
+            ? "Gateway evidence unavailable. Collection health could not be verified."
+            : "No observed activity matches this view."}
         </div>
       ) : (
         <ul className="max-h-[34rem] divide-y divide-[var(--border-subtle)] overflow-y-auto">
@@ -223,8 +255,8 @@ export function ActivityEventStream({
                 className="grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--surface-elevated)]/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500"
               >
                 <span
-                  className={`mt-1.5 h-2 w-2 rounded-full ${event.blocked ? "bg-red-500" : "bg-emerald-500"}`}
-                  aria-label={event.blocked ? "blocked or failed" : "allowed or successful"}
+                  className={`mt-1.5 h-2 w-2 rounded-full ${eventTone(event) === "blocked" ? "bg-red-500" : eventTone(event) === "allowed" ? "bg-emerald-500" : "bg-[var(--text-tertiary)]"}`}
+                  aria-label={eventTone(event) === "blocked" ? "blocked or failed" : eventTone(event) === "allowed" ? "allowed or successful" : "decision unassessed"}
                 />
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-medium text-[var(--foreground)]">
@@ -232,6 +264,7 @@ export function ActivityEventStream({
                   </span>
                   <span className="mt-0.5 block truncate text-xs text-[var(--text-tertiary)]">
                     {event.source} · {event.kind} · {display(event.decision)}
+                    {event.producerKnown && event.producerEvidence ? <> · <span title={PRODUCER_EVIDENCE_HINT}>{event.producerEvidence}</span></> : null}
                   </span>
                 </span>
                 <time className="whitespace-nowrap text-[10px] tabular-nums text-[var(--text-tertiary)]">
@@ -278,6 +311,7 @@ export function ActivityEventStream({
               />
               <Detail label="Trace" value={selected.traceId} />
               <Detail label="Provenance" value={selected.provenance} />
+              {selected.producerEvidence ? <Detail label="Producer assurance" value={selected.producerEvidence} /> : null}
             </dl>
             {selected.detail ? (
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-muted)] p-4">

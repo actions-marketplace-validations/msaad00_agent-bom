@@ -1,19 +1,17 @@
-# agent-bom v0.102.0 terminal demo
-# Shows: posture-led scan → findings queue → fix-first
-
+# agent-bom v0.116.0 terminal demo
+# Real CLI output, presented as three labeled excerpts by the owning renderer.
 Output docs/images/demo-latest.gif
-
 Set Shell "bash"
-Set FontSize 16
-Set Width 1100
-Set Height 780
+Set FontSize 18
+Set Width 1360
+Set Height 700
 Set Theme "Dracula"
-Set Padding 20
+Set Padding 24
 Set TypingSpeed 0ms
 Set PlaybackSpeed 1.0
-
-# The first visible frame is the same public command shown in the README.
-# Keep the recording self-contained and do not expose repository-only scripts.
-Type "agent-bom scan --demo --offline -f console"
+Hide
+Type "bash scripts/render_demo.sh"
 Enter
-Sleep 12s
+Wait+Screen@120s /Inventory and posture/
+Show
+Sleep 24s

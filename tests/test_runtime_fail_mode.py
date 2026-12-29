@@ -14,8 +14,9 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from agent_bom import agent_identity, gateway_server
+from agent_bom import agent_identity
 from agent_bom.api import agent_identity_store
+from agent_bom.api import gateway_relay_tool_policy as relay_tool_policy
 from agent_bom.gateway_server import GatewaySettings, create_gateway_app
 from agent_bom.gateway_upstreams import UpstreamConfig, UpstreamRegistry
 from agent_bom.runtime.fail_mode import (
@@ -44,7 +45,17 @@ def test_matrix_covers_every_gateway_enforcement_subsystem() -> None:
         "graph_reachability_enforcement",
         "device_posture_enrichment",
         "audit_export",
+        "audit_admission",
+        "injection_protection",
     }
+
+
+def test_injection_protection_posture_follows_its_profile() -> None:
+    entry = _BY_NAME["injection_protection"]
+    assert entry.default_posture is FailPosture.OPEN
+    assert not entry.follows_gateway_fail_mode
+    assert "AGENT_BOM_GATEWAY_INJECTION_MODE" in entry.control
+    assert "enforce" in entry.on_failure and "withh" in entry.on_failure
 
 
 def test_every_entry_is_fully_documented() -> None:
@@ -60,7 +71,6 @@ def test_advisory_enrichment_paths_are_documented_fail_open() -> None:
     for subsystem in (
         "spend_budgets",
         "cost_anomaly_enforcement",
-        "fleet_quarantine_enforcement",
         "drift_enforcement",
         "graph_reachability_enforcement",
         "audit_export",
@@ -71,6 +81,7 @@ def test_advisory_enrichment_paths_are_documented_fail_open() -> None:
 
 def test_security_decision_paths_are_documented_fail_closed() -> None:
     for subsystem in (
+        "fleet_quarantine_enforcement",
         "control_plane_policy_bundle",
         "conditional_access",
         "caller_identity",
@@ -163,7 +174,7 @@ def _boom(*_args: Any, **_kwargs: Any) -> Any:
 def test_conditional_rules_eval_error_denies_even_under_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
     # docs/RUNTIME_FAIL_MODES.md: a conditional-access eval error ALWAYS denies
     # and is never softened by AGENT_BOM_GATEWAY_FAIL_MODE=open.
-    monkeypatch.setattr(gateway_server, "evaluate_conditional_rules", _boom)
+    monkeypatch.setattr(relay_tool_policy, "evaluate_conditional_rules", _boom)
     client = TestClient(create_gateway_app(_settings(fail_mode="open")))
     resp = client.post("/mcp/filesystem", json=_call())
     assert _blocked_source(resp) == "conditional_access", resp.text
@@ -172,7 +183,7 @@ def test_conditional_rules_eval_error_denies_even_under_fail_open(monkeypatch: p
 def test_plugin_eval_error_follows_fail_mode_knob(monkeypatch: pytest.MonkeyPatch) -> None:
     # Policy plugins DO follow the knob: fail-open forwards on a plugin engine
     # error, fail-closed denies. (Guards against over-tightening the split.)
-    monkeypatch.setattr(gateway_server, "evaluate_policy_plugins", _boom)
+    monkeypatch.setattr(relay_tool_policy, "evaluate_policy_plugins", _boom)
 
     open_client = TestClient(create_gateway_app(_settings(fail_mode="open")))
     open_resp = open_client.post("/mcp/filesystem", json=_call())
@@ -208,3 +219,12 @@ def test_non_managed_token_unaffected_by_identity_store_outage(monkeypatch: pyte
     resp = client.post("/mcp/filesystem", json=_call(token="token-a"))
     assert _blocked_source(resp) is None, resp.text
     assert resp.json().get("result") == {"ok": True}, resp.text
+
+
+def test_audit_admission_is_documented_fail_closed() -> None:
+    """Shared/control-plane audit delivery gates admission; export stays fail-open."""
+    admission = _BY_NAME["audit_admission"]
+    assert admission.default_posture is FailPosture.CLOSED
+    assert not admission.follows_gateway_fail_mode
+    assert "503" in admission.on_failure and "AGENT_BOM_GATEWAY_AUDIT_BACKEND" in admission.control
+    assert "audit_admission" in _BY_NAME["audit_export"].on_failure

@@ -17,13 +17,13 @@ meta:
 about:
   title: agent-bom
   description: >-
-    Open security scanner and graph for agentic infrastructure —
-    discover agents and MCP, map blast radius, and inspect runtime.
-  icon: https://raw.githubusercontent.com/msaad00/agent-bom/main/docs/images/brand/logo-dark.svg
+    AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach.
+    Discover agents and MCP servers, map blast radius, and inspect runtime.
+  icon: https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/docs/images/brand/logo-dark.svg
 
 source:
-  project: https://github.com/msaad00/agent-bom
-  commit: 1ed25367d90834ca664758a27ebc3708f41f7d22
+  project: https://github.com/koda-ai-studio/agent-bom
+  commit: c4af587d449c87b2f4bfa42d45b0e8b3c8f7e3a9
 
 run:
   env:

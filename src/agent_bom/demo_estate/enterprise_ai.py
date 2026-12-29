@@ -29,10 +29,12 @@ import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from agent_bom.canonical_ids import mcp_server_graph_id
 from agent_bom.demo_estate.enterprise import EstateAsset
+from agent_bom.demo_estate.estate_package_tree import image_package_tree
+from agent_bom.demo_estate.id_schemes import estate_package_asset_id
 
-# Tag key that says which AI lane an asset belongs to. Read by the graph
-# projection, the surfaces gate and the tests, so it lives in one place.
+# Tag key naming an asset's AI lane; graph projection, surfaces gate and tests read it.
 AI_LANE_TAG = "ai_lane"
 
 _TENANT_DOMAIN = "northstar.example"
@@ -212,7 +214,7 @@ def build_first_party_ai_assets(accounts: Sequence[CloudAccount], *, tenant_id: 
         families = _MODEL_FAMILIES[account.provider]
         for slot in range(per_account):
             spec = catalog[slot % len(catalog)]
-            name = f"{account.provider}-{spec.service}-{account.scope[-4:]}-{slot:02d}"
+            name = f"{account.provider}-{spec.service}-{account.scope[-4:].lstrip('-_.')}-{slot:02d}"
             seed = stable_index(account.provider, account.scope, name)
             region, environment = account.placements[seed % len(account.placements)]
             identity = account.identities[seed % len(account.identities)] if account.identities else ""
@@ -313,7 +315,7 @@ def build_third_party_ai_assets(
         account = hosts[stable_index("mcp-server", server_name) % len(hosts)]
         seed = stable_index(account.scope, server_name)
         region, environment = account.placements[seed % len(account.placements)]
-        server_id = f"mcp:server:{server_name}"
+        server_id = mcp_server_graph_id(server_name, url=f"mcp://{server_name}")
         # A gateway-fronted server is not internet facing; a directly published
         # one is. Both exist in a real estate and the difference is the finding.
         published = seed % 4 == 0
@@ -370,6 +372,7 @@ def build_third_party_ai_assets(
                 )
             )
 
+    server_ids = [asset.asset_id for asset in assets if asset.resource_type == "server"]
     agent_ids: list[str] = []
     for index in range(agents):
         role = _AGENT_ROLES[index % len(_AGENT_ROLES)]
@@ -389,6 +392,9 @@ def build_third_party_ai_assets(
         }
         if account.identities:
             tags["uses_identity"] = account.identities[seed % len(account.identities)]
+        if server_ids:
+            # One declared synthetic association shared by graph and fleet views.
+            tags["uses_server"] = server_ids[index % len(server_ids)]
         assets.append(
             EstateAsset(
                 asset_id=agent_id,
@@ -454,7 +460,44 @@ def build_third_party_ai_assets(
                 },
             )
         )
-    return tuple(assets)
+    # Declare fictional agent configuration explicitly. These are logical
+    # framework dependencies shared by this synthetic estate, not observed
+    # deployments or inferred model usage from provider/family/location.
+    frameworks = ("LangChain", "LangGraph", "CrewAI")
+    framework_ids = {}
+    if agent_ids:
+        for name in frameworks:
+            framework_id = f"framework:demo:{name.lower()}"
+            framework_ids[name] = framework_id
+            assets.append(
+                EstateAsset(
+                    asset_id=framework_id,
+                    tenant_id=tenant_id,
+                    provider="framework",
+                    resource_type="framework",
+                    native_id=f"framework://demo/{name.lower()}",
+                    display_name=name,
+                    environment="shared",
+                    account_scope="northstar-health-ai",
+                    region="global",
+                    owner=f"ai-platform@{_TENANT_DOMAIN}",
+                    cost_center="AI-410",
+                    tags={"synthetic": "true", AI_LANE_TAG: "third_party", "logical_dependency": "true"},
+                )
+            )
+    model_ids = [asset.asset_id for asset in assets if asset.resource_type in {"hosted_model", "model_artifact"}]
+    configured = []
+    for asset in assets:
+        if asset.asset_id not in agent_ids:
+            configured.append(asset)
+            continue
+        position = agent_ids.index(asset.asset_id)
+        framework = frameworks[position % len(frameworks)]
+        tags = {**asset.tags, "agent_framework": framework, "uses_framework": framework_ids[framework]}
+        if model_ids:
+            tags["uses_model"] = model_ids[position % len(model_ids)]
+        configured.append(asset.model_copy(update={"tags": tags}))
+    return tuple(configured)
 
 
 # ── Delivery and runtime: repositories, workflows, clusters, images ──────────
@@ -567,7 +610,7 @@ def build_delivery_assets(
         seed = stable_index(account.scope, "cluster", str(index))
         region, environment = account.placements[seed % len(account.placements)]
         distro = {"aws": "eks", "azure": "aks", "gcp": "gke"}[account.provider]
-        cluster_name = f"{distro}-{account.scope[-4:]}-{index:02d}"
+        cluster_name = f"{distro}-{account.scope[-4:].lstrip('-_.')}-{index:02d}"
         cluster_id = f"kubernetes:cluster:{distro}/{cluster_name}"
         assets.append(
             EstateAsset(
@@ -659,14 +702,13 @@ def build_delivery_assets(
                 )
             )
             catalog = _vulnerable_packages()
-            for package_slot in range(packages_per_image):
-                name, version, ecosystem = catalog[(workload_seed + package_slot) % len(catalog)]
+            picked = [catalog[(workload_seed + slot) % len(catalog)] for slot in range(packages_per_image)]
+            for name, version, ecosystem, lineage in image_package_tree(picked, workload_base=base, seed=workload_seed):
                 assets.append(
                     EstateAsset(
-                        # Keyed by the image digest, not the workload name: the
-                        # same service name recurs across clusters, and keying on
-                        # it collapsed four images' package lists into one.
-                        asset_id=f"package:{ecosystem.lower()}:{name}@{version}:{digest[:12]}",
+                        # Keyed by image digest, not workload name: the name recurs
+                        # across clusters and collapsed four images' packages.
+                        asset_id=estate_package_asset_id(ecosystem, name, version, digest),
                         tenant_id=tenant_id,
                         provider=account.provider,
                         resource_type="package",
@@ -684,11 +726,8 @@ def build_delivery_assets(
                             "ecosystem": ecosystem,
                             "package_name": name,
                             "package_version": version,
-                            # The identity the workload running this package
-                            # holds. A vulnerability's blast radius is whatever
-                            # the process can reach, so the principal belongs on
-                            # the package row, not only on the workload — that is
-                            # what lets a CVE finding carry an identity edge.
+                            **lineage,
+                            # Workload principal context only: a package cannot assume it.
                             **({"uses_identity": workload_tags["uses_identity"]} if "uses_identity" in workload_tags else {}),
                             "workload": workload_id,
                         },

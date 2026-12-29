@@ -1,6 +1,8 @@
 "use client";
 
+import { classifyApiOfflineKind, type ApiOfflineKind } from "@/lib/api-offline-kind";
 import { Suspense, useEffect, useMemo, useState } from "react";
+import { useRequestedControl } from "@/hooks/use-requested-control";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -31,6 +33,9 @@ import {
   Download,
   Loader2,
 } from "lucide-react";
+import { findingsHref } from "@/lib/page-links";
+import { frameworkCoverageCounts, riskMappingsLabel } from "@/lib/framework-coverage";
+import { ComponentCompliance } from "@/components/inventory/component-compliance";
 import { ComplianceControlDrawer } from "@/components/compliance-control-drawer";
 import {
   controlStatusLabel,
@@ -39,34 +44,31 @@ import {
   isNotEvaluated,
   postureLabel,
   statusColor,
+  findingCountColor,
   StatusIcon,
 } from "@/components/compliance-status";
 import { ComplianceHeatmap } from "@/components/compliance-heatmap";
 import { ComplianceMatrix } from "@/components/compliance-matrix";
 import { CISBenchmarkDetail } from "@/components/cis-benchmark-detail";
+import { AISVSBenchmarkDetail } from "@/components/aisvs-benchmark-detail";
 import { ComplianceNistCatalog } from "@/components/compliance-nist-catalog";
 import { FrameworkIcon } from "@/components/framework-icon";
 import {
+  canonicalFrameworkId,
   complianceFrameworkSummaries,
-  compliancePassRate,
+  complianceHeadline,
   complianceScoredTotals,
   controlMatchesQuery,
   type ComplianceFrameworkSummary,
 } from "@/lib/compliance-frameworks";
 import { ApiOfflineState } from "@/components/api-offline-state";
 import { PageEmptyState, PageLoadingState } from "@/components/states/page-state";
-import { ApiAuthError, ApiForbiddenError } from "@/lib/api-errors";
 import { FIRST_EVIDENCE_ACTIONS } from "@/lib/empty-state-actions";
 import { StatStrip, type StatStripItem, type StatAccent } from "@/components/stat-strip";
 import { DataTable, type DataTableColumn } from "@/components/data-table";
 import { SplitLayout } from "@/components/split-layout";
 import { Collapsible } from "@/components/collapsible";
 
-function _classifyApiErrorKind(err: unknown): "network" | "auth" | "forbidden" {
-  if (err instanceof ApiAuthError) return "auth";
-  if (err instanceof ApiForbiddenError) return "forbidden";
-  return "network";
-}
 
 function downloadBlobToFile(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -131,6 +133,8 @@ function CompliancePageContent() {
   const searchParams = useSearchParams();
   const queryParam = searchParams.get("q") ?? "";
   const scanParam = searchParams.get("scan") ?? "";
+  const frameworkParam = canonicalFrameworkId(searchParams.get("framework"));
+  const controlParam = searchParams.get("control") ?? "";
   const [data, setData] = useState<ComplianceResponse | null>(null);
   const [mitreCatalog, setMitreCatalog] = useState<FrameworkCatalogMetadata | null>(null);
   const [atlasCatalog, setAtlasCatalog] = useState<MitreAtlasCatalogMetadata | null>(null);
@@ -140,7 +144,7 @@ function CompliancePageContent() {
   // Per #2199 splash-kind sweep: classify API errors so the splash matches
   // the actual cause (auth/forbidden/network) instead of always reading as
   // "Cannot connect to the agent-bom API".
-  const [errorKind, setErrorKind] = useState<"network" | "auth" | "forbidden">("network");
+  const [errorKind, setErrorKind] = useState<ApiOfflineKind>("network");
   const [viewMode, setViewMode] = useState<"detail" | "heatmap" | "matrix">("detail");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [controlQuery, setControlQuery] = useState(queryParam);
@@ -148,13 +152,16 @@ function CompliancePageContent() {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [selectedFrameworkId, setSelectedFrameworkId] = useState("");
+  const [mobilePane, setMobilePane] = useState<"master" | "detail">("master");
   const [selectedControl, setSelectedControl] = useState<{
     control: ComplianceControl;
     frameworkLabel: string;
+    frameworkId: string;
     catalog?: Record<string, string> | undefined;
   } | null>(null);
 
   const hasMcp = data?.has_mcp_context ?? false;
+  const hasAgent = data?.has_agent_context ?? false;
 
   const detailSections = useMemo(() => {
     if (!data) return [];
@@ -195,9 +202,9 @@ function CompliancePageContent() {
         id: "owasp-agentic",
         title: "OWASP Agentic Top 10",
         subtitle: "2026 Edition",
-        controls: hasMcp ? data.owasp_agentic_top10 : [],
+        controls: hasAgent ? data.owasp_agentic_top10 : [],
         catalog: OWASP_AGENTIC_TOP10,
-        emptyMessage: "Agentic controls appear after a scan with agent and MCP context.",
+        emptyMessage: "Agentic controls appear after a scan with agent context.",
       },
       {
         id: "eu-ai-act",
@@ -275,11 +282,11 @@ function CompliancePageContent() {
         emptyMessage: undefined,
       },
     ];
-  }, [data, hasMcp]);
+  }, [data, hasAgent, hasMcp]);
 
   const frameworks = useMemo(
-    () => (data ? complianceFrameworkSummaries(data, hasMcp) : []),
-    [data, hasMcp],
+    () => (data ? complianceFrameworkSummaries(data) : []),
+    [data],
   );
 
   const visibleFrameworks = useMemo(
@@ -295,6 +302,16 @@ function CompliancePageContent() {
     [detailSections, selectedFrameworkId],
   );
 
+  // A category that hides the open framework replaces the pane with that category's first failing framework.
+  const selectCategory = (value: CategoryFilter) => {
+    setCategoryFilter(value);
+    const inCategory = frameworks.filter((f) => value === "all" || categoryFor(f.id) === value);
+    if (inCategory.some((f) => f.id === (selectedFrameworkId || selectedSection?.id))) return;
+    const next = inCategory.find((f) => !f.disabled && f.fail > 0) ?? inCategory.find((f) => !f.disabled);
+    setSelectedFrameworkId(next?.id ?? "");
+    setSelectedControl(null);
+  };
+
   const sectionCatalog = selectedSection?.catalog;
 
   const visibleControls = useMemo(() => {
@@ -306,11 +323,13 @@ function CompliancePageContent() {
   }, [controlQuery, selectedSection, statusFilter]);
 
   useEffect(() => {
-    if (!frameworks.length || selectedFrameworkId) return;
+    if (!frameworks.length) return;
     const firstFailing = frameworks.find((framework) => !framework.disabled && framework.fail > 0);
     const fallback = frameworks.find((framework) => !framework.disabled);
-    setSelectedFrameworkId(firstFailing?.id ?? fallback?.id ?? "");
-  }, [frameworks, selectedFrameworkId]);
+    const requested = frameworks.find((framework) => framework.id === frameworkParam);
+    setSelectedFrameworkId((current) => requested?.id ?? (current || firstFailing?.id || fallback?.id || ""));
+    if (requested) setMobilePane("detail");
+  }, [frameworks, frameworkParam]);
 
   const handleExportPack = async () => {
     setExporting(true);
@@ -330,6 +349,8 @@ function CompliancePageContent() {
     setControlQuery(queryParam);
   }, [queryParam]);
 
+  const requestedControlMissing = useRequestedControl(frameworkParam, controlParam, selectedSection, setSelectedControl);
+
   useEffect(() => {
     void Promise.allSettled([
       api.getCompliance(scanParam),
@@ -342,7 +363,7 @@ function CompliancePageContent() {
         } else {
           const reason = complianceResult.reason;
           setError(reason?.message ?? "Failed to load compliance view");
-          setErrorKind(_classifyApiErrorKind(reason));
+          setErrorKind(classifyApiOfflineKind(reason));
         }
         if (catalogResult.status === "fulfilled") {
           setMitreCatalog(catalogResult.value.frameworks?.mitre_attack ?? null);
@@ -384,26 +405,27 @@ function CompliancePageContent() {
   // Technique catalogs have no pass/fail to add, and the independently scored
   // NIST catalog rescores evidence these rows already counted.
   const { pass: totalPass, warn: totalWarn, fail: totalFail } = complianceScoredTotals(frameworks);
-  const evaluatedFrameworks = frameworks.filter((f) => !f.disabled).length;
-  const overallNotEvaluated = isNotEvaluated(data.overall_status);
+  const frameworkCoverage = frameworkCoverageCounts(frameworks);
+  const headline = complianceHeadline(frameworks, data);
+  const overallNotEvaluated = headline.rate === null || isNotEvaluated(headline.status);
 
   const kpis: StatStripItem[] = [
     {
-      label: "Overall",
-      value: overallNotEvaluated ? "—" : `${Math.round(data.overall_score)}%`,
-      accent: statusToAccent(data.overall_status),
+      label: "Evaluated pass rate",
+      value: overallNotEvaluated ? "Not scored" : `${headline.rate}%`,
+      accent: statusToAccent(headline.status),
       // The score is a percentage of EVALUATED controls, so it always ships its
       // denominator. Without it, passing the handful of controls a scan can
       // actually evaluate renders as a bare "100% / Compliant" over an estate
       // that was almost entirely unmeasured.
       hint: overallNotEvaluated
-        ? postureLabel(data.overall_status)
-        : `${postureLabel(data.overall_status)} · ${data.evaluated_controls} of ${data.total_controls} controls evaluated`,
+        ? `${postureLabel(headline.status)} · 0 of ${headline.total} controls evaluated`
+        : `${postureLabel(headline.status)} · ${headline.evaluated} of ${headline.total} controls evaluated`,
     },
     {
-      label: "Frameworks",
-      value: evaluatedFrameworks,
-      hint: `${frameworks.length} tracked`,
+      label: "Control frameworks",
+      value: frameworkCoverage.controlFrameworks,
+      hint: `${frameworkCoverage.evaluatedControlFrameworks} evaluated · ${riskMappingsLabel(frameworkCoverage.riskMappings)}`,
     },
     {
       label: "Passing",
@@ -430,32 +452,34 @@ function CompliancePageContent() {
           <FrameworkIcon frameworkId={f.id} size={18} />
           <div className="min-w-0">
             <div className="truncate font-medium text-[color:var(--foreground)]">{f.shortLabel}</div>
-            <div className="truncate text-[11px] text-[color:var(--text-tertiary)]">{f.label}</div>
+            <div className="text-xs leading-tight text-[color:var(--text-tertiary)]">{f.label}</div>
           </div>
         </div>
       ),
     },
     {
       key: "coverage",
-      header: "Coverage",
+      header: "Assessment",
       cell: (f) =>
         f.disabled ? (
-          <span className="text-[11px] text-[color:var(--text-tertiary)]">
+          <span className="text-xs text-[color:var(--text-tertiary)]">
             {f.disabledReason ?? "Not evaluated"}
           </span>
         ) : f.kind === "applicability" ? (
           // A technique catalog reports which techniques the evidence puts in
           // play. Rendering that as a pass/fail bar would claim the estate
           // passed the ones nothing matched.
-          <span className="text-[11px] text-[color:var(--text-tertiary)]">
+          <span className="text-xs text-[color:var(--text-tertiary)]">
             {f.applicable ?? 0} of {f.total} applicable
           </span>
+        ) : f.pass + f.warn + f.fail === 0 ? (
+          <span className="text-xs text-[color:var(--text-tertiary)]">Not evaluated</span>
         ) : (
-          <div className="flex items-center gap-2">
-            <CoverageBar pass={f.pass} warn={f.warn} fail={f.fail} total={f.total} />
-            <span className="tabular-nums text-[11px] text-[color:var(--text-tertiary)]">
-              {compliancePassRate(f)}%
+          <div className="flex flex-col gap-1">
+            <span className="tabular-nums text-xs text-[color:var(--text-tertiary)]">
+              {f.pass}/{f.pass + f.warn + f.fail} evaluated pass
             </span>
+            <CoverageBar pass={f.pass} warn={f.warn} fail={f.fail} total={f.pass + f.warn + f.fail} />
           </div>
         ),
     },
@@ -464,10 +488,16 @@ function CompliancePageContent() {
       header: "Fail",
       align: "right",
       sortable: true,
-      width: "4rem",
+      width: "5.5rem",
       cell: (f) =>
         f.kind === "applicability" ? (
-          <span className="text-[color:var(--text-tertiary)]">—</span>
+          <span
+            className="text-xs text-[color:var(--text-tertiary)]"
+            title="Applicability catalog: it records which techniques are in play and is never scored pass or fail."
+            data-testid="framework-not-scored"
+          >
+            Not scored
+          </span>
         ) : (
           <span
             className={
@@ -487,7 +517,7 @@ function CompliancePageContent() {
           <button
             key={value}
             type="button"
-            onClick={() => setCategoryFilter(value)}
+            onClick={() => selectCategory(value)}
             className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors ${
               categoryFilter === value
                 ? "bg-[color:var(--surface-elevated)] text-[color:var(--foreground)]"
@@ -502,15 +532,15 @@ function CompliancePageContent() {
         rows={visibleFrameworks}
         rowKey={(f) => f.id}
         columns={frameworkColumns}
-        selectedKey={selectedSection?.id}
+        selectedKey={selectedFrameworkId || selectedSection?.id}
         onRowClick={(f) => {
           if (f.disabled) return;
-          // Benchmark rows are in the table because the headline counts them,
-          // but their evidence has its own drill-down below rather than a
-          // control list here. Selecting one would show a different framework's
-          // controls under its name.
-          if (!detailSections.some((section) => section.id === f.id)) return;
           setSelectedFrameworkId(f.id);
+          setMobilePane("detail");
+          // Keep the address bar a shareable deep link for the selected framework.
+          const query = new URLSearchParams(window.location.search);
+          query.set("framework", f.id);
+          window.history.replaceState(null, "", `${window.location.pathname}?${query}`);
         }}
         maxHeight="calc(100vh - 22rem)"
         caption="Framework coverage"
@@ -528,7 +558,7 @@ function CompliancePageContent() {
       cell: (c) => (
         <div className="min-w-0">
           <div className="font-mono text-xs font-medium text-[color:var(--foreground)]">{c.code}</div>
-          <div className="truncate text-[11px] text-[color:var(--text-tertiary)]">
+          <div className="truncate text-xs text-[color:var(--text-tertiary)]">
             {sectionCatalog?.[c.code] ?? c.name}
           </div>
         </div>
@@ -553,7 +583,7 @@ function CompliancePageContent() {
             </span>
             {reason ? (
               <span
-                className="mt-0.5 block truncate text-[10px] text-[color:var(--text-tertiary)]"
+                className="mt-0.5 block truncate text-xs text-[color:var(--text-tertiary)]"
                 title={reason}
                 data-testid="control-evidence-reason"
               >
@@ -568,17 +598,17 @@ function CompliancePageContent() {
       key: "findings",
       header: "Findings",
       align: "right",
-      width: "5rem",
+      width: "6.5rem",
       cell: (c) =>
         c.findings > 0 ? (
           // Drill a non-zero count into the findings queue, scoped to this
           // control's framework + control id. stopPropagation keeps the row
           // click (which opens the evidence drawer) from also firing.
           <Link
-            href={`/findings?framework=${encodeURIComponent(selectedSection?.id ?? "")}&control=${encodeURIComponent(c.code)}`}
+            href={findingsHref({ framework: selectedSection?.id, control: c.code, scan: scanParam })}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`View ${c.findings} findings for ${c.code}`}
-            className="font-semibold text-[color:var(--accent)] underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none"
+            aria-label={`View ${c.findings} finding${c.findings === 1 ? "" : "s"} for ${c.code}`}
+            className={`font-semibold underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none ${findingCountColor(c.status)}`}
           >
             {c.findings}
           </Link>
@@ -588,7 +618,16 @@ function CompliancePageContent() {
     },
   ];
 
-  const detail = selectedSection ? (
+  const detail = selectedFrameworkId === "cis-foundations" ? (
+    <div className="h-full min-h-0 overflow-y-auto" data-testid="compliance-benchmark-detail">
+      <p className="mb-2 text-xs text-[color:var(--text-secondary)]">Latest recorded cloud checks for the current tenant.</p>
+      <CISBenchmarkDetail />
+    </div>
+  ) : selectedFrameworkId === "aisvs" ? (
+    <div className="h-full min-h-0 overflow-y-auto" data-testid="compliance-benchmark-detail">
+      <AISVSBenchmarkDetail data={data!.aisvs_benchmark} />
+    </div>
+  ) : selectedSection ? (
     <div className="flex h-full min-h-0 flex-col rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] elev-1">
       <div className="border-b border-[color:var(--border-subtle)] p-4">
         <div className="flex items-center gap-2">
@@ -646,10 +685,12 @@ function CompliancePageContent() {
               setSelectedControl({
                 control,
                 frameworkLabel: selectedSection.title,
+                frameworkId: selectedSection.id,
                 catalog: selectedSection.catalog,
               })
             }
             selectedKey={selectedControl?.control.code}
+            maxHeight="min(50vh,28rem)"
             caption={`${selectedSection.title} controls`}
             empty="No controls match the current filters."
           />
@@ -663,7 +704,7 @@ function CompliancePageContent() {
       {/* ── Trust center header ─────────────────────────────────────────── */}
       <div className="flex flex-col gap-3 rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[color:var(--text-tertiary)]">
+          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[color:var(--text-tertiary)]">
             Trust center
           </p>
           <h1 className={`text-xl font-bold ${statusColor(data.overall_status)}`}>
@@ -674,7 +715,7 @@ function CompliancePageContent() {
               {data.scan_count} scan{data.scan_count !== 1 ? "s" : ""} analyzed
             </span>
             {data.latest_scan ? <span>Latest {formatDate(data.latest_scan)}</span> : null}
-            <span>{totalFail} failing controls</span>
+            <span>{totalFail} evaluated controls with failing checks</span>
           </div>
           <p
             className="mt-2 max-w-3xl text-xs leading-relaxed text-[color:var(--text-secondary)]"
@@ -687,22 +728,34 @@ function CompliancePageContent() {
         <button
           onClick={() => void handleExportPack()}
           disabled={exporting}
-          title="Download a signed evidence pack covering every framework"
+          title="Download signed current tenant evidence covering every framework"
           className="flex shrink-0 items-center gap-1.5 self-start rounded-lg border border-[color:var(--accent-border)] bg-[color:var(--accent-soft)] px-3 py-2 text-sm font-medium text-[color:var(--accent)] transition-colors hover:bg-[color:var(--accent-soft-hover)] disabled:opacity-50"
           data-testid="compliance-export-pack"
         >
           {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-          {exporting ? "Exporting…" : "Export pack"}
+          {exporting ? "Exporting…" : "Export tenant pack"}
         </button>
       </div>
+      {scanParam ? (
+        <p className="text-right text-xs text-[color:var(--text-secondary)]">
+          Includes current tenant evidence; not limited to this scan.
+        </p>
+      ) : null}
       {exportError ? (
         <p className="text-right text-xs text-[color:var(--status-danger)]">{exportError}</p>
       ) : null}
 
       <StatStrip items={kpis} data-testid="compliance-kpi-strip" />
 
+      {frameworkParam && !frameworks.some((framework) => framework.id === frameworkParam) ? (
+        <p role="status" className="text-sm text-ink-secondary">Requested framework is unavailable in this assessment.</p>
+      ) : null}
+      {requestedControlMissing ? (
+        <p role="status" className="text-sm text-ink-secondary">Control {controlParam} is mapped by the finding but is not evaluated in this {selectedSection?.title} assessment.</p>
+      ) : null}
+
       {/* ── View Toggle ────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-1 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-0.5 self-start w-fit">
+      <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-0.5 self-start w-fit">
         {(
           [
             { key: "detail", label: "Detail", icon: List },
@@ -716,7 +769,7 @@ function CompliancePageContent() {
             onClick={() => setViewMode(key)}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               viewMode === key
-                ? "bg-[color:var(--accent-soft)] text-[color:var(--accent)]"
+                ? "bg-[color:var(--accent-soft)] text-[color:var(--accent-strong)]"
                 : "text-[color:var(--text-tertiary)] hover:text-[color:var(--text-secondary)]"
             }`}
           >
@@ -736,25 +789,21 @@ function CompliancePageContent() {
 
       {viewMode === "detail" ? (
         <>
+          <button type="button" className="self-start rounded-md border border-outline px-3 py-2 text-sm text-foreground md:hidden"
+            onClick={() => setMobilePane(mobilePane === "master" ? "detail" : "master")}>
+            {mobilePane === "detail" ? "Browse frameworks" : "View selected framework"}
+          </button>
           <SplitLayout
+            mobilePane={mobilePane}
             masterWidth="24rem"
-            height="calc(100vh - 20rem)"
+            height="auto"
             master={master}
             detail={detail}
             placeholder="Select a framework to review its controls and evidence."
             data-testid="compliance-split"
           />
 
-          <ComplianceNistCatalog />
-
-          <Collapsible
-            title="Cloud CIS benchmark drill-down"
-            subtitle="AWS / Azure / GCP / Snowflake / Databricks"
-            icon={Scan}
-            defaultOpen={false}
-          >
-            <CISBenchmarkDetail />
-          </Collapsible>
+          <ComplianceNistCatalog mapped={frameworks.find((framework) => framework.id === "nist-800-53") ?? null} />
 
           {(hubPosture && hubPosture.totals.combined > 0) || mitreCatalog || atlasCatalog ? (
             <Collapsible title="Operator & catalog context" defaultOpen={false}>
@@ -800,6 +849,8 @@ function CompliancePageContent() {
         <ComplianceControlDrawer
           control={selectedControl.control}
           frameworkLabel={selectedControl.frameworkLabel}
+          frameworkId={selectedControl.frameworkId}
+          scanId={scanParam}
           catalogName={selectedControl.catalog?.[selectedControl.control.code]}
           onClose={() => setSelectedControl(null)}
         />
@@ -835,7 +886,13 @@ export default function CompliancePage() {
         />
       }
     >
-      <CompliancePageContent />
+      <ComplianceScope />
     </Suspense>
   );
+}
+
+function ComplianceScope() {
+  const params = useSearchParams();
+  if (params.has("asset")) return <ComponentCompliance assetId={params.get("asset") || ""} scanId={params.get("scan") || params.get("scan_id") || ""} />;
+  return <CompliancePageContent />;
 }

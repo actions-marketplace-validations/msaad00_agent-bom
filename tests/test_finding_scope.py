@@ -54,6 +54,16 @@ def test_normalize_account_ref_none_and_empty() -> None:
 
 # ---------------------------------------------------------------------------
 # FindingSource / FindingType -> security_domain
+
+
+def test_repository_iac_is_application_evidence_not_observed_cloud_posture():
+    from agent_bom.finding_scope import security_lenses_for
+
+    evidence = {"iac": True, "provider": "aws", "file_path": "main.tf"}
+    assert security_domain_for(FindingSource.CLOUD_CIS, FindingType.CIS_FAIL, evidence) == "aspm"
+    assert security_lenses_for(FindingSource.CLOUD_CIS, FindingType.CIS_FAIL, evidence) == {"aspm"}
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -132,7 +142,7 @@ def test_cloud_cis_lens_is_cspm_only() -> None:
 def test_iac_misconfig_lens_adds_aspm() -> None:
     """An IaC-template misconfig is application-layer as well as cloud config."""
     ev = {"benchmark": "CIS", "iac": True, "resource_type": "terraform"}
-    assert security_lenses_for(FindingSource.CLOUD_CIS, FindingType.CIS_FAIL, ev) == {"cspm", "aspm"}
+    assert security_lenses_for(FindingSource.CLOUD_CIS, FindingType.CIS_FAIL, ev) == {"aspm"}
 
 
 def test_ai_signal_lens_is_aispm_only() -> None:
@@ -339,11 +349,46 @@ def test_canonical_payload_derives_sla_from_first_seen() -> None:
     assert delta.days == SEVERITY_SLA_DAYS["high"]
 
 
-def test_canonical_payload_sla_falls_back_to_last_seen_anchor() -> None:
+def test_canonical_payload_rescan_does_not_start_sla_without_first_seen() -> None:
     from agent_bom.finding_scope import canonical_finding_payload
 
-    payload = canonical_finding_payload({"severity": "critical", "last_seen": "2026-08-01T00:00:00+00:00"})
-    assert payload["sla_due_at"] is not None
+    for timestamp_field in ("last_seen", "last_observed"):
+        for observed_at in ("2026-08-01T00:00:00Z", "2026-09-01T00:00:00Z"):
+            payload = canonical_finding_payload(
+                {"id": "same-finding", "severity": "high", "first_seen": None, timestamp_field: observed_at}
+            )
+            assert payload["first_seen"] is None
+            assert payload["last_observed"] == observed_at
+            assert payload["sla_due_at"] is None
+
+
+def test_canonical_payload_rescan_preserves_supported_policy_anchor() -> None:
+    from agent_bom.finding_scope import canonical_finding_payload
+
+    for severity, expected_due in (("critical", "2026-08-08"), ("high", "2026-08-31"), ("medium", "2026-10-30"), ("low", "2027-01-28")):
+        for observed_at in ("2026-08-01T00:00:00Z", "2026-09-01T00:00:00Z"):
+            payload = canonical_finding_payload(
+                {"id": "same-finding", "severity": severity, "first_seen": "2026-08-01T00:00:00Z", "last_seen": observed_at}
+            )
+            assert payload["sla_due_at"] == f"{expected_due}T00:00:00+00:00"
+
+
+def test_canonical_payload_kev_deadline_without_policy_anchor_is_stable() -> None:
+    from agent_bom.finding_scope import canonical_finding_payload
+
+    for observed_at in ("2026-08-01T00:00:00Z", "2026-09-01T00:00:00Z"):
+        for kev_evidence in ({"kev_due_date": "2026-09-15"}, {"evidence": {"kev_due_date": "2026-09-15"}}):
+            payload = canonical_finding_payload({"severity": "critical", "last_observed": observed_at, **kev_evidence})
+            assert payload["sla_due_at"] == "2026-09-15T00:00:00+00:00"
+
+
+def test_canonical_payload_manual_deadline_without_anchor_is_preserved() -> None:
+    from agent_bom.finding_scope import canonical_finding_payload
+
+    payload = canonical_finding_payload(
+        {"severity": "critical", "last_observed": "2026-09-01T00:00:00Z", "sla_due_at": "2026-08-05T00:00:00Z"}
+    )
+    assert payload["sla_due_at"] == "2026-08-05T00:00:00Z"
 
 
 def test_canonical_payload_preserves_precomputed_sla() -> None:
@@ -360,3 +405,43 @@ def test_canonical_payload_sla_none_without_anchor() -> None:
 
     payload = canonical_finding_payload({"severity": "critical"})
     assert payload["sla_due_at"] is None
+
+
+def test_reconfirmation_projection_keeps_only_structural_reason_codes():
+    from agent_bom.finding_scope import safe_finding_response_payload
+
+    row = safe_finding_response_payload(
+        {
+            "id": "finding-1",
+            "observation_status": "unreconfirmed",
+            "reconfirmation": {
+                "scan_id": "candidate-1",
+                "attempted_at": "2026-09-01T00:00:00Z",
+                "reason_codes": ["scope_permission_denied", "secret=private-value", "scope_permission_denied", {}],
+                "raw_error": "private-value",
+                "credentials": "private-value",
+            },
+        }
+    )
+    assert row["observation_status"] == "unreconfirmed"
+    assert row["reconfirmation"] == {
+        "scan_id": "candidate-1",
+        "attempted_at": "2026-09-01T00:00:00Z",
+        "reason_codes": ["scope_permission_denied"],
+    }
+    assert "private-value" not in str(row)
+    assert "observation_status" not in safe_finding_response_payload({"observation_status": {"unsafe": True}})
+
+
+def test_cloud_best_practice_from_any_source_is_cloud_posture_not_vuln() -> None:
+    for finding_type in (FindingType.CLOUD_BEST_PRACTICE_FAIL, FindingType.CLOUD_BEST_PRACTICE_ERROR):
+        for source in (FindingSource.EXTERNAL, FindingSource.CONTAINER, FindingSource.SBOM, FindingSource.FILESYSTEM):
+            assert security_domain_for(source, finding_type) == "cspm", (source, finding_type)
+            assert "vuln" not in security_lenses_for(source, finding_type), (source, finding_type)
+        row = {"source": "EXTERNAL", "finding_type": finding_type.value}
+        assert domain_for_row(row) == "cspm"
+        assert "vuln" not in lenses_for_row(row)
+        # A row persisted before this rule carries the old lane; the type still decides.
+        stale = {**row, "security_domain": "vuln"}
+        assert domain_for_row(stale) == "cspm"
+        assert "vuln" not in lenses_for_row(stale)

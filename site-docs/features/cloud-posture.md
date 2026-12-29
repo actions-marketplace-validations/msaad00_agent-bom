@@ -25,7 +25,7 @@ agent-bom iac Dockerfile k8s/ infra/main.tf --format sarif --output agent-bom-ia
 In GitHub Actions, use the `iac` scan type or the `iac` input:
 
 ```yaml
-- uses: msaad00/agent-bom@v0.102.0
+- uses: koda-ai-studio/agent-bom@v0
   with:
     scan-type: iac
     scan-ref: infra/main.tf,k8s/
@@ -43,7 +43,35 @@ Supported pre-cloud inputs include:
 - Terraform
 - CloudFormation
 - Kubernetes manifests and Helm-rendered output
-- Dockerfiles
+- Dockerfiles and Containerfiles (`Dockerfile*`, `*.dockerfile`, `Containerfile*`)
+- Docker Compose files (`compose.yaml`, `docker-compose*.yml`)
+- Docker daemon configuration (`daemon.json`)
+
+### Accepting by-design findings
+
+To let a specific, explained case through without turning a rule off, use an
+inline marker, an `.agent-bom-ignore.yaml` entry scoped by rule, path and
+resource, a tenant exception approved through the API, or a policy rule that
+allows, warns or blocks by environment. Accepted findings stay in JSON, SARIF
+and HTML with their reason, owner and expiry. See
+[Exceptions and policy for IaC](iac-exceptions-policy.md).
+
+### Docker rules
+
+| Family | Checks |
+|---|---|
+| `DOCKER-001`..`026` | Final-stage user is root or unset; `:latest`/untagged or digest-less base; secrets in `ENV`/`ARG`; credential files (`.env`, SSH keys, `.npmrc`, keystores, `.aws/credentials`) copied into a layer; `ADD` of local archives or remote URLs; `curl \| sh`; `sudo`; `chmod 777` and `COPY --chmod=777`; `COPY --chown=0`; `EXPOSE 22` and port ranges; `RUN --network=host`; package installs without cache cleanup, without `--no-install-recommends`, or without apt/apk version pins; `pip install` without `--no-cache-dir`; relative `WORKDIR`; `SHELL` override; a `CMD`/`ENTRYPOINT` overridden later in its stage; no `HEALTHCHECK`; `COPY . .` without `.dockerignore`. |
+| `COMPOSE-001`..`011` | `privileged`; Docker socket mount; host network, PID, IPC, UTS or user namespace; `ALL`/`SYS_ADMIN`/other escape capabilities; seccomp/AppArmor `unconfined` or `label:disable`; sensitive host paths (`/`, `/etc`, `/proc`, `/sys`, `/root`, `/var/lib/docker`, `.ssh`, ...) bind-mounted; `user: root`; no `no-new-privileges`; literal secrets in `environment`. |
+| `DOCKERD-001`..`008` | TCP API without `tlsverify`; non-loopback `insecure-registries`; `icc` not disabled; no `userns-remap` (not required for rootless); `live-restore` off; `no-new-privileges` off; `experimental` on; `log-driver: none`. Missing keys take dockerd's default. |
+
+Dockerfiles are read as BuildKit reads them: continuation lines are joined and
+reported at the instruction's first line, heredoc bodies stay with their
+`RUN`, and runtime checks look only at the final build stage (following
+`FROM <stage>`). `RUN --mount=type=secret` and `--mount=type=cache` are the
+safe patterns and are not flagged. A `daemon.json` is scanned when it sits in
+a `docker/` directory (`/etc/docker`, `~/.config/docker`) or when you name it
+directly (`agent-bom iac path/to/daemon.json`); other tools' `daemon.json`
+files are left alone.
 
 ## Runtime posture lane
 
@@ -57,6 +85,20 @@ agent-bom cloud azure --cis
 agent-bom cloud gcp --cis
 agent-bom scan --snowflake --snowflake-cis-benchmark
 ```
+
+Provider commands such as `agent-bom cloud azure` and `agent-bom cloud databricks`
+scan the selected cloud surface without reading workstation MCP configs or
+auto-discovering local skill files. For an intentional combined workstation and
+cloud scan, use `agent-bom scan --azure` or the corresponding provider flag.
+
+To save a provider-scoped artifact, run
+`agent-bom cloud azure --format json --output azure-report.json`, then inspect
+the report's scan outcome, coverage issues and CIS results. Azure selects the
+active `az` subscription when no `--subscription` or `AZURE_SUBSCRIPTION_ID` is
+provided. GCP uses the ADC project, then the active gcloud project, when neither
+`--project` nor `GOOGLE_CLOUD_PROJECT` is provided. Explicit flags take precedence
+over environment settings. Missing scope or permissions remains incomplete
+evidence; selecting an account does not grant access.
 
 These checks are for deployed state, not planned state. They catch drift and
 environment properties that do not appear in a pull request, such as:
@@ -82,6 +124,26 @@ If no event queue is configured, the connection falls back to scheduled or
 manual scans.
 
 ## How to read the result
+
+For an explicit `cloud aws`, `cloud azure` or `cloud gcp` command, the JSON report
+includes native inventory for the selected provider and account/project. These
+commands do not discover local workstation MCP configuration or scan local
+skills. Inventory collection remains read-only; missing permissions and collector
+failures stay visible as incomplete coverage.
+
+Cloud posture uses evaluated control rows: PASS / (PASS + FAIL). NOT_APPLICABLE
+rows do not enter that rate. Missing, errored or NO_DATA checks make the overall
+grade N/A; known failed controls remain in the report. Disabled GCP APIs and
+billing are NO_DATA with service-state guidance, while permission and unexpected
+collector errors remain errors. No API is enabled and no permission is changed
+by the scan.
+
+When cloud and package/MCP evidence are combined, the overall score cannot exceed
+the evaluated cloud pass rate. Unassessed package and MCP dimensions do not earn
+100 points in a cloud-only scan. The dashboard uses current cloud scopes as a
+ceiling on its finding-based headline score; incomplete cloud evidence prevents
+a graded headline. This is a posture score for the collected scope, not a
+certification or proof that every cloud resource was inspected.
 
 The useful question is not "IaC or CSPM?" It is:
 

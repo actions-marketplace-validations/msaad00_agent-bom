@@ -36,6 +36,7 @@ Install the optional dependency::
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -55,37 +56,6 @@ _OIDC_TIMEOUT = 5  # seconds for HTTP requests to OIDC provider
 OIDC_ALLOWED_ALGORITHMS = ("RS256", "ES256", "RS384", "ES384", "RS512", "ES512", "EdDSA")
 _oidc_failure_lock = threading.Lock()
 _oidc_decode_failures = 0
-
-
-# ── JWKS key cache ──────────────────────────────────────────────────────────────
-
-
-class _JwksCache:
-    """Thread-safe cache for OIDC JWKS (JSON Web Key Sets)."""
-
-    def __init__(self) -> None:
-        self._cache: dict[str, tuple[dict[str, Any], float]] = {}  # url → (jwks, fetched_at)
-        self._lock = threading.Lock()
-
-    def get(self, jwks_uri: str) -> dict[str, Any]:
-        """Return cached JWKS or fetch fresh copy if stale/absent."""
-        with self._lock:
-            entry = self._cache.get(jwks_uri)
-            if entry and (time.monotonic() - entry[1]) < _JWKS_CACHE_TTL:
-                return entry[0]
-
-        # Fetch outside lock to avoid blocking other threads
-        jwks = _fetch_json(jwks_uri)
-        with self._lock:
-            self._cache[jwks_uri] = (jwks, time.monotonic())
-        return jwks
-
-    def invalidate(self, jwks_uri: str) -> None:
-        with self._lock:
-            self._cache.pop(jwks_uri, None)
-
-
-_jwks_cache = _JwksCache()
 
 
 def record_oidc_decode_failure() -> None:
@@ -124,8 +94,10 @@ def _optional_env_bool(name: str) -> bool | None:
 def _validate_tenant_claim_value(value: object) -> str:
     from agent_bom.platform_invariants import ReservedTenantIdError, validate_customer_tenant_id
 
+    if not isinstance(value, str):
+        raise OIDCError("OIDC tenant claim must be a string")
     try:
-        return validate_customer_tenant_id(str(value))
+        return validate_customer_tenant_id(value)
     except ReservedTenantIdError as exc:
         raise OIDCError(str(exc)) from exc
 
@@ -145,7 +117,7 @@ def _fetch_json(url: str) -> dict[str, Any]:
             # always return a JSON object, so narrow to the documented shape.
             return cast("dict[str, Any]", json.loads(resp.read()))
     except (URLError, OSError, json.JSONDecodeError) as exc:
-        raise OIDCError(f"Failed to fetch {url}: {exc}") from exc
+        raise OIDCProviderUnavailableError(f"Failed to fetch {url}: {exc}") from exc
 
 
 def discover_oidc(issuer: str) -> dict[str, Any]:
@@ -206,6 +178,32 @@ def _validate_jwks_uri(
 class OIDCError(Exception):
     """Raised when OIDC configuration or JWT verification fails."""
 
+    # Whether this failure is evidence of a guessed credential.
+    counts_as_failed_credential = True
+
+
+class OIDCTokenExpiredError(OIDCError):
+    """A token whose signature verified has passed its expiry: the holder must refresh."""
+
+    counts_as_failed_credential = False
+
+
+class OIDCProviderUnavailableError(OIDCError):
+    """The identity provider could not be reached, so nothing was verified."""
+
+    counts_as_failed_credential = False
+
+
+def classified_oidc_error(exc: Exception, message: str) -> OIDCError:
+    """Only the provider's own refusal, or a token that fails checks, is about the credential."""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    status = getattr(exc, "code", None)
+    if "ExpiredSignatureError" in names:
+        return OIDCTokenExpiredError(message)
+    if "PyJWKClientConnectionError" in names or (status >= 500 if isinstance(status, int) else isinstance(exc, OSError)):
+        return OIDCProviderUnavailableError(message)
+    return OIDCError(message)
+
 
 def _check_pyjwt() -> None:
     try:
@@ -222,11 +220,10 @@ def verify_oidc_token(
     jwks_uri: Optional[str] = None,
     required_nonce: Optional[str] = None,
     allowed_jwks_uris: tuple[str, ...] = (),
+    *,
+    single_use: bool = False,
 ) -> dict[str, Any]:
-    """Verify an OIDC JWT and return its claims.
-
-    Fetches the issuer's JWKS (cached for 1 hour) and verifies the token
-    signature, issuer, audience, and expiry.
+    """Return verified claims or raise OIDCError; JWKS is cached for one hour.
 
     Args:
         token: Raw JWT string (without "Bearer " prefix).
@@ -234,12 +231,9 @@ def verify_oidc_token(
         audience: Expected audience (``aud`` claim). Required for production OIDC use.
         jwks_uri: Override JWKS URI. If None, fetched from OIDC discovery.
         required_nonce: Optional nonce value that must match the token ``nonce`` claim.
+        single_use: Consume a replay receipt for an ID-token/assertion exchange.
+            Bearer access tokens remain reusable until expiry.
 
-    Returns:
-        Decoded JWT claims dict.
-
-    Raises:
-        OIDCError: On any verification failure.
     """
     _check_pyjwt()
     import jwt
@@ -247,11 +241,8 @@ def verify_oidc_token(
 
     explicit_jwks_uri = bool(jwks_uri)
     if not jwks_uri:
-        try:
-            discovery = discover_oidc(issuer)
-            jwks_uri = str(discovery["jwks_uri"])
-        except OIDCError:
-            raise
+        discovery = discover_oidc(issuer)
+        jwks_uri = str(discovery["jwks_uri"])
     jwks_uri = _validate_jwks_uri(
         issuer,
         jwks_uri,
@@ -263,7 +254,7 @@ def verify_oidc_token(
         jwks_client = PyJWKClient(jwks_uri, cache_jwk_set=True, lifespan=_JWKS_CACHE_TTL)
         signing_key = jwks_client.get_signing_key_from_jwt(token)
     except Exception as exc:
-        raise OIDCError(f"Failed to resolve signing key: {exc}") from exc
+        raise classified_oidc_error(exc, f"Failed to resolve signing key: {exc}") from exc
 
     decode_kwargs: dict[str, Any] = {
         "algorithms": list(OIDC_ALLOWED_ALGORITHMS),
@@ -276,7 +267,7 @@ def verify_oidc_token(
     try:
         claims = jwt.decode(token, signing_key.key, **decode_kwargs)
     except PyJWTError as exc:
-        raise OIDCError(f"JWT verification failed: {exc}") from exc
+        raise classified_oidc_error(exc, f"JWT verification failed: {exc}") from exc
 
     if required_nonce is not None:
         token_nonce = claims.get("nonce")
@@ -284,7 +275,7 @@ def verify_oidc_token(
             raise OIDCError("JWT verification failed: nonce claim mismatch")
 
     jti = claims.get("jti")
-    if isinstance(jti, str) and jti.strip():
+    if single_use and isinstance(jti, str) and jti.strip():
         exp = claims.get("exp")
         if exp is not None:
             try:
@@ -293,8 +284,9 @@ def verify_oidc_token(
                 raise OIDCError("JWT verification failed: invalid exp claim") from exc
             from agent_bom.api.shared_auth_state import get_auth_state
 
+            scope = hashlib.sha256(json.dumps([issuer, audience, required_nonce, jti.strip()]).encode()).hexdigest()
             consumed = get_auth_state().consume_nonce_once(
-                f"oidc-jti:{jti.strip()}",
+                f"oidc-exchange:{scope}",
                 expires_at,
                 now=int(time.time()),
             )
@@ -310,8 +302,8 @@ def verify_oidc_token(
 def claims_to_role(claims: dict[str, Any], role_claim: str = "agent_bom_role") -> str:
     """Map OIDC JWT claims to an agent-bom role string.
 
-    Checks ``role_claim`` in the JWT, then falls back to ``roles`` and
-    ``groups`` arrays. Defaults to ``"viewer"`` if no role signal found.
+    An explicit ``role_claim`` is authoritative, including viewer or malformed
+    values. Only an absent claim permits fallback to ``roles``/``groups``.
 
     Args:
         claims: Decoded JWT claims.
@@ -326,11 +318,13 @@ def claims_to_role(claims: dict[str, Any], role_claim: str = "agent_bom_role") -
     # Direct role claim
     role_val = claims.get(role_claim, "")
     if isinstance(role_val, str) and role_val:
-        v = role_val.lower()
+        v = role_val.strip().lower()
         if v in admin_values:
             return "admin"
         if v in analyst_values:
             return "analyst"
+    if role_claim in claims:
+        return "viewer"
 
     # roles / groups array (common in Okta, Azure AD, GitHub OIDC)
     for array_claim in ("roles", "groups", "permissions"):
@@ -351,8 +345,8 @@ def claims_have_role_signal(claims: dict[str, Any], role_claim: str = "agent_bom
     analyst_values = {"analyst", "security-analyst", "engineer", "developer"}
 
     role_val = claims.get(role_claim, "")
-    if isinstance(role_val, str) and role_val and role_val.lower() in (admin_values | analyst_values):
-        return True
+    if role_claim in claims:
+        return isinstance(role_val, str) and role_val.strip().lower() in (admin_values | analyst_values | {"viewer"})
 
     for array_claim in ("roles", "groups", "permissions"):
         values = claims.get(array_claim, [])

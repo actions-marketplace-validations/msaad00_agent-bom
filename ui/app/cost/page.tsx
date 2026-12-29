@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { classifyApiOfflineKind } from "@/lib/api-offline-kind";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   DollarSign,
   Activity,
@@ -13,6 +14,7 @@ import {
   Flame,
   CalendarClock,
   UserCheck,
+  RefreshCw,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -40,10 +42,9 @@ import {
   ApiOfflineState,
   type ApiOfflineKind,
 } from "@/components/api-offline-state";
-import { ApiAuthError, ApiForbiddenError } from "@/lib/api-errors";
 import { ChartTooltip } from "@/components/charts";
 import { PageLaneHeader } from "@/components/page-lane";
-import { ServiceStateBanner, ServiceStateChip } from "@/components/service-state-chip";
+import { ServiceStateBanner } from "@/components/service-state-chip";
 import { useDeploymentContext } from "@/hooks/use-deployment-context";
 import { serviceEntry } from "@/lib/service-registry";
 import { StatStrip, type StatStripItem } from "@/components/stat-strip";
@@ -52,17 +53,26 @@ import { Collapsible } from "@/components/collapsible";
 import { Drawer } from "@/components/drawer";
 import { useChartTheme } from "@/lib/theme-colors";
 
-function classifyApiErrorKind(err: unknown): ApiOfflineKind {
-  if (err instanceof ApiAuthError) return "auth";
-  if (err instanceof ApiForbiddenError) return "forbidden";
-  return "network";
-}
 
 const fmtUsd = (n: number) =>
   n >= 1
     ? `$${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
     : `$${n.toFixed(4)}`;
 const fmtInt = (n: number) => n.toLocaleString();
+// Forecast cards are narrow; anything past five figures collapses to K/M/B so a
+// projection never overflows its tile.
+const fmtUsdCompact = (n: number) =>
+  Math.abs(n) >= 100_000
+    ? `$${new Intl.NumberFormat("en-US", {
+        notation: "compact",
+        maximumSignificantDigits: Math.abs(n) >= 1_000_000 ? 3 : 4,
+      }).format(n)}`
+    : fmtUsd(n);
+
+function fmtSpan(hours: number): string {
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`;
+  return `${hours.toFixed(1)} h`;
+}
 
 // ─── Budget (owner-scoped) ───────────────────────────────────────────────────
 
@@ -188,7 +198,7 @@ function toneChipClass(tone: "ok" | "warn" | "danger" | "muted"): string {
 }
 
 function ForecastPanel({ forecast }: { forecast: CostForecast | null }) {
-  const status = forecast?.status ?? "insufficient_history";
+  const status = forecast?.status ?? "unavailable";
   const meta = FORECAST_STATUS[status] ?? {
     label: status.replace(/_/g, " "),
     tone: "muted" as const,
@@ -219,7 +229,15 @@ function ForecastPanel({ forecast }: { forecast: CostForecast | null }) {
       </div>
       {!hasRate && !hasRunway ? (
         <p className="text-sm text-[color:var(--text-tertiary)]">
-          {status === "insufficient_history"
+          {status === "unavailable"
+            ? "Forecast unavailable. Refresh to retry."
+            : status === "incomplete_history"
+            ? "The history limit excludes recorded calls. Projections are unavailable."
+            : status === "budget_scope_mismatch"
+            ? "The budget covers a broader scope than this usage history. Projections are unavailable."
+            : status === "insufficient_history" && forecast?.history_span_hours != null && forecast.history_span_hours < 6
+            ? `Recorded calls span ${fmtSpan(forecast.history_span_hours)}; a burn rate needs at least 6 hours of history.`
+            : status === "insufficient_history"
             ? "Not enough timestamped spend yet to project a burn rate. A forecast appears once at least two priced LLM calls are recorded."
             : status === "no_budget"
               ? "A burn rate is available, but no spend budget is configured — there is nothing to project a runway against."
@@ -235,7 +253,7 @@ function ForecastPanel({ forecast }: { forecast: CostForecast | null }) {
               label="Burn / day"
               value={
                 forecast?.burn_rate_usd_per_day != null
-                  ? fmtUsd(forecast.burn_rate_usd_per_day)
+                  ? fmtUsdCompact(forecast.burn_rate_usd_per_day)
                   : "—"
               }
               hint={forecast?.burn_rate_basis?.replace(/_/g, " ")}
@@ -262,12 +280,12 @@ function ForecastPanel({ forecast }: { forecast: CostForecast | null }) {
               label="Projected period"
               value={
                 forecast?.projected_period_spend_usd != null
-                  ? fmtUsd(forecast.projected_period_spend_usd)
+                  ? fmtUsdCompact(forecast.projected_period_spend_usd)
                   : "—"
               }
               hint={
                 forecast?.budget_limit_usd != null
-                  ? `of ${fmtUsd(forecast.budget_limit_usd)} cap`
+                  ? `of ${fmtUsdCompact(forecast.budget_limit_usd)} cap`
                   : undefined
               }
             />
@@ -296,12 +314,15 @@ function ForecastStat({
   valueClass?: string | undefined;
 }) {
   return (
-    <div className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-3">
+    <div className="min-w-0 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-3">
       <div className="mb-1 flex items-center gap-1.5">
-        <Icon className="h-3.5 w-3.5 text-[color:var(--text-tertiary)]" />
+        <Icon className="h-3.5 w-3.5 shrink-0 text-[color:var(--text-tertiary)]" />
         <span className="text-[11px] text-[color:var(--text-tertiary)]">{label}</span>
       </div>
-      <p className={`text-lg font-bold ${valueClass ?? "text-[color:var(--foreground)]"}`}>
+      <p
+        className={`truncate text-lg font-bold tabular-nums ${valueClass ?? "text-[color:var(--foreground)]"}`}
+        title={value}
+      >
         {value}
       </p>
       {hint ? <p className="mt-0.5 text-[11px] text-[color:var(--text-tertiary)]">{hint}</p> : null}
@@ -594,7 +615,11 @@ export default function CostPage() {
   const [error, setError] = useState<string | null>(null);
   const [errorKind, setErrorKind] = useState<ApiOfflineKind>("network");
 
-  useEffect(() => {
+  const load = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    setAnomalies(null);
+    setForecast(null);
     void Promise.allSettled([
       api.getCostReport(),
       api.getCostAnomalies(),
@@ -607,7 +632,7 @@ export default function CostPage() {
           setError(
             reportResult.reason?.message ?? "Failed to load cost report",
           );
-          setErrorKind(classifyApiErrorKind(reportResult.reason));
+          setErrorKind(classifyApiOfflineKind(reportResult.reason));
         }
         if (anomalyResult.status === "fulfilled")
           setAnomalies(anomalyResult.value);
@@ -625,6 +650,10 @@ export default function CostPage() {
       })
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   if (loading)
     return (
@@ -648,10 +677,10 @@ export default function CostPage() {
     .sort((a, b) => b.cost_usd - a.cost_usd)
     .slice(0, 10)
     .map((r) => ({ name: r.key || "—", cost: Number(r.cost_usd.toFixed(4)) }));
-  const anomalyCount = anomalies?.anomaly_count ?? 0;
+  const anomalyCount = anomalies?.anomaly_count;
 
   const kpis: StatStripItem[] = [
-    { label: "Total spend", value: fmtUsd(report.total_cost_usd), icon: DollarSign, accent: "success" },
+    { label: "Estimated spend", value: report.total_calls > 0 && report.unpriced_calls === report.total_calls ? "Unavailable" : fmtUsd(report.total_cost_usd), icon: DollarSign, accent: "success" },
     { label: "LLM calls", value: fmtInt(report.total_calls), icon: Activity },
     { label: "Input tokens", value: fmtInt(report.total_input_tokens), icon: ArrowDownToLine },
     { label: "Output tokens", value: fmtInt(report.total_output_tokens), icon: ArrowUpFromLine },
@@ -670,25 +699,24 @@ export default function CostPage() {
       <PageLaneHeader
         lane="operations"
         title="AI Spend"
-        subtitle="Model and token cost from proxy/gateway usage — not cloud infrastructure billing."
+        subtitle="Estimated token cost from ingested GenAI traces. Provider bills, subscriptions and infrastructure costs are not included."
         actions={
-          <ServiceStateChip
-            serviceId="ai_spend"
-            entry={aiSpendService}
-            registry={counts?.services}
-          />
+          <button type="button" onClick={load} aria-label="Refresh cost data"
+            className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--surface)]">
+            <RefreshCw className="h-4 w-4" /> Refresh
+          </button>
         }
       />
 
-      <ServiceStateBanner
-        serviceId="ai_spend"
-        entry={aiSpendService}
-        registry={counts?.services}
-      />
+      {counts?.services?.ai_spend ? (
+        <ServiceStateBanner serviceId="ai_spend" entry={aiSpendService} registry={counts.services} />
+      ) : null}
 
+      <p className="text-sm text-ink-secondary">{report.period === "all_recorded" ? "All retained usage · Current tenant" : "Reporting period unavailable"}{typeof report.price_model_captured === "string" ? ` · Built-in price table: ${report.price_model_captured}` : ""}</p>
       <StatStrip items={kpis} data-testid="cost-kpi-strip" />
+      <p role="status" className="text-sm text-ink-secondary">{report.history ? report.history.complete ? "Breakdowns cover all recorded calls in this scope." : `Breakdowns show the latest ${report.history.returned_calls.toLocaleString("en-US")} of ${report.total_calls.toLocaleString("en-US")} recorded calls. Headline totals cover the full retained ledger.` : "Breakdown completeness unavailable."}</p>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
         <BudgetPanel budget={report.budget} />
         <ForecastPanel forecast={forecast} />
       </div>
@@ -696,16 +724,18 @@ export default function CostPage() {
       {!hasData ? (
         <PageEmptyState
           title="No cost telemetry yet"
-          detail="Cost records appear once agents make priced LLM calls through the proxy or report usage to the cost store."
+          detail="Ingest OpenTelemetry GenAI traces with model identifiers and token counts to record usage."
           icon={DollarSign}
           data-testid="cost-empty-state"
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-          <div className="rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1">
+        <div className={`grid min-w-0 grid-cols-1 gap-4 ${agentChart.length > 0 ? "lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]" : ""}`}>
+          <div className="min-w-0 rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1">
             <BreakdownExplorer report={report} />
+            {agentChart.length === 0 ? <p className="mt-3 text-sm text-[var(--text-secondary)]">Agent attribution unavailable for this report.</p> : null}
           </div>
-          <div className="rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1">
+          {agentChart.length > 0 ? (
+          <div className="min-w-0 rounded-2xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1">
             <div className="mb-3 flex items-center gap-2">
               <TrendingUp className="h-4 w-4 text-[color:var(--accent)]" />
               <h3 className="text-sm font-semibold text-[color:var(--foreground)]">
@@ -733,6 +763,7 @@ export default function CostPage() {
               </BarChart>
             </ResponsiveContainer>
           </div>
+          ) : null}
         </div>
       )}
 
@@ -741,10 +772,15 @@ export default function CostPage() {
         subtitle="Statistical outliers across cost and call-rate baselines"
         icon={ShieldAlert}
         count={anomalyCount}
-        defaultOpen={anomalyCount > 0}
+        defaultOpen={anomalies === null || (anomalyCount ?? 0) > 0}
         data-testid="cost-anomalies"
       >
-        {anomalyCount === 0 ? (
+        {anomalies === null ? (
+          <p role="status" className="text-sm text-[var(--text-secondary)]">
+            <span className="font-medium">Anomaly analysis unavailable</span>
+            {" · "}Spend data is available. Refresh to retry the analysis.
+          </p>
+        ) : anomalyCount === 0 ? (
           <p className="text-sm text-[color:var(--text-tertiary)]">
             No statistical anomalies detected across cost or call-rate baselines.
           </p>

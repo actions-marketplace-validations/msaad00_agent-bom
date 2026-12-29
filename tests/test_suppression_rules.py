@@ -4,6 +4,7 @@ from agent_bom.api.exception_store import ExceptionStatus, InMemoryExceptionStor
 from agent_bom.models import Agent, AgentType, BlastRadius, MCPServer, Package, Severity, Vulnerability
 from agent_bom.output.json_fmt import to_json
 from agent_bom.suppression_rules import apply_tenant_suppression_rules
+from tests._clock_helpers import approvable_expiry
 
 
 def _blast_radius() -> BlastRadius:
@@ -33,8 +34,13 @@ def test_tenant_suppression_marks_finding_without_deleting_evidence():
             reason="[finding_feedback:false_positive] scanner mismatch",
             requested_by="analyst",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
+            expires_at=approvable_expiry(),
             tenant_id="tenant-a",
-        )
+        ),
+        tenant_id="tenant-a",
     )
     blast_radii = [_blast_radius()]
 
@@ -46,7 +52,8 @@ def test_tenant_suppression_marks_finding_without_deleting_evidence():
     assert blast_radii[0].suppression_state == "false_positive"
     assert blast_radii[0].suppression_reason == "scanner mismatch"
     assert blast_radii[0].unsuppressed_risk_score == 8.4
-    assert blast_radii[0].risk_score == 0.0
+    # The assessed score stays; suppression is the explicit state beside it.
+    assert blast_radii[0].risk_score == 8.4
     assert blast_radii[0].is_actionable is False
 
 
@@ -59,8 +66,13 @@ def test_tenant_suppression_does_not_cross_tenants():
             server_name="*",
             reason="[finding_feedback:accepted_risk] beta only",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
+            expires_at=approvable_expiry(),
             tenant_id="tenant-b",
-        )
+        ),
+        tenant_id="tenant-b",
     )
     blast_radii = [_blast_radius()]
 
@@ -82,8 +94,13 @@ def test_suppression_metadata_is_exported_in_json_report():
             server_name="github",
             reason="[finding_feedback:not_affected] not deployed",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
+            expires_at=approvable_expiry(),
             tenant_id="tenant-a",
-        )
+        ),
+        tenant_id="tenant-a",
     )
     br = _blast_radius()
     apply_tenant_suppression_rules([br], store, tenant_id="tenant-a")
@@ -106,8 +123,13 @@ def test_needs_review_feedback_does_not_suppress_actionability():
             server_name="github",
             reason="[finding_feedback:needs_review] low confidence runtime-only match",
             status=ExceptionStatus.ACTIVE,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
+            expires_at=approvable_expiry(),
             tenant_id="tenant-a",
-        )
+        ),
+        tenant_id="tenant-a",
     )
     blast_radii = [_blast_radius()]
 
@@ -134,8 +156,13 @@ def test_approved_exception_has_one_suppression_contract_across_six_surfaces():
             server_name="github",
             reason="[finding_feedback:accepted_risk] approved until upgrade window",
             status=ExceptionStatus.APPROVED,
+            approval_version=1,
+            approved_by="admin",
+            approved_at="2026-01-01T00:00:00Z",
+            expires_at=approvable_expiry(),
             tenant_id="tenant-a",
-        )
+        ),
+        tenant_id="tenant-a",
     )
     br = _blast_radius()
     apply_tenant_suppression_rules([br], store, tenant_id="tenant-a")
@@ -174,3 +201,33 @@ def test_approved_exception_has_one_suppression_contract_across_six_surfaces():
         )
         == 0
     )
+
+
+def test_expired_overlay_is_removed_when_reapplying_current_approvals():
+    br = _blast_radius()
+    br.suppressed = True
+    br.suppression_id = "historical"
+    br.suppression_reason = "old approval"
+    br.unsuppressed_risk_score = br.risk_score
+    br.risk_score = 0.0
+    apply_tenant_suppression_rules([br], InMemoryExceptionStore(), tenant_id="tenant-a")
+    assert not br.suppressed
+    assert br.suppression_id is None
+    assert br.risk_score == 8.4
+    assert br.is_actionable
+
+
+def test_approved_vex_product_is_version_specific():
+    from agent_bom.api.suppression_approval import activate_suppression
+
+    br = _blast_radius()
+    br.package.purl = "pkg:pypi/requests@2.31.0"
+    store = InMemoryExceptionStore()
+    exc = VulnException(vuln_id=br.vulnerability.id, package_name=br.package.purl, expires_at=approvable_expiry())
+    activate_suppression(exc, actor="admin")
+    store.put(exc, tenant_id="default")
+    assert apply_tenant_suppression_rules([br], store)["suppressed"] == 1
+    br.package.version = "2.32.0"
+    br.package.purl = "pkg:pypi/requests@2.32.0"
+    assert apply_tenant_suppression_rules([br], store)["suppressed"] == 0
+    assert br.is_actionable

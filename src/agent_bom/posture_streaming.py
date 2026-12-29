@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 from agent_bom.security import redact_secret_url, sanitize_error, sanitize_sensitive_payload
+from agent_bom.storage import state_home
 
 POSTURE_EVENT_SCHEMA_VERSION = "1"
 WEBHOOK_SIGNATURE_FRESHNESS_SECONDS = 300
@@ -63,6 +64,8 @@ def _validate_tenant_id(tenant_id: str) -> str:
 
 
 def _validate_destination_url(url: str, *, allow_private_networks: bool = False) -> str:
+    from agent_bom.runtime.egress_transport import UnsafeDestinationError, validate_literal_destination
+
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme != "https":
@@ -74,6 +77,10 @@ def _validate_destination_url(url: str, *, allow_private_networks: bool = False)
     hostname = parsed.hostname
     if not hostname:
         raise ValueError("webhook destination must include a host")
+    try:
+        validate_literal_destination(hostname, allow_private_networks=allow_private_networks)
+    except UnsafeDestinationError as exc:
+        raise ValueError("webhook destination violates private networks or metadata policy") from exc
     if not allow_private_networks:
         normalized_host = hostname.lower().strip("[]")
         if normalized_host in {"localhost", "localhost.localdomain"} or normalized_host.endswith(".localhost"):
@@ -421,7 +428,7 @@ def default_webhook_outbox_path() -> Path:
     shared_db = os.environ.get("AGENT_BOM_DB", "").strip()
     if shared_db:
         return Path(shared_db).expanduser()
-    return Path.home() / ".agent-bom" / "db" / "posture-webhooks.db"
+    return state_home.state_path("db", "posture-webhooks.db")
 
 
 def default_webhook_outbox() -> WebhookOutbox:

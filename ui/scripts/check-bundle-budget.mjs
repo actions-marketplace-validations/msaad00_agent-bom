@@ -113,9 +113,119 @@ const BUDGETS = {
   // together (overview journey copy was removed; no dependency was added).
   // Keep 59.6 KiB / 1.55% bounded headroom at 3904 KiB so routine UI changes
   // do not fail on the line; largest-chunk and shared-runtime caps stay fixed.
-  totalClientJsBytes: 3_997_696,
+  // The progressive-disclosure correlation journey and compact eight-hop proof
+  // measure 3908.4 KiB locally (+4.4 KiB over the prior ceiling) with no new
+  // dependency. Keep 11.6 KiB of bounded headroom at 3920 KiB; the largest-
+  // chunk and shared-runtime caps remain unchanged.
+  // Managed profile lifecycle and durable activity parsing measure 3934.1 KiB
+  // on Linux CI and macOS, with no new dependency. Keep 17.9 KiB of bounded
+  // headroom at 3952 KiB; largest-chunk and shared-runtime caps stay fixed.
+  // The September dependency batch (including Lucide 1.42 icon data) measures
+  // 3981.1 KiB versus 3936.5 KiB on main (+1.13%). Keep 18.9 KiB of headroom
+  // at 4000 KiB; the largest-chunk and shared-runtime caps remain unchanged.
+  // Sharing the persisted neighborhood renderer removes duplicate mesh UI.
+  // Restore the 4000 KiB ceiling; shared-runtime and largest-chunk caps stay fixed.
+  // Main measures 4018.6 KiB in Linux CI; the account/settings candidate
+  // measures 4021.8 KiB locally. Retain 10.2 KiB of total headroom for these
+  // existing and new routes; largest-chunk and shared-runtime caps stay fixed.
+  // Estate changes, entity search, and finding journeys measure 4033.8 KiB
+  // on Linux CI and macOS. Allow 22.2 KiB of bounded feature headroom;
+  // shared-runtime and largest-chunk limits stay fixed.
+  // The persona-journey work (exploit story, canonical asset icon registry,
+  // owner/SLA top risks, control evidence, impact direction, phone layouts)
+  // measures 4208.4 KiB on Linux CI and macOS versus 4054.5 KiB on main, with
+  // no new dependency. Keep 19.6 KiB of bounded headroom at 4228 KiB;
+  // shared-runtime and largest-chunk limits stay fixed.
+  // The persona re-score surfaces (cross-vendor path scope, GRC control
+  // evidence panel, queue-ranked top risks, in-place fix panel, agent blast
+  // summary, posture-basis trend, change-issue basis) measure 4238.9 KiB
+  // versus 4208.4 KiB before them, with no new dependency. Keep 17.1 KiB of
+  // bounded headroom at 4256 KiB; shared-runtime and largest-chunk limits stay fixed.
+  // The advisories page (affected assets for a CVE, emergency-advisory form,
+  // phone cards) adds a 41.3 KiB route chunk of our own components, no new
+  // dependency; code splitting cannot lower this total-of-all-chunks figure.
+  // The build measures 4297.8 KiB; keep 18.2 KiB of bounded headroom at
+  // 4316 KiB. Shared-runtime and largest-chunk limits stay fixed.
+  // Release polish adds the busy/auto-retry state for backpressure 429s, the
+  // shared offline-kind classifier, the advisory "findings reference" state and
+  // the runtime snapshot/unattributed-block labels: our own code, no new
+  // dependency. The clean build measures 4316.7 KiB; keep 15.3 KiB of bounded
+  // headroom at 4332 KiB. Shared-runtime and largest-chunk limits stay fixed.
+  // Connected cloud branches and finding disclosure measure 4336.0 KiB on
+  // macOS and Linux CI; canonical investigation scope brings it to 4337.4 KiB
+  // locally. These features add no dependency. Allow 6.6 KiB of headroom at
+  // 4344 KiB; largest-chunk and shared-runtime ceilings remain unchanged.
+  // Scoped connection previews, endpoint/MCP context, repository changes, and
+  // readable path navigation measure 4366.7 KiB in Linux CI and 4366.9 KiB
+  // locally before the taxonomy refresh, without adding dependencies. This
+  // total includes lazy chunks; retain ~17 KiB of headroom at 4384 KiB.
+  // Largest-chunk and shared-runtime ceilings remain unchanged.
+  // The agent architecture route (layered map, flow, step list and detail
+  // panel on the shared graph renderer) adds ~76 KiB of route chunks and
+  // measures 4448.9 KiB in Linux CI, with no new dependency. Splitting the
+  // shared camera and severity style into their own modules was tried and
+  // measured 4480.3 KiB (more chunk overhead), so it was not kept. Keep
+  // 15.1 KiB of bounded headroom at 4464 KiB; chunk ceilings stay fixed.
+  // Node risk context (crown-jewel marker, node panel reasons) adds a measured
+  // 3.7 KiB on top, inside the same headroom; no dependency.
+  // The shared probability formatter (EPSS display) adds ~0.5 KiB inside the
+  // same headroom; no dependency.
+  // Server-paged Agents and MCP Catalog pages, inventory type chips, and the
+  // graph readability work (attack-path lanes and label wrapping, flow-view
+  // spacing and routing, graph not-found state, layout transitions and the
+  // path trace) measure 4477.4 KiB locally, with no new dependency; the graph
+  // branch already removed unused routing code and a one-off camera to offset
+  // part of it. Keep ~18.6 KiB of bounded headroom at 4496 KiB; largest-chunk
+  // and shared-runtime ceilings stay fixed.
+  // The grouped full map (group, member and pager cards, frames around
+  // expanded groups, orthogonal lane routing with collision-free bundle
+  // labels, find-in-map and the bundle panel) measures 4500.9 KiB with no new
+  // dependency, 4.9 KiB over 4496; the code is one route-level feature with
+  // test-only helpers already tree-shaken, so trimming further would drop
+  // requested behaviour. Raised once to 4512 KiB (~11 KiB headroom); the
+  // largest-chunk and shared-runtime ceilings stay fixed.
+  // Legible-fit controls on every graph canvas, the package-count scope
+  // labels, and the schema 2.0 report expander used by report import measure
+  // 4513.0 KiB together, with no new dependency; each fit alone, and the
+  // expander already reads its field lists from the document instead of
+  // carrying them. Keep ~15 KiB of bounded headroom at 4528 KiB; the
+  // largest-chunk and shared-runtime ceilings stay fixed.
+  // The compact layered investigation canvas (semantic-layer columns, the
+  // row-placement search, smooth caption-aware link routing, the shared caption
+  // geometry and the phone spine) measures 4632.0 KiB against 4516.4 KiB on
+  // main, with no new dependency. Keep 16 KiB of bounded headroom at 4648 KiB;
+  // the largest-chunk and shared-runtime ceilings stay fixed.
+  // The exposure story (the Internet-to-finding spine, the environment boundary
+  // frame and resting link verbs) measures 4648.4 KiB with no new dependency.
+  // Keep ~16 KiB of bounded headroom at 4664 KiB; the largest-chunk and
+  // shared-runtime ceilings stay fixed.
+  // The data-ending agent path (scope breadcrumb, once-only finding disclosure,
+  // path-direction hosting reads) measures 4666.0 KiB with no new dependency.
+  // Keep ~14 KiB of bounded headroom at 4680 KiB; the largest-chunk and
+  // shared-runtime ceilings stay fixed.
+  // Tabbed path investigation and agent drawer (paged lists, one scroll) and the
+  // comb-routed attack-path card measure 4680.7 KiB with no new dependency.
+  // Keep ~16 KiB of bounded headroom at 4696 KiB; the largest-chunk and
+  // shared-runtime ceilings stay fixed.
+  // The triage findings queue (severity strip, grouping, bulk bar, row menu,
+  // selection export) measures 4698.7 KiB on Linux CI with no new dependency.
+  // Keep ~13 KiB of bounded headroom at 4712 KiB; the largest-chunk and
+  // shared-runtime ceilings stay fixed.
+  // Two 0.115.8 surfaces each add about 16 KiB with no new dependency: the
+  // Inventory cryptography tab with the Crypto findings lane (4714.4 KiB alone),
+  // and the finding drawer summary, graph toolbar and dense findings rows
+  // (4714.8 KiB alone). Together they measure about 4731 KiB. Keep ~13 KiB of
+  // bounded headroom at 4744 KiB; the largest-chunk and shared-runtime
+  // ceilings stay fixed.
+  // The agent path view's endpoint entry, identity reach and one-occurrence
+  // findings measure 4744.1 KiB on Linux CI with no new dependency. Keep ~12 KiB
+  // of bounded headroom at 4756 KiB; the largest-chunk and shared-runtime
+  // ceilings stay fixed.
+  totalClientJsBytes: 4_870_144,
   largestChunkBytes: 950_000,
-  sharedAppBytes: 450_000,
+  // The patched Next 16.4.2 runtime measures 442.1 KiB on macOS and Linux CI.
+  // Keep 3.9 KiB of bounded headroom; total and largest-chunk ceilings stay fixed.
+  sharedAppBytes: 456_704,
 };
 
 function listJsFiles(dir) {

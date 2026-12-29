@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -126,7 +127,7 @@ class FakeGcpCollection:
         body_key = "snapshot_resource" if self.kind == "snapshots" else "disk_resource"
         body = request[body_key]
         name = body["name"]
-        location = "global" if self.kind == "snapshots" else request["zone"]
+        location = "global" if self.kind == "snapshots" else f"zones/{request['zone']}"
         resource = {
             "name": name,
             "id": name,
@@ -153,6 +154,9 @@ class FakeGcpInstances:
         self.disks: list[dict[str, Any]] = []
         self.attach_calls: list[dict[str, Any]] = []
         self.detach_calls: list[dict[str, Any]] = []
+
+    def get(self, *, request: dict[str, Any]) -> dict[str, Any]:
+        return {"disks": list(self.disks)}
 
     def attach_disk(self, *, request: dict[str, Any]) -> FakeOperation:
         self.attach_calls.append(request)
@@ -330,8 +334,8 @@ def test_gcp_wait_timeout_is_bounded_and_persisted_failed(tmp_path: Path) -> Non
     assert persisted.failure_code == "operation_timeout"
     assert snapshots.resources, "the provider operation may complete after the worker times out"
     swept = adapter.sweep_orphans(active_execution_ids=set())
-    assert len(swept) == 1
-    assert snapshots.resources == {}
+    assert swept == []
+    assert snapshots.resources, "uncertain provider completion requires operator reconciliation"
 
 
 def test_cleanup_restarts_after_delete_failure_without_leaking_other_scope(tmp_path: Path) -> None:
@@ -348,7 +352,7 @@ def test_cleanup_restarts_after_delete_failure_without_leaking_other_scope(tmp_p
     assert partial.cleanup_status is CleanupStatus.PARTIAL
     assert partial.to_evidence_dict()["disposition"] == "partial"
     assert not instances.disks
-    assert not snapshots.resources
+    assert snapshots.resources, "retain the snapshot until its dependent disk is deleted"
     assert any(resource.status is TemporaryResourceStatus.CLEANUP_FAILED for resource in partial.resources)
 
     disks.delete_failures.clear()
@@ -383,7 +387,7 @@ def test_adapter_rejects_cross_account_target_before_sdk_call(tmp_path: Path) ->
     assert snapshots.create_calls == []
 
 
-def test_orphan_sweep_deletes_only_matching_tenant_scope(tmp_path: Path) -> None:
+def test_orphan_sweep_requires_ledger_not_matching_tenant_tags(tmp_path: Path) -> None:
     adapter, _store, snapshots, disks, _vms = _azure_adapter(tmp_path)
     owned = adapter.execution.cleanup_ownership.required_tags()
     foreign = {**owned, "agent-bom-sidescan-scope": "0" * 24}
@@ -405,11 +409,12 @@ def test_orphan_sweep_deletes_only_matching_tenant_scope(tmp_path: Path) -> None
 
     swept = adapter.sweep_orphans(active_execution_ids=set())
 
-    assert set(swept) == {"owned-snap", "owned-disk"}
+    assert swept == []
+    assert snapshots.resources and disks.resources
     assert "workloads/foreign-snap" in snapshots.resources
 
 
-def test_gcp_orphan_sweep_deletes_only_matching_project_scope(tmp_path: Path) -> None:
+def test_gcp_orphan_sweep_requires_ledger_not_matching_project_labels(tmp_path: Path) -> None:
     adapter, _store, snapshots, disks, _instances = _gcp_adapter(tmp_path)
     owned = adapter.execution.cleanup_ownership.required_tags()
     foreign = {**owned, "agent-bom-sidescan-scope": "0" * 24}
@@ -431,7 +436,8 @@ def test_gcp_orphan_sweep_deletes_only_matching_project_scope(tmp_path: Path) ->
 
     swept = adapter.sweep_orphans(active_execution_ids=set())
 
-    assert set(swept) == {"owned-snap", "owned-disk"}
+    assert swept == []
+    assert snapshots.resources and disks.resources
     assert "foreign-snap" in snapshots.resources
 
 
@@ -515,8 +521,10 @@ async def test_run_provider_side_scan_gcp_dispatches_to_adapter_and_cleans_up(tm
 
 
 @pytest.mark.asyncio
-async def test_run_provider_side_scan_cleans_up_on_provider_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A denied attach still tears down the snapshot + temp disk and never reads as clean."""
+async def test_run_provider_side_scan_preserves_resources_after_uncertain_provider_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed mutation leaves dependencies pending for provider reconciliation."""
     monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
     snapshots = FakeGcpCollection("snapshots")
     disks = FakeGcpCollection("disks")
@@ -546,10 +554,12 @@ async def test_run_provider_side_scan_cleans_up_on_provider_failure(tmp_path: Pa
             sleep=lambda _seconds: None,
         )
 
-    # Snapshot + temp disk were created, then guaranteed-cleanup reaped both.
+    # The API failure does not prove the provider performed no mutation.
     assert snapshots.insert_calls and disks.insert_calls
-    assert snapshots.resources == {}
-    assert disks.resources == {}
+    assert snapshots.resources and disks.resources
+    record = SQLiteSideScanStateStore(tmp_path / "state.db").list_recent(tenant_id="tenant-a")[0]
+    assert record.cleanup_status is CleanupStatus.PENDING
+    assert "provider_mutation_unreconciled" in record.warning_codes
     # No secret material leaked into the raised error path.
     assert "token=secret" not in "".join(str(call) for call in disks.delete_calls)
 
@@ -585,3 +595,426 @@ async def test_run_provider_side_scan_rejects_aws(tmp_path: Path, monkeypatch: p
             state_db_path=tmp_path / "state.db",
             client_factory=lambda *a, **k: {},
         )
+
+
+def _retry_kwargs(tmp_path: Path) -> dict[str, Any]:
+    return dict(
+        provider="gcp",
+        target_id=_GCP_DISK_ID,
+        account_id="proj-1",
+        location="us-central1-a",
+        collector_id="collector-1",
+        tenant_id="tenant-a",
+        idempotency_key="stable-retry",
+        state_db_path=tmp_path / "retry.db",
+        scan_secrets_enabled=False,
+        sleep=lambda _: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_failure_is_terminal_and_not_queued(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    def unavailable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise SideScanConfigError("synthetic provider unavailable")
+
+    with pytest.raises(SideScanConfigError):
+        await run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=unavailable)
+    record = SQLiteSideScanStateStore(tmp_path / "retry.db").list_recent(tenant_id="tenant-a")[0]
+    assert record.status is ExecutionStatus.FAILED
+    assert record.failure_code == "configuration_unavailable"
+    assert record.cleanup_status is CleanupStatus.COMPLETE
+    assert record.to_evidence_dict()["disposition"] == "unevaluable"
+    assert not record.resources
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("failed setup retry must not construct provider clients")
+
+    replay = (await run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=forbidden))[0]
+    assert replay.replayed and replay.execution_status == "failed"
+    assert replay.snapshot_id is None and replay.scan_disk_id is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_retry_preserves_counts_without_sdk_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    async def two_vulns(packages: Any) -> int:
+        return 2
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", two_vulns)
+    snapshots, disks, instances = FakeGcpCollection("snapshots"), FakeGcpCollection("disks"), FakeGcpInstances()
+
+    def factory(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return dict(snapshots_client=snapshots, disks_client=disks, instances_client=instances)
+
+    kwargs = _retry_kwargs(tmp_path)
+    first = await run_provider_side_scan(**kwargs, client_factory=factory, mount_controller=FakeMount(tmp_path))
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("terminal retry must not construct provider clients")
+
+    second = await run_provider_side_scan(**kwargs, client_factory=forbidden)
+    assert second[0].to_dict()["vulnerability_count"] == first[0].to_dict()["vulnerability_count"] == 2
+    assert second[0].to_dict()["replayed"] is True
+    assert second[0].cleaned_up is True
+    assert second[0].execution_status == "scan_complete"
+    assert first[0].snapshot_id is not None
+    assert second[0].snapshot_id == first[0].snapshot_id
+    assert first[0].scan_disk_id is not None
+    assert second[0].scan_disk_id == first[0].scan_disk_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"collector_id": "other-collector"},
+        {"location": "other-zone"},
+        {"scan_secrets_enabled": True},
+        {"authorization_ref": "connection:new-binding"},
+    ],
+)
+async def test_retry_rejects_changed_request_before_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]) -> None:
+    from agent_bom.cloud.side_scan_lifecycle import SideScanStateConflictError
+
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    def unavailable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise SideScanConfigError("synthetic provider unavailable")
+
+    with pytest.raises(SideScanConfigError):
+        await run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=unavailable)
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("conflicting retry must not construct provider clients")
+
+    with pytest.raises(SideScanStateConflictError):
+        await run_provider_side_scan(**(_retry_kwargs(tmp_path) | change), client_factory=forbidden)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["azure", "gcp"])
+async def test_failed_unmount_retains_owned_resources_for_manual_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    import subprocess
+
+    from agent_bom.cloud.side_scan import CollectorMountController
+
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    async def no_vulns(packages: Any) -> int:
+        return 0
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", no_vulns)
+    adapter, store, snapshots, disks, instances = (_gcp_adapter if provider == "gcp" else _azure_adapter)(tmp_path)
+    mount = CollectorMountController()
+    monkeypatch.setattr(mount, "attach_and_mount", lambda *_: tmp_path)
+
+    commands: list[str] = []
+
+    def run_collector_command(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command[0])
+        if command[0] == "umount":
+            raise subprocess.CalledProcessError(1, command)
+        assert command[0] == "rpm"
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    # Exercise the Linux RPM branch even on hosts without rpm installed.
+    monkeypatch.setattr("agent_bom.filesystem.shutil.which", lambda command: "/usr/bin/rpm" if command == "rpm" else None)
+    monkeypatch.setattr("agent_bom.cloud.side_scan.subprocess.run", run_collector_command)
+    result = (
+        await run_cloud_side_scan_targets(
+            [_target(provider)],
+            lifecycles={provider: adapter},
+            collector_ids={provider: "collector-1"},
+            mount_controller=mount,
+            scan_secrets_enabled=False,
+        )
+    )[0]
+    record = store.get(tenant_id="tenant-a", execution_id=adapter.execution.execution_id)
+    assert record is not None
+    assert commands == ["rpm", "umount"]
+    assert record.cleanup_status is CleanupStatus.PARTIAL
+    assert "collector_unmount_failed" in record.warning_codes
+    assert record.to_evidence_dict()["disposition"] == "partial"
+    assert result.cleaned_up is False
+    assert snapshots.resources and disks.resources
+    assert instances.disks if provider == "gcp" else instances.data_disks
+    assert not snapshots.delete_calls and not disks.delete_calls
+    if provider == "gcp":
+        assert not instances.detach_calls
+    else:
+        assert len(instances.update_calls) == 1
+    assert {item.kind for item in record.cleanup_candidates()} == {"attachment", "scan_disk", "snapshot"}
+
+
+@pytest.mark.asyncio
+async def test_legacy_execution_without_request_scope_is_not_rewritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.cloud.side_scan_lifecycle import SideScanStateConflictError
+
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+    store = SQLiteSideScanStateStore(tmp_path / "retry.db")
+    legacy = new_side_scan_execution(
+        tenant_id="tenant-a",
+        provider="gcp",
+        account_id="proj-1",
+        target_id=_GCP_DISK_ID,
+        collector_id="collector-1",
+        idempotency_key="stable-retry",
+    )
+    store.create_or_get(legacy)
+    before = legacy.to_dict()
+    assert "request_fingerprint" not in before
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("legacy retry must not construct provider clients")
+
+    with pytest.raises(SideScanStateConflictError):
+        await run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=forbidden)
+    assert store.get(tenant_id="tenant-a", execution_id=legacy.execution_id).to_dict() == before
+
+
+@pytest.mark.asyncio
+async def test_inflight_retry_does_not_start_second_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+    scanning, finish = asyncio.Event(), asyncio.Event()
+
+    async def blocked_scan(packages: Any) -> int:
+        scanning.set()
+        await finish.wait()
+        return 0
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", blocked_scan)
+    snapshots, disks, instances = FakeGcpCollection("snapshots"), FakeGcpCollection("disks"), FakeGcpInstances()
+
+    def factory(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return dict(snapshots_client=snapshots, disks_client=disks, instances_client=instances)
+
+    task = asyncio.create_task(
+        run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=factory, mount_controller=FakeMount(tmp_path))
+    )
+    await asyncio.wait_for(scanning.wait(), timeout=2)
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("in-flight retry must not construct provider clients")
+
+    try:
+        replay = await run_provider_side_scan(**_retry_kwargs(tmp_path), client_factory=forbidden)
+        assert replay[0].execution_status == "running"
+        assert not replay[0].cleaned_up
+        assert len(snapshots.insert_calls) == 1
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_partial_cleanup_retry_retains_recorded_resource_ids_without_sdk_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    async def no_vulns(packages: Any) -> int:
+        return 0
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", no_vulns)
+    snapshots, disks, instances = FakeGcpCollection("snapshots"), FakeGcpCollection("disks"), FakeGcpInstances()
+
+    def factory(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return dict(snapshots_client=snapshots, disks_client=disks, instances_client=instances)
+
+    class RetainedMount(FakeMount):
+        def unmount(self, mount_point: Path) -> None:
+            raise SideScanConfigError("synthetic unmount failure")
+
+    kwargs = _retry_kwargs(tmp_path)
+    first = (await run_provider_side_scan(**kwargs, client_factory=factory, mount_controller=RetainedMount(tmp_path)))[0]
+    store = SQLiteSideScanStateStore(tmp_path / "retry.db")
+    record = store.get(tenant_id="tenant-a", execution_id=first.execution_id)
+    assert record is not None
+    assert record.cleanup_status is CleanupStatus.PARTIAL
+    before = record.to_dict()
+    resources = {resource.kind: resource.resource_id for resource in record.cleanup_candidates()}
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        pytest.fail("recorded retry must not construct clients or access cloud resources")
+
+    replay = (await run_provider_side_scan(**kwargs, client_factory=forbidden))[0]
+    assert replay.snapshot_id == first.snapshot_id == resources["snapshot"]
+    assert replay.scan_disk_id == first.scan_disk_id == resources["scan_disk"]
+    assert replay.to_dict()["snapshot_id"] == resources["snapshot"]
+    assert replay.to_dict()["scan_disk_id"] == resources["scan_disk"]
+    assert replay.replayed and not replay.cleaned_up
+    assert replay.cleanup_status == "partial"
+    assert "collector_unmount_failed" in replay.warnings
+    after = store.get(tenant_id="tenant-a", execution_id=first.execution_id)
+    assert after is not None and after.to_dict() == before
+    assert not instances.detach_calls and not snapshots.delete_calls and not disks.delete_calls
+
+    # A singular response field must not arbitrarily select one of several records.
+    from dataclasses import replace
+
+    snapshot = next(resource for resource in record.resources if resource.kind == "snapshot")
+    ambiguous = record.register_resource(replace(snapshot, resource_id=f"{snapshot.resource_id}-other"))
+    store.save(ambiguous, expected_version=record.state_version)
+    ambiguous_replay = (await run_provider_side_scan(**kwargs, client_factory=forbidden))[0]
+    assert ambiguous_replay.snapshot_id is None
+    assert ambiguous_replay.scan_disk_id == resources["scan_disk"]
+    unchanged = store.get(tenant_id="tenant-a", execution_id=first.execution_id)
+    assert unchanged is not None and unchanged.to_dict() == ambiguous.to_dict()
+    assert not instances.detach_calls and not snapshots.delete_calls and not disks.delete_calls
+
+
+# ── Owning VM and machine images ──────────────────────────────────────────────
+
+
+_GCP_INSTANCE_LINK = "https://www.googleapis.com/compute/v1/projects/proj-1/zones/us-central1-a/instances/api-1"
+
+
+class FakeGcpOwnerInstances(FakeGcpInstances):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_calls: list[dict[str, Any]] = []
+
+    def get(self, *, project: str, zone: str, instance: str) -> Any:
+        self.get_calls.append({"project": project, "zone": zone, "instance": instance})
+        return SimpleNamespace(id=1234567890123, name=instance)
+
+
+def _gcp_factory(snapshots: Any, disks: Any, instances: Any):
+    def factory(provider: str, *, account_id: str, region: str | None) -> dict[str, Any]:
+        return {"snapshots_client": snapshots, "disks_client": disks, "instances_client": instances}
+
+    return factory
+
+
+async def _no_cve_scan(_packages: object) -> int:
+    return 0
+
+
+@pytest.mark.asyncio
+async def test_gcp_disk_scan_records_the_owning_instance_numeric_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", _no_cve_scan)
+    snapshots, disks, instances = FakeGcpCollection("snapshots"), FakeGcpCollection("disks"), FakeGcpOwnerInstances()
+    disks.resources["os-disk"] = {"name": "os-disk", "users": [_GCP_INSTANCE_LINK], "labels": {}}
+    (tmp_path / "mount").mkdir()
+
+    results = await run_provider_side_scan(
+        provider="gcp",
+        target_id=_GCP_DISK_ID,
+        account_id="proj-1",
+        location="us-central1-a",
+        collector_id="collector-1",
+        tenant_id="tenant-a",
+        state_db_path=tmp_path / "state.db",
+        client_factory=_gcp_factory(snapshots, disks, instances),
+        mount_controller=FakeMount(tmp_path / "mount"),
+        sleep=lambda _seconds: None,
+    )
+
+    assert results[0].instance_id == "1234567890123"
+    assert results[0].instance_name == "api-1"
+    assert instances.get_calls == [{"project": "proj-1", "zone": "us-central1-a", "instance": "api-1"}]
+    assert disks.resources.get("os-disk") is not None, "the scanned source disk is never touched"
+
+
+@pytest.mark.asyncio
+async def test_gcp_image_scan_builds_the_temp_disk_from_the_image_without_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._scan_packages", _no_cve_scan)
+    snapshots, disks, instances = FakeGcpCollection("snapshots"), FakeGcpCollection("disks"), FakeGcpInstances()
+    (tmp_path / "mount").mkdir()
+    image = "projects/proj-1/global/images/golden-2026"
+
+    results = await run_provider_side_scan(
+        provider="gcp",
+        target_id=image,
+        target_type="image",
+        account_id="proj-1",
+        location="us-central1-a",
+        collector_id="collector-1",
+        tenant_id="tenant-a",
+        state_db_path=tmp_path / "state.db",
+        client_factory=_gcp_factory(snapshots, disks, instances),
+        mount_controller=FakeMount(tmp_path / "mount"),
+        sleep=lambda _seconds: None,
+    )
+
+    assert snapshots.insert_calls == []
+    assert disks.insert_calls[0]["disk_resource"]["source_image"] == image
+    assert "source_snapshot" not in disks.insert_calls[0]["disk_resource"]
+    assert results[0].target_type == "image"
+    assert results[0].snapshot_id is None
+    assert results[0].cleaned_up is True
+    assert disks.resources == {}
+
+
+@pytest.mark.asyncio
+async def test_azure_image_scan_is_refused_explicitly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    with pytest.raises(SideScanConfigError, match="Azure managed image"):
+        await run_provider_side_scan(
+            provider="azure",
+            target_id="/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Compute/images/golden",
+            target_type="image",
+            account_id="sub-1",
+            location="eastus",
+            collector_id="collector-1",
+            collector_resource_group="collectors",
+            tenant_id="tenant-a",
+            state_db_path=tmp_path / "state.db",
+        )
+
+
+def test_azure_snapshot_records_the_disk_owner_vm(tmp_path: Path) -> None:
+    adapter, _store, _snapshots, disks, _vms = _azure_adapter(tmp_path)
+    vm = "/subscriptions/sub-1/resourceGroups/workloads/providers/Microsoft.Compute/virtualMachines/app-1"
+    disks.resources["workloads/os-disk"] = SimpleNamespace(id=_target("azure").target_id, managed_by=vm, tags={})
+
+    adapter.create_snapshot(_target("azure"))
+
+    assert adapter.owner_instance_id == vm
+    assert adapter.owner_instance_name == "app-1"
+
+
+@pytest.mark.asyncio
+async def test_run_provider_side_scan_refuses_ambient_credentials_without_a_client_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tenant-scoped executor never falls back to the provider default credential chain."""
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+
+    def ambient(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("ambient provider credentials must not be resolved")
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._default_provider_clients", ambient)
+
+    with pytest.raises(SideScanConfigError, match="client_factory"):
+        await run_provider_side_scan(**_retry_kwargs(tmp_path))
+    assert SQLiteSideScanStateStore(tmp_path / "retry.db").list_recent(tenant_id="tenant-a") == []
+
+
+@pytest.mark.asyncio
+async def test_run_provider_side_scan_allows_ambient_credentials_only_when_explicitly_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_BOM_SIDESCAN", "1")
+    calls: list[str] = []
+
+    def ambient(provider: str, *, account_id: str, region: str | None, credential: Any = None) -> dict[str, Any]:
+        calls.append(provider)
+        raise SideScanConfigError("synthetic provider unavailable")
+
+    monkeypatch.setattr("agent_bom.cloud.side_scan_targets._default_provider_clients", ambient)
+
+    with pytest.raises(SideScanConfigError, match="synthetic"):
+        await run_provider_side_scan(**_retry_kwargs(tmp_path), allow_ambient=True)
+    assert calls == ["gcp"]

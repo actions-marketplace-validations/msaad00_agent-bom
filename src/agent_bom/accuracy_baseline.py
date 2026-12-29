@@ -10,6 +10,9 @@ from agent_bom.security_eval_scorecard import build_security_eval_scorecard
 _SCHEMA_VERSION = "accuracy-baseline/v1"
 
 
+_CRYPTO_CORPORA = tuple(f"tests/fixtures/accuracy_corpus/{case}" for case in ("crypto_python", "crypto_js", "crypto_python_keys"))
+
+
 def build_accuracy_baseline() -> dict[str, Any]:
     """Build a deterministic scanner accuracy evidence summary."""
     red_team = run_red_team()
@@ -58,6 +61,15 @@ def build_accuracy_baseline() -> dict[str, Any]:
                 "guardrail": "tests/test_discovery_new_clients.py and parser-dedup tests",
                 "guarantee": "Known equivalent package identities collapse while intentional non-merges remain separate.",
             },
+            "crypto_bom_corpus": {
+                "guardrail": "tests/test_cbom_accuracy_corpus.py",
+                "corpora": list(_CRYPTO_CORPORA),
+                "guarantee": (
+                    "Hand-labelled crypto uses in Python and JS/TS, and key loads resolved to key files in the tree, match "
+                    "exactly on file, line, algorithm and quantum-readiness class (precision and recall 1.0); labelled "
+                    "negatives raise no finding."
+                ),
+            },
         },
         "finding_state_accounting": {
             "active_unresolved": "Counts toward posture, policy gates, MCP scan gates, and release summaries.",
@@ -73,6 +85,7 @@ def build_accuracy_baseline() -> dict[str, Any]:
         "release_validation": [
             "uv run pytest tests/test_red_team.py -q",
             "uv run pytest tests/test_demo_inventory_accuracy.py -q",
+            "uv run pytest tests/test_cbom_accuracy_corpus.py -q",
             "uv run pytest tests/test_accuracy_baseline.py -q -m network",
             "uv run python scripts/generate_accuracy_baseline.py --check",
         ],

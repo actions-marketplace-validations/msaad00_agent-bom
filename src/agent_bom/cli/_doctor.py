@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
-import os
 import shutil
+import sqlite3
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 
 import click
 from rich.console import Console
 from rich.markup import escape
 
+from agent_bom.core.experimental import feature_status, get_feature
+from agent_bom.core.settings import env_raw
+from agent_bom.scan_cache import CACHE_KEY_PREFIX
+from agent_bom.storage.tiers import StorageTier, classify_storage, storage_selection_from_env
+
 
 @click.command("doctor")
-def doctor_cmd() -> None:
+@click.option("--offline", is_flag=True, help="Check local installation only; skip network and database connections.")
+def doctor_cmd(offline: bool = False) -> None:
     """Check environment readiness for scanning.
 
     \b
     Verifies:  Python, agent-bom version, local vuln DB, network,
-               Docker, kubectl, MCP configs, API keys.
+               Docker, kubectl, MCP configs, API keys, storage support tiers.
+
+    Use --offline for local diagnostics without OSV or Postgres connections.
+    Skipped probes do not establish network or database readiness.
     """
     console = Console()
     console.print()
@@ -32,8 +41,6 @@ def doctor_cmd() -> None:
     cloud_sdk_checks: list[tuple[str, str, str]] = []
     cloud_api_checks: list[tuple[str, str, str]] = []
     pin_drift_checks: list[tuple[str, str, str]] = []
-    postgres_checks: list[tuple[str, str, str]] = []
-    postgres_payload: dict[str, object] | None = None
 
     # Python version
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -43,49 +50,11 @@ def doctor_cmd() -> None:
     # agent-bom version
     core_checks.append(("agent-bom", __version__, "ok"))
 
-    # Local vulnerability DB — check the same path ScanCache() uses
-    try:
-        import os as _os
-        from pathlib import Path
+    core_checks.append(_vuln_db_check())
 
-        _db_env = _os.environ.get("AGENT_BOM_SCAN_CACHE")
-        db_path = Path(_db_env) if _db_env else Path.home() / ".agent-bom" / "scan_cache.db"
-        if db_path.exists():
-            size_kb = db_path.stat().st_size // 1024
-            # Count cached entries to distinguish "empty" from "populated"
-            try:
-                import sqlite3 as _sqlite3
+    core_checks.append(_scan_cache_check())
 
-                _conn = _sqlite3.connect(str(db_path), check_same_thread=False)
-                _row = _conn.execute("SELECT COUNT(*) FROM osv_cache").fetchone()
-                _conn.close()
-                entry_count = _row[0] if _row else 0
-                if entry_count == 0:
-                    core_checks.append(("Local DB", f"exists but empty ({size_kb} KB) — run a scan to populate", "info"))
-                else:
-                    core_checks.append(("Local DB", f"exists ({size_kb} KB, {entry_count} cached entries)", "ok"))
-            except Exception:
-                core_checks.append(("Local DB", f"exists ({size_kb} KB)", "ok"))
-        else:
-            core_checks.append(("Local DB", "not yet created (run a scan first)", "info"))
-    except Exception:
-        core_checks.append(("Local DB", "not available", "info"))
-
-    # Network — OSV API
-    try:
-        import json
-        import urllib.request
-
-        request = urllib.request.Request(  # nosec B310 — hardcoded HTTPS URL
-            "https://api.osv.dev/v1/query",
-            data=json.dumps({"package": {"name": "jinja2", "ecosystem": "PyPI"}, "version": "3.1.4"}).encode(),
-            headers={"Content-Type": "application/json", "User-Agent": "agent-bom-doctor"},
-            method="POST",
-        )
-        urllib.request.urlopen(request, timeout=5)  # nosec B310 — hardcoded HTTPS URL
-        core_checks.append(("Network", "api.osv.dev reachable", "ok"))
-    except Exception:
-        core_checks.append(("Network", "api.osv.dev unreachable", "warn"))
+    core_checks.append(_network_check(offline))
 
     # Docker
     docker_path = shutil.which("docker")
@@ -130,10 +99,11 @@ def doctor_cmd() -> None:
         "SNOWFLAKE_ACCOUNT": "Snowflake governance",
     }
     for key, label in api_keys.items():
-        if os.environ.get(key):
+        if env_raw(key):
             platform_checks.append((label, "configured", "ok"))
         else:
             platform_checks.append((label, "not set", "info"))
+    platform_checks.extend(_storage_tier_checks())
 
     # Cloud SDK freshness — the tool's own provider SDK layer, checked against
     # the version floor the connectors are built against. A stale SDK can
@@ -156,10 +126,9 @@ def doctor_cmd() -> None:
     except Exception:
         cloud_sdk_checks.append(("Cloud SDKs", "freshness check unavailable", "info"))
 
-    # Provider-API deprecation posture — a legacy-SDK exposure guard for
-    # retired/deprecating provider APIs (Azure AD Graph, oauth2client, …).
-    # Honest default is "clear": agent-bom uses the modern replacements, so this
-    # only lights up if a legacy SDK is dragged into the environment.
+    # Provider-API deprecation posture — a legacy-SDK exposure guard for retired/deprecating provider APIs (Azure AD Graph,
+    # oauth2client, …). Honest default is "clear": agent-bom uses the modern replacements, so this only lights up if a
+    # legacy SDK is dragged into the environment.
     try:
         from agent_bom.cloud_sdk_freshness import cloud_api_deprecation_posture
 
@@ -199,41 +168,16 @@ def doctor_cmd() -> None:
     except Exception:
         pin_drift_checks.append(("Cloud SDK pin drift", "check unavailable", "info"))
 
-    postgres_url = os.environ.get("AGENT_BOM_POSTGRES_URL", "")
-    database_url = os.environ.get("AGENT_BOM_DB", "")
-    if postgres_url or database_url.startswith(("postgres://", "postgresql://")):
-        from agent_bom.storage.postgres_capabilities import probe_postgres_portability
+    postgres_checks, postgres_payload = _postgres_checks(offline)
 
-        probe = probe_postgres_portability()
-        postgres_payload = probe.to_dict()
-        probe_status = "ok" if probe.status == "ready" else "warn"
-        postgres_checks.extend(
-            [
-                ("Provider", probe.provider, probe_status),
-                ("Evidence", probe.evidence, "ok" if probe.evidence == "controlled_verified" else "info"),
-                ("Contract", probe.contract, "ok"),
-                ("Server", probe.server_version or "unavailable", probe_status),
-                ("TLS", "active" if probe.tls else "inactive or unavailable", probe_status),
-                (
-                    "Runtime role",
-                    "RLS-safe" if probe.runtime_role_rls_safe else "unsafe or unavailable",
-                    probe_status,
-                ),
-                (
-                    "Migrations",
-                    "present" if probe.alembic_schema_present and probe.control_plane_schema_present else "missing or unavailable",
-                    probe_status,
-                ),
-                (
-                    "Maintenance role",
-                    "configured" if probe.maintenance_role_configured else "not configured",
-                    "ok" if probe.maintenance_role_configured else "warn",
-                ),
-            ]
-        )
-
-    checks = [*core_checks, *runtime_checks, *platform_checks, *postgres_checks]
+    checks = [*core_checks, *runtime_checks, *platform_checks, *cloud_sdk_checks, *cloud_api_checks, *pin_drift_checks, *postgres_checks]
     warns = sum(1 for _, _, s in checks if s == "warn")
+    readiness = {
+        "readiness_scope": "local_only" if offline else "configured_probes",
+        "checks_passed": warns == 0,
+        "ready": not offline and warns == 0,
+        "warnings": warns,
+    }
 
     from agent_bom.cli._agent_mode import agent_mode_requested
 
@@ -264,12 +208,12 @@ def doctor_cmd() -> None:
                 "cloud_api_deprecations": _section(cloud_api_checks),
                 "cloud_sdk_pin_drift": _section(pin_drift_checks),
                 "postgres_portability": postgres_payload,
+                "experimental": feature_status(),
                 "capabilities": capabilities,
                 "coverage": coverage,
-                "ready": warns == 0,
-                "warnings": warns,
+                **readiness,
             },
-            summary={"warnings": warns, "ready": warns == 0},
+            summary=readiness,
         )
         return
 
@@ -285,6 +229,7 @@ def doctor_cmd() -> None:
     _print_section(console, "Cloud SDK pin drift", pin_drift_checks)
     if postgres_checks:
         _print_section(console, "Postgres portability", postgres_checks)
+    _print_section(console, "Experimental features", _experimental_checks())
 
     # Nothing-silent capability view — every gated feature with its state and
     # unlock path, so a skipped/degraded capability is never silent.
@@ -305,7 +250,11 @@ def doctor_cmd() -> None:
 
     console.print()
 
-    if warns == 0:
+    if offline:
+        console.print("  Local checks complete; network and database readiness not assessed.")
+        if warns:
+            console.print(f"  [yellow]{warns} local warning(s) — scanning may be limited.[/yellow]")
+    elif warns == 0:
         console.print("  [green]Ready to scan.[/green]")
     else:
         console.print(f"  [yellow]{warns} warning(s) — scanning may be limited.[/yellow]")
@@ -328,3 +277,143 @@ def _print_section(console: Console, title: str, checks: list[tuple[str, str, st
             icon = "[dim]○[/dim]"
         console.print(f"    {icon}  {escape(label + ':'):<20s} {escape(value)}")
     console.print()
+
+
+_STORAGE_COMPONENT_LABELS = {"control_plane": "Control-plane store", "graph": "Graph store", "analytics": "Analytics sink"}
+
+
+def _storage_tier_checks() -> list[tuple[str, str, str]]:
+    """One row per selected storage component with its support tier (see docs/STORAGE_BACKENDS.md)."""
+    rows: list[tuple[str, str, str]] = []
+    for item in classify_storage(storage_selection_from_env()).components:
+        label = _STORAGE_COMPONENT_LABELS.get(item.component, item.component)
+        if item.tier is StorageTier.EXPERIMENTAL:
+            feature = get_feature(f"storage-{item.backend}")
+            rows.append((label, f"{item.backend} — experimental; see {feature.doc}", "warn"))
+        elif item.backend == "memory":
+            rows.append((label, "memory — local only, not durable", "info"))
+        else:
+            rows.append((label, f"{item.backend} — {item.tier.value.replace('_', ' ')}", "ok"))
+    return rows
+
+
+def _experimental_checks() -> list[tuple[str, str, str]]:
+    """One row per registered experimental feature (single source: agent_bom.core.experimental)."""
+    rows: list[tuple[str, str, str]] = []
+    for status in feature_status():
+        if status["flag_gated"]:
+            state = "enabled" if status["enabled"] else f"disabled — enable with {status['enabled_by']}"
+        else:
+            state = str(status["enabled_by"])
+        rows.append((str(status["id"]), f"{state}; see {status['doc']}", "info"))
+    return rows
+
+
+def _vuln_db_check() -> tuple[str, str, str]:
+    """Report the local vulnerability DB with the same staleness rule scans apply."""
+    from agent_bom.vuln_freshness import compute_freshness, db_stale_days_threshold, db_staleness, vuln_db_path
+
+    freshness = compute_freshness()
+    stale, age_days = db_staleness(freshness)
+    threshold = db_stale_days_threshold()
+    where = f" [{vuln_db_path()}]"
+    if freshness.mode == "live":
+        return ("Vuln DB", f"not synced — scans query OSV/GHSA/NVD live; run `agent-bom db update` for offline scans{where}", "info")
+    if age_days is None:
+        return ("Vuln DB", f"sync time unknown — run `agent-bom db update`{where}", "warn")
+    records = f"{freshness.record_count:,} records, " if freshness.record_count else ""
+    if stale:
+        return ("Vuln DB", f"stale ({records}{age_days}d old; threshold {threshold}d) — run `agent-bom db update`{where}", "warn")
+    return ("Vuln DB", f"fresh ({records}{age_days}d old; threshold {threshold}d){where}", "ok")
+
+
+def _scan_cache_check() -> tuple[str, str, str]:
+    """Inspect the scanner's selected cache without creating or repairing it."""
+    from agent_bom.scan_cache import default_cache_path
+
+    try:
+        db_path = default_cache_path()
+        if not db_path.exists():
+            return ("Scan cache", "not yet created (run a scan first)", "info")
+        size_kb = db_path.stat().st_size // 1024
+        # URI encoding protects paths containing spaces, # or ?. Read-only mode
+        # also prevents recreating a file removed between stat and connect.
+        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.2)) as conn:
+            row = conn.execute("SELECT COUNT(*) FROM osv_cache WHERE cache_key LIKE ?", (f"{CACHE_KEY_PREFIX}%",)).fetchone()
+        entry_count = row[0] if row else 0
+    except (OSError, sqlite3.Error, ValueError):
+        return (
+            "Scan cache",
+            "unreadable or incompatible — check AGENT_BOM_SCAN_CACHE and file permissions; "
+            "preserve the file before repair, then rerun `agent-bom doctor --offline`",
+            "warn",
+        )
+    if entry_count == 0:
+        return ("Scan cache", f"exists but empty ({size_kb} KB) — run a scan to populate", "info")
+    return ("Scan cache", f"readable ({size_kb} KB, {entry_count} cached entries); write access not assessed", "ok")
+
+
+def _network_check(offline: bool) -> tuple[str, str, str]:
+    """Probe OSV only when connections are explicitly allowed by the mode."""
+    if offline:
+        return ("Network", "not assessed (--offline)", "info")
+    else:
+        # Network — OSV API
+        try:
+            import json
+            import urllib.request
+
+            request = urllib.request.Request(  # nosec B310 — hardcoded HTTPS URL
+                "https://api.osv.dev/v1/query",
+                data=json.dumps({"package": {"name": "jinja2", "ecosystem": "PyPI"}, "version": "3.1.4"}).encode(),
+                headers={"Content-Type": "application/json", "User-Agent": "agent-bom-doctor"},
+                method="POST",
+            )
+            urllib.request.urlopen(request, timeout=5)  # nosec B310 — hardcoded HTTPS URL
+            return ("Network", "api.osv.dev reachable", "ok")
+        except Exception:
+            return ("Network", "api.osv.dev unreachable", "warn")
+
+
+def _postgres_checks(offline: bool) -> tuple[list[tuple[str, str, str]], dict[str, object] | None]:
+    """Keep offline diagnostics separate from a configured database probe."""
+    postgres_checks: list[tuple[str, str, str]] = []
+    postgres_payload: dict[str, object] | None = None
+    postgres_url = env_raw("AGENT_BOM_POSTGRES_URL", "")
+    database_url = env_raw("AGENT_BOM_DB", "")
+    postgres_configured = bool(postgres_url or database_url.startswith(("postgres://", "postgresql://")))
+    if offline:
+        postgres_payload = {"status": "not_assessed", "evidence": "offline", "configured": postgres_configured}
+        postgres_checks.append(("Connection", "not assessed (--offline)", "info"))
+    elif postgres_configured:
+        from agent_bom.storage.postgres_capabilities import probe_postgres_portability
+
+        probe = probe_postgres_portability()
+        postgres_payload = probe.to_dict()
+        probe_status = "ok" if probe.status == "ready" else "warn"
+        postgres_checks.extend(
+            [
+                ("Provider", probe.provider, probe_status),
+                ("Evidence", probe.evidence, "ok" if probe.evidence == "controlled_verified" else "info"),
+                ("Contract", probe.contract, "ok"),
+                ("Server", probe.server_version or "unavailable", probe_status),
+                ("TLS", "active" if probe.tls else "inactive or unavailable", probe_status),
+                (
+                    "Runtime role",
+                    "RLS-safe" if probe.runtime_role_rls_safe else "unsafe or unavailable",
+                    probe_status,
+                ),
+                (
+                    "Migrations",
+                    "present" if probe.alembic_schema_present and probe.control_plane_schema_present else "missing or unavailable",
+                    probe_status,
+                ),
+                (
+                    "Maintenance role",
+                    "configured" if probe.maintenance_role_configured else "not configured",
+                    "ok" if probe.maintenance_role_configured else "warn",
+                ),
+            ]
+        )
+
+    return postgres_checks, postgres_payload

@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
+from agent_bom.api.api_key_record import TenantNotProvisionedError
 from agent_bom.api.auth import ApiKey, Role, verify_api_key
-from agent_bom.api.exception_store import ExceptionStatus, VulnException
+from agent_bom.api.exception_store import (
+    ExceptionStatus,
+    VulnException,
+    decode_iac_resource,
+    encode_iac_resource,
+    exception_record_for_tenant,
+    exception_write_tenant,
+)
+from agent_bom.api.postgres_tenant_upsert import write_tenant_row
 from agent_bom.api.storage_schema import ensure_postgres_schema_version
+from agent_bom.core.tenancy import require_explicit_tenant_id
 
 from .postgres_common import (
     Connection,
@@ -30,31 +41,23 @@ _INSERT_API_KEY_SQL = """INSERT INTO api_keys
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
 """
 
-_UPSERT_API_KEY_SQL = """INSERT INTO api_keys
-    (
-      key_id, key_hash, key_salt, key_prefix, name, role, team_id, scopes,
-      created_at, expires_at, revoked_at, rotation_overlap_until, replacement_key_id,
-      scim_subject_id, owner, principal_id, revoked
-    )
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-    ON CONFLICT (key_id) DO UPDATE SET
-      key_hash = EXCLUDED.key_hash,
-      key_salt = EXCLUDED.key_salt,
-      key_prefix = EXCLUDED.key_prefix,
-      name = EXCLUDED.name,
-      role = EXCLUDED.role,
-      team_id = EXCLUDED.team_id,
-      scopes = EXCLUDED.scopes,
-      created_at = EXCLUDED.created_at,
-      expires_at = EXCLUDED.expires_at,
-      revoked_at = EXCLUDED.revoked_at,
-      rotation_overlap_until = EXCLUDED.rotation_overlap_until,
-      replacement_key_id = EXCLUDED.replacement_key_id,
-      scim_subject_id = EXCLUDED.scim_subject_id,
-      owner = EXCLUDED.owner,
-      principal_id = EXCLUDED.principal_id,
-      revoked = FALSE
-"""
+_API_KEY_UPDATE_COLUMNS = (
+    "key_hash",
+    "key_salt",
+    "key_prefix",
+    "name",
+    "role",
+    "scopes",
+    "created_at",
+    "expires_at",
+    "revoked_at",
+    "rotation_overlap_until",
+    "replacement_key_id",
+    "scim_subject_id",
+    "owner",
+    "principal_id",
+    "revoked",
+)
 
 
 class PostgresKeyStore:
@@ -182,35 +185,44 @@ class PostgresKeyStore:
             scim_subject_id=row[13] if len(row) > 13 else None,
             owner=row[14] if len(row) > 14 else None,
             principal_id=row[15] if len(row) > 15 else None,
+            last_used=row[16] if len(row) > 16 else None,
         )
 
     @staticmethod
-    def _insert_key(conn: Connection, key: ApiKey, *, update_existing: bool) -> None:
-        statement = _UPSERT_API_KEY_SQL if update_existing else _INSERT_API_KEY_SQL
-        conn.execute(
-            statement,
-            (
-                key.key_id,
-                key.key_hash,
-                key.key_salt,
-                key.key_prefix,
-                key.name,
-                key.role.value,
-                key.tenant_id,
-                json.dumps(key.scopes),
-                key.created_at,
-                key.expires_at,
-                key.revoked_at,
-                key.rotation_overlap_until,
-                key.replacement_key_id,
-                key.scim_subject_id,
-                key.owner,
-                key.principal_id,
-            ),
-        )
+    def _key_row(key: ApiKey) -> dict[str, object]:
+        return {
+            "key_id": key.key_id,
+            "key_hash": key.key_hash,
+            "key_salt": key.key_salt,
+            "key_prefix": key.key_prefix,
+            "name": key.name,
+            "role": key.role.value,
+            "team_id": key.tenant_id,
+            "scopes": json.dumps(key.scopes),
+            "created_at": key.created_at,
+            "expires_at": key.expires_at,
+            "revoked_at": key.revoked_at,
+            "rotation_overlap_until": key.rotation_overlap_until,
+            "replacement_key_id": key.replacement_key_id,
+            "scim_subject_id": key.scim_subject_id,
+            "owner": key.owner,
+            "principal_id": key.principal_id,
+            "revoked": False,
+        }
+
+    @classmethod
+    def _insert_key(cls, conn: Connection, key: ApiKey, *, update_existing: bool) -> None:
+        row = cls._key_row(key)
+        if not update_existing:
+            conn.execute(_INSERT_API_KEY_SQL, tuple(value for column, value in row.items() if column != "revoked"))
+            return
+        if not write_tenant_row(conn, table="api_keys", key="key_id", tenant="team_id", row=row, update=_API_KEY_UPDATE_COLUMNS):
+            raise ValueError("API key identity belongs to a different tenant")
 
     def add(self, key: ApiKey) -> None:
         with _tenant_connection(self._pool) as conn:
+            if not conn.execute("SELECT team_id FROM teams WHERE team_id = %s FOR KEY SHARE", (key.tenant_id,)).fetchone():
+                raise TenantNotProvisionedError("Tenant is not provisioned; create the tenant before issuing API keys")
             self._insert_key(conn, key, update_existing=True)
             conn.commit()
 
@@ -292,7 +304,7 @@ class PostgresKeyStore:
                 """SELECT
                        key_id, key_hash, key_salt, key_prefix, name, role, team_id, scopes,
                        created_at, expires_at, revoked_at, rotation_overlap_until, replacement_key_id,
-                       scim_subject_id, owner, principal_id
+                       scim_subject_id, owner, principal_id, last_used
                    FROM api_keys
                    WHERE key_id = %s""",
                 (key_id,),
@@ -304,7 +316,7 @@ class PostgresKeyStore:
             SELECT
                 key_id, key_hash, key_salt, key_prefix, name, role, team_id, scopes,
                 created_at, expires_at, revoked_at, rotation_overlap_until, replacement_key_id,
-                scim_subject_id, owner, principal_id
+                scim_subject_id, owner, principal_id, last_used
             FROM api_keys
             WHERE TRUE
         """
@@ -336,12 +348,16 @@ class PostgresKeyStore:
                     """SELECT
                            key_id, key_hash, key_salt, key_prefix, name, role, team_id, scopes,
                            created_at, expires_at, revoked_at, rotation_overlap_until, replacement_key_id,
-                           scim_subject_id, owner, principal_id
+                           scim_subject_id, owner, principal_id, last_used
                        FROM api_keys
                        WHERE key_prefix = %s""",
                     (prefix,),
                 ).fetchall()
-        return verify_api_key(raw_key, [self._row_to_key(row) for row in rows])
+                key = verify_api_key(raw_key, [self._row_to_key(row) for row in rows])
+                if key is not None:
+                    key.last_used = datetime.now(timezone.utc).isoformat()
+                    conn.execute("UPDATE api_keys SET last_used = %s WHERE key_id = %s", (key.last_used, key.key_id))
+                return key
 
     def has_keys(self) -> bool:
         with bypass_tenant_rls():
@@ -359,7 +375,7 @@ class PostgresExceptionStore:
 
     def _init_tables(self) -> None:
         with self._pool.connection() as conn:
-            if not ensure_postgres_schema_version(conn, "exceptions"):
+            if not ensure_postgres_schema_version(conn, "exceptions", version=4):
                 return
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS exceptions (
@@ -375,7 +391,12 @@ class PostgresExceptionStore:
                     expires_at TEXT NOT NULL DEFAULT '',
                     approved_at TEXT NOT NULL DEFAULT '',
                     revoked_at TEXT NOT NULL DEFAULT '',
-                    team_id TEXT NOT NULL DEFAULT 'default'
+                    team_id TEXT NOT NULL DEFAULT 'default',
+                    approval_version INTEGER NOT NULL DEFAULT 0,
+                    decided_by TEXT NOT NULL DEFAULT '',
+                    iac_rule_id TEXT NOT NULL DEFAULT '',
+                    iac_path TEXT NOT NULL DEFAULT '',
+                    iac_resource TEXT NOT NULL DEFAULT ''
                 )
             """)
             conn.execute("""
@@ -390,6 +411,11 @@ class PostgresExceptionStore:
                 END
                 $$;
             """)
+            conn.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS approval_version INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT ''")
+            conn.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_rule_id TEXT NOT NULL DEFAULT ''")
+            conn.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_path TEXT NOT NULL DEFAULT ''")
+            conn.execute("ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_resource TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_status ON exceptions(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_team ON exceptions(team_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_exc_vuln ON exceptions(vuln_id)")
@@ -415,97 +441,109 @@ class PostgresExceptionStore:
             approved_at=row[10],
             revoked_at=row[11],
             tenant_id=row[12],
+            approval_version=row[13],
+            decided_by=row[14],
+            iac_rule_id=row[15],
+            iac_path=row[16],
+            iac_resource=decode_iac_resource(row[17]),
         )
 
-    def put(self, exc: VulnException) -> None:
+    def put(self, exc: VulnException, *, tenant_id: str) -> None:
+        tenant = exception_write_tenant(exc, tenant_id)
         with _tenant_connection(self._pool) as conn:
-            conn.execute(
-                """INSERT INTO exceptions
-                   (exception_id, vuln_id, package_name, server_name, reason, requested_by, approved_by, status,
-                    created_at, expires_at, approved_at, revoked_at, team_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (exception_id) DO UPDATE SET
-                     vuln_id = EXCLUDED.vuln_id,
-                     package_name = EXCLUDED.package_name,
-                     server_name = EXCLUDED.server_name,
-                     reason = EXCLUDED.reason,
-                     requested_by = EXCLUDED.requested_by,
-                     approved_by = EXCLUDED.approved_by,
-                     status = EXCLUDED.status,
-                     created_at = EXCLUDED.created_at,
-                     expires_at = EXCLUDED.expires_at,
-                     approved_at = EXCLUDED.approved_at,
-                     revoked_at = EXCLUDED.revoked_at,
-                     team_id = EXCLUDED.team_id""",
-                (
-                    exc.exception_id,
-                    exc.vuln_id,
-                    exc.package_name,
-                    exc.server_name,
-                    exc.reason,
-                    exc.requested_by,
-                    exc.approved_by,
-                    exc.status.value,
-                    exc.created_at,
-                    exc.expires_at,
-                    exc.approved_at,
-                    exc.revoked_at,
-                    exc.tenant_id,
+            written = write_tenant_row(
+                conn,
+                table="exceptions",
+                key="exception_id",
+                tenant="team_id",
+                row={
+                    "exception_id": exc.exception_id,
+                    "vuln_id": exc.vuln_id,
+                    "package_name": exc.package_name,
+                    "server_name": exc.server_name,
+                    "reason": exc.reason,
+                    "requested_by": exc.requested_by,
+                    "approved_by": exc.approved_by,
+                    "status": exc.status.value,
+                    "created_at": exc.created_at,
+                    "expires_at": exc.expires_at,
+                    "approved_at": exc.approved_at,
+                    "revoked_at": exc.revoked_at,
+                    "team_id": tenant,
+                    "approval_version": exc.approval_version,
+                    "decided_by": exc.decided_by,
+                    "iac_rule_id": exc.iac_rule_id,
+                    "iac_path": exc.iac_path,
+                    "iac_resource": encode_iac_resource(exc.iac_resource),
+                },
+                update=(
+                    "vuln_id",
+                    "package_name",
+                    "server_name",
+                    "reason",
+                    "requested_by",
+                    "approved_by",
+                    "status",
+                    "created_at",
+                    "expires_at",
+                    "approved_at",
+                    "revoked_at",
+                    "approval_version",
+                    "decided_by",
+                    "iac_rule_id",
+                    "iac_path",
+                    "iac_resource",
                 ),
             )
             conn.commit()
+            if not written:
+                raise ValueError("Exception identity belongs to a different tenant")
 
-    def get(self, exception_id: str, tenant_id: str | None = None) -> VulnException | None:
+    def get(self, exception_id: str, *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
         with _tenant_connection(self._pool) as conn:
-            if tenant_id is None:
-                row = conn.execute(
-                    """SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, approved_by,
-                              status, created_at, expires_at, approved_at, revoked_at, team_id
-                       FROM exceptions
-                       WHERE exception_id = %s""",
-                    (exception_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, approved_by,
-                              status, created_at, expires_at, approved_at, revoked_at, team_id
-                       FROM exceptions
-                       WHERE exception_id = %s AND team_id = %s""",
-                    (exception_id, tenant_id),
-                ).fetchone()
-            return self._row_to_exception(row) if row else None
+            row = conn.execute(
+                """SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, approved_by,
+                          status, created_at, expires_at, approved_at, revoked_at, team_id, approval_version, decided_by,
+                          iac_rule_id, iac_path, iac_resource
+                   FROM exceptions
+                   WHERE exception_id = %s AND team_id = %s""",
+                (exception_id, tenant),
+            ).fetchone()
+            return exception_record_for_tenant(self._row_to_exception(row), tenant) if row else None
 
-    def delete(self, exception_id: str, tenant_id: str | None = None) -> bool:
+    def delete(self, exception_id: str, *, tenant_id: str) -> bool:
+        tenant = require_explicit_tenant_id(tenant_id)
         with _tenant_connection(self._pool) as conn:
-            if tenant_id is None:
-                cursor = conn.execute("DELETE FROM exceptions WHERE exception_id = %s", (exception_id,))
-            else:
-                cursor = conn.execute(
-                    "DELETE FROM exceptions WHERE exception_id = %s AND team_id = %s",
-                    (exception_id, tenant_id),
-                )
+            cursor = conn.execute(
+                "DELETE FROM exceptions WHERE exception_id = %s AND team_id = %s",
+                (exception_id, tenant),
+            )
             conn.commit()
             return bool(cursor.rowcount > 0)
 
-    def list_all(self, status: str | None = None, tenant_id: str = "default") -> list[VulnException]:
+    def list_all(self, status: str | None = None, *, tenant_id: str) -> list[VulnException]:
+        tenant = require_explicit_tenant_id(tenant_id)
         query = """
             SELECT exception_id, vuln_id, package_name, server_name, reason, requested_by, approved_by,
-                   status, created_at, expires_at, approved_at, revoked_at, team_id
+                   status, created_at, expires_at, approved_at, revoked_at, team_id, approval_version, decided_by,
+                          iac_rule_id, iac_path, iac_resource
             FROM exceptions
             WHERE team_id = %s
         """
-        params: list[object] = [tenant_id]
+        params: list[object] = [tenant]
         if status:
             query += " AND status = %s"
             params.append(status)
         query += " ORDER BY created_at DESC"
         with _tenant_connection(self._pool) as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
-            return [self._row_to_exception(row) for row in rows]
+            return [exception_record_for_tenant(self._row_to_exception(row), tenant) for row in rows]
 
-    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", tenant_id: str = "default") -> VulnException | None:
-        active = self.list_all(status="active", tenant_id=tenant_id)
-        approved = self.list_all(status="approved", tenant_id=tenant_id)
+    def find_matching(self, vuln_id: str, package_name: str, server_name: str = "", *, tenant_id: str) -> VulnException | None:
+        tenant = require_explicit_tenant_id(tenant_id)
+        active = self.list_all(status="active", tenant_id=tenant)
+        approved = self.list_all(status="approved", tenant_id=tenant)
         for exc in active + approved:
             if exc.matches(vuln_id, package_name, server_name):
                 return exc

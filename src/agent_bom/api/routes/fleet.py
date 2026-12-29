@@ -13,20 +13,28 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, TypeVar, cast
+from typing import Annotated, Any, TypeVar, cast
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
+from agent_bom.api import audit_log
+from agent_bom.api.current_graph import refuse_unpinned_read_while_seeding
+from agent_bom.api.fleet_counts import distinct_counts as _distinct_counts
+from agent_bom.api.fleet_stats import fleet_stats_payload
 from agent_bom.api.idempotency_store import IdempotencyConflictError, idempotency_request_fingerprint
-from agent_bom.api.mcp_observation_store import MCPObservation, merge_observations
+from agent_bom.api.mcp_observation_store import MCPObservation, agent_observation_id, merge_observations
 from agent_bom.api.models import FleetAgentUpdate, PushPayload, StateUpdate
+from agent_bom.api.read_models import FleetResponse, FleetStatsResponse, documented
+from agent_bom.api.read_models import runtime_estate_b as rt
 from agent_bom.api.stores import _get_fleet_store, _get_idempotency_store, _get_mcp_observation_store, _get_policy_store
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.api.tenant_quota import enforce_fleet_agents_quota, tenant_quota_guard
 from agent_bom.backpressure import BackpressureRejectedError, adaptive_backpressure
+from agent_bom.domain.mcp_model import server_dict_counts_as_mcp_server
 from agent_bom.mcp_blocklist import sanitize_security_intelligence_entry
 from agent_bom.rbac import require_authenticated_permission
 from agent_bom.security import sanitize_command_args, sanitize_error, sanitize_security_warnings, sanitize_text, sanitize_url
@@ -46,16 +54,17 @@ async def _store_call(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T
         async with adaptive_backpressure("graph"):
             return await asyncio.to_thread(fn, *args, **kwargs)
     except BackpressureRejectedError as exc:
-        raise HTTPException(
-            status_code=429,
-            detail=exc.to_dict(),
-            headers={"Retry-After": str(exc.retry_after_seconds)},
-        ) from exc
+        raise HTTPException(status_code=429, detail=exc.to_dict(), headers={"Retry-After": str(exc.retry_after_seconds)}) from exc
 
 
-def _quarantine_policy_name(agent_name: str) -> str:
-    """Deterministic gateway-policy name for an agent's quarantine deny rule."""
-    return f"Quarantine deny — {agent_name}"
+def _quarantine_policy_name(agent_id: str) -> str:
+    """Display label derived from the immutable containment subject."""
+    return f"Quarantine deny — {agent_id}"
+
+
+def _quarantine_policy_id(tenant_id: str, agent_id: str) -> str:
+    key = json.dumps(["agent-bom:fleet-quarantine:v1", tenant_id, agent_id], separators=(",", ":"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
 
 
 def _state_value(agent: Any) -> str:
@@ -109,7 +118,7 @@ def _request_header(request: Request, key: str) -> str:
     return str(headers.get(key, "") or "")
 
 
-@router.get("/fleet", tags=["fleet"])
+@router.get("/fleet", **documented(FleetResponse), tags=["fleet"])
 @router.get("/fleet/agents", tags=["fleet"], include_in_schema=False)
 async def list_fleet(
     request: Request,
@@ -118,7 +127,7 @@ async def list_fleet(
     min_trust: float | None = None,
     search: str | None = None,
     include_quarantined: bool = False,
-    limit: int = 50,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
     """List all agents in the fleet registry.
@@ -130,6 +139,7 @@ async def list_fleet(
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
     tenant_id = require_request_tenant_id(request)
+    refuse_unpinned_read_while_seeding("", tenant_id)
     min_trust_value = float(min_trust) if min_trust is not None else None
     search_value = (search or "").strip() or None
     store = _get_fleet_store()
@@ -170,35 +180,21 @@ async def list_fleet(
     }
 
 
-@router.get("/fleet/stats", tags=["fleet"])
+@router.get("/fleet/stats", **documented(FleetStatsResponse), tags=["fleet"])
 async def fleet_stats(request: Request) -> dict[str, Any]:
     """Fleet-wide statistics."""
     tenant_id = require_request_tenant_id(request)
+    refuse_unpinned_read_while_seeding("", tenant_id)
     agents = await _store_call(_get_fleet_store().list_by_tenant, tenant_id)
-    by_state: dict[str, int] = {}
-    by_env: dict[str, int] = {}
-    trust_scores: list[float] = []
-    for a in agents:
-        state_value = getattr(a.lifecycle_state, "value", str(a.lifecycle_state))
-        by_state[state_value] = by_state.get(state_value, 0) + 1
-        env = a.environment or "unset"
-        by_env[env] = by_env.get(env, 0) + 1
-        trust_scores.append(float(getattr(a, "trust_score", 0.0) or 0.0))
-    return {
-        "total": len(agents),
-        "by_state": by_state,
-        "by_environment": by_env,
-        "avg_trust_score": round(sum(trust_scores) / len(trust_scores), 1) if trust_scores else 0.0,
-        "low_trust_count": sum(1 for s in trust_scores if s < 50),
-    }
+    return fleet_stats_payload(agents)
 
 
-@router.get("/fleet/endpoints", tags=["fleet"])
+@router.get("/fleet/endpoints", **documented(rt.FleetEndpointsResponse), tags=["fleet"])
 async def list_fleet_endpoints(
     request: Request,
     search: str | None = None,
     completeness: str | None = None,
-    limit: int = 50,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
     """List latest privacy-safe workstation evidence, one row per endpoint."""
@@ -230,7 +226,7 @@ async def list_fleet_endpoints(
     }
 
 
-@router.get("/fleet/endpoints/{endpoint_id}", tags=["fleet"])
+@router.get("/fleet/endpoints/{endpoint_id}", **documented(rt.FleetEndpointDetailResponse), tags=["fleet"])
 async def get_fleet_endpoint(request: Request, endpoint_id: str) -> dict[str, Any]:
     """Return one tenant-scoped endpoint inventory summary."""
 
@@ -242,7 +238,7 @@ async def get_fleet_endpoint(request: Request, endpoint_id: str) -> dict[str, An
     return cast(dict[str, Any], endpoint.model_dump())
 
 
-@router.get("/fleet/{agent_id}", tags=["fleet"])
+@router.get("/fleet/{agent_id}", **documented(rt.FleetAgentDetailResponse), tags=["fleet"])
 async def get_fleet_agent(request: Request, agent_id: str) -> dict[str, Any]:
     """Get a single fleet agent with trust score breakdown."""
     tenant_id = require_request_tenant_id(request)
@@ -253,31 +249,22 @@ async def get_fleet_agent(request: Request, agent_id: str) -> dict[str, Any]:
 
 
 def _server_counts(agent: Any) -> tuple[int, int, int, int]:
-    server_count = len(agent.mcp_servers)
-    pkg_count = sum(len(s.packages) for s in agent.mcp_servers)
-    cred_count = sum(len(s.credential_names) for s in agent.mcp_servers)
-    vuln_count = sum(s.total_vulnerabilities for s in agent.mcp_servers)
-    return server_count, pkg_count, cred_count, vuln_count
+    return (agent.total_mcp_servers, *_distinct_counts(list(agent.mcp_servers)))
 
 
 def _payload_counts(agent: dict) -> tuple[int, int, int, int]:
-    servers = agent.get("mcp_servers", []) or []
-    server_count = len(servers)
-    pkg_count = 0
-    cred_count = 0
-    vuln_count = 0
-    for server in servers:
-        pkg_count += len(server.get("packages", []) or [])
-        cred_count += len(server.get("credential_names", []) or [])
-        vuln_count += int(server.get("total_vulnerabilities", 0) or 0)
-    return server_count, pkg_count, cred_count, vuln_count
+    servers = [server for server in agent.get("mcp_servers", []) or [] if isinstance(server, dict)]
+    server_count = sum(1 for server in servers if server_dict_counts_as_mcp_server(server))
+    return (server_count, *_distinct_counts(servers))
 
 
 def _payload_tags(agent: dict) -> list[str]:
     return sorted({str(tag).strip() for tag in list(agent.get("tags", []) or []) if str(tag).strip()})
 
 
-def _persist_payload_observations(tenant_id: str, agent: dict, *, last_discovery: str, last_synced: str) -> None:
+def _persist_payload_observations(
+    tenant_id: str, agent: dict, *, fleet_agent_id: str, agent_canonical_id: str, last_discovery: str, last_synced: str
+) -> None:
     store = _get_mcp_observation_store()
     agent_name = str(agent.get("name", "unknown-agent"))
     for idx, server in enumerate(agent.get("mcp_servers", []) or []):
@@ -296,7 +283,7 @@ def _persist_payload_observations(tenant_id: str, agent: dict, *, last_discovery
                 auth_mode = "local-stdio"
         transport = str(server.get("transport") or "")
         stable_id = str(server.get("stable_id") or f"{server_name}:{server.get('command', '')}")
-        observation_id = f"{agent_name}:{stable_id}"
+        observation_id = agent_observation_id(fleet_agent_id, stable_id)
         candidate = MCPObservation(
             tenant_id=tenant_id,
             observation_id=observation_id,
@@ -304,6 +291,8 @@ def _persist_payload_observations(tenant_id: str, agent: dict, *, last_discovery
             server_fingerprint=str(server.get("fingerprint") or stable_id),
             server_name=server_name,
             agent_name=agent_name,
+            agent_id=fleet_agent_id,
+            agent_canonical_id=agent_canonical_id,
             transport=transport,
             url=sanitize_url(server_url),
             auth_mode=auth_mode,
@@ -334,15 +323,13 @@ def _persist_payload_observations(tenant_id: str, agent: dict, *, last_discovery
 
 
 @router.post("/fleet/sync", tags=["fleet"])
-async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[str, Any]:
+def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[str, Any]:
     """Run discovery and sync results into the fleet registry.
 
     New agents -> state=DISCOVERED. Existing agents -> counts updated.
     Trust scores are recomputed for all synced agents.
     """
-    from agent_bom.api.audit_log import log_action
-    from agent_bom.api.fleet_store import FleetAgent, FleetLifecycleState, match_discovered_fleet_agent
-    from agent_bom.canonical_ids import canonical_agent_id
+    from agent_bom.api.fleet_store import FleetAgent, FleetLifecycleState, discovered_fleet_identity, match_discovered_fleet_agent
     from agent_bom.discovery import discover_all
     from agent_bom.fleet.trust_scoring import compute_trust_score
 
@@ -373,19 +360,37 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
     if body and body.agents:
         payload_agents = body.agents
         existing_agents = store.list_by_tenant(tenant_id)
-        existing_by_identity = {(agent.source_id or source_id or "server-discovery", agent.name): agent for agent in existing_agents}
-        existing_by_legacy_name = {agent.name: agent for agent in existing_agents if not agent.source_id}
-        incoming_keys = {
-            (
-                str(agent.get("source_id") or source_id or "server-discovery"),
-                str(agent.get("name", "unknown-agent")),
-            )
-            for agent in payload_agents
-        }
+
+        def payload_identity(agent: dict) -> str:
+            identity = agent.get("canonical_id")
+            if not isinstance(identity, str) or not identity or identity != identity.strip() or len(identity) > 512:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Each pushed agent requires a scoped canonical_id; names cannot establish identity. Use fleet sync from the CLI."
+                    ),
+                )
+            return identity
+
+        existing_by_identity: dict[str, list[FleetAgent]] = {}
+        for agent in existing_agents:
+            existing_by_identity.setdefault(agent.canonical_id, []).append(agent)
+        incoming_keys = {payload_identity(agent) for agent in payload_agents}
+        if len(incoming_keys) != len(payload_agents):
+            raise HTTPException(status_code=409, detail="Duplicate agent identities in fleet sync payload")
+        for payload_agent in payload_agents:
+            incoming_source = str(payload_agent.get("source_id") or source_id or "server-discovery")
+            for existing_agent in existing_by_identity.get(payload_identity(payload_agent), []):
+                if existing_agent.source_id and existing_agent.source_id != incoming_source:
+                    raise HTTPException(
+                        status_code=409, detail="Agent identity belongs to another source; use a source-scoped canonical_id"
+                    )
+        # Conflicting identities are not resolved by display name or list order.
+        if any(len(existing_by_identity.get(key, [])) > 1 for key in incoming_keys):
+            raise HTTPException(status_code=409, detail="Ambiguous fleet identity requires explicit reconciliation")
         new_identities = incoming_keys - set(existing_by_identity)
 
-        # Hold the per-tenant quota guard across the (check + insert
-        # loop) pair so concurrent fleet-sync POSTs serialise per
+        # Hold the per-tenant quota guard across the (check + insert loop) pair so concurrent fleet-sync POSTs serialise per
         # tenant — without this, two replicas can both pass the
         # enforce_fleet_agents_quota check and overshoot the quota by
         # `num_replicas` (audit-5 P1 fleet race fix).
@@ -397,13 +402,9 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
                 name = payload_agent.get("name", "unknown-agent")
                 payload_source_id = str(payload_agent.get("source_id") or source_id or "server-discovery")
                 payload_agent_type = str(payload_agent.get("agent_type", "unknown"))
-                payload_canonical_id = str(payload_agent.get("canonical_id") or "") or canonical_agent_id(
-                    payload_agent_type,
-                    str(name),
-                    source_id=payload_source_id,
-                )
-                identity_key = (payload_source_id, str(name))
-                existing = existing_by_identity.get(identity_key) or existing_by_legacy_name.get(str(name))
+                payload_canonical_id = payload_identity(payload_agent)
+                candidates = existing_by_identity.get(payload_canonical_id, [])
+                existing = candidates[0] if candidates else None
                 server_count, pkg_count, cred_count, vuln_count = _payload_counts(payload_agent)
                 score = float(payload_agent.get("trust_score", 0.0) or 0.0)
                 factors = dict(payload_agent.get("trust_factors", {}) or {})
@@ -422,6 +423,7 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
                     existing.trust_factors = factors
                     existing.last_discovery = now
                     existing.updated_at = now
+                    existing.name = str(name)
                     existing.config_path = ""
                     existing.agent_type = payload_agent_type or existing.agent_type
                     existing.source_id = payload_source_id or existing.source_id
@@ -461,25 +463,24 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
                         updated_at=now,
                     )
                     store.put(fleet_agent)
+                    existing_by_identity[payload_canonical_id] = [fleet_agent]
                     new_count += 1
-                _persist_payload_observations(tenant_id, payload_agent, last_discovery=now, last_synced=now)
+                _persist_payload_observations(
+                    tenant_id,
+                    payload_agent,
+                    fleet_agent_id=(existing if existing is not None else fleet_agent).agent_id,
+                    agent_canonical_id=payload_canonical_id,
+                    last_discovery=now,
+                    last_synced=now,
+                )
     else:
         discovered = discover_all()
         existing_agents = store.list_by_tenant(tenant_id)
         claimed_agent_ids: set[str] = set()
         matched_discovery: list[tuple[Any, FleetAgent | None]] = []
         for discovered_agent in discovered:
-            discovered_type = (
-                discovered_agent.agent_type.value if hasattr(discovered_agent.agent_type, "value") else str(discovered_agent.agent_type)
-            )
             match = match_discovered_fleet_agent(
-                existing_agents,
-                canonical_id=str(getattr(discovered_agent, "canonical_id", "") or ""),
-                agent_type=discovered_type,
-                name=discovered_agent.name,
-                config_path=discovered_agent.config_path or "",
-                previous_canonical_ids=list(getattr(discovered_agent, "previous_canonical_ids", []) or []),
-                claimed_agent_ids=claimed_agent_ids,
+                existing_agents, **discovered_fleet_identity(discovered_agent), claimed_agent_ids=claimed_agent_ids
             )
             if match is not None:
                 claimed_agent_ids.add(match.agent_id)
@@ -545,7 +546,7 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
         "updated": updated_count,
         "source_id": source_id,
     }
-    log_action(
+    audit_log.log_action(
         "fleet.sync",
         actor=actor,
         resource="fleet/sync",
@@ -568,9 +569,8 @@ async def sync_fleet(request: Request, body: PushPayload | None = None) -> dict[
 
 
 @router.put("/fleet/{agent_id}/state", tags=["fleet"])
-async def update_fleet_state(request: Request, agent_id: str, body: StateUpdate) -> dict[str, Any]:
+def update_fleet_state(request: Request, agent_id: str, body: StateUpdate) -> dict[str, Any]:
     """Update agent lifecycle state."""
-    from agent_bom.api.audit_log import log_action
     from agent_bom.api.fleet_store import FleetLifecycleState
 
     try:
@@ -588,7 +588,7 @@ async def update_fleet_state(request: Request, agent_id: str, body: StateUpdate)
         raise HTTPException(status_code=404, detail="Fleet agent not found")
     was_quarantined = agent.lifecycle_state == FleetLifecycleState.QUARANTINED
     store.update_state(agent_id, new_state, tenant_id=tenant_id)
-    log_action(
+    audit_log.log_action(
         "fleet.state_update",
         actor=actor,
         resource=f"fleet/{agent_id}",
@@ -597,33 +597,25 @@ async def update_fleet_state(request: Request, agent_id: str, body: StateUpdate)
     )
     result: dict[str, Any] = {"agent_id": agent_id, "lifecycle_state": new_state.value}
 
-    # Releasing an agent has to reverse containment, not just relabel it.
-    # Quarantine mints an enforce-mode deny-all policy; leaving the state
-    # without disabling it left the agent blocked forever on the control-plane
-    # policy path. Reuses _quarantine_policy_name so the two sides cannot drift.
+    # Release must also disable the matching deny policy.
     if was_quarantined and new_state != FleetLifecycleState.QUARANTINED:
-        disabled = _disable_quarantine_policy(agent.name, tenant_id=tenant_id, actor=actor)
+        disabled = _disable_quarantine_policy(agent.agent_id, tenant_id=tenant_id, actor=actor)
         if disabled is not None:
             result["gateway_policy"] = {"policy_id": disabled, "disabled": True}
     return result
 
 
-def _disable_quarantine_policy(agent_name: str, *, tenant_id: str, actor: str) -> str | None:
+def _disable_quarantine_policy(agent_id: str, *, tenant_id: str, actor: str) -> str | None:
     """Disable the agent's quarantine deny policy; return its id when one was found."""
-    from agent_bom.api.audit_log import log_action
 
     policy_store = _get_policy_store()
-    policy_name = _quarantine_policy_name(agent_name)
-    policy = next(
-        (p for p in policy_store.list_policies(tenant_id=tenant_id) if p.name == policy_name),
-        None,
-    )
+    policy = policy_store.get_policy(_quarantine_policy_id(tenant_id, agent_id), tenant_id=tenant_id)
     if policy is None or not policy.enabled:
         return None
     policy.enabled = False
     policy.updated_at = datetime.now(timezone.utc).isoformat()
     policy_store.put_policy(policy)
-    log_action(
+    audit_log.log_action(
         "gateway.policy_updated",
         actor=actor,
         resource=f"gateway-policy/{policy.policy_id}",
@@ -635,7 +627,7 @@ def _disable_quarantine_policy(agent_name: str, *, tenant_id: str, actor: str) -
 
 
 @router.post("/fleet/{agent_id}/quarantine", tags=["fleet"], dependencies=[_dep("policy_write")])
-async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, Any]:
+def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, Any]:
     """Quarantine an agent and fail closed with a gateway DENY policy for its identity.
 
     One click performs two containment actions:
@@ -645,16 +637,21 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
        agent's identity whose single rule denies every tool call
        (``block_tools=["*"]``).
 
-    The deny policy is scoped via ``bound_agents`` so only the quarantined
+    The deny policy binds the exact fleet ``agent_id`` through ``bound_agents``.
+    The caller must authenticate as this ID; names and canonical aliases are
+    never resolved for containment. Only the quarantined
     agent's traffic is blocked at the proxy / gateway relay — other agents are
     unaffected. The operation is idempotent (a second call re-enables the same
     policy rather than stacking duplicates) and both actions are audit-logged.
     Requires the ``policy_write`` permission because it mints a gateway
     enforcement policy.
     """
-    from agent_bom.api.audit_log import log_action
+    return apply_quarantine(request, agent_id)
+
+
+def apply_quarantine(request: Request, agent_id: str, *, reviewed_at: str | None = None) -> dict[str, Any]:
+    """A reviewed action must claim that revision before any policy write."""
     from agent_bom.api.fleet_store import FleetLifecycleState
-    from agent_bom.api.policy_store import GatewayPolicy, GatewayRule, PolicyMode
 
     tenant_id = require_request_tenant_id(request)
     actor = getattr(request.state, "api_key_name", "") or "system"
@@ -663,9 +660,12 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
     if agent is None:
         raise HTTPException(status_code=404, detail="Fleet agent not found")
 
-    # 1) Quarantine the fleet agent (fail-closed lifecycle state).
-    fleet_store.update_state(agent_id, FleetLifecycleState.QUARANTINED, tenant_id=tenant_id)
-    log_action(
+    if reviewed_at is not None:
+        if not fleet_store.quarantine_if_current(agent_id, tenant_id=tenant_id, updated_at=reviewed_at):
+            raise HTTPException(409, "Fleet revision changed. Review the current record.")
+    elif not fleet_store.update_state(agent_id, FleetLifecycleState.QUARANTINED, tenant_id=tenant_id):
+        raise HTTPException(409, "Fleet record unavailable.")
+    audit_log.log_action(
         "fleet.quarantine",
         actor=actor,
         resource=f"fleet/{agent_id}",
@@ -674,25 +674,28 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
         lifecycle_state=FleetLifecycleState.QUARANTINED.value,
     )
 
-    # 2) Create or re-enable a gateway DENY policy bound to this agent's identity.
+    return _install_quarantine_policy(agent, tenant_id=tenant_id, actor=actor)
+
+
+def _install_quarantine_policy(agent: Any, *, tenant_id: str, actor: str) -> dict[str, Any]:
+    """Bind the deny policy only after the fleet store accepts quarantine."""
+    from agent_bom.api.fleet_store import FleetLifecycleState
+    from agent_bom.api.policy_store import GatewayPolicy, GatewayRule, PolicyMode
+
     policy_store = _get_policy_store()
     now = datetime.now(timezone.utc).isoformat()
-    policy_name = _quarantine_policy_name(agent.name)
+    policy_name = _quarantine_policy_name(agent.agent_id)
     deny_rule = GatewayRule(
         id="quarantine-deny-all",
         action="block",
         block_tools=["*"],
         description=f"Quarantine: deny all tool calls for {agent.name}",
     )
-    existing = next(
-        (p for p in policy_store.list_policies(tenant_id=tenant_id) if p.name == policy_name),
-        None,
-    )
+    existing = policy_store.get_policy(_quarantine_policy_id(tenant_id, agent.agent_id), tenant_id=tenant_id)
     if existing is not None:
         existing.mode = PolicyMode.ENFORCE
         existing.rules = [deny_rule]
-        if agent.name not in (existing.bound_agents or []):
-            existing.bound_agents = [*(existing.bound_agents or []), agent.name]
+        existing.bound_agents = [agent.agent_id]
         existing.enabled = True
         existing.updated_at = now
         policy_store.put_policy(existing)
@@ -700,12 +703,12 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
         policy_action = "gateway.policy_updated"
     else:
         policy = GatewayPolicy(
-            policy_id=str(uuid.uuid4()),
+            policy_id=_quarantine_policy_id(tenant_id, agent.agent_id),
             name=policy_name,
             description=f"Auto-generated on fleet quarantine of {agent.name}. Denies all tool calls for this agent's identity.",
             mode=PolicyMode.ENFORCE,
             rules=[deny_rule],
-            bound_agents=[agent.name],
+            bound_agents=[agent.agent_id],
             enabled=True,
             created_at=now,
             updated_at=now,
@@ -714,7 +717,7 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
         policy_store.put_policy(policy)
         policy_action = "gateway.policy_created"
 
-    log_action(
+    audit_log.log_action(
         policy_action,
         actor=actor,
         resource=f"gateway-policy/{policy.policy_id}",
@@ -728,7 +731,7 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
     )
 
     return {
-        "agent_id": agent_id,
+        "agent_id": agent.agent_id,
         "lifecycle_state": FleetLifecycleState.QUARANTINED.value,
         "gateway_policy": {
             "policy_id": policy.policy_id,
@@ -742,9 +745,8 @@ async def quarantine_fleet_agent(request: Request, agent_id: str) -> dict[str, A
 
 
 @router.put("/fleet/{agent_id}", tags=["fleet"])
-async def update_fleet_agent(request: Request, agent_id: str, body: FleetAgentUpdate) -> dict[str, Any]:
+def update_fleet_agent(request: Request, agent_id: str, body: FleetAgentUpdate) -> dict[str, Any]:
     """Update agent metadata (owner, environment, tags, notes)."""
-    from agent_bom.api.audit_log import log_action
 
     store = _get_fleet_store()
     tenant_id = require_request_tenant_id(request)
@@ -762,7 +764,7 @@ async def update_fleet_agent(request: Request, agent_id: str, body: FleetAgentUp
         agent.notes = body.notes
     agent.updated_at = datetime.now(timezone.utc).isoformat()
     store.put(agent)
-    log_action(
+    audit_log.log_action(
         "fleet.agent_update",
         actor=actor,
         resource=f"fleet/{agent_id}",

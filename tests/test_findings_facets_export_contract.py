@@ -160,6 +160,38 @@ def test_unknown_findings_are_visible_and_filterable_as_unclassified() -> None:
     assert body["facets_approximate"] is False
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_domain_facet_declares_its_multi_label_basis(grouped: bool) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    job = ScanJob(job_id="facet-contract", tenant_id="default", created_at=now, request=ScanRequest())
+    job.status, job.completed_at = JobStatus.DONE, now
+    job.result = {
+        "findings": [
+            {"id": "repo", "finding_type": "CVE", "source": "SBOM", "cve_id": "CVE-2026-1000", "severity": "high"},
+            {"id": "image", "finding_type": "CVE", "source": "CONTAINER", "cve_id": "CVE-2026-1002", "severity": "high"},
+        ]
+    }
+    _get_store().put(job)
+    response = TestClient(app).get(
+        "/v1/findings",
+        params={
+            "finding_class": "vulnerability",
+            "severity": "high",
+            "include_facets": "true",
+            "window_days": 0,
+            "group_occurrences": str(grouped).lower(),
+        },
+        headers=_headers("default"),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 2
+    assert body["facets"]["domain"]["vuln"] == 2
+    assert body["facets"]["domain"]["aspm"] == 1
+    assert sum(body["facets"]["domain"].values()) > body["total"]
+    assert body["facet_metadata"]["domain"] == {"basis": "multi_label", "sums_to_total": False}
+
+
 def test_facets_exclude_only_their_own_active_dimension() -> None:
     tenant = "default"
     _seed_scan(tenant)
@@ -230,7 +262,7 @@ def test_operational_facets_cover_the_whole_query_not_only_the_returned_page(
         lambda _tenant_id: object(),
     )
     monkeypatch.setattr(
-        "agent_bom.api.routes.scan._finding_triage_state",
+        "agent_bom.api.finding_facets._finding_triage_state",
         lambda row, _index: {"decision": "affected", "assignee": "appsec"} if row.get("id") == "finding-outside-first-page" else None,
     )
 
@@ -347,7 +379,9 @@ def test_facet_deadline_starts_after_the_first_row_is_available(monkeypatch: pyt
         }
 
     monkeypatch.setattr("agent_bom.export.runner.iter_current_findings", _rows)
-    monkeypatch.setattr(scan_routes.time, "monotonic", lambda: clock["now"])
+    from agent_bom.api import finding_facets
+
+    monkeypatch.setattr(finding_facets.time, "monotonic", lambda: clock["now"])
 
     facets, total, metadata = scan_routes._finding_facets_bounded(
         "tenant-delayed-facets",
@@ -381,7 +415,7 @@ def test_partial_facet_walk_preserves_the_exact_list_total(
         "freshness": {},
     }
     monkeypatch.setattr(
-        "agent_bom.api.routes.scan._finding_facets_bounded",
+        "agent_bom.api.finding_page_read._finding_facets_bounded",
         lambda *_args, **_kwargs: (
             {
                 **empty_facets,
@@ -431,7 +465,6 @@ def test_findings_envelope_total_never_contradicts_the_severity_facet(
     still answers the histogram exactly, which is precisely the combination that
     used to emit an exact facet beside a truncated total.
     """
-    from agent_bom.api.routes import scan as scan_routes
 
     tenant = "tenant-facet-contradiction"
     store = InMemoryComplianceHubStore()
@@ -449,7 +482,7 @@ def test_findings_envelope_total_never_contradicts_the_severity_facet(
     store.add(tenant, rows)
     store.upsert_current_batch(tenant, rows, observed_at="2026-07-30T00:00:00Z", batch_id="contradiction", source="fixture")
     set_compliance_hub_store(store)
-    monkeypatch.setattr(scan_routes, "_FACET_SCAN_BUDGET", 3)
+    monkeypatch.setattr("agent_bom.api.finding_facets._FACET_SCAN_BUDGET", 3)
 
     response = TestClient(app).get(
         "/v1/findings?include_facets=true&window_days=0&severity=critical",

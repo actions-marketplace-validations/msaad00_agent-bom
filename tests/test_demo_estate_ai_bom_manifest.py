@@ -19,8 +19,8 @@ from collections import Counter
 import pytest
 
 
-@pytest.fixture()
-def seeded_stores(monkeypatch: pytest.MonkeyPatch, tmp_path):
+def _seed_fresh_stores(monkeypatch: pytest.MonkeyPatch, tmp_path) -> str:
+    """Seed into stores opened for this test, never ones another test left behind."""
     monkeypatch.setenv("AGENT_BOM_DEMO_ESTATE", "1")
     monkeypatch.setenv("AGENT_BOM_DB", str(tmp_path / "demo.db"))
     monkeypatch.setenv("AGENT_BOM_GRAPH_DB", str(tmp_path / "graph.db"))
@@ -29,9 +29,15 @@ def seeded_stores(monkeypatch: pytest.MonkeyPatch, tmp_path):
     from agent_bom.api import stores as api_stores
     from agent_bom.demo_estate.showcase_graph import SHOWCASE_TENANT, seed_showcase_fleet_and_runtime
 
-    api_stores._store = None
+    for name in ("_store", "_fleet_store", "_mcp_observation_store"):
+        monkeypatch.setattr(api_stores, name, None)
     seed_showcase_fleet_and_runtime(tenant_id=SHOWCASE_TENANT)
-    yield SHOWCASE_TENANT
+    return SHOWCASE_TENANT
+
+
+@pytest.fixture()
+def seeded_stores(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    yield _seed_fresh_stores(monkeypatch, tmp_path)
 
 
 def _manifest(tenant_id: str) -> dict:
@@ -101,3 +107,62 @@ def test_seeding_twice_does_not_duplicate_the_fleet(seeded_stores: str) -> None:
 
     assert result["seeded"] is False, result
     assert after == before, (before, after)
+
+
+def test_fleet_server_counts_and_observations_share_declared_links(seeded_stores):
+    from agent_bom.api.stores import _get_fleet_store, _get_mcp_observation_store
+    from agent_bom.demo_estate.enterprise_composition import build_demo_estate
+
+    estate = build_demo_estate(tenant_id=seeded_stores)
+    agents = [a for a in estate.assets if a.resource_type == "agent"]
+    servers = {a.asset_id for a in estate.assets if a.resource_type == "server"}
+    generated = [a for a in agents if a.tags.get("agent_role")]
+    assert generated and all(a.tags.get("uses_server") in servers for a in generated)
+    fleet = {a.agent_id: a for a in _get_fleet_store().list_by_tenant(seeded_stores)}
+    observations = {o.server_stable_id: o for o in _get_mcp_observation_store().list_by_tenant(seeded_stores)}
+    for agent in agents:
+        assert fleet[f"demo-fleet-{agent.asset_id}"].agent_type == agent.tags.get("agent_framework", "mcp-client")
+        target = agent.tags.get("uses_server")
+        assert fleet[f"demo-fleet-{agent.asset_id}"].server_count == int(target in servers)
+    for server in servers:
+        expected = sorted(a.display_name for a in agents if a.tags.get("uses_server") == server)
+        assert sorted(observations[server].source_agents) == expected
+        assert observations[server].agent_name == (expected[0] if expected else "")
+
+
+def test_old_demo_associations_are_repaired_once(seeded_stores):
+    from agent_bom.api.stores import _get_fleet_store
+    from agent_bom.demo_estate.showcase_graph import seed_showcase_fleet_and_runtime
+
+    store = _get_fleet_store()
+    old = next(a for a in store.list_by_tenant(seeded_stores) if a.agent_id.startswith("demo-fleet-"))
+    old.tags = [tag for tag in old.tags if tag != "demo-associations-v4"]
+    old.server_count = 999
+    store.put(old)
+    unrelated = old.model_copy(update={"agent_id": "customer-agent", "name": "Customer agent"})
+    store.put(unrelated)
+    assert seed_showcase_fleet_and_runtime(tenant_id=seeded_stores)["seeded"] is True
+    refreshed = next(a for a in store.list_by_tenant(seeded_stores) if a.agent_id == old.agent_id)
+    assert refreshed.server_count <= 1
+    assert next(a for a in store.list_by_tenant(seeded_stores) if a.agent_id == "customer-agent") == unrelated
+    assert seed_showcase_fleet_and_runtime(tenant_id=seeded_stores)["seeded"] is False
+
+
+def test_manifest_reads_only_the_seeded_stores(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Fleet and observation stores are process-wide; one left by an earlier test must not leak in."""
+    from agent_bom.api import stores as api_stores
+    from agent_bom.api.fleet_store import FleetAgent, InMemoryFleetStore
+    from agent_bom.api.mcp_observation_store import InMemoryMCPObservationStore, MCPObservation
+
+    leaked_fleet, leaked_observations = InMemoryFleetStore(), InMemoryMCPObservationStore()
+    leaked_fleet.put(FleetAgent(tenant_id="default", agent_id="leaked-agent", name="cursor", agent_type="cursor"))
+    leaked_observations.put(
+        MCPObservation(tenant_id="default", observation_id="leaked", server_stable_id="filesystem:", server_name="filesystem")
+    )
+    monkeypatch.setattr(api_stores, "_fleet_store", leaked_fleet)
+    monkeypatch.setattr(api_stores, "_mcp_observation_store", leaked_observations)
+
+    manifest = _manifest(_seed_fresh_stores(monkeypatch, tmp_path))
+
+    assert "filesystem" not in {server["name"] for server in manifest["mcp_servers"]}
+    assert "leaked-agent" not in {agent["id"] for agent in manifest["agents"]}

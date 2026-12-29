@@ -1,7 +1,6 @@
 """VEX (Vulnerability Exploitability eXchange) support.
 
-Provides VEX document generation, ingestion, and application to scan results.
-Supports OpenVEX JSON format (https://openvex.dev/).
+Generates, ingests and applies OpenVEX JSON documents (https://openvex.dev/).
 """
 
 from __future__ import annotations
@@ -14,9 +13,21 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from agent_bom.security import sanitize_text
+from agent_bom.core.vex_policy import (  # noqa: F401 - re-exported VEX policy API
+    VEX_SOURCE_DISCOVERED,
+    VEX_SOURCE_OPERATOR,
+    active_blast_radii,
+    apply_vex_suppression,
+    is_vex_suppressed,
+    product_matches,
+    vex_suppression_reason,
+)
+from agent_bom.domain.report_payloads import VexReportPayload
+from agent_bom.package_utils import package_purl
+from agent_bom.redaction.log_values import sanitize_log_value
 
 logger = logging.getLogger(__name__)
+__all__ = ["active_blast_radii", "is_vex_suppressed", "vex_suppression_reason"]  # fmt: skip
 
 if TYPE_CHECKING:
     from agent_bom.models import AIBOMReport
@@ -197,7 +208,7 @@ def _parse_cyclonedx_vex(data: dict) -> VexDocument:
         if just_raw:
             justification = _CDX_JUSTIFICATION_TO_VEX.get(str(just_raw).lower())
             if justification is None:
-                logger.warning("Unknown CycloneDX VEX justification value: %s", sanitize_text(just_raw, max_len=200))
+                logger.warning("Unknown CycloneDX VEX justification value: %s", sanitize_log_value(just_raw))
 
         products = [
             _extract_cdx_product_ref(aff.get("ref", "")) for aff in entry.get("affects", []) if isinstance(aff, dict) and aff.get("ref")
@@ -325,7 +336,7 @@ def _parse_csaf_vex(data: dict) -> VexDocument:
                 continue
             status = _CSAF_STATUS_TO_VEX.get(str(status_key).lower())
             if status is None:
-                logger.warning("Unknown CSAF product_status key: %s", sanitize_text(status_key, max_len=200))
+                logger.warning("Unknown CSAF product_status key: %s", sanitize_log_value(status_key))
                 continue
             justification = _csaf_justification(entry, product_ids)
             if status == VexStatus.NOT_AFFECTED and justification is None:
@@ -343,13 +354,7 @@ def _parse_csaf_vex(data: dict) -> VexDocument:
                 )
             )
 
-    metadata = {
-        "id": doc_id,
-        "author": author,
-        "timestamp": timestamp,
-        "version": tracking.get("version", 1),
-        "format": "csaf",
-    }
+    metadata = {"id": doc_id, "author": author, "timestamp": timestamp, "version": tracking.get("version", 1), "format": "csaf"}
     return VexDocument(statements=statements, metadata=metadata)
 
 
@@ -374,7 +379,7 @@ def _parse_openvex(data: dict) -> VexDocument:
             try:
                 justification = VexJustification(just_str)
             except ValueError:
-                logger.warning("Unknown VEX justification value: %s", sanitize_text(just_str, max_len=200))
+                logger.warning("Unknown VEX justification value: %s", sanitize_log_value(just_str))
 
         products = stmt_data.get("products", [])
         if isinstance(products, list) and products and isinstance(products[0], dict):
@@ -452,21 +457,15 @@ def generate_vex(report: "AIBOMReport", auto_triage: bool = False) -> VexDocumen
     - Everything else → UNDER_INVESTIGATION
     """
     statements = []
-    seen_vulns: set[str] = set()
 
     for br in report.blast_radii:
         vuln = br.vulnerability
-        if vuln.id in seen_vulns:
-            continue
-        seen_vulns.add(vuln.id)
-
         # Collect affected PURLs
-        products = []
-        if br.package:
-            products.append(br.package.purl or f"pkg:{br.package.ecosystem}/{br.package.name}@{br.package.version}")
+        pkg = br.package
+        products = [p for p in (pkg.purl or package_purl(pkg.name, pkg.version, pkg.ecosystem),) if p] if pkg else []
 
         # CWE-aware triage: use impact category and reachability
-        impact_cat = getattr(br, "impact_category", "code-execution")
+        impact_cat = getattr(br, "impact_category", "unknown")
         reachability = br.reachability
         attack_summary = getattr(br, "attack_vector_summary", None)
 
@@ -543,7 +542,25 @@ def generate_vex(report: "AIBOMReport", auto_triage: bool = False) -> VexDocumen
                 )
             )
 
-    return VexDocument(statements=statements)
+    # Only equivalent assessments may share a statement. CVE-only deduplication
+    # loses products and can hide an active version behind a suppressed one.
+    grouped: dict[tuple[str, ...], VexStatement] = {}
+    product_sets: dict[tuple[str, ...], set[str]] = {}
+    for statement in statements:
+        key = (
+            statement.vulnerability_id,
+            statement.status.value,
+            statement.justification.value if statement.justification else "",
+            statement.impact_statement or "",
+            statement.action_statement or "",
+        )
+        if key not in grouped:
+            grouped[key] = statement
+            product_sets[key] = set()
+        product_sets[key].update(statement.products)
+    for assessment_key, statement in grouped.items():
+        statement.products = sorted(product_sets[assessment_key])
+    return VexDocument(statements=[grouped[key] for key in sorted(grouped)])
 
 
 # ---------------------------------------------------------------------------
@@ -551,65 +568,50 @@ def generate_vex(report: "AIBOMReport", auto_triage: bool = False) -> VexDocumen
 # ---------------------------------------------------------------------------
 
 
-_VEX_SUPPRESSED_STATUSES = frozenset({VexStatus.NOT_AFFECTED.value, VexStatus.FIXED.value})
-
-
-def is_vex_suppressed(vuln) -> bool:
-    """Return True if a vulnerability is suppressed by VEX (not_affected or fixed)."""
-    return str(getattr(vuln, "vex_status", "") or "").lower() in _VEX_SUPPRESSED_STATUSES
-
-
-def active_blast_radii(blast_radii):
-    """Return findings active after VEX and approved-exception overlays."""
-
-    return [br for br in blast_radii if not br.suppressed and not is_vex_suppressed(br.vulnerability)]
-
-
-def apply_vex(report: "AIBOMReport", vex: VexDocument) -> int:
+def apply_vex(report: "AIBOMReport", vex: VexDocument, *, source: str = VEX_SOURCE_DISCOVERED) -> int:
     """Apply VEX statements to a report's vulnerabilities.
 
-    Sets vex_status and vex_justification on matching Vulnerability objects.
-    Vulnerabilities with status ``not_affected`` or ``fixed`` are considered
-    suppressed — they remain in the data model for audit but are excluded
-    from counts, exit codes, and severity-gate logic via :func:`is_vex_suppressed`.
-    Returns count of vulnerabilities updated.
+    Sets vex_status, vex_justification and vex_source on matching
+    Vulnerability objects. Statements naming products only match those
+    packages. With ``source="operator"`` (an explicit ``--vex`` file or API
+    ``vex`` field), ``not_affected``/``fixed`` statements suppress the finding:
+    it stays visible with its justification but leaves totals, risk and gates.
+    Discovered VEX is evidence only. Returns count of vulnerabilities updated.
     """
-    # Build lookup: vuln_id → statement
-    vex_map: dict[str, VexStatement] = {}
+    vex_map: dict[str, list[VexStatement]] = {}
     for stmt in vex.statements:
-        vex_map[stmt.vulnerability_id] = stmt
+        vex_map.setdefault(stmt.vulnerability_id, []).append(stmt)
+    document_id = str(vex.metadata.get("id") or "") or None
 
-    def _match_statement(vuln) -> VexStatement | None:
-        matched = vex_map.get(vuln.id)
-        if matched:
-            return matched
-        for alias in vuln.aliases or []:
-            matched = vex_map.get(alias)
-            if matched:
-                return matched
+    def _match_statement(vuln, package) -> VexStatement | None:
+        for key in (vuln.id, *(vuln.aliases or [])):
+            for stmt in vex_map.get(key, []):
+                if product_matches(stmt.products, package):
+                    return stmt
         return None
 
     def _apply_statement(vuln, stmt: VexStatement) -> None:
         vuln.vex_status = stmt.status.value
         vuln.vex_justification = stmt.justification.value if stmt.justification else None
+        vuln.vex_source = source
+        vuln.vex_statement_id = document_id
 
     count = 0
     for agent in report.agents:
         for server in agent.mcp_servers:
             for pkg in server.packages:
                 for vuln in pkg.vulnerabilities:
-                    matched_stmt = _match_statement(vuln)
+                    matched_stmt = _match_statement(vuln, pkg)
                     if matched_stmt:
                         _apply_statement(vuln, matched_stmt)
                         count += 1
 
     for br in report.blast_radii:
-        matched_stmt = _match_statement(br.vulnerability)
+        matched_stmt = _match_statement(br.vulnerability, br.package)
         if matched_stmt:
             _apply_statement(br.vulnerability, matched_stmt)
-        if is_vex_suppressed(br.vulnerability):
-            br.risk_score = 0.0
-            br.transitive_risk_score = 0.0
+        if source == VEX_SOURCE_OPERATOR:
+            apply_vex_suppression(br)
 
     return count
 
@@ -642,7 +644,7 @@ def export_openvex(doc: VexDocument) -> dict:
     }
 
 
-def to_serializable(doc: VexDocument) -> dict:
+def to_serializable(doc: VexDocument) -> VexReportPayload:
     """Convert VEX document to a simplified JSON-serializable dict."""
     return {
         "metadata": doc.metadata,

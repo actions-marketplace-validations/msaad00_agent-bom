@@ -29,6 +29,8 @@ from fastapi.responses import JSONResponse, Response
 
 from agent_bom.api.demo_refresh import demo_daily_evidence_dependency
 from agent_bom.api.models import EvaluateRequest, JobStatus, PolicyCreate, PolicyUpdate
+from agent_bom.api.read_models import GatewayPoliciesResponse, documented
+from agent_bom.api.read_models import runtime_estate_a as rt
 from agent_bom.api.stores import _get_firewall_decision_store, _get_policy_store, _get_store
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.gateway_upstreams import is_gateway_compatible_upstream_transport
@@ -167,8 +169,8 @@ def _firewall_string_list(value: Any, field_name: str) -> set[str]:
     return {role for role in value if role}
 
 
-@router.get("/gateway/policies", tags=["gateway"], dependencies=[_dep("policy_read")])
-async def list_gateway_policies(request: Request, enabled: bool | None = None, mode: str | None = None) -> Response:
+@router.get("/gateway/policies", **documented(GatewayPoliciesResponse), tags=["gateway"], dependencies=[_dep("policy_read")])
+def list_gateway_policies(request: Request, enabled: bool | None = None, mode: str | None = None) -> Response:
     """List all gateway policies."""
     tenant_id = require_request_tenant_id(request)
     policies = _get_policy_store().list_policies(tenant_id=tenant_id)
@@ -186,7 +188,7 @@ async def list_gateway_policies(request: Request, enabled: bool | None = None, m
 
 
 @router.post("/gateway/policies", tags=["gateway"], status_code=201, dependencies=[_dep("policy_write")])
-async def create_gateway_policy(body: PolicyCreate, request: Request) -> dict[str, Any]:
+def create_gateway_policy(body: PolicyCreate, request: Request) -> dict[str, Any]:
     """Create a new gateway policy."""
     from agent_bom.api.audit_log import log_action
     from agent_bom.api.policy_store import GatewayPolicy, GatewayRule, PolicyMode
@@ -230,8 +232,10 @@ async def create_gateway_policy(body: PolicyCreate, request: Request) -> dict[st
     return policy.model_dump()
 
 
-@router.get("/gateway/policies/{policy_id}", tags=["gateway"], dependencies=[_dep("policy_read")])
-async def get_gateway_policy(policy_id: str, request: Request) -> dict[str, Any]:
+@router.get(
+    "/gateway/policies/{policy_id}", **documented(rt.GatewayPolicyDetailResponse), tags=["gateway"], dependencies=[_dep("policy_read")]
+)
+def get_gateway_policy(policy_id: str, request: Request) -> dict[str, Any]:
     """Get a gateway policy by ID."""
     tenant_id = require_request_tenant_id(request)
     policy = _get_policy_store().get_policy(policy_id, tenant_id=tenant_id)
@@ -241,7 +245,7 @@ async def get_gateway_policy(policy_id: str, request: Request) -> dict[str, Any]
 
 
 @router.put("/gateway/policies/{policy_id}", tags=["gateway"], dependencies=[_dep("policy_write")])
-async def update_gateway_policy(policy_id: str, body: PolicyUpdate, request: Request) -> dict[str, Any]:
+def update_gateway_policy(policy_id: str, body: PolicyUpdate, request: Request) -> dict[str, Any]:
     """Update an existing gateway policy."""
     from agent_bom.api.audit_log import log_action
     from agent_bom.api.policy_store import GatewayRule, PolicyMode
@@ -290,7 +294,7 @@ async def update_gateway_policy(policy_id: str, body: PolicyUpdate, request: Req
 
 
 @router.delete("/gateway/policies/{policy_id}", tags=["gateway"], dependencies=[_dep("policy_write")])
-async def delete_gateway_policy(policy_id: str, request: Request) -> dict[str, Any]:
+def delete_gateway_policy(policy_id: str, request: Request) -> dict[str, Any]:
     """Delete a gateway policy."""
     tenant_id = require_request_tenant_id(request)
     store = _get_policy_store()
@@ -315,7 +319,7 @@ async def delete_gateway_policy(policy_id: str, request: Request) -> dict[str, A
 
 
 @router.post("/gateway/evaluate", tags=["gateway"], dependencies=[_dep("policy_read")])
-async def evaluate_gateway(body: EvaluateRequest, request: Request) -> dict[str, Any]:
+def evaluate_gateway(body: EvaluateRequest, request: Request) -> dict[str, Any]:
     """Evaluate gateway policies against a tool call and audit-log every decision.
 
     The audit row is written for both ``allow`` and ``deny`` outcomes so that
@@ -390,8 +394,7 @@ async def evaluate_gateway(body: EvaluateRequest, request: Request) -> dict[str,
             )
         )
     except Exception as exc:  # noqa: BLE001
-        # Audit write failures must not break the evaluation response — they
-        # surface in server logs instead.
+        # Audit write failures must not break the evaluation response — they surface in server logs instead.
         logging.getLogger(__name__).warning("gateway audit write failed: %s", exc)
 
     return {
@@ -410,8 +413,8 @@ async def evaluate_gateway(body: EvaluateRequest, request: Request) -> dict[str,
     }
 
 
-@router.get("/gateway/audit", tags=["gateway"], dependencies=[_dep("audit_read")])
-async def list_gateway_audit(
+@router.get("/gateway/audit", **documented(rt.GatewayAuditResponse), tags=["gateway"], dependencies=[_dep("audit_read")])
+def list_gateway_audit(
     request: Request,
     policy_id: str | None = None,
     agent_name: str | None = None,
@@ -419,17 +422,13 @@ async def list_gateway_audit(
 ) -> dict[str, Any]:
     """Query the gateway policy audit log."""
     tenant_id = require_request_tenant_id(request)
-    entries = _get_policy_store().list_audit_entries(
-        policy_id=policy_id,
-        agent_name=agent_name,
-        limit=limit,
-        tenant_id=tenant_id,
-    )
+    entries = _get_policy_store().list_audit_entries(policy_id=policy_id, agent_name=agent_name, limit=limit, tenant_id=tenant_id)
     return {"entries": [e.model_dump() for e in entries], "count": len(entries)}
 
 
 @router.get(
     "/gateway/upstreams/discovered",
+    **documented(rt.GatewayDiscoveredUpstreamsResponse),
     tags=["gateway"],
     dependencies=[cast(Any, require_authenticated_permission("read"))],
 )
@@ -548,8 +547,8 @@ def _build_discovered_upstreams(tenant_id: str) -> dict:
     }
 
 
-@router.get("/gateway/stats", tags=["gateway"], dependencies=[_dep("audit_read")])
-async def gateway_stats(request: Request) -> dict[str, Any]:
+@router.get("/gateway/stats", **documented(rt.GatewayStatsResponse), tags=["gateway"], dependencies=[_dep("audit_read")])
+def gateway_stats(request: Request) -> dict[str, Any]:
     """Gateway-wide statistics."""
     from agent_bom.gateway import summarize_gateway_policies
 
@@ -650,8 +649,8 @@ async def firewall_check(request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/firewall/stats", tags=["gateway"], dependencies=[_dep("audit_read")])
-async def firewall_stats(request: Request) -> dict[str, Any]:
+@router.get("/firewall/stats", **documented(rt.FirewallStatsResponse), tags=["gateway"], dependencies=[_dep("audit_read")])
+def firewall_stats(request: Request) -> dict[str, Any]:
     """Aggregated inter-agent firewall decisions for the runtime-tab overlay.
 
     Returns counters (total / allow / warn / deny), the top decision pairs by

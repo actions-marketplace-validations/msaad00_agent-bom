@@ -119,7 +119,7 @@ def _record(
         provider=provider,
         display_name="prod-readonly",
         role_ref="arn:aws:iam::123456789012:role/agent-bom-readonly",
-        external_id_encrypted=connection_crypto.encrypt_secret("super-secret-external-id"),
+        external_id_encrypted=connection_crypto.encrypt_secret("super-secret-external-id", tenant_id="tenant-test", record_id="row-test"),
         regions=["us-east-1"],
         status=status,
         created_at="2026-06-26T00:00:00+00:00",
@@ -172,7 +172,7 @@ def _install_scan_mocks(
     tick can mix a rejected and an accepted handoff. Provider execution belongs
     to the scan worker and is intentionally outside these scheduler tests.
     """
-    from agent_bom.api.routes import cloud_connections
+    from agent_bom.api import connection_scan_worker as cloud_connections
 
     calls: dict[str, Any] = {"queued_ids": [], "queue_tenants": []}
 
@@ -265,13 +265,13 @@ def test_claim_prevents_double_run_sqlite(tmp_path: Any) -> None:
 def test_claim_due_connections_claims_all_providers() -> None:
     store = InMemoryConnectionStore()
     now = _now()
-    records = [_record(provider=p, last_scan_at=None) for p in ("aws", "azure", "gcp", "snowflake")]
+    records = [_record(provider=p, last_scan_at=None) for p in ("aws", "azure", "gcp", "snowflake", "databricks")]
     for record in records:
         store.put(record)
 
     claimed = claim_due_connections(store, now)
     # Every supported provider is broker-enabled and therefore claimed.
-    assert {r.provider for r in claimed} == {"aws", "azure", "gcp", "snowflake"}
+    assert {r.provider for r in claimed} == {"aws", "azure", "gcp", "snowflake", "databricks"}
 
 
 # --------------------------------------------------------------------------- #
@@ -565,13 +565,14 @@ async def test_drain_continuous_events_survives_a_raising_drain_task(
 
 
 @pytest.mark.asyncio
-async def test_run_once_queues_non_aws_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["gcp", "databricks"])
+async def test_run_once_queues_non_aws_provider(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     """The scheduler admits non-AWS providers to the same durable queue."""
     calls = _install_scan_mocks(monkeypatch)
 
     store = InMemoryConnectionStore()
     set_connection_store(store)
-    gcp = _record(provider="gcp", scan_interval_minutes=60, last_scan_at=None)
+    gcp = _record(provider=provider, scan_interval_minutes=60, last_scan_at=None)
     store.put(gcp)
 
     count = await run_due_scans_once(store, _now())
@@ -711,7 +712,6 @@ async def test_drain_continuous_events_parallel_under_semaphore(
 ) -> None:
     """Multiple continuous connections drain via concurrent to_thread, not a serial loop."""
     import threading
-    import time
 
     os.environ["AGENT_BOM_CONNECTIONS_SCHEDULER"] = "1"
     os.environ["AGENT_BOM_AWS_EVENT_QUEUE_URL"] = "https://sqs.example/queue"
@@ -720,6 +720,9 @@ async def test_drain_continuous_events_parallel_under_semaphore(
     in_flight = 0
     max_in_flight = 0
     wait_kwargs: list[int | None] = []
+    # Every consume blocks until all four are in flight at once: a serial drain
+    # can never release the barrier and fails on its timeout instead of a clock.
+    all_in_flight = threading.Barrier(4, timeout=10)
 
     def _fake_consume(record: CloudConnectionRecord, **kwargs: Any) -> dict[str, Any]:
         nonlocal in_flight, max_in_flight
@@ -727,7 +730,10 @@ async def test_drain_continuous_events_parallel_under_semaphore(
         with lock:
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
-        time.sleep(0.08)
+        try:
+            all_in_flight.wait()
+        except threading.BrokenBarrierError:
+            return {"status": "error", "processed": 0}
         with lock:
             in_flight -= 1
         return {"status": "ok", "processed": 0}
@@ -739,14 +745,11 @@ async def test_drain_continuous_events_parallel_under_semaphore(
     for _ in range(4):
         store.put(_record(scan_mode=SCAN_MODE_CONTINUOUS, last_scan_at=_now().isoformat()))
 
-    started = time.monotonic()
     count = await drain_continuous_events(store, max_concurrency=4)
-    elapsed = time.monotonic() - started
 
+    assert not all_in_flight.broken, "drain looked serial: the four consumes never overlapped"
     assert count == 4
-    assert max_in_flight >= 2, f"expected overlapping consumes, max_in_flight={max_in_flight}"
-    # Serial 4×0.08s ≈ 0.32s; parallel under concurrency 4 should finish closer to one sleep.
-    assert elapsed < 0.28, f"drain looked serial (elapsed={elapsed:.3f}s)"
+    assert max_in_flight == 4
     assert wait_kwargs == [0, 0, 0, 0], "scheduler path must shorten SQS WaitTimeSeconds"
 
 
@@ -755,7 +758,6 @@ async def test_drain_continuous_events_respects_max_concurrency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
-    import time
 
     os.environ["AGENT_BOM_CONNECTIONS_SCHEDULER"] = "1"
     os.environ["AGENT_BOM_AWS_EVENT_QUEUE_URL"] = "https://sqs.example/queue"
@@ -763,13 +765,15 @@ async def test_drain_continuous_events_respects_max_concurrency(
     lock = threading.Lock()
     in_flight = 0
     max_in_flight = 0
+    # Consumes meet in pairs, so the cap is reached without relying on a sleep window.
+    pair = threading.Barrier(2, timeout=10)
 
     def _fake_consume(record: CloudConnectionRecord, **kwargs: Any) -> dict[str, Any]:
         nonlocal in_flight, max_in_flight
         with lock:
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
-        time.sleep(0.05)
+        pair.wait()
         with lock:
             in_flight -= 1
         return {"status": "ok"}

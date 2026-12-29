@@ -147,10 +147,10 @@ def generate_estate(*, agents: int, seed: int, vulnerable_package_rate: float) -
                             "package_version": packages[-1]["version"],
                             "fixed_version": f"{packages[-1]['version']}.1",
                             "affected_agents": [agent_name],
-                            "affected_servers": [{"name": server_name}],
+                            "affected_servers": [server_name],
                             "exposed_tools": [f"{server_name}-tool-{i:02d}" for i in range(min(tool_count, 4))],
                             "exposed_credentials": [f"{agent_name.upper().replace('-', '_')}_TOKEN"] if agent_idx % 9 == 0 else [],
-                            "owasp_tags": ["LLM05", "LLM06"],
+                            "owasp_tags": ["LLM03", "LLM02"],
                             "soc2_tags": ["CC6.1"],
                         }
                     )
@@ -180,7 +180,8 @@ def generate_estate(*, agents: int, seed: int, vulnerable_package_rate: float) -
 
     report = {
         "scan_id": f"graph-benchmark-estate-{agents}-{seed}",
-        "generated_at": "2026-05-13T00:00:00Z",
+        # A fixed date ages past graph retention and the built graph is pruned.
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "tool_version": "benchmark-scaffold",
         "scan_sources": sorted(source for source, count in source_counts.items() if count),
         "agents": report_agents,

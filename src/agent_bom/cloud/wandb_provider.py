@@ -9,17 +9,15 @@ Authentication uses WANDB_API_KEY env var or --wandb-api-key flag.
 
 from __future__ import annotations
 
-import logging
 import os
 
 from agent_bom.discovery_envelope import RedactionStatus, ScanMode, attach_envelope_to_agents
-from agent_bom.models import Agent, AgentType, MCPServer, Package, TransportType
-from agent_bom.security import sanitize_text
+from agent_bom.models import Agent, AgentType, MCPServer, Package, ServerSurface, TransportType
 
 from .base import CloudDiscoveryError
+from .collection_errors import CollectionError, collection_warning
 from .normalization import build_cloud_origin, build_package_purl
-
-logger = logging.getLogger(__name__)
+from .wandb_errors import wandb_read_errors, wandb_read_status
 
 
 def discover(
@@ -62,16 +60,16 @@ def discover(
         run_agents, run_warns = _discover_runs(resolved_key, resolved_entity, project)
         agents.extend(run_agents)
         warnings.extend(run_warns)
-    except Exception as exc:
-        warnings.append(f"W&B run discovery error: {exc}")
+    except wandb_read_errors() as exc:
+        warnings.append(_collection_warning("runs", exc))
 
     # ── Artifacts ─────────────────────────────────────────────────────────
     try:
         art_agents, art_warns = _discover_artifacts(resolved_key, resolved_entity, project)
         agents.extend(art_agents)
         warnings.extend(art_warns)
-    except Exception as exc:
-        warnings.append(f"W&B artifact discovery error: {exc}")
+    except wandb_read_errors() as exc:
+        warnings.append(_collection_warning("artifacts", exc))
 
     # Per-run discovery envelope (#2083 PR B).
     scope: list[str] = []
@@ -106,36 +104,38 @@ def _discover_runs(
     agents: list[Agent] = []
     warnings: list[str] = []
 
+    def collect_project(api, project_name: str) -> None:
+        try:
+            for run in api.runs(f"{entity}/{project_name}", per_page=50):
+                try:
+                    agent = _run_to_agent(run, entity, project_name)
+                    if agent:
+                        agents.append(agent)
+                except wandb_read_errors() as exc:
+                    warnings.append(_collection_warning("runs", exc))
+        except wandb_read_errors() as exc:
+            warnings.append(_collection_warning("runs", exc))
+
     try:
         api = wandb.Api(api_key=api_key)
-        project_path = f"{entity}/{project}" if project else entity
-
-        runs = api.runs(project_path, per_page=50) if project else []
-        if not project:
-            # Without a specific project, try listing projects first
-            try:
-                projects = api.projects(entity)
-                for proj in list(projects):
-                    proj_name = getattr(proj, "name", None)
-                    if proj_name:
-                        proj_runs = api.runs(f"{entity}/{proj_name}", per_page=50)
-                        for run in list(proj_runs):
-                            agent = _run_to_agent(run, entity, proj_name)
-                            if agent:
-                                agents.append(agent)
-            except Exception as exc:
-                warnings.append(f"Could not list W&B projects: {exc}")
-            return agents, warnings
-
-        for run in list(runs):
-            agent = _run_to_agent(run, entity, project)
-            if agent:
-                agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"Could not list W&B runs: {exc}")
+        if project:
+            collect_project(api, project)
+        else:
+            for proj in api.projects(entity):
+                proj_name = getattr(proj, "name", None)
+                if isinstance(proj_name, str) and proj_name:
+                    collect_project(api, proj_name)
+                else:
+                    warnings.append(_collection_warning("projects", ValueError("Invalid project record")))
+    except wandb_read_errors() as exc:
+        warnings.append(_collection_warning("runs" if project else "projects", exc))
 
     return agents, warnings
+
+
+def _collection_warning(resource: str, exc: Exception) -> str:
+    """Classify structured HTTP errors without copying SDK messages."""
+    return collection_warning("wandb", resource, CollectionError(wandb_read_status(exc))).replace(": ", ": Collection error. ", 1)
 
 
 def _run_to_agent(run, entity: str, project: str | None) -> Agent | None:
@@ -151,6 +151,7 @@ def _run_to_agent(run, entity: str, project: str | None) -> Agent | None:
         name=f"wandb-run:{run_name}",
         transport=TransportType.UNKNOWN,
         packages=packages,
+        surface=ServerSurface.AI_INVENTORY,
     )
 
     return Agent(
@@ -189,58 +190,76 @@ def _discover_artifacts(
     if not project:
         return agents, warnings
 
+    def collect_versions(collection, art_type: str) -> None:
+        try:
+            list_versions = getattr(collection, "artifacts", None)
+            if not callable(list_versions):
+                # W&B 0.16 exposes versions(); newer SDKs use artifacts().
+                list_versions = collection.versions
+            for artifact in list_versions():
+                try:
+                    agents.append(_artifact_to_agent(artifact, art_type, entity, project))
+                except wandb_read_errors() as exc:
+                    warnings.append(_collection_warning("artifacts", exc))
+        except wandb_read_errors() as exc:
+            warnings.append(_collection_warning("artifacts", exc))
+
+    def collect_type(artifact_type, art_type: str) -> None:
+        try:
+            for collection in artifact_type.collections():
+                collect_versions(collection, art_type)
+        except wandb_read_errors() as exc:
+            warnings.append(_collection_warning("artifact-collections", exc))
+
     try:
         api = wandb.Api(api_key=api_key)
-        artifact_types = ["model", "dataset"]
-
-        for art_type in artifact_types:
-            try:
-                artifacts = api.artifact_versions(
-                    type_name=art_type,
-                    name=f"{entity}/{project}",
-                )
-                for artifact in list(artifacts):
-                    art_name = getattr(artifact, "name", "unknown")
-                    art_version = getattr(artifact, "version", "latest")
-                    art_metadata = getattr(artifact, "metadata", {}) or {}
-
-                    packages = _extract_packages_from_metadata(art_metadata, {})
-
-                    server = MCPServer(
-                        name=f"wandb-{art_type}:{art_name}",
-                        transport=TransportType.UNKNOWN,
-                        packages=packages,
-                    )
-
-                    agent = Agent(
-                        name=f"wandb-{art_type}:{art_name}",
-                        agent_type=AgentType.CUSTOM,
-                        config_path=f"wandb://{entity}/{project}/artifacts/{art_type}/{art_name}",
-                        source=f"wandb-{art_type}",
-                        version=str(art_version),
-                        mcp_servers=[server],
-                        metadata={
-                            "cloud_origin": build_cloud_origin(
-                                provider="wandb",
-                                service="artifacts",
-                                resource_type=art_type,
-                                resource_id=art_name,
-                                resource_name=art_name,
-                                account_id=entity,
-                                project_id=project,
-                                raw_identity={"name": art_name, "version": art_version, "entity": entity, "project": project},
-                            )
-                        },
-                    )
-                    agents.append(agent)
-            except (ValueError, KeyError, AttributeError) as exc:
-                # Artifact type may not exist in this project
-                logger.debug("Could not list W&B artifacts of type %s: %s", art_type, sanitize_text(exc))
-
-    except Exception as exc:
-        warnings.append(f"Could not list W&B artifacts: {exc}")
+        for artifact_type in api.artifact_types(f"{entity}/{project}"):
+            art_type = getattr(artifact_type, "name", None)
+            if not isinstance(art_type, str) or not art_type:
+                warnings.append(_collection_warning("artifact-types", ValueError("Invalid artifact type")))
+            elif art_type in ("model", "dataset"):
+                collect_type(artifact_type, art_type)
+    except wandb_read_errors() as exc:
+        warnings.append(_collection_warning("artifact-types", exc))
 
     return agents, warnings
+
+
+def _artifact_to_agent(artifact, art_type: str, entity: str, project: str) -> Agent:
+    """Convert one artifact version without losing its provider identity."""
+    art_name = getattr(artifact, "name", "unknown")
+    art_version = getattr(artifact, "version", "latest")
+    art_metadata = getattr(artifact, "metadata", {}) or {}
+
+    packages = _extract_packages_from_metadata(art_metadata, {})
+
+    server = MCPServer(
+        name=f"wandb-{art_type}:{art_name}",
+        transport=TransportType.UNKNOWN,
+        packages=packages,
+        surface=ServerSurface.AI_INVENTORY,
+    )
+
+    return Agent(
+        name=f"wandb-{art_type}:{art_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"wandb://{entity}/{project}/artifacts/{art_type}/{art_name}",
+        source=f"wandb-{art_type}",
+        version=str(art_version),
+        mcp_servers=[server],
+        metadata={
+            "cloud_origin": build_cloud_origin(
+                provider="wandb",
+                service="artifacts",
+                resource_type=art_type,
+                resource_id=art_name,
+                resource_name=art_name,
+                account_id=entity,
+                project_id=project,
+                raw_identity={"name": art_name, "version": art_version, "entity": entity, "project": project},
+            )
+        },
+    )
 
 
 def _extract_packages_from_metadata(

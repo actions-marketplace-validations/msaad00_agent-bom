@@ -68,6 +68,12 @@ describe("scan-pipeline-progress", () => {
     expect(merged.get("scanning")?.status).toBe("done");
   });
 
+  it("preserves persisted completion when the last streamed event is still running", () => {
+    const done = parsePipelineStepsFromProgress([JSON.stringify({ type: "step", step_id: "output", status: "done", message: "Report ready" })]);
+    const running = parsePipelineStepsFromProgress([JSON.stringify({ type: "step", step_id: "output", status: "running", message: "Persisting graph" })]);
+    expect(mergePipelineSteps(done, running).get("output")?.message).toBe("Report ready");
+  });
+
   it("summarizes wall clock and per-step durations", () => {
     const steps = parsePipelineStepsFromProgress([
       JSON.stringify({
@@ -175,4 +181,15 @@ describe("scan-pipeline-progress", () => {
     expect(running.state).toBe("unavailable");
     expect(running.steps.size).toBe(0);
   });
+});
+
+
+it("counts skipped stages separately from completed work", () => {
+  const steps = parsePipelineStepsFromProgress([
+    JSON.stringify({ type: "step", step_id: "discovery", status: "done", message: "done" }),
+    JSON.stringify({ type: "step", step_id: "enrichment", status: "skipped", message: "not requested" }),
+  ]);
+  const summary = summarizePipeline(steps, { created_at: "2026-06-27T00:00:00Z", status: "done" });
+  expect(summary.completedSteps).toBe(1);
+  expect(summary.skippedSteps).toBe(1);
 });

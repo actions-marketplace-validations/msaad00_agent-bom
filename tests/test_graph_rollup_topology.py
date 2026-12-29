@@ -22,6 +22,10 @@ from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.rollup import cross_container_edges, drill_down, rollup_view
 from agent_bom.graph.types import EntityType, RelationshipType
 
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
+
 
 def _graph() -> UnifiedGraph:
     """Two accounts under one org, with a cross-account edge and internal noise."""
@@ -129,6 +133,7 @@ def test_rollup_reports_relationship_rows_cut_by_the_edge_cap() -> None:
         "returned": 400,
         "truncated": True,
         "source_truncated": False,
+        "connections_definition": "Each entry's connections count other returned entries it is linked to, before the row cap.",
         "reason": "rollup_edge_limit",
     }
 
@@ -150,3 +155,14 @@ def test_edges_referencing_absent_containers_are_dropped(missing: str) -> None:
     visible = ["acct-b"] if missing == "source" else ["acct-a"]
 
     assert cross_container_edges(graph, visible, children) == []
+
+
+def test_rollup_retains_mixed_directions_without_inventing_a_single_direction():
+    graph = _graph()
+    graph.add_edge(UnifiedEdge(source="wl-a", target="db-b", relationship=RelationshipType.SHARES_CRED, direction="bidirectional"))
+    children = {"acct-a": ["wl-a", "wl-a2"], "acct-b": ["db-b"]}
+    row = cross_container_edges(graph, ["acct-a", "acct-b"], children)[0]
+    assert row["count"] == 3
+    assert row["directions"] == ["bidirectional", "directed"]
+    assert row["relationship_counts"] == {"can_access": 2, "shares_cred": 1}
+    assert sum(row["relationship_counts"].values()) == row["count"]

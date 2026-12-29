@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -135,7 +136,6 @@ def test_revoke_preserves_owner_attribution(store):
 def test_legacy_identity_without_owner_deserializes_to_empty(store):
     # Backward-compat: a persisted row written before owner-binding lacks the
     # keys and must round-trip without error, defaulting owner to "".
-    import json
 
     from agent_bom.api.agent_identity_store import AgentIdentity
 
@@ -246,13 +246,13 @@ def test_jit_grant_is_time_bound_and_revocable(store):
     )
     assert store.active_jit_grant("t1", identity.identity_id, "read_file") is None
 
-    grant = approve_jit_grant(store, request.grant_id, ttl_seconds=300, approved_by="admin")
+    grant = approve_jit_grant(store, request.grant_id, ttl_seconds=300, approved_by="admin", tenant_id=request.tenant_id)
     assert grant is not None
     assert grant.status == "active"
     assert store.active_jit_grant("t1", identity.identity_id, "read_file").grant_id == grant.grant_id
 
     grant.expires_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-    store.put_jit_grant(grant)
+    store.put_jit_grant(grant, tenant_id=grant.tenant_id)
     assert store.active_jit_grant("t1", identity.identity_id, "read_file") is None
 
 
@@ -265,8 +265,8 @@ def test_jit_deny_and_revoke_remove_live_access(store):
         tenant_id=identity.tenant_id,
         tool_name="run_shell",
     )
-    assert deny_jit_grant(store, denied.grant_id, reason="too broad").status == "denied"
-    assert approve_jit_grant(store, denied.grant_id, ttl_seconds=300) is None
+    assert deny_jit_grant(store, denied.grant_id, reason="too broad", tenant_id=denied.tenant_id).status == "denied"
+    assert approve_jit_grant(store, denied.grant_id, ttl_seconds=300, tenant_id=denied.tenant_id) is None
 
     grant = issue_jit_grant(
         store,
@@ -277,7 +277,7 @@ def test_jit_deny_and_revoke_remove_live_access(store):
         ttl_seconds=300,
     )
     assert store.active_jit_grant("t1", identity.identity_id, "run_shell") is not None
-    assert revoke_jit_grant(store, grant.grant_id, reason="done").status == "revoked"
+    assert revoke_jit_grant(store, grant.grant_id, reason="done", tenant_id=grant.tenant_id).status == "revoked"
     assert store.active_jit_grant("t1", identity.identity_id, "run_shell") is None
 
 
@@ -415,7 +415,7 @@ def test_jit_grant_temporarily_allows_out_of_scope_tool(store):
     assert allowed.status_code == 200 and allowed.json()["result"] == {"ok": True}
     assert any(e.get("action") == "gateway.identity_jit_grant_used" and e.get("grant_id") == grant.grant_id for e in audit_events)
 
-    revoke_jit_grant(store, grant.grant_id)
+    revoke_jit_grant(store, grant.grant_id, tenant_id=grant.tenant_id)
     blocked = client.post("/mcp/filesystem", json=message)
     assert blocked.json().get("error", {}).get("code") == -32001, blocked.text
     assert blocked.json()["error"]["data"] == {"reason": "Identity scope blocked this tool", "policy_source": "identity_scope"}
@@ -468,7 +468,7 @@ def test_deny_policy_wins_over_require():
 def test_disabled_policy_is_ignored():
     store = InMemoryAgentIdentityStore()
     policy = create_conditional_policy(store, tenant_id="t1", name="prod-only", effect="require", allowed_environments=["prod"])
-    set_conditional_policy_status(store, policy.policy_id, status="disabled")
+    set_conditional_policy_status(store, policy.policy_id, tenant_id=policy.tenant_id, status="disabled")
     active = store.list_conditional_policies("t1")
     assert active == []
     allowed, _, _ = evaluate_conditional_access(store.list_conditional_policies("t1"), AccessContext(environment="dev"))
@@ -492,12 +492,13 @@ def test_conditional_access_blocks_at_gateway(store):
         audit_events.append(event)
 
     settings = GatewaySettings(
+        trusted_context_proxy_cidrs=("127.0.0.1/32",),
         registry=UpstreamRegistry([UpstreamConfig(name="filesystem", url="http://fs.local:8100")]),
         policy={},
         upstream_caller=ok_caller,
         audit_sink=audit_sink,
     )
-    client = TestClient(create_gateway_app(settings))
+    client = TestClient(create_gateway_app(settings), client=("127.0.0.1", 7777))
     message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_files", "arguments": {}}}
 
     blocked = client.post("/mcp/filesystem", json=message, headers={"x-agent-environment": "dev"})
@@ -792,6 +793,38 @@ async def test_mcp_identity_write_emits_lifecycle_audit_chain(store):
         assert any(e.actor == _AUTHENTICATED_OPERATOR for e in audit.list_entries(limit=100))
     finally:
         set_audit_log(InMemoryAuditLog())
+
+
+@pytest.mark.asyncio
+async def test_mcp_identity_write_supports_sync_handlers_without_blocking_event_loop() -> None:
+    from agent_bom.mcp_tools.identity import _run_write
+
+    caller_thread = threading.get_ident()
+    handler_threads: list[int] = []
+
+    async def _async_handler(_request):
+        return {"result": "async"}
+
+    def _sync_handler(_request):
+        handler_threads.append(threading.get_ident())
+        return {"result": "sync"}
+
+    common = {
+        "action": "agent_identity.issued",
+        "operator_role": "admin",
+        "operator_scopes": "identity:write",
+        "reason": "provision test identity",
+        "tenant_id": "tenant-a",
+        "resource": "identity/agent-a",
+        "_truncate_response": _passthrough,
+        "_authenticated_actor": _AUTHENTICATED_OPERATOR,
+    }
+    sync_result = json.loads(await _run_write(**common, handler=_sync_handler))
+    async_result = json.loads(await _run_write(**common, handler=_async_handler))
+
+    assert sync_result["result"] == "sync"
+    assert async_result["result"] == "async"
+    assert handler_threads and handler_threads[0] != caller_thread
 
 
 def test_upgrading_a_pre_agent_id_database_backfills_the_revocation_lookup(tmp_path) -> None:

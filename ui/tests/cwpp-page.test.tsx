@@ -9,7 +9,7 @@ const { apiMock, authState } = vi.hoisted(() => ({
     triggerSideScan: vi.fn(),
     getSideScan: vi.fn(),
   },
-  authState: { capabilities: ["scan.run"] as string[] },
+  authState: { role: "admin", capabilities: ["scan.run"] as string[] },
 }));
 
 vi.mock("next/link", () => ({
@@ -22,7 +22,7 @@ vi.mock("next/link", () => ({
 
 vi.mock("@/components/auth-provider", () => ({
   useAuthState: () => ({
-    session: { authenticated: true, tenant_id: "tenant-acme", role: "admin" },
+    session: { authenticated: true, tenant_id: "tenant-acme", role: authState.role },
     loading: false,
     error: null,
     refresh: vi.fn(),
@@ -65,6 +65,7 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  authState.role = "admin";
   authState.capabilities = ["scan.run"];
   apiMock.listSideScans.mockReset();
   apiMock.triggerSideScan.mockReset();
@@ -76,13 +77,13 @@ afterEach(() => {
 });
 
 describe("CWPP side-scan page", () => {
-  it("renders capabilities and honest credentialed_smoke=false note", async () => {
+  it("renders capabilities and an honest live execution boundary", async () => {
     apiMock.listSideScans.mockResolvedValue({ tenant_id: "tenant-acme", executions: [], capabilities: CAPABILITIES, credentialed_smoke: false });
     render(<CwppSideScanPage />);
     await waitFor(() => expect(screen.getByText("Executor capabilities")).toBeInTheDocument());
     expect(screen.getByText("azure-managed-disk")).toBeInTheDocument();
     expect(screen.getByText("gcp-persistent-disk")).toBeInTheDocument();
-    expect(screen.getByText(/credentialed_smoke=false/)).toBeInTheDocument();
+    expect(screen.getByText(/Live cloud execution is not yet verified/)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Run a side-scan" }).closest("form")).toHaveClass("min-w-0");
     expect(screen.getByRole("heading", { name: "Headless equivalent (CLI)" }).parentElement).toHaveClass("min-w-0");
   });
@@ -106,6 +107,40 @@ describe("CWPP side-scan page", () => {
     expect(within(table).getByText("Failed")).toBeInTheDocument();
     // Metadata-only counts appear in the table.
     expect(within(table).getAllByText("42").length).toBeGreaterThan(0);
+  });
+
+  it.each(["queued", "running", "failed", "disabled", "denied", "unavailable"])(
+    "does not turn an unevaluable %s execution into zero findings",
+    async (status) => {
+      apiMock.listSideScans.mockResolvedValue(responseWithExecutions([execution({
+        status,
+        counts: { package_count: 0, vulnerability_count: 0, secret_count: 0 },
+      })]));
+      render(<CwppSideScanPage />);
+      const row = await screen.findByTestId("cwpp-execution-row");
+      expect(within(row).getAllByText("Unavailable", { exact: true })).toHaveLength(status === "unavailable" ? 4 : 3);
+      expect(within(row).queryByText("0", { exact: true })).not.toBeInTheDocument();
+    },
+  );
+
+  it("preserves reported partial counts without inventing missing measurements", async () => {
+    apiMock.listSideScans.mockResolvedValue(responseWithExecutions([execution({
+      status: "partial", cleanup_status: "partial",
+      counts: { package_count: 12, vulnerability_count: 0 },
+    })]));
+    render(<CwppSideScanPage />);
+    const row = await screen.findByTestId("cwpp-execution-row");
+    expect(within(row).getByText("12", { exact: true })).toBeInTheDocument();
+    expect(within(row).getByText("0", { exact: true })).toBeInTheDocument();
+    expect(within(row).getByText("Unavailable", { exact: true })).toBeInTheDocument();
+    expect(within(row).getByText("Partial cleanup", { exact: true })).toBeInTheDocument();
+  });
+
+  it("does not synthesize completed measurements when the counts object is absent", async () => {
+    apiMock.listSideScans.mockResolvedValue(responseWithExecutions([execution({ counts: undefined })]));
+    render(<CwppSideScanPage />);
+    const row = await screen.findByTestId("cwpp-execution-row");
+    expect(within(row).getAllByText("Unavailable", { exact: true })).toHaveLength(3);
   });
 
   it("filters and paginates execution history", async () => {
@@ -221,6 +256,7 @@ describe("CWPP side-scan page", () => {
     render(<CwppSideScanPage />);
     await waitFor(() => expect(screen.getByText("Run a side-scan")).toBeInTheDocument());
 
+    fireEvent.change(screen.getByLabelText("Tenant connection ID"), { target: { value: "connection-a" } });
     fireEvent.change(screen.getByPlaceholderText("proj / SUB"), { target: { value: "proj-1" } });
     fireEvent.change(screen.getByPlaceholderText("projects/…/disks/os"), { target: { value: "projects/proj-1/zones/us-central1-a/disks/os" } });
     fireEvent.change(screen.getByPlaceholderText("us-central1-a"), { target: { value: "us-central1-a" } });
@@ -229,10 +265,24 @@ describe("CWPP side-scan page", () => {
     fireEvent.click(screen.getByRole("button", { name: /Run side-scan/i }));
     await waitFor(() => expect(apiMock.triggerSideScan).toHaveBeenCalledTimes(1));
     const body = apiMock.triggerSideScan.mock.calls[0]![0];
-    expect(body).toMatchObject({ provider: "gcp", account_id: "proj-1", collector_id: "collector-vm" });
+    expect(body).toMatchObject({ connection_id: "connection-a", provider: "gcp", account_id: "proj-1", collector_id: "collector-vm" });
     // No credential field is ever sent.
     expect(body).not.toHaveProperty("secret");
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/Scan complete/));
+  });
+
+  it.each(["partial", "not_started"])("does not report success while cleanup is %s", async (cleanup) => {
+    apiMock.listSideScans.mockResolvedValue(responseWithExecutions([]));
+    apiMock.triggerSideScan.mockResolvedValue({ status: "scan_complete", execution_id: "exec-newrun", execution: execution({ cleanup_status: cleanup }) });
+    render(<CwppSideScanPage />);
+    await screen.findByText("Run a side-scan");
+    for (const placeholder of ["Connection with side-scan permission", "proj / SUB", "projects/…/disks/os", "us-central1-a", "collector-vm"]) {
+      fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value: "scope" } });
+    }
+    fireEvent.click(screen.getByRole("button", { name: /Run side-scan/i }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Cleanup:");
+    expect(status).not.toHaveClass("text-emerald-500");
   });
 
   it("shows an honest disabled envelope when side-scan is off", async () => {
@@ -246,6 +296,7 @@ describe("CWPP side-scan page", () => {
     });
     render(<CwppSideScanPage />);
     await waitFor(() => expect(screen.getByText("Run a side-scan")).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText("Tenant connection ID"), { target: { value: "connection-a" } });
     fireEvent.change(screen.getByPlaceholderText("proj / SUB"), { target: { value: "proj-1" } });
     fireEvent.change(screen.getByPlaceholderText("projects/…/disks/os"), { target: { value: "d" } });
     fireEvent.change(screen.getByPlaceholderText("us-central1-a"), { target: { value: "z" } });
@@ -255,7 +306,8 @@ describe("CWPP side-scan page", () => {
   });
 
   it("disables the run button for non-admin roles", async () => {
-    authState.capabilities = [];
+    authState.role = "analyst";
+    authState.capabilities = ["scan.run"];
     apiMock.listSideScans.mockResolvedValue({ tenant_id: "tenant-acme", executions: [], capabilities: CAPABILITIES, credentialed_smoke: false });
     render(<CwppSideScanPage />);
     await waitFor(() => expect(screen.getByText("Admin role required to run.")).toBeInTheDocument());

@@ -8,12 +8,16 @@ from collections import defaultdict
 from typing import Any, Mapping
 
 from agent_bom.api.campaign_store import CampaignWorkflow
+from agent_bom.security import sanitize_text
+
+CAMPAIGN_FINDING_LIMIT = 50_000
 
 _SEVERITY_SCORE = {"critical": 9.0, "high": 7.0, "medium": 4.0, "low": 1.5, "info": 0.5}
 
 
 def _finding_id(row: Mapping[str, Any]) -> str:
-    return str(row.get("id") or row.get("canonical_id") or row.get("finding_id") or row.get("vulnerability_id") or "").strip()
+    identity = str(row.get("canonical_id") or row.get("finding_id") or row.get("id") or "").strip()
+    return "" if identity == str(row.get("vulnerability_id") or "").strip() else identity
 
 
 def _risk(row: Mapping[str, Any]) -> float:
@@ -24,7 +28,7 @@ def _risk(row: Mapping[str, Any]) -> float:
             if math.isfinite(parsed):
                 return round(min(10.0, max(0.0, parsed)), 1)
     except (TypeError, ValueError):
-        pass
+        pass  # unparseable input: fall back to the default below
     return _SEVERITY_SCORE.get(str(row.get("severity") or "").lower(), 0.5)
 
 
@@ -122,7 +126,7 @@ def derive_campaigns(
     tenant_id: str,
     workflow_by_id: Mapping[str, CampaignWorkflow],
     window_days: int = 90,
-    finding_limit: int = 1000,
+    finding_limit: int = CAMPAIGN_FINDING_LIMIT,
     truncated: bool = False,
 ) -> list[dict[str, Any]]:
     """Group findings only when they share an explicit remediation target."""
@@ -140,7 +144,7 @@ def derive_campaigns(
 
     campaigns: list[dict[str, Any]] = []
     for group_key, rows in groups.items():
-        rows.sort(key=lambda row: _finding_id(row))
+        rows.sort(key=_finding_id)
         campaign_id = _campaign_id(group_key)
         membership_fingerprint = hashlib.sha256("\x1f".join(_finding_id(row) for row in rows).encode()).hexdigest()
         workflow = workflow_by_id.get(campaign_id)
@@ -166,7 +170,7 @@ def derive_campaigns(
         derived_owner = _common_value(rows, "owner")
         package = str(highest.get("package") or highest.get("component") or "").strip()
         fixed = str(highest.get("fixed_version") or "").strip()
-        title = f"Upgrade {package} to {fixed}" if package and fixed else f"Remediate {_finding_id(highest)}"
+        title = f"Upgrade {package} to {fixed}" if package and fixed else f"Remediate {highest.get('title') or _finding_id(highest)}"
         exploitability: dict[str, Any] = (
             {"value": "known_exploited", "status": "observed", "signals": ["kev"]}
             if kev
@@ -180,7 +184,7 @@ def derive_campaigns(
             {
                 "id": campaign_id,
                 "tenant_id": tenant_id,
-                "title": title,
+                "title": sanitize_text(title, max_len=300),
                 "finding_ids": [_finding_id(row) for row in rows],
                 "finding_count": len(rows),
                 "severity": severity,
@@ -214,7 +218,7 @@ def derive_campaigns(
                     "modeled_risk_points": round(campaign_risk, 1),
                     "assumption": "all campaign findings are remediated and verified",
                     "method": "campaign modeled risk divided by modeled risk in the bounded findings window",
-                    "scope": f"last {window_days} days, first {finding_limit} findings",
+                    "scope": f"last {window_days} days, up to {finding_limit} findings",
                     "portfolio_complete": not truncated,
                 },
                 "owner": workflow.owner if workflow and workflow.owner is not None else derived_owner,

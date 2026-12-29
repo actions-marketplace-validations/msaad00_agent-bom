@@ -6,7 +6,7 @@ hands back a fixture directory. The tests assert:
 
 - full lifecycle (snapshot → volume → attach → mount → parse → cleanup)
 - cleanup runs even when parsing raises (the load-bearing guarantee)
-- orphan-snapshot sweep by tag
+- tag-only orphan deletion is refused
 - metadata-only output (no file contents, no secret values)
 - opt-in gating (OFF by default; clear error when disabled)
 - missing collector config → actionable error, no crash, still cleans up
@@ -333,32 +333,27 @@ class TestMissingConfig:
 
 
 class TestOrphanSweep:
-    def test_sweep_deletes_tagged_snapshots(self, enabled: None) -> None:
+    def test_sweep_preserves_tagged_snapshots_without_durable_authority(self, enabled: None) -> None:
         ec2 = FakeEc2Client(orphan_snapshots=[{"SnapshotId": "snap-orphan-1"}, {"SnapshotId": "snap-orphan-2"}])
         scanner = AwsEbsSideScanner(ec2_client=ec2)
         deleted = scanner.sweep_orphan_snapshots()
-        assert deleted == ["snap-orphan-1", "snap-orphan-2"]
-        # Filtered by our tag, self-owned only.
-        desc = next(c for c in ec2.calls if c[0] == "describe_snapshots")
-        assert desc[1]["Filters"][0]["Name"] == f"tag:{SIDESCAN_TAG_KEY}"
-        assert desc[1]["OwnerIds"] == ["self"]
+        assert deleted == []
+        assert ec2.calls == []
 
     def test_sweep_nothing_to_do(self, enabled: None) -> None:
         ec2 = FakeEc2Client(orphan_snapshots=[])
         scanner = AwsEbsSideScanner(ec2_client=ec2)
         assert scanner.sweep_orphan_snapshots() == []
 
-    def test_sweep_paginates_describe_snapshots(self, enabled: None) -> None:
+    def test_sweep_does_not_enumerate_tagged_provider_resources(self, enabled: None) -> None:
         ec2 = FakeEc2Client(
             orphan_snapshots=[{"SnapshotId": "snap-orphan-1"}],
         )
         ec2._orphan_snapshots_page2 = [{"SnapshotId": "snap-orphan-2"}]
         scanner = AwsEbsSideScanner(ec2_client=ec2)
         deleted = scanner.sweep_orphan_snapshots()
-        assert deleted == ["snap-orphan-1", "snap-orphan-2"]
-        describe_calls = [c for c in ec2.calls if c[0] == "describe_snapshots"]
-        assert len(describe_calls) == 2
-        assert describe_calls[1][1].get("NextToken") == "page2"
+        assert deleted == []
+        assert ec2.calls == []
 
     @pytest.mark.asyncio
     async def test_run_side_scan_sweeps_then_scans(self, enabled: None, debian_rootfs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -377,7 +372,7 @@ class TestOrphanSweep:
             mount_controller=mount,
         )
         names = ec2.names()
-        assert "describe_snapshots" in names  # the sweep
+        assert "describe_snapshots" not in names  # no tag-only orphan sweep
         assert "create_snapshot" in names  # the actual scan
         assert len(results) == 1
         assert results[0].cleaned_up is True
@@ -489,3 +484,119 @@ class TestEnumeration:
         targets = scanner.enumerate_target_volumes()
         assert len(targets) == 501
         assert targets[-1]["volume_id"] == "vol-500"
+
+
+@pytest.mark.asyncio
+async def test_failed_unmount_retains_aws_clone_and_reports_recovery_ids(enabled, debian_rootfs, monkeypatch):
+    async def no_cves(self, packages):
+        return 0
+
+    class FailedUnmount(FakeMountController):
+        def unmount(self, mount_point):
+            raise OSError("synthetic busy mount")
+
+    monkeypatch.setattr(AwsEbsSideScanner, "_scan_cves", no_cves)
+    ec2 = FakeEc2Client()
+    result = await AwsEbsSideScanner(
+        ec2_client=ec2, collector_instance_id="i-collector", availability_zone="us-east-1a", mount_controller=FailedUnmount(debian_rootfs)
+    ).scan_volume("vol-target")
+    assert "detach_volume" not in ec2.names()
+    assert "delete_volume" not in ec2.names()
+    assert "delete_snapshot" not in ec2.names()
+    assert result.cleaned_up is False
+    assert result.to_dict()["scan_volume_id"] == "vol-temp-1"
+    assert result.snapshot_id == "snap-1"
+    assert "collector_unmount_failed" in result.warnings
+
+
+# ── Owning account / region and AMI scans ─────────────────────────────────────
+
+
+class FakeImageEc2Client(FakeEc2Client):
+    def create_snapshot(self, **kwargs: object) -> dict:
+        response = super().create_snapshot(**kwargs)
+        return {**response, "OwnerId": "000000000000"}
+
+    def describe_images(self, **kwargs: object) -> dict:
+        self._record("describe_images", **kwargs)
+        return {
+            "Images": [
+                {
+                    "ImageId": "ami-0fedcba9876543210",
+                    "OwnerId": "000000000000",
+                    "RootDeviceName": "/dev/xvda",
+                    "BlockDeviceMappings": [
+                        {"DeviceName": "/dev/xvdb", "Ebs": {"SnapshotId": "snap-data"}},
+                        {"DeviceName": "/dev/xvda", "Ebs": {"SnapshotId": "snap-ami-root"}},
+                    ],
+                }
+            ]
+        }
+
+
+async def _skip_cves(_self: object, _pkgs: object) -> int:
+    return 0
+
+
+@pytest.mark.asyncio
+async def test_volume_scan_records_owner_account_and_region(enabled: None, debian_rootfs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(AwsEbsSideScanner, "_scan_cves", _skip_cves)
+    scanner = AwsEbsSideScanner(
+        ec2_client=FakeImageEc2Client(),
+        collector_instance_id="i-collector",
+        availability_zone="us-east-1a",
+        mount_controller=FakeMountController(debian_rootfs),
+        region="us-east-1",
+    )
+
+    result = await scanner.scan_volume("vol-target", instance_id="i-target")
+
+    assert (result.account_id, result.region, result.instance_id) == ("000000000000", "us-east-1", "i-target")
+
+
+@pytest.mark.asyncio
+async def test_ami_scan_mounts_the_root_snapshot_and_never_deletes_it(
+    enabled: None, debian_rootfs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(AwsEbsSideScanner, "_scan_cves", _skip_cves)
+    ec2 = FakeImageEc2Client()
+    scanner = AwsEbsSideScanner(
+        ec2_client=ec2,
+        collector_instance_id="i-collector",
+        availability_zone="us-east-1a",
+        mount_controller=FakeMountController(debian_rootfs),
+        region="us-east-1",
+    )
+
+    result = await scanner.scan_image("ami-0fedcba9876543210")
+
+    names = ec2.names()
+    assert "create_snapshot" not in names
+    assert "delete_snapshot" not in names
+    assert "deregister_image" not in names
+    create_volume = next(call for call in ec2.calls if call[0] == "create_volume")
+    assert create_volume[1]["SnapshotId"] == "snap-ami-root"
+    assert "delete_volume" in names
+    assert result.image_id == "ami-0fedcba9876543210"
+    assert result.snapshot_id == "snap-ami-root"
+    assert result.instance_id is None
+    assert result.cleaned_up is True
+    assert any(p.name == "libssl3" for p in result.packages)
+
+
+@pytest.mark.asyncio
+async def test_run_side_scan_dispatches_image_ids(enabled: None, debian_rootfs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(AwsEbsSideScanner, "_scan_cves", _skip_cves)
+    ec2 = FakeImageEc2Client()
+
+    results = await run_side_scan(
+        ec2_client=ec2,
+        image_id="ami-0fedcba9876543210",
+        collector_instance_id="i-collector",
+        availability_zone="us-east-1a",
+        mount_controller=FakeMountController(debian_rootfs),
+        sweep_orphans=False,
+    )
+
+    assert [r.image_id for r in results] == ["ami-0fedcba9876543210"]
+    assert "describe_volumes" not in ec2.names()

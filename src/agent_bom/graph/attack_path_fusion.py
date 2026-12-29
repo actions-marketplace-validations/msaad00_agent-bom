@@ -31,19 +31,21 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 
+from agent_bom.cloud.normalization import coerce_truthy
 from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
+from agent_bom.graph.asset_identity import is_compute_instance
 from agent_bom.graph.container import AttackPath, UnifiedGraph
-from agent_bom.graph.edge import UnifiedEdge
+from agent_bom.graph.edge import UnifiedEdge, credential_edge_admits
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
 
 _logger = logging.getLogger(__name__)
 
-_FUSION_SOURCE = "attack-path-fusion"
 
 # ── Bounds (mirror effective_permissions' caps) ──────────────────────────────
-_MAX_DEPTH = 6  # max hops (edges) in a single chain
+_MAX_DEPTH = 8  # max hops (edges) in a single chain
 _MAX_NODES = 5000  # node budget: skip fusion on graphs larger than this
 _MAX_VISITED_PER_ENTRY = 2000  # per-entry traversal node budget
 _MAX_ENTRIES = 200  # cap distinct internet-exposed entry points walked
@@ -94,6 +96,12 @@ _TRAVERSABLE_RELS = frozenset(
     }
 )
 
+# A compromised compute host controls what runs on it, so a chain steps from the
+# host to each hosted agent, server or workload: ``hosts`` forward, ``hosted_on``
+# read backwards. Only compute hosts qualify. An environment, account or cluster
+# also "hosts" its inventory, and stepping from one would reach everything.
+_HOST_STEP_RELS = frozenset({RelationshipType.HOSTS, RelationshipType.HOSTED_ON})
+
 # Crown-jewel target types — chains only "complete" when they reach a data store.
 _CROWN_JEWEL_TYPES = frozenset({EntityType.DATA_STORE})
 
@@ -102,9 +110,58 @@ def _rel(edge: UnifiedEdge) -> RelationshipType:
     return edge.relationship
 
 
+def is_compute_host(node: UnifiedNode | None) -> bool:
+    if node is None:
+        return False
+    if node.entity_type == EntityType.CONTAINER:
+        return True
+    attributes = node.attributes or {}
+    return node.entity_type == EntityType.CLOUD_RESOURCE and is_compute_instance(attributes.get("resource_type"), node.id)
+
+
+def is_host_step(graph: UnifiedGraph, source: str, relationship: str) -> bool:
+    """Whether a chain may read a workload's ``hosted_on`` edge backwards from ``source``, its compute host."""
+    return relationship == RelationshipType.HOSTED_ON.value and is_compute_host(graph.nodes.get(source))
+
+
+def traversal_steps(graph: UnifiedGraph, node_id: str, hops: list[str] | None = None) -> list[tuple[UnifiedEdge, str]]:
+    """Each ``(edge, next node)`` a chain may take from ``node_id``: traversable links, then a compute host's hosted inventory."""
+    steps = [
+        (edge, edge.target)
+        for edge in graph.adjacency.get(node_id, [])
+        if edge.traversable and _rel(edge) in _TRAVERSABLE_RELS and (hops is None or _owner_admits(graph, edge, hops))
+    ]
+    if not is_compute_host(graph.nodes.get(node_id)):
+        return steps
+    forward, backward = _HOST_STEP_RELS - {RelationshipType.HOSTED_ON}, _HOST_STEP_RELS - {RelationshipType.HOSTS}
+    steps += [(edge, edge.target) for edge in graph.adjacency.get(node_id, []) if _rel(edge) in forward]
+    steps += [(edge, edge.source) for edge in graph.reverse_adjacency.get(node_id, []) if _rel(edge) in backward and edge.target == node_id]
+    return steps
+
+
 def _is_entry(node: UnifiedNode) -> bool:
     """An internet-reachable foothold the chain can start from."""
-    return bool(node.attributes.get("internet_exposed"))
+    return coerce_truthy(node.attributes.get("internet_exposed"))
+
+
+_NON_SENSITIVE_DATA_LABELS = frozenset({"", "0", "false", "no", "none", "null", "unevaluable", "unknown"})
+
+
+def has_sensitive_data_label(value: Any) -> bool:
+    """Whether a ``data_sensitivity`` label establishes sensitive data.
+
+    The label is an open vocabulary ("sensitive", "review", "restricted",
+    "pii", …) rather than a boolean, so any other non-empty value counts. The
+    exceptions are the verdicts that establish the opposite or say nothing was
+    determined: classifiers emit "none" for a store they sampled and found
+    clean, and "unevaluable" when they could not sample it. Treating either as
+    sensitive would make every unclassified data store a crown jewel.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() not in _NON_SENSITIVE_DATA_LABELS
 
 
 def _is_crown_jewel(node: UnifiedNode) -> bool:
@@ -113,8 +170,8 @@ def _is_crown_jewel(node: UnifiedNode) -> bool:
         return False
     attrs = node.attributes
     return bool(
-        attrs.get("data_sensitivity")
-        or attrs.get("toxic_exposed_sensitive")
+        has_sensitive_data_label(attrs.get("data_sensitivity"))
+        or coerce_truthy(attrs.get("toxic_exposed_sensitive"))
         or attrs.get("data_regulatory_frameworks")
         or attrs.get("data_classification_tier")
     )
@@ -124,22 +181,22 @@ def _edge_boost(edge: UnifiedEdge, target: UnifiedNode) -> tuple[float, str]:
     """Risk contribution + human label for traversing ``edge`` into ``target``."""
     rel = _rel(edge)
     if rel == RelationshipType.VULNERABLE_TO:
-        return 18.0, f"exploits vulnerability {target.label}"
+        return 18.0, f"is linked to vulnerability {target.label}"
     if rel == RelationshipType.EXPOSES_CRED or rel == RelationshipType.REACHES_TOOL:
-        return 12.0, f"harvests credential/tool access via {target.label}"
+        return 12.0, f"has recorded credential/tool exposure via {target.label}"
     if rel == RelationshipType.HAS_PERMISSION:
         if (edge.evidence or {}).get("access") == "assume_chain":
-            return 20.0, f"escalates privilege (assume-chain) to reach {target.label}"
-        return 8.0, f"uses effective permission to reach {target.label}"
+            return 20.0, f"has a recorded assume-chain permission to {target.label}"
+        return 8.0, f"has recorded permission to {target.label}"
     if rel in (RelationshipType.ASSUMES, RelationshipType.INHERITS):
-        return 14.0, f"assumes role into {target.label}"
+        return 14.0, f"has a recorded role relationship to {target.label}"
     if rel == RelationshipType.EXPOSED_TO:
-        return 16.0, f"reaches internet-exposed {target.label}"
+        return 16.0, f"is linked to internet-exposed {target.label}"
     if rel == RelationshipType.STORES:
-        return 6.0, f"pivots to stored data {target.label}"
+        return 6.0, f"has a recorded storage relationship to {target.label}"
     if rel == RelationshipType.CAN_ACCESS:
-        return 6.0, f"accesses {target.label}"
-    return 2.0, f"moves to {target.label}"
+        return 6.0, f"has a recorded access relationship to {target.label}"
+    return 2.0, f"is linked to {target.label}"
 
 
 def _node_boost(node: UnifiedNode) -> float:
@@ -148,20 +205,22 @@ def _node_boost(node: UnifiedNode) -> float:
 
     attrs = node.attributes
     boost = 0.0
-    if attrs.get("toxic_exposed_vulnerable"):
+    if coerce_truthy(attrs.get("toxic_exposed_vulnerable")):
         boost += 10.0
-    elif attrs.get("toxic_exposed_vulnerable_mitigated"):
+    elif coerce_truthy(attrs.get("toxic_exposed_vulnerable_mitigated")):
         # Exposure fronted by a WAF/API gateway: a real but mitigated toxic combo.
         # Counted at a reduced weight so it ranks below a bare toxic node without
         # being silently dropped (honesty: de-prioritized, not hidden).
         boost += 4.0
-    if attrs.get("escalates_to_admin"):
+    if coerce_truthy(attrs.get("escalates_to_admin")):
         boost += 12.0
-    elif attrs.get("can_escalate_privilege"):
+    elif coerce_truthy(attrs.get("escalates_to_conditional_admin")):
+        boost += 10.0
+    elif coerce_truthy(attrs.get("can_escalate_privilege")):
         boost += 8.0
     # Standing admin-equivalent permissions are an independent escalation prize
     # (holds admin directly, distinct from reaching admin via an assume-chain).
-    if attrs.get("admin_equivalent"):
+    if coerce_truthy(attrs.get("admin_equivalent")):
         boost += 12.0
     # Environment / asset-criticality and MCP tool capability tags feed ranking
     # without inventing a new product family.
@@ -179,7 +238,7 @@ def _jewel_reward(node: UnifiedNode) -> tuple[float, str]:
         return 30.0, f"{'/'.join(str(f) for f in frameworks)} regulated data"
     if tier == "restricted":
         return 28.0, "restricted data"
-    if attrs.get("toxic_exposed_sensitive"):
+    if coerce_truthy(attrs.get("toxic_exposed_sensitive")):
         return 26.0, "internet-exposed sensitive data"
     return 22.0, "sensitive data"
 
@@ -188,7 +247,7 @@ def _summary(hops: list[str], graph: UnifiedGraph, edge_labels: list[str], prize
     entry = graph.nodes.get(hops[0])
     entry_label = entry.label if entry is not None else hops[0]
     steps = "; ".join(edge_labels)
-    return f"Internet-exposed {entry_label} {steps} — reaching {prize} ({len(hops) - 1} hop chain)."
+    return f"Internet-exposed {entry_label} {steps} — potential route to {prize} ({len(hops) - 1} hop chain)."
 
 
 def compute_fused_attack_paths(graph: UnifiedGraph) -> list[AttackPath]:
@@ -280,6 +339,17 @@ def _compute_fused_attack_paths(graph: UnifiedGraph) -> _FusionComputation:
     )
 
 
+def _owner_admits(graph: UnifiedGraph, edge: UnifiedEdge, hops: list[str]) -> bool:
+    """A credential hop must belong to the nearest agent on the chain, if any."""
+    if _rel(edge) != RelationshipType.EXPOSES_CRED:
+        return True
+    for hop in reversed(hops):
+        node = graph.nodes.get(hop)
+        if node is not None and node.entity_type == EntityType.AGENT:
+            return credential_edge_admits(edge, hop)
+    return True
+
+
 def _walk_from_entry(
     graph: UnifiedGraph,
     entry: UnifiedNode,
@@ -300,7 +370,7 @@ def _walk_from_entry(
         finding_ids: list[str],
         cred_exposure: list[str],
     ) -> None:
-        from agent_bom.graph.asset_entity import finding_id_from_node_attributes
+        from agent_bom.graph.asset_entity import finding_ids_for_asset_path
 
         if visited_budget["n"] >= _MAX_VISITED_PER_ENTRY:
             limit_reasons.add("visit_cap_reached")
@@ -334,14 +404,11 @@ def _walk_from_entry(
             # A data store can also be a transit hop, so keep exploring.
 
         if len(hops) > _MAX_DEPTH:
-            if any(_rel(edge) in _TRAVERSABLE_RELS and edge.target not in on_path for edge in graph.adjacency.get(node_id, [])):
+            if any(nxt not in on_path for _, nxt in traversal_steps(graph, node_id)):
                 limit_reasons.add("depth_cap_reached")
             return
 
-        for edge in graph.adjacency.get(node_id, []):
-            if _rel(edge) not in _TRAVERSABLE_RELS:
-                continue
-            nxt = edge.target
+        for edge, nxt in traversal_steps(graph, node_id, hops):
             if nxt in on_path:  # no cycles
                 continue
             target = graph.nodes.get(nxt)
@@ -352,9 +419,9 @@ def _walk_from_entry(
             next_findings = list(finding_ids)
             if target.entity_type == EntityType.VULNERABILITY:
                 next_vulns = vuln_ids + [target.label or target.id]
-                stamped = finding_id_from_node_attributes(getattr(target, "attributes", None))
+                stamped = finding_ids_for_asset_path(getattr(target, "attributes", None), hops)
                 if stamped:
-                    next_findings = finding_ids + [stamped]
+                    next_findings = finding_ids + stamped
             next_creds = (
                 cred_exposure + [target.label or target.id]
                 if target.entity_type in (EntityType.CREDENTIAL, EntityType.CREDENTIAL_REF)
@@ -401,6 +468,10 @@ def apply_attack_path_fusion(graph: UnifiedGraph) -> dict[str, object]:
     graph.attack_paths.extend(fused)
     graph.attack_campaigns = _cluster_small_graph_campaigns(graph, fused)
     graph.analysis_status[_ANALYZER] = computation.status
+    from agent_bom.graph.path_evidence import annotate_attack_path_evidence
+
+    for path in fused:
+        annotate_attack_path_evidence(path, graph)
     return {
         "fused_attack_paths": len(fused),
         "max_fused_risk": int(round(max((p.composite_risk for p in fused), default=0.0))),
@@ -426,6 +497,10 @@ def _apply_partitioned_campaigns(graph: UnifiedGraph) -> dict[str, object]:
     graph.attack_paths.extend(result.paths)
     graph.attack_campaigns = result.campaigns
     graph.analysis_status[_ANALYZER] = result.status
+    from agent_bom.graph.path_evidence import annotate_attack_path_evidence
+
+    for path in result.paths:
+        annotate_attack_path_evidence(path, graph)
     return {
         "fused_attack_paths": len(result.paths),
         "max_fused_risk": int(round(max((p.composite_risk for p in result.paths), default=0.0))),

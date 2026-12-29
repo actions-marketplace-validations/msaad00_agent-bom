@@ -1,76 +1,167 @@
-# Docs Index
+# Documentation
 
-> **Canonical docs tree.** `docs/` is the source of truth for **engineering and
-> operator reference** material. The **getting-started / narrative** version of
-> the docs is the MkDocs site under [`../site-docs/`](../site-docs/index.md),
-> published at <https://msaad00.github.io/agent-bom/>. When a topic appears in
-> both, `docs/` is canonical for the reference detail and `site-docs/` is
-> canonical for the onboarding walkthrough. See
-> [`../PROJECT_STRUCTURE.md#documentation-map`](../PROJECT_STRUCTURE.md#documentation-map).
+Start with a task below. This tree owns operator and engineering references;
+the [documentation site](../site-docs/index.md) owns onboarding walkthroughs.
 
-New here? Start with [`START_HERE.md`](START_HERE.md) (role-based entry paths)
-and [`../PROJECT_STRUCTURE.md`](../PROJECT_STRUCTURE.md) (repo map).
+## Using agent-bom
 
-Keep top-level `docs/` focused on operator-facing and externally useful
-material. The index below groups the canonical docs by audience.
+- [FIRST_RUN.md](FIRST_RUN.md)
+- [UPGRADING.md](UPGRADING.md)
+- [INTEGRATIONS.md](INTEGRATIONS.md)
+- [RESPOND_TO_A_NEW_CVE.md](RESPOND_TO_A_NEW_CVE.md)
+- [GALLERY.md](GALLERY.md)
+- [MCP_SERVER.md](MCP_SERVER.md)
+- [PYTHON_API.md](PYTHON_API.md)
 
----
+<details>
+<summary>Focused references and contracts</summary>
 
-## Orientation (start here)
+- [../site-docs/index.md](../site-docs/index.md)
+- [ROADMAP.md](ROADMAP.md)
+- [SCAN_EVIDENCE_JOURNEY.md](SCAN_EVIDENCE_JOURNEY.md)
+- [CLI_MAP.md](CLI_MAP.md)
+- [cli.md](cli.md)
+- [CLI_DEBUG_GUIDE.md](CLI_DEBUG_GUIDE.md)
+- [MCP_AUDIT.md](MCP_AUDIT.md)
+- [MCP_COMPATIBILITY.md](MCP_COMPATIBILITY.md)
+- [MCP_ERROR_CODES.md](MCP_ERROR_CODES.md)
+- [MCP_OAUTH.md](MCP_OAUTH.md)
+- [CLAUDE_INTEGRATION.md](CLAUDE_INTEGRATION.md)
+- [CODEX_CLI.md](CODEX_CLI.md)
+- [CORTEX_CODE.md](CORTEX_CODE.md)
+- [VENDOR_COVERAGE.md](VENDOR_COVERAGE.md)
+- [IMPORTERS.md](IMPORTERS.md)
+- [GITHUB_ACTION_SARIF_TROUBLESHOOTING.md](GITHUB_ACTION_SARIF_TROUBLESHOOTING.md)
+- [AI_INFRASTRUCTURE_SCANNING.md](AI_INFRASTRUCTURE_SCANNING.md)
+- [OPENAI_DISCOVERY.md](OPENAI_DISCOVERY.md)
+- [AI_ENRICHMENT.md](AI_ENRICHMENT.md)
+- [AI_EVAL_COVERAGE.md](AI_EVAL_COVERAGE.md)
+- [AGENT_BOM_PROFILE.md](AGENT_BOM_PROFILE.md)
+- [AGENT_LIFECYCLE.md](AGENT_LIFECYCLE.md)
+- [AGENT_IDENTITY_BINDINGS.md](AGENT_IDENTITY_BINDINGS.md)
+- [RISK_CAMPAIGNS.md](RISK_CAMPAIGNS.md)
+- [COST_MODEL.md](COST_MODEL.md)
+- [INACCURATE_FINDING_REPORT.md](INACCURATE_FINDING_REPORT.md)
 
-- [`FIRST_RUN.md`](FIRST_RUN.md) — install → first scan → first artifact (canonical first-run path)
-- [`ENTERPRISE_DEMO.md`](ENTERPRISE_DEMO.md) — fictional cross-vendor estate: offline artifact → dashboard → packaged Helm profile
-- [`START_HERE.md`](START_HERE.md) — role-based entry paths (security engineer / platform-SRE / AI-agent developer)
-- [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) — five-stage evidence flow (canonical product story)
-- [`PRODUCT_BRIEF.md`](PRODUCT_BRIEF.md) — positioning and persona contract
-- [`PRODUCT_MAP.md`](PRODUCT_MAP.md) — operator chooser: lanes, surfaces, backends
-- [`EDITIONS.md`](EDITIONS.md) — deployment lanes (canonical lanes statement)
-- [`PRODUCT_BOUNDARIES.md`](PRODUCT_BOUNDARIES.md) — boundary and copy-rules companion to editions
-- [`AGENT_CAPABILITY.md`](AGENT_CAPABILITY.md) — machine-readable capability manifest (MCP/API counts)
-- [`TRUST.md`](TRUST.md) — what we store, what we don't, customer boundary
-- [`CAPTURE.md`](CAPTURE.md) — product-proof screenshot capture protocol
-- [`VISUAL_LANGUAGE.md`](VISUAL_LANGUAGE.md) — brand, media rules, and asset inventory
-- [`../PROJECT_STRUCTURE.md`](../PROJECT_STRUCTURE.md) — repo map: where everything lives, which trees are canonical
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — layered stack, data flow, scan pipeline, blast radius, compliance tagging (mermaid)
-- [`CLI_MAP.md`](CLI_MAP.md) — all 50 top-level commands grouped by domain + intentional aliases
-- [`DATA_SOURCES.md`](DATA_SOURCES.md) — intake diagram → mechanism → permission boundary
-- [`SESSION_FLOWS.md`](SESSION_FLOWS.md) — compact who → enforced → lands diagrams for scan push, ingest, MCP, Helm, fleet sync, and API keys
+</details>
 
-## Security engineers (scan · gate · export)
+## Deploying
 
-- [`SUPPLY_CHAIN.md`](SUPPLY_CHAIN.md) — supply-chain scanning model
-- [`CONTROL_MAPPING.md`](CONTROL_MAPPING.md) — compliance framework mapping
-- [`SECURITY_ARCHITECTURE.md`](SECURITY_ARCHITECTURE.md) — security architecture
-- [`THREAT_MODEL.md`](THREAT_MODEL.md) — threat model
-- [`PENTEST_READINESS.md`](PENTEST_READINESS.md) — pentest readiness
-- [`SCANNER_CONTEXT_CONTRACT.md`](SCANNER_CONTEXT_CONTRACT.md) — IaC `ScanContext` two-gate authorization model
-- [`RISK_CAMPAIGNS.md`](RISK_CAMPAIGNS.md) — first command, campaign artifact, ticketing, and server-owned verification
+- [DEPLOY_PLATFORM.md](DEPLOY_PLATFORM.md)
+- [CLOUD_CONNECT.md](CLOUD_CONNECT.md)
+- [RUNTIME_REFERENCE.md](RUNTIME_REFERENCE.md)
 
-## Platform / SRE (self-host · deploy · operate)
+<details>
+<summary>Focused references and contracts</summary>
 
-Two hubs cover the clustered material — start at the hub, then follow it to the detail sibling:
+- [STORAGE_BACKENDS.md](STORAGE_BACKENDS.md)
+- [DATA_SOURCES.md](DATA_SOURCES.md)
+- [INGEST_PATHS.md](INGEST_PATHS.md)
+- [FINDING_LIFECYCLE.md](FINDING_LIFECYCLE.md)
+- [OKTA_DISCOVERY.md](OKTA_DISCOVERY.md)
+- [SUPABASE_INVENTORY.md](SUPABASE_INVENTORY.md)
+- [VERCEL_INVENTORY.md](VERCEL_INVENTORY.md)
+- [ENDPOINT_CONNECTORS.md](ENDPOINT_CONNECTORS.md)
+- [DATABASE_EVIDENCE.md](DATABASE_EVIDENCE.md)
+- [TRACE_CONNECTIONS.md](TRACE_CONNECTIONS.md)
+- [EXPERIMENTAL.md](EXPERIMENTAL.md)
+- [AUTH_SSO.md](AUTH_SSO.md)
+- [RUNTIME_FAIL_MODES.md](RUNTIME_FAIL_MODES.md)
+- [RUNTIME_PROXY_AUDIT_JSONL.md](RUNTIME_PROXY_AUDIT_JSONL.md)
+- [AGENT_FIREWALL.md](AGENT_FIREWALL.md)
+- [POLICY_PRECEDENCE.md](POLICY_PRECEDENCE.md)
+- [HOSTED_POC.md](HOSTED_POC.md)
+- [snowflake-native-app/INSTALL.md](snowflake-native-app/INSTALL.md)
 
-- [`DEPLOY_PLATFORM.md`](DEPLOY_PLATFORM.md) — **deployment doc-set hub**: deploy anywhere (Compose · EKS · hosted); indexes `DEPLOYMENT.md`, `DEPLOY_QUICKSTART.md`, `ENTERPRISE_DEPLOYMENT.md`
-- [`ENTERPRISE.md`](ENTERPRISE.md) — **enterprise doc-set hub**: controls-to-code map; indexes deployment, security posture, playbook, procurement, operations-evidence, and support siblings
-- [`RUNTIME_REFERENCE.md`](RUNTIME_REFERENCE.md) — runtime surface map; indexes `RUNTIME_MONITORING.md` and `RUNTIME_PROXY_AUDIT_JSONL.md`
-- [`PERMISSIONS.md`](PERMISSIONS.md) — RBAC roles and permissions
-- [`DATABASE_EVIDENCE.md`](DATABASE_EVIDENCE.md) — persistence and evidence stores
-- [`RELEASE_VERIFICATION.md`](RELEASE_VERIFICATION.md) — release verification
-- [`openapi/v1.json`](openapi/v1.json) — canonical REST contract (336 paths / 400 operations)
+</details>
 
-## AI / agent developers (MCP · clients · tools)
+## Security and compliance
 
-- [`MCP_SERVER.md`](MCP_SERVER.md) — run the MCP server, 84 tools
-- [`MCP_CLIENT_GUIDES.md`](MCP_CLIENT_GUIDES.md) — connect MCP clients
-- [`PYTHON_API.md`](PYTHON_API.md) — Python control-plane client
-- [`PLUGIN_ENTRYPOINTS.md`](PLUGIN_ENTRYPOINTS.md) — opt-in plugin entry-point loader and author contract
+- [TRUST.md](TRUST.md)
+- [PERMISSIONS.md](PERMISSIONS.md)
+- [PLUGIN_SUBMISSION.md](PLUGIN_SUBMISSION.md)
+- [PLUGIN_REVIEW_CASES.md](PLUGIN_REVIEW_CASES.md)
 
-## Graph subsystem
+<details>
+<summary>Focused references and contracts</summary>
 
-- [`graph/CONTRACT.md`](graph/CONTRACT.md) — graph coverage, accuracy guarantees, scaling boundaries, non-promises, known gaps
-- [`graph/SECURITY_GRAPH_UX_RUBRIC.md`](graph/SECURITY_GRAPH_UX_RUBRIC.md) — review rubric for fix-first security graph usability
-- [`GRAPH_MIGRATION.md`](GRAPH_MIGRATION.md) — `context_graph.py` (legacy bridge) → `graph/builder.py` (canonical) consolidation note
+- [PRODUCT_BOUNDARIES.md](PRODUCT_BOUNDARIES.md)
+- [THREAT_MODEL.md](THREAT_MODEL.md)
+- [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)
+- [MCP_SECURITY_MODEL.md](MCP_SECURITY_MODEL.md)
+- [SCIM_SECURITY_MODEL.md](SCIM_SECURITY_MODEL.md)
+- [TENANT_RESOLUTION.md](TENANT_RESOLUTION.md)
+- [SECURITY_TESTING_EVIDENCE.md](SECURITY_TESTING_EVIDENCE.md)
+- [PENTEST_READINESS.md](PENTEST_READINESS.md)
+- [CONTROL_MAPPING.md](CONTROL_MAPPING.md)
+- [ATLAS_COVERAGE.md](ATLAS_COVERAGE.md)
+- [COMPLIANCE_SIGNING.md](COMPLIANCE_SIGNING.md)
+- [VULNERABILITY_MATCHING.md](VULNERABILITY_MATCHING.md)
+- [SCANNER_ACCURACY_BASELINE.md](SCANNER_ACCURACY_BASELINE.md)
+- [SCANNER_CONTEXT_CONTRACT.md](SCANNER_CONTEXT_CONTRACT.md)
+- [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md)
+- [IMAGE_SECURITY.md](IMAGE_SECURITY.md)
+- [GOLDEN_IMAGE_PROGRAM.md](GOLDEN_IMAGE_PROGRAM.md)
+- [DATA_GOVERNANCE_RETENTION.md](DATA_GOVERNANCE_RETENTION.md)
+- [SELF_GOVERNANCE.md](SELF_GOVERNANCE.md)
 
----
+</details>
 
-Archived or historical writeups live under [`docs/archive`](archive/README.md).
+## Architecture and decisions
+
+- [HOW_IT_WORKS.md](HOW_IT_WORKS.md)
+- [ARCHITECTURE.md](ARCHITECTURE.md)
+- [graph/CONTRACT.md](graph/CONTRACT.md)
+
+<details>
+<summary>Focused references and contracts</summary>
+
+- [ARCHITECTURE_BOUNDARIES.md](ARCHITECTURE_BOUNDARIES.md)
+- [CHANGE_GUARDRAILS.md](CHANGE_GUARDRAILS.md)
+- [decisions/README.md](decisions/README.md)
+- [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md)
+- [CODE_MAP.md](CODE_MAP.md)
+- [DATA_MODEL.md](DATA_MODEL.md)
+- [IDENTITY_AND_NAMING_CONTRACT.md](IDENTITY_AND_NAMING_CONTRACT.md)
+- [DISCOVERY_ENVELOPE.md](DISCOVERY_ENVELOPE.md)
+- [GRAPH_CONSEQUENCES.md](GRAPH_CONSEQUENCES.md)
+- [GRAPH_MIGRATION.md](GRAPH_MIGRATION.md)
+- [CONCURRENCY_AND_FAILURE_MODEL.md](CONCURRENCY_AND_FAILURE_MODEL.md)
+- [SESSION_FLOWS.md](SESSION_FLOWS.md)
+- [OCSF_BOUNDARY.md](OCSF_BOUNDARY.md)
+- [POSTURE_EVENT_STREAMING.md](POSTURE_EVENT_STREAMING.md)
+- [WAREHOUSE_EXPORTS.md](WAREHOUSE_EXPORTS.md)
+- [FLEET_CONTAINMENT_IDENTITY.md](FLEET_CONTAINMENT_IDENTITY.md)
+
+</details>
+
+## Operations and enterprise
+
+- [operations/FINDINGS_LANES.md](operations/FINDINGS_LANES.md)
+- [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md)
+
+<details>
+<summary>Focused references and contracts</summary>
+
+- [ENTERPRISE_SECURITY_PLAYBOOK.md](ENTERPRISE_SECURITY_PLAYBOOK.md)
+- [ENTERPRISE_OPERATIONS_EVIDENCE.md](ENTERPRISE_OPERATIONS_EVIDENCE.md)
+- [ENTERPRISE_SUPPORT_MODEL.md](ENTERPRISE_SUPPORT_MODEL.md)
+- [ENTERPRISE_DEMO.md](ENTERPRISE_DEMO.md)
+- [CONTROL_PLANE_TESTING.md](CONTROL_PLANE_TESTING.md)
+- [PERFORMANCE_BENCHMARKS.md](PERFORMANCE_BENCHMARKS.md)
+- [RUNTIME_FIXTURE_QUALIFICATION.md](RUNTIME_FIXTURE_QUALIFICATION.md)
+- [RUNTIME_QUALIFICATION.md](RUNTIME_QUALIFICATION.md)
+- [OBSERVABILITY_METRICS.md](OBSERVABILITY_METRICS.md)
+- [PRODUCT_METRICS.md](PRODUCT_METRICS.md)
+- [AGENT_CAPABILITY.md](AGENT_CAPABILITY.md)
+- [PUBLICATION_POLICY.md](PUBLICATION_POLICY.md)
+- [CAPTURE.md](CAPTURE.md)
+- [VISUAL_LANGUAGE.md](VISUAL_LANGUAGE.md)
+- [CONTRIBUTING_SKILLS.md](CONTRIBUTING_SKILLS.md)
+- [archive/README.md](archive/README.md)
+- [DEPLOY_QUICKSTART.md](DEPLOY_QUICKSTART.md)
+- [START_HERE.md](START_HERE.md)
+
+</details>
+
+[Architecture decisions](decisions/README.md) · [Historical references](archive/README.md) · [Generated OpenAPI](openapi/v1.json)

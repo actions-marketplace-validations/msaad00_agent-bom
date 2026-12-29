@@ -16,11 +16,18 @@ from typing import TYPE_CHECKING
 
 from agent_bom.floating_refs import classify_model_revision, is_hex_digest
 from agent_bom.model_pickle_scan import PICKLE_BEARING_EXTENSIONS, scan_pickle_file_flags
+from agent_bom.parsers.model_file_types import _looks_like_pickle_header as _looks_like_pickle_header
+from agent_bom.parsers.model_file_types import is_python_startup_file
+from agent_bom.parsers.model_supply_chain import _UNSAFE_MODEL_EXTENSIONS as _UNSAFE_MODEL_EXTENSIONS
+from agent_bom.parsers.model_supply_chain import evaluate_model_provenance_policy as evaluate_model_provenance_policy
+from agent_bom.parsers.model_supply_chain import summarize_model_supply_chain as summarize_model_supply_chain
 
 if TYPE_CHECKING:
     from agent_bom.finding import Finding
 
 logger = logging.getLogger(__name__)
+__all__ = ["INVENTORY_ONLY_MODEL_FLAGS", "_UNSAFE_MODEL_EXTENSIONS", "_looks_like_pickle_header",
+    "evaluate_model_provenance_policy", "summarize_model_supply_chain"]  # fmt: skip
 
 # Extension → metadata mapping
 _MODEL_EXTENSIONS: dict[str, dict] = {
@@ -57,7 +64,6 @@ _SECURITY_FLAGS: dict[str, dict] = {
     },
 }
 
-_UNSAFE_MODEL_EXTENSIONS = frozenset({".pt", ".pth", ".pkl", ".joblib", ".bin"})
 _MODEL_INDEX_FILENAMES = frozenset({"model.safetensors.index.json", "pytorch_model.bin.index.json"})
 _MODEL_MANIFEST_FILENAMES = frozenset({"config.json", "tokenizer_config.json", "adapter_config.json"})
 
@@ -122,31 +128,6 @@ def _allowed_scan_roots() -> list[str]:
     return sorted(roots)
 
 
-_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
-# Pickle protocol-2+ streams begin with the PROTO opcode (0x80) followed by a
-# one-byte protocol number (1..5). Higher protocols (5) cover modern torch.
-_PICKLE_PROTOCOLS = frozenset({1, 2, 3, 4, 5})
-
-
-def _looks_like_pickle_header(file_path: Path) -> bool:
-    """Cheap content sniff: does this file *start* like a pickle or torch zip?
-
-    Reads only the first few bytes (no deserialization, bounded I/O). Used to
-    discover pickle-bearing content hiding under a benign or non-pickle-bearing
-    extension, which extension-only discovery would miss entirely.
-    """
-    try:
-        with open(file_path, "rb") as fh:
-            head = fh.read(4)
-    except OSError:
-        return False
-    if not head:
-        return False
-    if head[:4] in _ZIP_MAGICS:
-        return True
-    return head[:1] == b"\x80" and len(head) >= 2 and head[1] in _PICKLE_PROTOCOLS
-
-
 def _human_size(size_bytes: int | float) -> str:
     """Convert bytes to human-readable size string."""
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -183,7 +164,7 @@ def scan_model_files(
     for ext, info in _MODEL_EXTENSIONS.items():
         for file_path in sorted(directory.rglob(f"*{ext}")):
             # Skip hidden directories and common non-model locations
-            if any(part.startswith(".") for part in file_path.parts):
+            if any(part.startswith(".") for part in file_path.parts) or is_python_startup_file(file_path):
                 continue
 
             try:
@@ -192,23 +173,19 @@ def scan_model_files(
                 continue
 
             size_bytes = stat.st_size
-
             security_flags = []
             if ext in _SECURITY_FLAGS:
                 flag = _SECURITY_FLAGS[ext].copy()
                 security_flags.append(flag)
                 warnings.append(f"Model file {file_path.name}: {flag['severity']} — {flag['type']}. {flag['description']}")
 
-            # Disassembly-based malicious-pickle detection. This walks the
-            # pickle opcode stream via pickletools.genops WITHOUT ever
-            # deserializing the model (no pickle.load / torch.load / joblib.load),
-            # so the no-execution guarantee is preserved while upgrading the
-            # signal from extension-only to content-aware.
+            # Disassembly-based malicious-pickle detection. This walks the pickle opcode stream via pickletools.genops WITHOUT ever
+            # deserializing the model (no pickle.load / torch.load / joblib.load), so the no-execution guarantee is preserved while
+            # upgrading the signal from extension-only to content-aware.
             #
-            # The SECURITY scan runs on every pickle-bearing file regardless of
-            # size: the ``min_size_mb`` heuristic only classifies whether a
-            # generic binary counts as a "real model file", and must never gate
-            # the scan — otherwise a small malicious pickle disguised as ``.bin``
+            # The SECURITY scan runs on every pickle-bearing file regardless of size: the ``min_size_mb`` heuristic only classifies whether
+            # a generic binary counts as a "real model file", and must never gate the scan — otherwise a small malicious pickle disguised as
+            # ``.bin``
             # (< min_size_mb) would slip through unscanned.
             if ext in PICKLE_BEARING_EXTENSIONS:
                 scanned_for_pickle.add(str(file_path))
@@ -240,9 +217,8 @@ def scan_model_files(
                 }
             )
 
-    # Content-sniff discovery pass. Extension-only discovery (the loop above)
-    # never sees a pickle hidden under a benign extension (``.txt``, ``.dat``)
-    # or under a model extension that is not normally pickle-bearing
+    # Content-sniff discovery pass. Extension-only discovery (the loop above) never sees a pickle hidden under a benign extension (``.txt``,
+    # ``.dat``) or under a model extension that is not normally pickle-bearing
     # (``.safetensors``, ``.onnx``). Sniff every remaining file's header for
     # pickle / torch-zip magic and disassemble the pickle-bearing ones,
     # regardless of extension, so the format cannot be spoofed by renaming.
@@ -271,8 +247,7 @@ def scan_model_files(
             continue
         existing = results_by_path.get(path_str)
         if existing is not None:
-            # File was already inventoried under a (spoofed) model extension;
-            # attach the content findings instead of duplicating the entry.
+            # File was already inventoried under a (spoofed) model extension; attach the content findings instead of duplicating the entry.
             for pflag in pickle_flags:
                 existing["security_flags"].append(pflag)
                 warnings.append(f"Model file {file_path.name}: {pflag['severity']} — {pflag['type']}. {pflag['description']}")
@@ -298,15 +273,12 @@ def scan_model_files(
 
 # ── Model security flag → finding promotion ──────────────────────────────
 #
-# Every ``security_flags`` type the model scanners can attach to a model-file
-# entry MUST appear in exactly one of the two tables below. A flag that is in
-# neither reaches no user-visible surface — the defect class this file has
-# shipped three times (``--require-model-signatures`` silently a no-op, a
-# CRITICAL ``HASH_MISMATCH`` promoted to nothing). ``tests/test_model_files.py``
-# reads the emitters' source and fails when a new type is left unclassified.
+# Every ``security_flags`` type the model scanners can attach to a model-file entry MUST appear in exactly one of the two tables below. A
+# flag that is in neither reaches no user-visible surface — the defect class this file has shipped three times
+# (``--require-model-signatures`` silently a no-op, a CRITICAL ``HASH_MISMATCH`` promoted to nothing). ``tests/test_model_files.py`` reads
+# the emitters' source and fails when a new type is left unclassified.
 #
-# ``severity`` is always taken from the emitted flag; ``default_severity`` is
-# only the fallback used when a flag arrives without one.
+# ``severity`` is always taken from the emitted flag; ``default_severity`` is only the fallback used when a flag arrives without one.
 
 _MALICIOUS_REMEDIATION = (
     "Quarantine the artifact, verify its publisher and digest, and replace it with a trusted "
@@ -429,8 +401,7 @@ MODEL_FLAG_PROMOTIONS: dict[str, dict] = {
             "No Sigstore/cosign signature was found next to the artifact. Publish and verify a signature, or "
             "source the model from a signed distribution."
         ),
-        # Absence of a signature is a policy violation only when the operator
-        # asked for signatures; otherwise it stays inventory metadata.
+        # Absence of a signature is a policy violation only when the operator asked for signatures; otherwise it stays inventory metadata.
         "requires_signature_policy": True,
     },
 }
@@ -470,7 +441,7 @@ def model_file_findings(
     """
     from agent_bom.compliance_hub import apply_hub_classification
     from agent_bom.finding import Asset, Finding, FindingSource, FindingType
-    from agent_bom.security import sanitize_text
+    from agent_bom.security import sanitize_path_label, sanitize_text
 
     findings: list[Finding] = []
     seen_ids: set[str] = set()
@@ -506,7 +477,7 @@ def model_file_findings(
                         name=filename,
                         asset_type="model_file",
                         identifier=path or filename,
-                        location=path or None,
+                        location=sanitize_path_label(path) if path else None,
                     ),
                     severity=str(raw_flag.get("severity") or spec["default_severity"]),
                     title=f"{spec['title']}: {filename}",
@@ -888,162 +859,3 @@ def check_huggingface_provenance(
         )
 
     return result
-
-
-def summarize_model_supply_chain(
-    model_files: list[dict],
-    model_provenance: list[dict] | None = None,
-    model_hash_verification: dict | None = None,
-    model_manifests: list[dict] | None = None,
-) -> dict:
-    """Build a stable summary of model/weight supply-chain coverage.
-
-    This consolidates local model artifact scanning, HuggingFace provenance
-    checks, and optional hash verification into one operator-facing contract
-    that can be surfaced consistently in CLI, JSON, and docs.
-    """
-    provenance = model_provenance or []
-    hash_verification = model_hash_verification or {}
-    manifests = model_manifests or []
-
-    files_with_flags = 0
-    signed_files = 0
-    unsigned_files = 0
-    unsafe_files = 0
-    total_size_bytes = 0
-    ecosystems: set[str] = set()
-    formats: set[str] = set()
-
-    for model_file in model_files:
-        total_size_bytes += int(model_file.get("size_bytes", 0) or 0)
-        if model_file.get("security_flags"):
-            files_with_flags += 1
-        if model_file.get("signed") is True:
-            signed_files += 1
-        else:
-            unsigned_files += 1
-        if str(model_file.get("extension", "")).lower() in _UNSAFE_MODEL_EXTENSIONS:
-            unsafe_files += 1
-        ecosystem = model_file.get("ecosystem")
-        if ecosystem:
-            ecosystems.add(str(ecosystem))
-        fmt = model_file.get("format")
-        if fmt:
-            formats.add(str(fmt))
-
-    provenance_with_flags = sum(1 for item in provenance if item.get("security_flags"))
-    provenance_with_digest = sum(1 for item in provenance if item.get("has_digest") is True or item.get("sha256_available") is True)
-    gated_models = sum(1 for item in provenance if item.get("is_gated") is True or item.get("gated") is True)
-    sources = sorted({str(item.get("source", "huggingface")) for item in provenance})
-    model_advisories: list[dict] = []
-    for item in provenance:
-        advisories = item.get("model_advisories", [])
-        if not isinstance(advisories, list):
-            continue
-        model_advisories.extend(advisory for advisory in advisories if isinstance(advisory, dict))
-    advisory_severities = sorted({str(item.get("severity", "unknown")) for item in model_advisories})
-    manifest_types = sorted({str(item.get("manifest_type")) for item in manifests if item.get("manifest_type")})
-
-    from agent_bom.model_advisories import feed_posture
-
-    return {
-        "model_files": len(model_files),
-        "total_size_bytes": total_size_bytes,
-        "signed_files": signed_files,
-        "unsigned_files": unsigned_files,
-        "unsafe_format_files": unsafe_files,
-        "files_with_security_flags": files_with_flags,
-        "formats": sorted(formats),
-        "ecosystems": sorted(ecosystems),
-        "provenance_checks": len(provenance),
-        "provenance_with_digest": provenance_with_digest,
-        "gated_models": gated_models,
-        "provenance_with_security_flags": provenance_with_flags,
-        "provenance_sources": sources,
-        "ai_model_advisories": {
-            "count": len(model_advisories),
-            "severities": advisory_severities,
-            "items": model_advisories,
-            "feed": feed_posture(),
-        },
-        "manifest_files": len(manifests),
-        "manifest_types": manifest_types,
-        "manifests_with_repo_id": sum(1 for item in manifests if item.get("repo_id")),
-        "adapter_lineage_refs": sum(1 for item in manifests if item.get("base_model_id")),
-        "sharded_bundles": sum(1 for item in manifests if int(item.get("shard_count", 0) or 0) > 0),
-        "manifests_with_security_flags": sum(1 for item in manifests if item.get("security_flags")),
-        "hash_verification": {
-            "scanned": int(hash_verification.get("scanned", 0) or 0),
-            "verified": int(hash_verification.get("verified", 0) or 0),
-            "tampered": int(hash_verification.get("tampered", 0) or 0),
-            "unverified": int(hash_verification.get("unverified", 0) or 0),
-            "offline": int(hash_verification.get("offline", 0) or 0),
-            "has_tampering": bool(hash_verification.get("has_tampering", False)),
-        },
-    }
-
-
-def evaluate_model_provenance_policy(
-    model_files: list[dict],
-    *,
-    mode: str = "warn",
-    require_signatures: bool = False,
-    block_unsafe_formats: bool = False,
-) -> dict:
-    """Evaluate local model artifact policy without inventing new signing.
-
-    The evaluator consumes fields already produced by ``scan_model_files`` and
-    ``check_sigstore_signature``. ``warn`` mode reports violations without
-    blocking; ``enforce`` mode marks the policy as failed.
-    """
-
-    normalized_mode = mode if mode in {"off", "warn", "enforce"} else "warn"
-    violations: list[dict[str, str]] = []
-    warnings: list[dict[str, str]] = []
-
-    if normalized_mode == "off":
-        return {
-            "mode": "off",
-            "passed": True,
-            "require_signatures": require_signatures,
-            "block_unsafe_formats": block_unsafe_formats,
-            "violations": [],
-            "warnings": [],
-            "checked_files": len(model_files),
-        }
-
-    for model_file in model_files:
-        filename = str(model_file.get("filename") or Path(str(model_file.get("path", "model"))).name)
-        extension = str(model_file.get("extension", "")).lower()
-        if require_signatures and model_file.get("signed") is not True:
-            violations.append(
-                {
-                    "type": "UNSIGNED_MODEL",
-                    "severity": "HIGH",
-                    "file": filename,
-                    "message": "model artifact has no Sigstore/cosign-compatible signature evidence",
-                }
-            )
-        if block_unsafe_formats and extension in _UNSAFE_MODEL_EXTENSIONS:
-            violations.append(
-                {
-                    "type": "UNSAFE_MODEL_FORMAT",
-                    "severity": "HIGH",
-                    "file": filename,
-                    "message": f"model artifact uses unsafe or executable-on-load format {extension}",
-                }
-            )
-
-    if normalized_mode == "warn":
-        warnings = violations
-        violations = []
-
-    return {
-        "mode": normalized_mode,
-        "passed": not violations,
-        "require_signatures": require_signatures,
-        "block_unsafe_formats": block_unsafe_formats,
-        "violations": violations,
-        "warnings": warnings,
-        "checked_files": len(model_files),
-    }

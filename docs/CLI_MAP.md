@@ -34,10 +34,10 @@ Inventory, package, image, IaC, cloud, and skills scanning entry points.
 | `skills` | Scan skills / instruction files for packages, servers, trust, findings. |
 | `image` | Scan a container image. |
 | `fs` | Scan a filesystem / disk image. |
-| `iac` | Scan IaC: Dockerfile, Terraform, CloudFormation, Helm, Kubernetes. |
+| `iac` | Scan IaC: Dockerfile, Compose, Docker daemon.json, Terraform, CloudFormation, Helm, Kubernetes. |
 | `sbom` | Ingest an existing SBOM (CycloneDX / SPDX) and scan its components. |
 | `ingest` | Ingest operator-provided evidence (e.g. `ingest hardware` firmware attestation) into the graph. |
-| `cloud` | Cloud posture + estate inventory for AWS/Azure/GCP, CIS benchmarks, and cloud registry sweeps. Group: `scan` (all configured clouds), `aws`/`azure`/`gcp` aliases, `inventory`, `registry-scan` (ECR/ACR/GAR sweep), `resilience`, `side-scan` (AWS EBS + Azure Managed Disk + GCP Persistent Disk CLI executors), `side-scan-capabilities` (honest per-provider surface; no live credentialed smoke claimed), and CWPP `runtime-evidence-ingest`. |
+| `cloud` | Cloud posture + estate inventory for AWS/Azure/GCP, CIS benchmarks, and cloud registry sweeps. Group: `scan` (all configured clouds), `aws`/`azure`/`gcp` aliases, `inventory`, `registry-scan` (ECR/ACR/GAR sweep), `resilience`, `side-scan` (AWS EBS + Azure Managed Disk + GCP Persistent Disk CLI executors; `--image-id` for AWS AMIs and GCE images, Azure managed images unsupported; opt-in temp-disk mutation, packages + CVEs per VM, `-f json`), `side-scan-capabilities` (honest per-provider surface; no live credentialed smoke claimed), and CWPP `runtime-evidence-ingest`. |
 | `check` | Pre-install check for one package: allow / warn / block. |
 | `verify` | Package integrity + SLSA provenance verification. |
 | `secrets` | Secret detection. |
@@ -102,6 +102,7 @@ Policy, trust, fleet, FinOps, identity, API, scheduling, and control-plane ops.
 | `profiles` | Deploy profiles group. |
 | `guard` | Pre-install CVE guard for pip/npm. |
 | `audit` / `audit-drain-dlq` | Audit-chain replay and DLQ drain. |
+| `activity` | Local review of Claude Code and Codex session history. |
 
 ## Database
 
@@ -168,7 +169,7 @@ Push scanner or CI evidence into a running control plane without the dashboard:
 
 | Command | API | Notes |
 |---|---|---|
-| `scan --push-url <url>` | `POST /v1/results/push` | Full scan report → ScanJob, findings, and graph state. Accepts a base URL (`http://127.0.0.1:8422`) or the explicit endpoint; a URL that already names a `/v1/…` path is used as given. |
+| `scan --push-url <url>` | `POST /v1/results/push` | Full scan report → ScanJob, findings, and graph state. Accepts a base URL (`http://127.0.0.1:8422`) or the explicit endpoint; a URL that already names a `/v1/…` path is used as given. Sends report schema 2.0 only when the control plane's `GET /version` lists it in `report_schema_versions`, else 1.0. |
 | `findings push <file>` | `POST /v1/findings/bulk` | Accepts normalized findings JSON or Trivy / Grype / Syft output. Defaults `--api-url` to `http://127.0.0.1:8422` for local pilots. |
 | `fleet sync` | `POST /v1/fleet/sync` | Local discovery only — no dry-run preview without a push URL. |
 | `mcp` tool `ingest_external_scan` | same bulk route when `AGENT_BOM_API_URL` + credentials are set | Parse-only when credentials are absent. |
@@ -182,3 +183,12 @@ rows omit those fields by design.
 Air-gap installs: set `AGENT_BOM_SKIP_UPDATE_CHECK=1` or `AGENT_BOM_OFFLINE=1`
 before any CLI invocation to suppress the background PyPI version check (the
 check starts before subcommand flags are parsed).
+
+The same once-a-day check warns when the installed version is named by a
+published agent-bom security advisory (the project's GitHub advisories and
+PyPI's record of the release) or was yanked; `agent-bom upgrade --check` shows
+the same status. To refuse to run an affected version in CI, set
+`AGENT_BOM_FAIL_ON_VULNERABLE_SELF=1`: every command except `upgrade`,
+`--version` and `--help` exits 1 with the advisory and the upgrade command.
+It fails closed, so the runner must reach `api.github.com` and `pypi.org`, and
+local or development builds are refused because no advisory can name them.

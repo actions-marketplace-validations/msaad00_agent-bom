@@ -3,6 +3,10 @@
 import { useMemo } from "react";
 import { type Edge, type Node } from "@xyflow/react";
 
+import { graphHierarchyLayout } from "@/lib/graph-hierarchy-layout";
+import { peerPreviewLayout } from "@/lib/graph-peer-preview-layout";
+import { LINEAGE_NODE_HEIGHT, GRAPH_NODE_MIN_GAP } from "@/lib/graph-node-dimensions";
+import type { LineageNodeData } from "@/components/lineage-nodes";
 import { GraphLayout } from "@/lib/graph-schema";
 import { type LayoutOptions } from "@/lib/dagre-layout";
 import { type DagreLrOptions, useDagreLrLayout } from "@/lib/use-dagre-lr";
@@ -16,6 +20,7 @@ const EMPTY_EDGES: Edge[] = [];
 
 export type GraphLayoutKind =
   | GraphLayout
+  | "asset-hierarchy"
   | "force"
   | "radial"
   | "dagre"
@@ -28,6 +33,7 @@ export type GraphLayoutKind =
   | "spawn_tree";
 
 export type ResolvedGraphLayoutKind =
+  | "asset-hierarchy"
   | "force"
   | "radial"
   | "dagre"
@@ -52,6 +58,8 @@ export interface GraphLayoutState {
 
 export function resolveGraphLayoutKind(kind: GraphLayoutKind): ResolvedGraphLayoutKind {
   switch (kind) {
+    case "asset-hierarchy":
+      return "asset-hierarchy";
     case GraphLayout.FORCE:
     case "force":
       return "force";
@@ -81,8 +89,13 @@ export function useGraphLayout(
   nodes: Node[],
   edges: Edge[],
   options: GraphLayoutOptions = {},
+  enabled = true,
 ): GraphLayoutState {
   const resolvedKind = resolveGraphLayoutKind(kind);
+  // Summary lists and WebGL own their presentation. Keep the hook order stable
+  // without computing an unused layout or transferring the graph to a worker.
+  const inputNodes = enabled ? nodes : EMPTY_NODES;
+  const inputEdges = enabled ? edges : EMPTY_EDGES;
   const dagreOptions = useMemo<LayoutOptions>(() => {
     const requested = options.dagre ?? {};
     if (requested.direction !== undefined) return requested;
@@ -95,33 +108,52 @@ export function useGraphLayout(
     return requested;
   }, [kind, options.dagre]);
   const force = useForceLayout(
-    resolvedKind === "force" ? nodes : EMPTY_NODES,
-    resolvedKind === "force" ? edges : EMPTY_EDGES,
+    resolvedKind === "force" ? inputNodes : EMPTY_NODES,
+    resolvedKind === "force" ? inputEdges : EMPTY_EDGES,
     options.force,
   );
   const radial = useRadialLayout(
-    resolvedKind === "radial" ? nodes : EMPTY_NODES,
-    resolvedKind === "radial" ? edges : EMPTY_EDGES,
+    resolvedKind === "radial" ? inputNodes : EMPTY_NODES,
+    resolvedKind === "radial" ? inputEdges : EMPTY_EDGES,
     options.radial,
   );
   const dagre = useDagreLayout(
-    resolvedKind === "dagre" ? nodes : EMPTY_NODES,
-    resolvedKind === "dagre" ? edges : EMPTY_EDGES,
+    resolvedKind === "dagre" ? inputNodes : EMPTY_NODES,
+    resolvedKind === "dagre" ? inputEdges : EMPTY_EDGES,
     dagreOptions,
   );
+  const peerRowPitch = Math.max(LINEAGE_NODE_HEIGHT + GRAPH_NODE_MIN_GAP,
+    (options.dagreLr?.minSeparation?.height ?? 0) + (options.dagreLr?.minSeparation?.gap ?? 0));
+  const peerPreview = useMemo(
+    () => enabled && resolvedKind === "dagre-lr"
+      ? peerPreviewLayout(nodes as Node<LineageNodeData>[], edges, peerRowPitch)
+      : null,
+    [enabled, resolvedKind, nodes, edges, peerRowPitch],
+  );
   const dagreLr = useDagreLrLayout(
-    resolvedKind === "dagre-lr" ? nodes : EMPTY_NODES,
-    resolvedKind === "dagre-lr" ? edges : EMPTY_EDGES,
+    resolvedKind === "dagre-lr" && !peerPreview ? inputNodes : EMPTY_NODES,
+    resolvedKind === "dagre-lr" && !peerPreview ? inputEdges : EMPTY_EDGES,
     options.dagreLr,
   );
   const sankey = useSankeyLayout(
-    resolvedKind === "sankey" ? nodes : EMPTY_NODES,
-    resolvedKind === "sankey" ? edges : EMPTY_EDGES,
+    resolvedKind === "sankey" ? inputNodes : EMPTY_NODES,
+    resolvedKind === "sankey" ? inputEdges : EMPTY_EDGES,
     options.sankey,
   );
 
+  const hierarchyOptionsKey = JSON.stringify(options.dagreLr ?? {});
+  const hierarchy = useMemo(
+    () => enabled && resolvedKind === "asset-hierarchy"
+      ? graphHierarchyLayout(nodes as Node<LineageNodeData>[], edges, JSON.parse(hierarchyOptionsKey) as LayoutOptions)
+      : undefined,
+    [enabled, resolvedKind, nodes, edges, hierarchyOptionsKey],
+  );
+
   return useMemo(() => {
+    if (!enabled) return { nodes, edges, pending: false, kind: resolvedKind };
     switch (resolvedKind) {
+      case "asset-hierarchy":
+        return { ...hierarchy!, pending: false, kind: resolvedKind };
       case "force":
         return { ...force, kind: resolvedKind };
       case "radial":
@@ -129,9 +161,11 @@ export function useGraphLayout(
       case "dagre":
         return { ...dagre, kind: resolvedKind };
       case "dagre-lr":
-        return { ...dagreLr, kind: resolvedKind };
+        return peerPreview
+          ? { ...peerPreview, pending: false, kind: resolvedKind }
+          : { ...dagreLr, kind: resolvedKind };
       case "sankey":
         return { ...sankey, kind: resolvedKind };
     }
-  }, [dagre, dagreLr, force, radial, resolvedKind, sankey]);
+  }, [dagre, dagreLr, force, radial, resolvedKind, sankey, enabled, nodes, edges, hierarchy, peerPreview]);
 }

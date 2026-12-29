@@ -9,14 +9,17 @@ names only, never values.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent_bom.api.fleet_store import FleetAgent
-from agent_bom.api.mcp_observation_store import MCPObservation
-from agent_bom.canonical_ids import CANONICAL_ID_SCHEMA_VERSION
+from agent_bom.canonical_ids import CANONICAL_ID_SCHEMA_VERSION, agent_identity_export
+from agent_bom.evidence.occurrence_ids import server_occurrence_id
 from agent_bom.models import Agent, MCPServer, MCPTool
 from agent_bom.platform_invariants import now_utc_iso
 from agent_bom.security import sanitize_command_args, sanitize_security_warnings, sanitize_text, sanitize_url
+
+if TYPE_CHECKING:
+    from agent_bom.api.fleet_store import FleetAgent
+    from agent_bom.api.mcp_observation_store import MCPObservation
 
 AGENT_BOM_MANIFEST_SCHEMA_VERSION = "agent-bom.manifest/v1"
 AGENT_BOM_GRAPH_RELATIONSHIPS = ("owns", "part_of", "uses", "provides_tool", "exposes_cred")
@@ -24,19 +27,15 @@ _RISKY_CREDENTIAL_NAME_TOKENS = ("admin", "root", "prod", "token", "key", "secre
 
 
 def _value(value: object) -> str:
-    if hasattr(value, "value"):
-        return str(getattr(value, "value"))
-    return str(value)
+    return str(getattr(value, "value")) if hasattr(value, "value") else str(value)
 
 
 def _safe_path(value: object) -> str | None:
-    if not value:
-        return None
-    return sanitize_text(str(value), max_len=300)
+    return sanitize_text(str(value), max_len=300) if value else None
 
 
-def _credential_refs(names: Iterable[str]) -> list[dict[str, str]]:
-    return [{"name": sanitize_text(name, max_len=120), "kind": "env"} for name in sorted({name for name in names if name})]
+def _credential_refs(names: Iterable[str], kind: str = "env") -> list[dict[str, str]]:
+    return [{"name": sanitize_text(name, max_len=120), "kind": kind} for name in sorted({name for name in names if name})]
 
 
 def _credential_ref_rows(server: dict[str, object]) -> list[dict[str, object]]:
@@ -72,10 +71,10 @@ def _tool(tool: MCPTool) -> dict[str, object]:
     }
 
 
-def _server(server: MCPServer) -> dict[str, object]:
+def _server(server: MCPServer, agent: Agent) -> dict[str, object]:
     permission_profile = server.permission_profile
     return {
-        "id": server.stable_id,
+        "id": server_occurrence_id(server, agent),
         "canonical_id": server.canonical_id,
         "fingerprint": server.fingerprint,
         "name": sanitize_text(server.name, max_len=160),
@@ -86,7 +85,7 @@ def _server(server: MCPServer) -> dict[str, object]:
         "config_path": _safe_path(server.config_path),
         "working_dir": _safe_path(server.working_dir),
         "auth_mode": server.auth_mode,
-        "credential_refs": _credential_refs(server.credential_names),
+        "credential_refs": _credential_refs(server.env_credential_names) + _credential_refs(server.embedded_credential_names, "embedded"),
         "tools": [_tool(tool) for tool in server.tools],
         "tool_count": len(server.tools),
         "resource_count": len(server.resources),
@@ -110,9 +109,7 @@ def _server(server: MCPServer) -> dict[str, object]:
 
 def _agent(agent: Agent) -> dict[str, object]:
     return {
-        "id": agent.stable_id,
-        "canonical_id": agent.canonical_id,
-        "previous_canonical_ids": agent.previous_canonical_ids,
+        **agent_identity_export(agent),
         "name": sanitize_text(agent.name, max_len=160),
         "agent_type": _value(agent.agent_type),
         "status": _value(agent.status),
@@ -121,7 +118,7 @@ def _agent(agent: Agent) -> dict[str, object]:
         "version": sanitize_text(agent.version, max_len=80) if agent.version else None,
         "discovered_at": agent.discovered_at,
         "last_seen": agent.last_seen,
-        "mcp_server_ids": [server.stable_id for server in agent.mcp_servers],
+        "mcp_server_ids": [server_occurrence_id(server, agent) for server in agent.mcp_servers],
     }
 
 
@@ -153,10 +150,15 @@ def _fleet_agent(agent: FleetAgent) -> dict[str, object]:
 def _observed_server(observation: MCPObservation) -> dict[str, object]:
     return {
         "id": observation.server_stable_id,
+        "observation_id": observation.observation_id,
+        "updated_at": observation.updated_at,
         "canonical_id": observation.server_canonical_id,
         "fingerprint": observation.server_fingerprint,
         "name": sanitize_text(observation.server_name, max_len=160),
         "agent_name": sanitize_text(observation.agent_name, max_len=160),
+        "agent_id": observation.agent_id,
+        "agent_canonical_id": observation.agent_canonical_id,
+        "agent_binding": "inventory_identity" if observation.agent_id or observation.agent_canonical_id else "unbound",
         "transport": sanitize_text(observation.transport, max_len=80),
         "url": observation.url,
         "command": observation.command,
@@ -357,11 +359,14 @@ def _graph(agents: list[dict[str, object]], servers: list[dict[str, object]]) ->
                 provenance="agent_manifest",
             )
 
-    agent_by_name = {
-        str(agent.get("name")): str(agent.get("id") or agent.get("canonical_id") or agent.get("name"))
-        for agent in agents
-        if agent.get("name")
-    }
+    agents_by_server: dict[str, set[str]] = {}
+    known_agent_ids = {str(agent["id"]) for agent in agents if agent.get("id")}
+    for agent in agents:
+        agent_id = str(agent.get("id") or agent.get("canonical_id") or agent.get("name"))
+        server_ids = agent.get("mcp_server_ids")
+        if isinstance(server_ids, list):
+            for server_id in server_ids:
+                agents_by_server.setdefault(str(server_id), set()).add(agent_id)
 
     for server in servers:
         server_id = str(server.get("id") or server.get("canonical_id") or server.get("name"))
@@ -375,15 +380,9 @@ def _graph(agents: list[dict[str, object]], servers: list[dict[str, object]]) ->
             auth_mode=server.get("auth_mode"),
         )
 
-        agent_name = str(server.get("agent_name") or "")
-        linked_agent_ids: list[str] = []
-        if agent_name and agent_name in agent_by_name:
-            linked_agent_ids.append(agent_by_name[agent_name])
-        for agent in agents:
-            server_ids = agent.get("mcp_server_ids")
-            if isinstance(server_ids, list) and server_id in {str(item) for item in server_ids}:
-                linked_agent_ids.append(str(agent.get("id") or agent.get("canonical_id") or agent.get("name")))
-        for agent_id in sorted(set(linked_agent_ids)):
+        linked_agent_ids = set(agents_by_server.get(server_id, set()))
+        linked_agent_ids.update(set(_string_list(server.get("agent_ids"))) & known_agent_ids)
+        for agent_id in sorted(linked_agent_ids):
             edges[f"{agent_id}:uses:{server_id}"] = _edge(f"{agent_id}:uses:{server_id}", agent_id, server_id, "uses")
 
         tools = server.get("tools")
@@ -531,8 +530,59 @@ def build_local_agent_manifest(
 ) -> dict[str, object]:
     agent_list = list(agents)
     agent_rows = _dedup_rows([_agent(agent) for agent in agent_list], _union_agent_rows)
-    server_rows = _dedup_rows([_server(server) for agent in agent_list for server in agent.mcp_servers], _union_server_rows)
+    server_rows = _dedup_rows([_server(server, agent) for agent in agent_list for server in agent.mcp_servers], _union_server_rows)
     return _manifest(source, agent_rows, server_rows, tenant_id)
+
+
+def _observed_server_entities(observations: Iterable[MCPObservation]) -> list[dict[str, object]]:
+    """Group observations of the same identified server without losing origins."""
+    groups: dict[tuple[str, str, str], list[dict[str, object]]] = {}
+    for observation in observations:
+        row = _observed_server(observation)
+        identity = observation.server_stable_id
+        key = ("server", identity, observation.server_canonical_id) if identity else ("observation", observation.observation_id, "")
+        groups.setdefault(key, []).append(row)
+    aliases: dict[str, set[str]] = {}
+    for kind, identity, canonical in groups:
+        if kind == "server":
+            aliases.setdefault(identity, set()).add(canonical)
+    entities: list[dict[str, object]] = []
+    for key, rows in sorted(groups.items()):
+        rows.sort(key=lambda row: (str(row.get("updated_at") or ""), str(row["observation_id"])))
+        entity = {**rows[-1], "transport": next((row["transport"] for row in reversed(rows) if row.get("transport")), "unknown")}
+        entity["observations"] = rows
+        entity["observation_ids"] = sorted(str(row["observation_id"]) for row in rows)
+        names = sorted({str(row["agent_name"]) for row in rows if row.get("agent_name")})
+        entity["agent_names"] = names
+        entity["agent_name"] = names[0] if len(names) == 1 else ""
+        refs: list[dict[str, object]] = []
+        for row in rows:
+            refs = _union_named_rows(refs, row.get("credential_refs"))
+        entity["credential_refs"] = sorted(refs, key=lambda ref: str(ref.get("name")))
+        observed_rows = [value for row in rows if isinstance(value := row.get("observed"), dict)]
+        observed: dict[str, object] = {}
+        for flag in ("configured_locally", "fleet_present", "gateway_registered", "runtime_observed"):
+            observed[flag] = any(bool(row.get(flag)) for row in observed_rows)
+        for field in ("via", "scopes"):
+            observed[field] = sorted({value for row in observed_rows for value in _string_list(row.get(field))})
+        for field in ("first_seen", "last_seen", "last_synced"):
+            values = [str(row[field]) for row in observed_rows if row.get(field)]
+            observed[field] = (min(values) if field == "first_seen" else max(values)) if values else None
+        entity["observed"] = observed
+        security_rows = [value for row in rows if isinstance(value := row.get("security"), dict)]
+        entity["security"] = {
+            "blocked": any(bool(row.get("blocked")) for row in security_rows),
+            "warnings": sorted({value for row in security_rows for value in _string_list(row.get("warnings"))}),
+        }
+        entity["server_stable_id"] = str(entity.get("id") or "")
+        entity["identity_basis"] = "server_identity"
+        if key[0] == "observation" or len(aliases.get(key[1], set())) > 1:
+            # Conflicting aliases cannot establish one runtime entity. Keep
+            # each observation group addressable without fabricating a merge.
+            entity["id"] = f"observation:{min(str(row['observation_id']) for row in rows)}"
+            entity["identity_basis"] = "observation"
+        entities.append(entity)
+    return entities
 
 
 def build_control_plane_agent_manifest(
@@ -541,8 +591,27 @@ def build_control_plane_agent_manifest(
     *,
     tenant_id: str,
 ) -> dict[str, object]:
-    agent_rows = [_fleet_agent(agent) for agent in fleet_agents]
-    server_rows = [_observed_server(observation) for observation in observations]
+    fleet = [agent for agent in fleet_agents if agent.tenant_id == tenant_id]
+    agent_rows = sorted((_fleet_agent(agent) for agent in fleet), key=lambda row: (str(row["name"]).casefold(), str(row["id"])))
+    by_id = {agent.agent_id: agent for agent in fleet}
+    by_canonical: dict[str, list[FleetAgent]] = {}
+    for agent in fleet:
+        if agent.canonical_id:
+            by_canonical.setdefault(agent.canonical_id, []).append(agent)
+    server_rows = _observed_server_entities(obs for obs in observations if obs.tenant_id == tenant_id)
+    for server in server_rows:
+        bound_ids: set[str] = set()
+        receipts = server.get("observations", [])
+        for observation in receipts if isinstance(receipts, list) else []:
+            agent_id = str(observation.get("agent_id") or "")
+            canonical_id = str(observation.get("agent_canonical_id") or "")
+            candidates = [by_id[agent_id]] if agent_id in by_id else []
+            if not agent_id and canonical_id:
+                candidates = by_canonical.get(canonical_id, [])
+            if len(candidates) == 1 and (not canonical_id or candidates[0].canonical_id == canonical_id):
+                bound_ids.add(candidates[0].agent_id)
+        server["agent_ids"] = sorted(bound_ids)
+        server["agent_binding"] = "inventory_identity" if bound_ids else "unbound"
     return _manifest("control-plane", agent_rows, server_rows, tenant_id)
 
 

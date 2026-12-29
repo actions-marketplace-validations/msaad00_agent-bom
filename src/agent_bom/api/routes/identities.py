@@ -28,20 +28,34 @@ from agent_bom.api.agent_identity_store import (
     rotate_identity,
     set_conditional_policy_status,
 )
+from agent_bom.api.ambient_access import discover_idp_subjects
 from agent_bom.api.audit_log import log_action
-from agent_bom.api.delegation_token import (
-    DelegationTokenError,
-    issue_delegation_token,
-    propagate_delegation_token,
-    verify_delegation_token,
+from agent_bom.api.delegation_service import (
+    DelegationSourceMissingError,
+    DelegationStoreUnavailableError,
+    issue_identity_delegation,
+    propagate_identity_delegation,
+    verify_identity_delegation,
 )
-from agent_bom.api.request_contract import reject_unknown_fields, require_scalar_str
+from agent_bom.api.delegation_token import DelegationTokenError
+from agent_bom.api.identity_request_values import _actor as _actor
+from agent_bom.api.identity_request_values import _bool as _bool
+from agent_bom.api.identity_request_values import _delegation_scopes as _delegation_scopes
+from agent_bom.api.identity_request_values import _int_list as _int_list
+from agent_bom.api.identity_request_values import _str_list as _str_list
+from agent_bom.api.identity_request_values import _tool_name as _tool_name
+from agent_bom.api.identity_request_values import _ttl_seconds as _ttl_seconds
+from agent_bom.api.read_models import IdentitiesResponse, documented
+from agent_bom.api.read_models import admin as m
+from agent_bom.api.request_contract import PageLimit1000, reject_unknown_fields, require_scalar_str
+from agent_bom.api.routes.behaviour_profiles import router as behaviour_profiles_router
 from agent_bom.api.tenancy import require_request_tenant_id
 from agent_bom.api.webhook_store import emit_governance_event
 from agent_bom.rbac import require_authenticated_permission
 from agent_bom.security import sanitize_error
 
 router = APIRouter(tags=["identity"])
+router.include_router(behaviour_profiles_router)
 
 
 def _dep(permission: str) -> Any:
@@ -52,34 +66,9 @@ def _tenant(request: Request) -> str:
     return require_request_tenant_id(request)
 
 
-def _actor(request: Request) -> str:
-    return (
-        getattr(getattr(request, "state", None), "actor", None) or getattr(getattr(request, "state", None), "api_key_name", None) or "api"
-    )
-
-
 def _emit(event_type: str, *, tenant_id: str, subject_id: str, **payload: object) -> None:
     """Fan a governance lifecycle event out to subscribed webhooks (best-effort)."""
     emit_governance_event(event_type=event_type, tenant_id=tenant_id, source="identities.api", subject_id=subject_id, payload=payload)
-
-
-def _tool_name(body: dict) -> str:
-    tool_name = require_scalar_str(body, "tool_name", max_length=120)
-    if not tool_name:
-        raise HTTPException(status_code=400, detail="'tool_name' is required")
-    return tool_name
-
-
-def _ttl_seconds(body: dict, *, default: int = 3600, max_seconds: int = 24 * 3600) -> int:
-    try:
-        ttl_seconds = int(body.get("ttl_seconds", default))
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="'ttl_seconds' must be an integer") from exc
-    if ttl_seconds < 60:
-        raise HTTPException(status_code=400, detail="'ttl_seconds' must be at least 60")
-    if ttl_seconds > max_seconds:
-        raise HTTPException(status_code=400, detail=f"'ttl_seconds' must be at most {max_seconds}")
-    return ttl_seconds
 
 
 def _identity_for_tenant(request: Request, identity_id: str) -> AgentIdentity:
@@ -90,7 +79,7 @@ def _identity_for_tenant(request: Request, identity_id: str) -> AgentIdentity:
 
 
 @router.post("/identities", status_code=201, dependencies=[_dep("config")])
-async def issue_agent_identity(request: Request, body: dict) -> dict[str, object]:
+def issue_agent_identity(request: Request, body: dict) -> dict[str, object]:
     """Issue a new agent identity. Returns the raw token exactly once."""
     reject_unknown_fields(body, ("agent_id", "role", "blueprint_id", "ttl_seconds", "allowed_tools", "owner", "owner_type"))
     agent_id = require_scalar_str(body, "agent_id")
@@ -156,7 +145,7 @@ async def issue_agent_identity(request: Request, body: dict) -> dict[str, object
 
 
 @router.post("/identities/{identity_id}/rotate", dependencies=[_dep("config")])
-async def rotate_agent_identity(request: Request, identity_id: str, body: dict | None = None) -> dict[str, object]:
+def rotate_agent_identity(request: Request, identity_id: str, body: dict | None = None) -> dict[str, object]:
     """Rotate an identity: issue a replacement and keep the old one live briefly."""
     payload = body or {}
     reject_unknown_fields(payload, ("overlap_seconds", "ttl_seconds"))
@@ -203,7 +192,7 @@ async def rotate_agent_identity(request: Request, identity_id: str, body: dict |
 
 
 @router.post("/identities/{identity_id}/revoke", dependencies=[_dep("config")])
-async def revoke_agent_identity(request: Request, identity_id: str, body: dict | None = None) -> dict[str, object]:
+def revoke_agent_identity(request: Request, identity_id: str, body: dict | None = None) -> dict[str, object]:
     """Revoke an identity immediately; its token can no longer authenticate."""
     reject_unknown_fields(body or {}, ("reason",))
     store = get_agent_identity_store()
@@ -230,7 +219,7 @@ async def revoke_agent_identity(request: Request, identity_id: str, body: dict |
 
 
 @router.post("/identities/{identity_id}/jit-requests", status_code=201, dependencies=[_dep("config")])
-async def request_agent_identity_jit(request: Request, identity_id: str, body: dict) -> dict[str, object]:
+def request_agent_identity_jit(request: Request, identity_id: str, body: dict) -> dict[str, object]:
     """Request time-bound access to one tool. Requests do not authorize calls."""
     reject_unknown_fields(body, ("tool_name", "reason", "ticket_id"))
     identity = _identity_for_tenant(request, identity_id)
@@ -259,7 +248,7 @@ async def request_agent_identity_jit(request: Request, identity_id: str, body: d
 
 
 @router.post("/identities/{identity_id}/jit-grants", status_code=201, dependencies=[_dep("config")])
-async def grant_agent_identity_jit(request: Request, identity_id: str, body: dict) -> dict[str, object]:
+def grant_agent_identity_jit(request: Request, identity_id: str, body: dict) -> dict[str, object]:
     """Grant one identity time-bound access to one tool."""
     reject_unknown_fields(body, ("tool_name", "ttl_seconds", "reason", "ticket_id"))
     identity = _identity_for_tenant(request, identity_id)
@@ -298,15 +287,15 @@ async def grant_agent_identity_jit(request: Request, identity_id: str, body: dic
 
 
 @router.post("/identity-jit-grants/{grant_id}/approve", dependencies=[_dep("config")])
-async def approve_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
+def approve_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
     """Approve a pending JIT request for a bounded TTL."""
     payload = body or {}
     reject_unknown_fields(payload, ("ttl_seconds",))
     store = get_agent_identity_store()
-    existing = store.get_jit_grant(grant_id)
+    existing = store.get_jit_grant(grant_id, tenant_id=_tenant(request))
     if existing is None or existing.tenant_id != _tenant(request):
         raise HTTPException(status_code=404, detail="JIT grant not found")
-    grant = approve_jit_grant(store, grant_id, ttl_seconds=_ttl_seconds(payload), approved_by=_actor(request))
+    grant = approve_jit_grant(store, grant_id, ttl_seconds=_ttl_seconds(payload), approved_by=_actor(request), tenant_id=_tenant(request))
     if grant is None:
         raise HTTPException(status_code=409, detail="JIT grant cannot be approved")
     log_action(
@@ -323,14 +312,14 @@ async def approve_agent_identity_jit(request: Request, grant_id: str, body: dict
 
 
 @router.post("/identity-jit-grants/{grant_id}/deny", dependencies=[_dep("config")])
-async def deny_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
+def deny_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
     """Deny a pending JIT request."""
     reject_unknown_fields(body or {}, ("reason",))
     store = get_agent_identity_store()
-    existing = store.get_jit_grant(grant_id)
+    existing = store.get_jit_grant(grant_id, tenant_id=_tenant(request))
     if existing is None or existing.tenant_id != _tenant(request):
         raise HTTPException(status_code=404, detail="JIT grant not found")
-    grant = deny_jit_grant(store, grant_id, reason=str((body or {}).get("reason", "") or ""))
+    grant = deny_jit_grant(store, grant_id, reason=str((body or {}).get("reason", "") or ""), tenant_id=_tenant(request))
     if grant is None:
         raise HTTPException(status_code=409, detail="JIT grant cannot be denied")
     log_action(
@@ -346,14 +335,14 @@ async def deny_agent_identity_jit(request: Request, grant_id: str, body: dict | 
 
 
 @router.post("/identity-jit-grants/{grant_id}/revoke", dependencies=[_dep("config")])
-async def revoke_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
+def revoke_agent_identity_jit(request: Request, grant_id: str, body: dict | None = None) -> dict[str, object]:
     """Revoke an active JIT grant immediately."""
     reject_unknown_fields(body or {}, ("reason",))
     store = get_agent_identity_store()
-    existing = store.get_jit_grant(grant_id)
+    existing = store.get_jit_grant(grant_id, tenant_id=_tenant(request))
     if existing is None or existing.tenant_id != _tenant(request):
         raise HTTPException(status_code=404, detail="JIT grant not found")
-    grant = revoke_jit_grant(store, grant_id, reason=str((body or {}).get("reason", "") or ""))
+    grant = revoke_jit_grant(store, grant_id, reason=str((body or {}).get("reason", "") or ""), tenant_id=_tenant(request))
     if grant is None:
         raise HTTPException(status_code=409, detail="JIT grant cannot be revoked")
     log_action(
@@ -375,12 +364,12 @@ async def revoke_agent_identity_jit(request: Request, grant_id: str, body: dict 
     return {"schema_version": "agent.identity.jit.v1", "grant": grant.to_public_dict()}
 
 
-@router.get("/identity-jit-grants", dependencies=[_dep("read")])
-async def list_agent_identity_jit_grants(
+@router.get("/identity-jit-grants", **documented(m.IdentityJitGrantsResponse), dependencies=[_dep("read")])
+def list_agent_identity_jit_grants(
     request: Request,
     identity_id: str | None = None,
     include_inactive: bool = False,
-    limit: int = 200,
+    limit: PageLimit1000 = 200,
 ) -> dict[str, object]:
     """List JIT grants for the active tenant."""
     bounded = max(1, min(limit, 1000))
@@ -398,12 +387,12 @@ async def list_agent_identity_jit_grants(
     }
 
 
-@router.get("/identities/{identity_id}/jit-grants", dependencies=[_dep("read")])
-async def list_agent_identity_jit_for_identity(
+@router.get("/identities/{identity_id}/jit-grants", **documented(m.IdentityJitGrantsResponse), dependencies=[_dep("read")])
+def list_agent_identity_jit_for_identity(
     request: Request,
     identity_id: str,
     include_inactive: bool = False,
-    limit: int = 200,
+    limit: PageLimit1000 = 200,
 ) -> dict[str, object]:
     """List JIT grants attached to one identity."""
     identity = _identity_for_tenant(request, identity_id)
@@ -423,42 +412,8 @@ async def list_agent_identity_jit_for_identity(
     }
 
 
-def _str_list(body: dict, key: str, *, max_items: int = 200, max_len: int = 120) -> list[str]:
-    raw = body.get(key, [])
-    if raw in (None, ""):
-        return []
-    if not isinstance(raw, list):
-        raise HTTPException(status_code=400, detail=f"'{key}' must be a list of strings")
-    return [str(v).strip()[:max_len] for v in raw if str(v).strip()][:max_items]
-
-
-def _bool(body: dict, key: str) -> bool:
-    raw = body.get(key, False)
-    if isinstance(raw, bool):
-        return raw
-    return str(raw).strip().lower() in {"true", "1", "yes", "on"}
-
-
-def _int_list(body: dict, key: str, *, lo: int, hi: int) -> list[int]:
-    raw = body.get(key, [])
-    if raw in (None, ""):
-        return []
-    if not isinstance(raw, list):
-        raise HTTPException(status_code=400, detail=f"'{key}' must be a list of integers")
-    out: list[int] = []
-    for v in raw:
-        try:
-            n = int(v)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=f"'{key}' must contain integers") from exc
-        if not (lo <= n <= hi):
-            raise HTTPException(status_code=400, detail=f"'{key}' values must be between {lo} and {hi}")
-        out.append(n)
-    return out
-
-
 @router.post("/conditional-access-policies", status_code=201, dependencies=[_dep("config")])
-async def create_conditional_access_policy(request: Request, body: dict) -> dict[str, object]:
+def create_conditional_access_policy(request: Request, body: dict) -> dict[str, object]:
     """Create a context-aware access policy (time / CIDR / environment guardrail)."""
     reject_unknown_fields(
         body,
@@ -533,17 +488,17 @@ async def create_conditional_access_policy(request: Request, body: dict) -> dict
 
 
 def _conditional_policy_for_tenant(request: Request, policy_id: str) -> ConditionalAccessPolicy:
-    policy = get_agent_identity_store().get_conditional_policy(policy_id)
+    policy = get_agent_identity_store().get_conditional_policy(policy_id, tenant_id=_tenant(request))
     if policy is None or policy.tenant_id != _tenant(request):
         raise HTTPException(status_code=404, detail="Conditional-access policy not found")
     return policy
 
 
 @router.post("/conditional-access-policies/{policy_id}/disable", dependencies=[_dep("config")])
-async def disable_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
+def disable_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
     """Disable a conditional-access policy without deleting it."""
     _conditional_policy_for_tenant(request, policy_id)
-    policy = set_conditional_policy_status(get_agent_identity_store(), policy_id, status="disabled")
+    policy = set_conditional_policy_status(get_agent_identity_store(), policy_id, tenant_id=_tenant(request), status="disabled")
     if policy is None:
         raise HTTPException(status_code=404, detail="Conditional-access policy not found")
     log_action(
@@ -557,10 +512,10 @@ async def disable_conditional_access_policy(request: Request, policy_id: str) ->
 
 
 @router.post("/conditional-access-policies/{policy_id}/enable", dependencies=[_dep("config")])
-async def enable_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
+def enable_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
     """Re-enable a previously disabled conditional-access policy."""
     _conditional_policy_for_tenant(request, policy_id)
-    policy = set_conditional_policy_status(get_agent_identity_store(), policy_id, status="active")
+    policy = set_conditional_policy_status(get_agent_identity_store(), policy_id, tenant_id=_tenant(request), status="active")
     if policy is None:
         raise HTTPException(status_code=404, detail="Conditional-access policy not found")
     log_action(
@@ -573,8 +528,8 @@ async def enable_conditional_access_policy(request: Request, policy_id: str) -> 
     return {"schema_version": "agent.identity.conditional.v1", "policy": policy.to_public_dict()}
 
 
-@router.get("/conditional-access-policies", dependencies=[_dep("read")])
-async def list_conditional_access_policies(request: Request, include_disabled: bool = False, limit: int = 200) -> dict[str, object]:
+@router.get("/conditional-access-policies", **documented(m.ConditionalAccessPoliciesResponse), dependencies=[_dep("read")])
+def list_conditional_access_policies(request: Request, include_disabled: bool = False, limit: PageLimit1000 = 200) -> dict[str, object]:
     """List conditional-access policies for the active tenant."""
     tenant_id = _tenant(request)
     bounded = max(1, min(limit, 1000))
@@ -587,28 +542,15 @@ async def list_conditional_access_policies(request: Request, include_disabled: b
     }
 
 
-@router.get("/conditional-access-policies/{policy_id}", dependencies=[_dep("read")])
-async def get_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
+@router.get("/conditional-access-policies/{policy_id}", **documented(m.ConditionalAccessPolicyResponse), dependencies=[_dep("read")])
+def get_conditional_access_policy(request: Request, policy_id: str) -> dict[str, object]:
     """Return one conditional-access policy."""
     policy = _conditional_policy_for_tenant(request, policy_id)
     return {"schema_version": "agent.identity.conditional.v1", "policy": policy.to_public_dict()}
 
 
-# ── Scoped delegation tokens (multi-agent handoff) ──────────────────────────────
-
-
-def _delegation_scopes(body: dict) -> list[str]:
-    raw = body.get("scopes", [])
-    if not isinstance(raw, list) or not raw:
-        raise HTTPException(status_code=400, detail="'scopes' must be a non-empty list of capability strings")
-    scopes = [str(v).strip()[:200] for v in raw if str(v).strip()][:100]
-    if not scopes:
-        raise HTTPException(status_code=400, detail="'scopes' must contain at least one non-empty capability")
-    return scopes
-
-
 @router.post("/identities/{identity_id}/delegations", status_code=201, dependencies=[_dep("config")])
-async def issue_agent_delegation(request: Request, identity_id: str, body: dict) -> dict[str, object]:
+def issue_agent_delegation(request: Request, identity_id: str, body: dict) -> dict[str, object]:
     """Issue a scoped, expiring delegation token from this identity to a delegatee.
 
     The token is signed (HMAC), carries an explicit capability scope, and expires.
@@ -616,7 +558,6 @@ async def issue_agent_delegation(request: Request, identity_id: str, body: dict)
     is propagated across further handoffs via ``POST /v1/delegations/propagate``.
     """
     reject_unknown_fields(body, ("delegatee", "scopes", "ttl_seconds", "chain"))
-    identity = _identity_for_tenant(request, identity_id)
     delegatee = require_scalar_str(body, "delegatee")
     if not delegatee:
         raise HTTPException(status_code=400, detail="'delegatee' is required")
@@ -624,29 +565,36 @@ async def issue_agent_delegation(request: Request, identity_id: str, body: dict)
     ttl_seconds = _ttl_seconds(body, default=900, max_seconds=3600)
     chain = _str_list(body, "chain", max_len=200)
     try:
-        token, claims = issue_delegation_token(
-            tenant_id=identity.tenant_id,
-            delegator=identity.agent_id or identity.identity_id,
+        token, claims = issue_identity_delegation(
+            get_agent_identity_store(),
+            tenant_id=_tenant(request),
+            identity_id=identity_id,
             delegatee=delegatee,
             scopes=scopes,
             ttl_seconds=ttl_seconds,
             chain=chain,
         )
+    except DelegationSourceMissingError as exc:
+        raise HTTPException(status_code=404, detail="Agent identity not found") from exc
+    except DelegationStoreUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="Delegation authority is unavailable") from exc
+    except DelegationTokenError as exc:
+        raise HTTPException(status_code=403, detail="Source identity cannot delegate these capabilities") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid delegation request") from exc
     log_action(
         "agent_identity.delegation_issued",
         actor=_actor(request),
         resource=f"delegations/{claims.jti}",
-        tenant_id=identity.tenant_id,
+        tenant_id=claims.tenant_id,
         delegator=claims.delegator,
         delegatee=claims.delegatee,
         scopes=claims.scopes,
     )
     _emit(
         "identity.delegation_issued",
-        tenant_id=identity.tenant_id,
-        subject_id=identity.identity_id,
+        tenant_id=claims.tenant_id,
+        subject_id=claims.source_identity_id,
         jti=claims.jti,
         delegatee=claims.delegatee,
         scopes=claims.scopes,
@@ -655,22 +603,12 @@ async def issue_agent_delegation(request: Request, identity_id: str, body: dict)
     return {
         "schema_version": "agent.identity.delegation.v1",
         "token": token,
-        "delegation": {
-            "jti": claims.jti,
-            "tenant_id": claims.tenant_id,
-            "delegator": claims.delegator,
-            "delegatee": claims.delegatee,
-            "scopes": claims.scopes,
-            "chain": claims.chain,
-            "remaining_depth": claims.remaining_depth,
-            "issued_at": claims.iat,
-            "expires_at": claims.exp,
-        },
+        "delegation": claims.to_public_dict(),
     }
 
 
 @router.post("/delegations/verify", dependencies=[_dep("read")])
-async def verify_agent_delegation(request: Request, body: dict) -> dict[str, object]:
+def verify_agent_delegation(request: Request, body: dict) -> dict[str, object]:
     """Validate a delegation token for the active tenant (receiver side).
 
     Returns ``{valid: true, delegation: {...}}`` for a well-formed, unexpired,
@@ -682,7 +620,7 @@ async def verify_agent_delegation(request: Request, body: dict) -> dict[str, obj
     required_scope = body.get("required_scope")
     required_scope = str(required_scope).strip() if required_scope not in (None, "") else None
     try:
-        claims = verify_delegation_token(token, tenant_id=_tenant(request), required_scope=required_scope)
+        claims = verify_identity_delegation(get_agent_identity_store(), token, tenant_id=_tenant(request), required_scope=required_scope)
     except DelegationTokenError:
         return {
             "schema_version": "agent.identity.delegation.v1",
@@ -692,22 +630,12 @@ async def verify_agent_delegation(request: Request, body: dict) -> dict[str, obj
     return {
         "schema_version": "agent.identity.delegation.v1",
         "valid": True,
-        "delegation": {
-            "jti": claims.jti,
-            "tenant_id": claims.tenant_id,
-            "delegator": claims.delegator,
-            "delegatee": claims.delegatee,
-            "scopes": claims.scopes,
-            "chain": claims.chain,
-            "remaining_depth": claims.remaining_depth,
-            "issued_at": claims.iat,
-            "expires_at": claims.exp,
-        },
+        "delegation": claims.to_public_dict(),
     }
 
 
 @router.post("/delegations/propagate", status_code=201, dependencies=[_dep("config")])
-async def propagate_agent_delegation(request: Request, body: dict) -> dict[str, object]:
+def propagate_agent_delegation(request: Request, body: dict) -> dict[str, object]:
     """Propagate a delegation token to the next hop, narrowing scope only.
 
     The child token inherits the parent's expiry (never extended), may only carry
@@ -722,9 +650,11 @@ async def propagate_agent_delegation(request: Request, body: dict) -> dict[str, 
     if "scopes" in body:
         scopes = _delegation_scopes(body)
     try:
-        child_token, claims = propagate_delegation_token(token, next_delegatee=next_delegatee, scopes=scopes, tenant_id=_tenant(request))
+        child_token, claims = propagate_identity_delegation(
+            get_agent_identity_store(), token, next_delegatee=next_delegatee, scopes=scopes, tenant_id=_tenant(request)
+        )
     except DelegationTokenError as exc:
-        raise HTTPException(status_code=400, detail=f"Delegation cannot be propagated: {sanitize_error(exc)}") from exc
+        raise HTTPException(status_code=400, detail="Delegation cannot be propagated") from exc
     log_action(
         "agent_identity.delegation_propagated",
         actor=_actor(request),
@@ -737,22 +667,12 @@ async def propagate_agent_delegation(request: Request, body: dict) -> dict[str, 
     return {
         "schema_version": "agent.identity.delegation.v1",
         "token": child_token,
-        "delegation": {
-            "jti": claims.jti,
-            "tenant_id": claims.tenant_id,
-            "delegator": claims.delegator,
-            "delegatee": claims.delegatee,
-            "scopes": claims.scopes,
-            "chain": claims.chain,
-            "remaining_depth": claims.remaining_depth,
-            "issued_at": claims.iat,
-            "expires_at": claims.exp,
-        },
+        "delegation": claims.to_public_dict(),
     }
 
 
-@router.post("/identities/discover", dependencies=[_dep("read")])
-async def discover_non_human_identities(request: Request, body: dict | None = None) -> dict[str, object]:
+@router.post("/identities/discover", dependencies=[_dep("cloud_ambient")])
+def discover_non_human_identities(request: Request, body: dict | None = None) -> dict[str, object]:
     """Discover non-human identities (service accounts / principals) from IdPs.
 
     Read-only and reference-only: enumerates Okta service apps + API tokens and
@@ -764,10 +684,7 @@ async def discover_non_human_identities(request: Request, body: dict | None = No
     a provider whose flag is off.
     """
     from agent_bom.graph.nhi_overlay import merge_discovery_results
-    from agent_bom.identity import (
-        discover_entra_non_human_identities,
-        discover_okta_non_human_identities,
-    )
+    from agent_bom.identity import discover_entra_non_human_identities, discover_okta_non_human_identities
 
     payload = body or {}
     requested = payload.get("providers")
@@ -802,8 +719,8 @@ async def discover_non_human_identities(request: Request, body: dict | None = No
     }
 
 
-@router.get("/identities", dependencies=[_dep("read")])
-async def list_agent_identities(request: Request, include_inactive: bool = False, limit: int = 200) -> dict[str, object]:
+@router.get("/identities", **documented(IdentitiesResponse), dependencies=[_dep("read")])
+def list_agent_identities(request: Request, include_inactive: bool = False, limit: PageLimit1000 = 200) -> dict[str, object]:
     """List managed agent identities for the active tenant (metadata only)."""
     tenant_id = _tenant(request)
     bounded = max(1, min(limit, 1000))
@@ -823,24 +740,8 @@ async def list_agent_identities(request: Request, include_inactive: bool = False
 # does not route "access-reviews" into the single-identity lookup.
 
 
-def _discover_nhi_subjects() -> list[dict[str, object]]:
-    """Run read-only NHI discovery and return reference-only subject dicts.
-
-    Reuses the same Okta/Entra discovery used by ``/v1/identities/discover`` —
-    never reads secret material; each provider is gated by its own env flag.
-    """
-    from agent_bom.graph.nhi_overlay import merge_discovery_results
-    from agent_bom.identity import (
-        discover_entra_non_human_identities,
-        discover_okta_non_human_identities,
-    )
-
-    merged = merge_discovery_results([discover_okta_non_human_identities(), discover_entra_non_human_identities()])
-    return list(merged.get("identities", []))
-
-
 @router.post("/identities/access-reviews", status_code=201, dependencies=[_dep("config")])
-async def create_access_review(request: Request, body: dict | None = None) -> dict[str, object]:
+def create_access_review(request: Request, body: dict | None = None) -> dict[str, object]:
     """Create a scheduled access-review / recertification campaign over NHIs.
 
     Scope defaults to the tenant's discovered non-human identities (Okta/Entra
@@ -883,7 +784,7 @@ async def create_access_review(request: Request, body: dict | None = None) -> di
             description=description,
         )
     else:
-        discovered = _discover_nhi_subjects()
+        discovered = discover_idp_subjects(request)
         campaign, items = create_campaign_from_discovery(
             store,
             tenant_id=tenant_id,
@@ -917,8 +818,8 @@ async def create_access_review(request: Request, body: dict | None = None) -> di
     }
 
 
-@router.get("/identities/access-reviews", dependencies=[_dep("read")])
-async def list_access_reviews(request: Request, limit: int = 200) -> dict[str, object]:
+@router.get("/identities/access-reviews", **documented(m.AccessReviewsResponse), dependencies=[_dep("read")])
+def list_access_reviews(request: Request, limit: PageLimit1000 = 200) -> dict[str, object]:
     """List access-review campaigns for the active tenant (overdue refreshed)."""
     from agent_bom.api.access_review import get_access_review_store, refresh_campaign_status
 
@@ -935,8 +836,8 @@ async def list_access_reviews(request: Request, limit: int = 200) -> dict[str, o
     }
 
 
-@router.get("/identities/access-reviews/{campaign_id}", dependencies=[_dep("read")])
-async def get_access_review(request: Request, campaign_id: str) -> dict[str, object]:
+@router.get("/identities/access-reviews/{campaign_id}", **documented(m.AccessReviewDetailResponse), dependencies=[_dep("read")])
+def get_access_review(request: Request, campaign_id: str) -> dict[str, object]:
     """Return one access-review campaign and its review items."""
     from agent_bom.api.access_review import get_access_review_store, refresh_campaign_status
 
@@ -955,7 +856,7 @@ async def get_access_review(request: Request, campaign_id: str) -> dict[str, obj
 
 
 @router.post("/identities/access-reviews/{campaign_id}/items/{item_id}/decision", dependencies=[_dep("config")])
-async def submit_access_review_decision(request: Request, campaign_id: str, item_id: str, body: dict) -> dict[str, object]:
+def submit_access_review_decision(request: Request, campaign_id: str, item_id: str, body: dict) -> dict[str, object]:
     """Record a reviewer decision (attest / revoke_recommended / flag) on one item.
 
     Reference-only: a ``revoke_recommended`` decision records the recommendation
@@ -1009,8 +910,8 @@ async def submit_access_review_decision(request: Request, campaign_id: str, item
     }
 
 
-@router.get("/identities/access-reviews/{campaign_id}/evidence", dependencies=[_dep("read")])
-async def export_access_review_evidence(request: Request, campaign_id: str) -> dict[str, object]:
+@router.get("/identities/access-reviews/{campaign_id}/evidence", **documented(m.AccessReviewEvidenceResponse), dependencies=[_dep("read")])
+def export_access_review_evidence(request: Request, campaign_id: str) -> dict[str, object]:
     """Export a non-secret, signable evidence bundle for one campaign."""
     from agent_bom.api.access_review import export_evidence, get_access_review_store
 
@@ -1021,10 +922,9 @@ async def export_access_review_evidence(request: Request, campaign_id: str) -> d
     return bundle
 
 
-# Declared last so the ``access-reviews`` static routes above take precedence
-# over this single-identity catch-all.
-@router.get("/identities/{identity_id}", dependencies=[_dep("read")])
-async def get_agent_identity(request: Request, identity_id: str) -> dict[str, object]:
+# Declared last so the ``access-reviews`` static routes above take precedence over this single-identity catch-all.
+@router.get("/identities/{identity_id}", **documented(m.AgentIdentityResponse), dependencies=[_dep("read")])
+def get_agent_identity(request: Request, identity_id: str) -> dict[str, object]:
     """Return one agent identity's lifecycle status (metadata only)."""
     identity = get_agent_identity_store().get(identity_id, tenant_id=_tenant(request))
     if identity is None or identity.tenant_id != _tenant(request):
@@ -1036,7 +936,7 @@ async def get_agent_identity(request: Request, identity_id: str) -> dict[str, ob
 
 
 @router.post("/device-posture", status_code=201, dependencies=[_dep("config")])
-async def ingest_device_posture(request: Request, body: dict) -> dict[str, object]:
+def ingest_device_posture(request: Request, body: dict) -> dict[str, object]:
     """Ingest EDR/MDM device posture/compliance signals for the caller's tenant.
 
     ``source`` selects the normalizer (``generic`` for the canonical shape, or a
@@ -1075,8 +975,8 @@ async def ingest_device_posture(request: Request, body: dict) -> dict[str, objec
     }
 
 
-@router.get("/device-posture/{device_id}", dependencies=[_dep("read")])
-async def get_device_posture(request: Request, device_id: str) -> dict[str, object]:
+@router.get("/device-posture/{device_id}", **documented(m.DevicePostureResponse), dependencies=[_dep("read")])
+def get_device_posture(request: Request, device_id: str) -> dict[str, object]:
     """Return the latest stored posture signal for one device (tenant-scoped)."""
     from agent_bom.device_posture import get_device_posture_store
 

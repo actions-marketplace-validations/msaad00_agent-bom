@@ -12,9 +12,9 @@ from typing import Optional
 import click
 from rich.console import Console
 
-from agent_bom.cli._common import _build_agents_from_inventory, _make_console, read_json_file_for_cli
+from agent_bom.cli._common import _make_console, read_json_file_for_cli
 from agent_bom.discovery import discover_all
-from agent_bom.inventory import _inventory_payload_and_version, _inventory_schema_path, _inventory_validator
+from agent_bom.inventory import _inventory_payload_and_version, _inventory_schema_path, _inventory_validator, build_agents_from_inventory
 from agent_bom.mcp_blocklist import flag_blocklisted_mcp_servers
 from agent_bom.models import AIBOMReport
 from agent_bom.output import print_agent_tree, print_summary
@@ -26,7 +26,7 @@ from agent_bom.parsers import extract_packages
 @click.option("--project", "-p", type=click.Path(exists=True), help="Project directory to scan")
 @click.option("--transitive", is_flag=True, help="Resolve transitive dependencies for npx/uvx packages")
 @click.option("--max-depth", type=int, default=3, help="Maximum depth for transitive dependency resolution")
-@click.option("--quiet", "-q", is_flag=True, help="Suppress all output except results")
+@click.option("--quiet", "-q", is_flag=True, help="Print one result line (agent, MCP server and package counts) instead of the tree.")
 @click.option("-f", "--format", "output_format", type=click.Choice(["console", "json"]), default="console", show_default=True)
 @click.option("--json", "as_json", is_flag=True, help="Deprecated alias for `--format json`.")
 @click.option("--demo", is_flag=True, help="Show the bundled demo inventory (matches `agent-bom scan --demo`).")
@@ -45,7 +45,7 @@ def inventory(
     """Show discovered agents and MCP servers (no vulnerability scan)."""
     con = _make_console(quiet=quiet)
 
-    import agent_bom.output as _out
+    from agent_bom import output as _out
 
     _out.console = con
 
@@ -57,10 +57,10 @@ def inventory(
     inventory_source: Optional[str] = None
     with discovery_stdout, discovery_stderr:
         if demo:
-            from agent_bom.demo import DEMO_INVENTORY
+            from agent_bom.demo import demo_inventory_document
 
             inventory_source = "agent-bom --demo"
-            agents = _build_agents_from_inventory(DEMO_INVENTORY, inventory_source)
+            agents = build_agents_from_inventory(demo_inventory_document(), inventory_source)
         elif config:
             config_path = Path(config)
             inventory_source = str(config_path)
@@ -96,7 +96,7 @@ def inventory(
                     inventory_data = load_inventory(str(project_inventory))
                 except (OSError, ValueError) as exc:
                     raise click.ClickException(f"Error loading project inventory {project_inventory}: {exc}") from exc
-                agents = _build_agents_from_inventory(inventory_data, str(project_inventory))
+                agents = build_agents_from_inventory(inventory_data, str(project_inventory))
             else:
                 agents = discover_all(project_dir=project)
 
@@ -105,6 +105,7 @@ def inventory(
             _print_inventory_json(agents, inventory_source)
             return
         con.print("\n[yellow]No MCP configurations found.[/yellow]")
+        _print_inventory_result(agents, quiet=quiet)
         sys.exit(0)
 
     if not json_output:
@@ -126,9 +127,19 @@ def inventory(
         _print_inventory_json(agents, inventory_source)
         return
 
-    report = AIBOMReport(agents=agents)
-    print_summary(report)
-    print_agent_tree(report)
+    _print_inventory_result(agents, quiet=quiet)
+
+
+def _print_inventory_result(agents: list, *, quiet: bool) -> None:
+    """The tree, or under -q the one-line counts (the quiet console prints nothing else)."""
+    if quiet:
+        servers = [server for agent in agents for server in agent.mcp_servers]
+        packages = sum(len(server.packages) for server in servers)
+        click.echo(f"agent-bom inventory: {len(agents)} agent(s), {len(servers)} MCP server(s), {packages} package(s)")
+    elif agents:
+        report = AIBOMReport(agents=agents)
+        print_summary(report)
+        print_agent_tree(report)
 
 
 def _project_inventory_path(project: Optional[str]) -> Path | None:
@@ -197,7 +208,7 @@ def validate(inventory_file: str):
         console.print(
             f"\n  [green]✓ Valid[/green] — {len(agents)} agent(s){breakdown}, {total_servers} server(s), {total_packages} package(s)"
         )
-        console.print(f"\n  [dim]Scan exact inventory with:[/dim] agent-bom scan --inventory {inventory_file} --inventory-only")
+        console.print(f"\n  [dim]Scan exact inventory with:[/dim] agent-bom scan --inventory {inventory_file} --no-discover")
     else:
         console.print(f"\n  [red]✗ Invalid — {len(errors)} error(s):[/red]\n")
         for err in errors:

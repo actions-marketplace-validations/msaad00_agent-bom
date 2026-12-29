@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 
+import pytest
 from starlette.testclient import TestClient
 
 from agent_bom.api import server as api_server
@@ -20,7 +21,21 @@ from agent_bom.graph.rollup import (
 )
 from agent_bom.graph.types import EntityType, RelationshipType
 
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
+
 # ── Synthetic graph builders ─────────────────────────────────────────────
+
+
+def test_flat_rollup_prioritizes_node_severity_without_inventing_descendants() -> None:
+    graph = UnifiedGraph(scan_id="flat-risk", tenant_id="default")
+    graph.add_node(UnifiedNode(id="agent:a", entity_type=EntityType.AGENT, label="Agent"))
+    graph.add_node(UnifiedNode(id="vuln:z", entity_type=EntityType.PACKAGE, label="Affected package", severity="critical"))
+    result = rollup_view(graph)
+    assert result["top_level"][0]["id"] == "vuln:z"
+    assert result["top_level"][0]["severity"] == "critical"
+    assert result["top_level"][0]["aggregate"]["descendant_count"] == 0
 
 
 def _contains(graph: UnifiedGraph, parent: str, child: str) -> None:
@@ -194,8 +209,10 @@ def test_rollup_collapses_deep_contains_tree_with_aggregate_counts() -> None:
     assert agg["by_type"]["package"] == 2
     assert agg["by_type"]["server"] == 2
     assert agg["worst_severity"] == "critical"
-    assert agg["severity_counts"]["critical"] == 1
-    assert agg["severity_counts"]["low"] == 1
+    # Rated packages are assets, not findings: their rating reaches worst_severity
+    # while the issue-basis severity_counts stays empty.
+    assert agg["severity_counts"]["critical"] == 0
+    assert agg["issue_count"] == 0
     # Exposure + toxic flags roll up from descendants.
     assert agg["internet_exposed"] is True
     assert agg["toxic_combo"] is True
@@ -230,8 +247,8 @@ def test_large_graph_rolls_up_to_small_top_level() -> None:
     top = view["top_level"][0]
     assert top["id"] == "org:root"
     assert top["aggregate"]["descendant_count"] == len(g.nodes) - 1
-    # 10 accounts * 10 apps = 100 critical packages roll up.
-    assert top["aggregate"]["severity_counts"]["critical"] == 100
+    # The critical packages' rating rolls up to the top-level container.
+    assert top["aggregate"]["worst_severity"] == "critical"
 
 
 def test_drill_down_is_one_level() -> None:
@@ -260,8 +277,7 @@ def test_min_severity_filter_restricts_aggregates() -> None:
     top = view["top_level"][0]
     # Only the one critical package survives a high-severity floor.
     assert top["aggregate"]["descendant_count"] == 1
-    assert top["aggregate"]["severity_counts"]["critical"] == 1
-    assert top["aggregate"]["severity_counts"]["low"] == 0
+    assert top["aggregate"]["worst_severity"] == "critical"
 
 
 def test_exposed_only_filter() -> None:
@@ -368,3 +384,37 @@ def test_rollup_endpoint_requires_auth_when_key_configured(monkeypatch) -> None:
     finally:
         api_server.configure_api(api_key=None)
         api_server._runtime_api_key_seeded = False
+
+
+def test_rollup_and_drill_preserve_instance_context_without_raw_attributes(tmp_path) -> None:
+    graph = UnifiedGraph(scan_id="instances")
+    graph.add_node(UnifiedNode(id="env:prod", entity_type=EntityType.ENVIRONMENT, label="Production"))
+    graph.add_node(UnifiedNode(id="image:billing", entity_type=EntityType.CONTAINER, label="billing:1.0"))
+    graph.add_node(
+        UnifiedNode(
+            id="pkg:a",
+            entity_type=EntityType.PACKAGE,
+            label="pyyaml@5.3",
+            attributes={
+                "environment": "production",
+                "account_id": "account-a",
+                "tags": {"container_image": "image:billing"},
+                "secret": "must-not-project",
+            },
+        )
+    )
+    graph.add_edge(UnifiedEdge(source="env:prod", target="pkg:a", relationship=RelationshipType.CONTAINS))
+    row = drill_down(graph, "env:prod")["children"][0]
+    assert row["context"] == {"image": "billing:1.0", "environment": "production", "account": "account-a"}
+    assert "must-not-project" not in str(row)
+    flat = UnifiedGraph(scan_id="flat")
+    flat.add_node(graph.nodes["pkg:a"])
+    assert rollup_view(flat)["top_level"][0]["context"]["image"] == "image:billing"
+
+    from agent_bom.db import graph_store
+
+    with graph_store.open_graph_db(tmp_path / "context.db") as conn:
+        graph_store.save_graph(conn, graph)
+        conn.commit()
+        persisted = graph_store.load_rollup_graph(conn, scan_id="instances")
+    assert drill_down(persisted, "env:prod")["children"][0]["context"] == row["context"]

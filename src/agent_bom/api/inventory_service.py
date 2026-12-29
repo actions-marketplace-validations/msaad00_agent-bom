@@ -2,7 +2,7 @@
 
 Both the HTTP route (``api/routes/inventory_assets.py``) and the agent-native MCP
 tools (``mcp_tools/inventory.py``) project the ONE tenant-scoped unified graph
-snapshot (``query_inventory`` / ``node_context``)
+scope (``query_inventory`` / ``incident_edges_page``)
 into the same asset-inventory shape. That projection lives here so the human
 cockpit and the headless agent surface share one implementation and one evidence
 model — no duplicated logic, no second store.
@@ -20,9 +20,14 @@ import asyncio
 from typing import Any, Awaitable, Callable, Optional
 
 from agent_bom.api.graph_store import MAX_NODE_PAGE_OFFSET
+from agent_bom.api.inventory_summary_stamp import stamped_result
+from agent_bom.domain.display_names import agent_display_name
 from agent_bom.graph import SEVERITY_RANK, EntityType
+from agent_bom.graph.adjacency_page import SnapshotGenerationMismatchError
 from agent_bom.graph.completeness import graph_completeness
+from agent_bom.graph.node_roles import INVENTORY_FACET_NAMES, ROLES, node_role
 from agent_bom.graph.ocsf import FINDING_ENTITY_TYPES
+from agent_bom.graph.semantic_layer import node_payload
 from agent_bom.security import sanitize_error
 
 # Findings are not assets. The inventory covers every non-finding entity type.
@@ -87,10 +92,22 @@ _TYPE_TO_GROUP: dict[str, str] = {value: group for group, values in _TYPE_GROUPS
 
 MAX_PAGE_LIMIT = 200
 
+# Upper bounds on caller-supplied filter strings. Enforced here rather than in
+# each transport's parameter signature so the HTTP routes and the MCP tools get
+# the same limit from the one shared code path.
+MAX_FILTER_LENGTH = 1024
+MAX_SCAN_ID_LENGTH = 256
+
 _ESSENTIAL_ATTRIBUTE_KEYS = frozenset(
     {
         "account_id",
         "arn",
+        "asset_type",
+        "cloud_service",
+        "container_kind",
+        "kubernetes_kind",
+        "resource_type",
+        "service",
         "cloud_provider",
         "cluster",
         "ecosystem",
@@ -138,6 +155,33 @@ async def default_store_call(fn: Callable[..., Any], /, *args: Any, **kwargs: An
     return await asyncio.to_thread(fn, *args, **kwargs)
 
 
+def check_filter_lengths(
+    *,
+    type: Optional[str] = None,
+    search: Optional[str] = None,
+    environment: Optional[str] = None,
+    provider: Optional[str] = None,
+    source: Optional[str] = None,
+    severity: Optional[str] = None,
+    min_severity: Optional[str] = None,
+    scan_id: Optional[str] = None,
+) -> None:
+    """Reject over-long filter strings before they reach the graph store."""
+    limits = (
+        ("type", type, MAX_FILTER_LENGTH),
+        ("search", search, MAX_FILTER_LENGTH),
+        ("environment", environment, MAX_FILTER_LENGTH),
+        ("provider", provider, MAX_FILTER_LENGTH),
+        ("source", source, MAX_FILTER_LENGTH),
+        ("severity", severity, MAX_FILTER_LENGTH),
+        ("min_severity", min_severity, MAX_FILTER_LENGTH),
+        ("scan_id", scan_id, MAX_SCAN_ID_LENGTH),
+    )
+    for name, value, maximum in limits:
+        if value is not None and len(value) > maximum:
+            raise InventoryError(f"{name} must be at most {maximum} characters", status_code=422)
+
+
 def parse_types(raw: Optional[str]) -> set[str] | None:
     """Parse the ``type=`` filter into a validated set of asset entity types."""
     if not raw:
@@ -170,13 +214,14 @@ def _entity_value(node: Any) -> str:
 def asset_row(node: Any) -> dict[str, Any]:
     """Project a graph node into the stable inventory row shape."""
     sources = list(node.data_sources or [])
-    return {
+    row = {
         "id": node.id,
         "type": _entity_value(node),
         "name": node.label,
         "environment": _node_environment(node),
         "provider": _node_provider(node),
         "risk": node.risk_score,
+        "risk_assessment": node.risk_assessment,
         "severity": node.severity,
         "status": node.status.value if hasattr(node.status, "value") else str(node.status),
         "source": sources[0] if sources else "",
@@ -188,6 +233,12 @@ def asset_row(node: Any) -> dict[str, Any]:
         "ecosystem": str(node.dimensions.ecosystem or node.attributes.get("ecosystem") or ""),
         "version": str(node.attributes.get("version") or node.attributes.get("package_version") or ""),
     }
+    role = node_role(row["type"], node.dimensions.to_dict() if node.dimensions else {})
+    if role:
+        row["role"] = role
+    if row["type"] == "agent":
+        row["display_name"] = agent_display_name(str(node.label or ""), (node.attributes or {}).get("display_name"))
+    return row
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -195,11 +246,36 @@ def asset_row(node: Any) -> dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _scope_metadata(result: dict[str, Any]) -> dict[str, Any]:
+    current = result.get("evidence_scope") == "current_estate"
+    return {
+        "evidence_scope": result.get("evidence_scope", "scan_snapshot"),
+        "snapshot_generation": result.get("snapshot_generation"),
+        "collection_coverage": result.get(
+            "collection_coverage",
+            {
+                "status": "unknown",
+                "reason": "Inventory query completeness does not establish source collection or assessment coverage.",
+            },
+        ),
+        "finding_count_scope": "current_estate" if current else "selected_snapshot",
+        "count_definition": "typed graph nodes excluding finding entity types in the selected tenant and "
+        + ("current estate" if current else "scan snapshot"),
+    }
+
+
 async def build_summary(
     *,
     store: Any,
     tenant_id: str,
     scan_id: Optional[str] = None,
+    type: Optional[str] = None,
+    search: Optional[str] = None,
+    environment: Optional[str] = None,
+    provider: Optional[str] = None,
+    source: Optional[str] = None,
+    severity: Optional[str] = None,
+    min_severity: Optional[str] = None,
     store_call: StoreCall = default_store_call,
 ) -> dict[str, Any]:
     """Asset counts for the tenant's current snapshot, by type and group.
@@ -208,15 +284,32 @@ async def build_summary(
     excluded — this counts assets across AI, cloud, Snowflake, and identity
     uniformly because they already coexist as typed nodes in one snapshot.
     """
-    result = await store_call(
-        store.query_inventory,
-        scan_id=scan_id or "",
+    # Use the same bounded query and validation as the drilldown. Type facets
+    # are self-excluding, so apply the selected types to the summary buckets.
+    # Without filters, the counts stamped for the snapshot's revision answer instead.
+    if unfiltered := not any((value or "").strip() for value in (type, search, environment, provider, source, severity, min_severity)):
+        check_filter_lengths(scan_id=scan_id)
+    result = (await stamped_result(store, tenant_id, scan_id, store_call) if unfiltered else None) or await build_asset_list(
+        store=store,
         tenant_id=tenant_id,
-        asset_entity_types=set(_ASSET_TYPE_VALUES),
+        scan_id=scan_id,
+        type=type,
+        search=search,
+        environment=environment,
+        provider=provider,
+        source=source,
+        severity=severity,
+        min_severity=min_severity,
         limit=1,
+        store_call=store_call,
     )
-    type_buckets = result.get("facets", {}).get("type", [])
-    node_types: dict[str, int] = {str(bucket["value"]): int(bucket["count"]) for bucket in type_buckets if bucket.get("value") is not None}
+    selected_types = set(result["filters"]["type"])
+    type_buckets = result.get("facets", {}).get("type", {}).get("buckets", [])
+    node_types = {
+        str(bucket["value"]): int(bucket["count"])
+        for bucket in type_buckets
+        if bucket.get("value") is not None and (not selected_types or bucket["value"] in selected_types)
+    }
 
     by_type: dict[str, int] = {}
     by_group: dict[str, int] = {group: 0 for group in _TYPE_GROUPS}
@@ -229,32 +322,82 @@ async def build_summary(
         by_type[entity_type] = count
         total_assets += count
         by_group[_TYPE_TO_GROUP.get(entity_type, "other")] += count
+    role_buckets = result.get("facets", {}).get("role", {}).get("buckets", [])
+    by_role = {str(bucket["value"]): int(bucket["count"]) for bucket in role_buckets if bucket.get("value") in ROLES}
 
     return {
         "schema_version": "inventory.summary.v1",
         "scope": "unified_graph_estate",
-        "count_definition": ("typed graph nodes excluding finding entity types in the selected tenant and scan snapshot"),
+        **_scope_metadata(result),
         "tenant_id": tenant_id,
         "scan_id": result.get("scan_id", ""),
         "created_at": result.get("created_at", ""),
         "total_assets": total_assets,
         "by_type": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
         "by_group": {group: count for group, count in by_group.items() if count or group in _TYPE_GROUPS},
+        "by_role": dict(sorted(by_role.items())),
         "finding_count": int(result.get("finding_count", 0)),
-        "facets": {name: {"buckets": buckets} for name, buckets in result.get("facets", {}).items()},
-        "facet_metadata": {
-            "basis": "whole_query",
-            "mode": "self_excluding",
-            "exact": True,
-            "scan_id": result.get("scan_id", ""),
-        },
+        "filters": result["filters"],
+        "count_exact": True,
+        "count_basis": "persisted_graph_nodes",
+        "facets": result["facets"],
+        "facet_metadata": result["facet_metadata"],
         "completeness": graph_completeness(returned=total_assets, total=total_assets),
+    }
+
+
+def empty_summary(*, tenant_id: str) -> dict[str, Any]:
+    """Zero-count summary returned when no graph snapshot exists yet.
+
+    Callers that need to distinguish "no data" from "no snapshot" can check
+    ``scan_id == ""`` or ``status == "no_snapshot"``.
+    """
+    return {
+        "schema_version": "inventory.summary.v1",
+        "scope": "unified_graph_estate",
+        "evidence_scope": "no_snapshot",
+        "count_definition": "typed graph nodes excluding finding entity types in the selected tenant and scan snapshot",
+        "tenant_id": tenant_id,
+        "scan_id": "",
+        "created_at": "",
+        "total_assets": 0,
+        "by_type": {},
+        "by_group": {group: 0 for group in _TYPE_GROUPS},
+        "by_role": {},
+        "finding_count": 0,
+        "finding_count_scope": "selected_snapshot",
+        "filters": {},
+        "count_exact": True,
+        "count_basis": "persisted_graph_nodes",
+        "collection_coverage": {
+            "status": "unknown",
+            "reason": "No graph snapshot is available yet.",
+        },
+        "facets": {key: {"buckets": []} for key in INVENTORY_FACET_NAMES},
+        "facet_metadata": {"basis": "no_snapshot", "mode": "self_excluding", "exact": True, "scan_id": ""},
+        "completeness": graph_completeness(returned=0, total=0),
+        "status": "no_snapshot",
     }
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Faceted list
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _check_asset_page(*, cursor: Optional[str], offset: int, limit: int) -> None:
+    if limit < 1 or limit > MAX_PAGE_LIMIT:
+        raise InventoryError(f"limit must be between 1 and {MAX_PAGE_LIMIT}", status_code=422)
+    if offset < 0:
+        raise InventoryError("offset must be >= 0", status_code=422)
+    if cursor and offset:
+        raise InventoryError("cursor replaces offset; send only the cursor.", status_code=400)
+    if not cursor and offset > MAX_NODE_PAGE_OFFSET:
+        raise InventoryError(
+            f"offset={offset} exceeds the maximum supported offset ({MAX_NODE_PAGE_OFFSET}). "
+            "Use the cursor= keyset parameter (next_cursor from the previous page) for deep pagination.",
+            status_code=422,
+        )
 
 
 async def build_asset_list(
@@ -280,23 +423,27 @@ async def build_asset_list(
     selected graph store against one resolved snapshot. Severity means the
     highest directly linked finding severity, never the asset node's own rating.
     """
-    if limit < 1 or limit > MAX_PAGE_LIMIT:
-        raise InventoryError(f"limit must be between 1 and {MAX_PAGE_LIMIT}", status_code=422)
-    if offset < 0:
-        raise InventoryError("offset must be >= 0", status_code=422)
-    if not cursor and offset > MAX_NODE_PAGE_OFFSET:
-        raise InventoryError(
-            f"offset={offset} exceeds the maximum supported offset ({MAX_NODE_PAGE_OFFSET}). "
-            "Use the cursor= keyset parameter (next_cursor from the previous page) for deep pagination.",
-            status_code=422,
-        )
+    _check_asset_page(cursor=cursor, offset=offset, limit=limit)
 
+    check_filter_lengths(
+        type=type,
+        search=search,
+        environment=environment,
+        provider=provider,
+        source=source,
+        severity=severity,
+        min_severity=min_severity,
+        scan_id=scan_id,
+    )
     entity_types = parse_types(type)
     query = (search or "").strip()
     normalized_severity = (severity or "").strip().lower()
     if normalized_severity and normalized_severity not in SEVERITY_RANK:
         raise InventoryError(f"Unsupported severity: {normalized_severity}", status_code=422)
-    min_rank = SEVERITY_RANK.get((min_severity or "").strip().lower(), 0)
+    normalized_min_severity = (min_severity or "").strip().lower()
+    if normalized_min_severity and normalized_min_severity not in SEVERITY_RANK:
+        raise InventoryError("Unsupported minimum severity", status_code=422)
+    min_rank = SEVERITY_RANK.get(normalized_min_severity, 0)
     try:
         result = await store_call(
             store.query_inventory,
@@ -315,7 +462,10 @@ async def build_asset_list(
             limit=limit,
         )
     except ValueError as exc:
-        raise InventoryError(str(sanitize_error(exc)), status_code=400) from exc
+        raise InventoryError(str(sanitize_error(exc)), status_code=422) from exc
+
+    if not result.get("scan_id"):
+        raise InventoryError("No graph snapshot is available for the selected scope", status_code=404)
 
     summaries = result.get("finding_summaries", {})
     relationship_counts = result.get("relationship_counts", {})
@@ -331,11 +481,12 @@ async def build_asset_list(
     return {
         "schema_version": "inventory.assets.v1",
         "scope": "unified_graph_estate",
-        "count_definition": ("typed graph nodes excluding finding entity types in the selected tenant and scan snapshot"),
+        **_scope_metadata(result),
         "tenant_id": tenant_id,
         "scan_id": result.get("scan_id", ""),
         "created_at": result.get("created_at", ""),
         "assets": page_rows,
+        "finding_count": int(result.get("finding_count", 0)),
         "filters": {
             "type": sorted(entity_types) if entity_types else [],
             "search": query,
@@ -343,7 +494,7 @@ async def build_asset_list(
             "provider": (provider or "").strip(),
             "source": (source or "").strip(),
             "severity": normalized_severity,
-            "min_severity": min_severity or "",
+            "min_severity": normalized_min_severity,
         },
         "pagination": {
             "total": total,
@@ -383,33 +534,60 @@ async def build_asset_detail(
     tenant_id: str,
     asset_id: str,
     scan_id: Optional[str] = None,
+    limit: int = 24,
+    cursor: str | None = None,
+    snapshot_generation: str | None = None,
     store_call: StoreCall = default_store_call,
 ) -> dict[str, Any] | None:
-    """One asset's full attributes plus its relationships (neighbors / edges).
+    """Return one transaction-consistent page of recorded asset relationships.
 
-    Reuses the graph store's ``node_context`` so the UI drawer and headless
-    agents both render config, relationships, and blast-radius impact. Returns
-    ``None`` when the asset is not in the tenant's snapshot.
+    Completeness describes this page, not collection coverage or blast radius.
+    Continuations must reuse the returned scan ID and snapshot generation.
     """
-    context = await store_call(
-        store.node_context,
-        scan_id=scan_id or "",
-        tenant_id=tenant_id,
-        node_id=asset_id,
-    )
+    check_filter_lengths(scan_id=scan_id)
+    try:
+        context = await store_call(
+            store.incident_edges_page,
+            scan_id=scan_id or "",
+            tenant_id=tenant_id,
+            node_id=asset_id,
+            direction="both",
+            limit=limit,
+            cursor=cursor,
+            snapshot_generation=snapshot_generation,
+        )
+    except SnapshotGenerationMismatchError as exc:
+        raise InventoryError("Graph snapshot changed; restart asset inspection from its first page.", status_code=409) from exc
+    except ValueError as exc:
+        raise InventoryError("Invalid relationship page; restart asset inspection.", status_code=422) from exc
     if context is None:
         return None
 
     node = context["node"]
+    edges_out = [edge for edge in context["edges"] if edge.source == asset_id]
+    edges_in = [edge for edge in context["edges"] if edge.target == asset_id]
     return {
         "schema_version": "inventory.asset.v1",
+        "evidence_scope": context.get("evidence_scope", "scan_snapshot"),
         "tenant_id": tenant_id,
+        "scan_id": context["scan_id"],
+        "snapshot_generation": context["snapshot_generation"],
         "asset": asset_row(node),
-        "node": node.to_dict(),
-        "edges_out": [edge.to_dict() for edge in context["edges_out"]],
-        "edges_in": [edge.to_dict() for edge in context["edges_in"]],
-        "neighbors": context["neighbors"],
-        "sources": context["sources"],
-        "impact": context["impact"],
-        "completeness": graph_completeness(returned=1, total=1),
+        "node": node_payload(node),
+        "nodes": [node_payload(endpoint) for endpoint in context["nodes"]],
+        "edges_out": [edge.to_dict() for edge in edges_out],
+        "edges_in": [edge.to_dict() for edge in edges_in],
+        "neighbors": sorted({edge.target for edge in edges_out}),
+        "sources": sorted({edge.source for edge in edges_in}),
+        "evidence_sources": node.data_sources,
+        "impact": {},
+        "impact_status": "not_evaluated",
+        "next_cursor": context["next_cursor"],
+        "completeness": context["completeness"],
+        "serving_evidence": _serving_evidence(node),
     }
+
+
+def _serving_evidence(node: Any) -> dict[str, Any] | None:
+    evidence = (node.attributes or {}).get("serving_evidence")
+    return evidence if isinstance(evidence, dict) and evidence else None

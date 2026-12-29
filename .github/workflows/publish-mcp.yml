@@ -8,8 +8,104 @@ on:
 
 permissions: {}  # all permissions denied by default; jobs declare only what they need
 
+concurrency:
+  group: publish-mcp
+  cancel-in-progress: false
+
 jobs:
+  release:
+    name: Resolve published source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    # A failed Release run still published its artifacts when only post-publish
+    # jobs failed; the resolver reads the run's jobs and decides.
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
+    outputs:
+      publish_current: ${{ steps.release.outputs.publish_current }}
+      release_sha: ${{ steps.release.outputs.release_sha }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      version: ${{ steps.release.outputs.version }}
+      published_at: ${{ steps.release.outputs.published_at }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify published release source
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/resolve_published_mcp_release.py
+
+  # Gate each image before anything is pushed. The candidate builds inside
+  # BuildKit from the verified release commit, as the publish jobs do; the runner
+  # checks out and runs only default-branch code (the smoke script and the scan
+  # allowlist). As in release.yml's container gate, the candidate is rebuilt from
+  # the same source for the push, and the image scans a saved tar of itself.
+  gate:
+    name: Gate MCP image (${{ matrix.image }})
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: ${{ needs.release.outputs.publish_current == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: mcp
+            dockerfile: deploy/docker/Dockerfile.mcp
+            smoke: --transport stdio --min-tools 8
+          - image: sse
+            dockerfile: deploy/docker/Dockerfile.sse
+            smoke: --transport http --bearer --min-tools 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Build candidate image
+        env:
+          CONTEXT: https://github.com/${{ github.repository }}.git#${{ needs.release.outputs.release_sha }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          IMAGE: agent-bom-${{ matrix.image }}:gate
+          VERSION: ${{ needs.release.outputs.version }}
+        run: docker build -f "$DOCKERFILE" --build-arg "VERSION=$VERSION" -t "$IMAGE" "$CONTEXT"
+
+      - name: Start the candidate and list its tools
+        env:
+          IMAGE: agent-bom-${{ matrix.image }}:gate
+          SMOKE_ARGS: ${{ matrix.smoke }}
+        run: |
+          set -euo pipefail
+          read -r -a smoke_args <<< "$SMOKE_ARGS"
+          python3 scripts/smoke_mcp_image.py "$IMAGE" "${smoke_args[@]}" --wait 300
+
+      - name: Image vulnerability scan gate
+        # MEDIUM+ OS-layer and dependency findings, unfixable excluded, with the
+        # .image-scan-ignore allowlist: the release container gate's policy.
+        env:
+          IMAGE: agent-bom-${{ matrix.image }}:gate
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE" -o "$RUNNER_TEMP/mcp-image.tar"
+          chmod 0644 "$RUNNER_TEMP/mcp-image.tar"
+          docker run --rm --entrypoint agent-bom \
+            -v "$RUNNER_TEMP/mcp-image.tar:/scan/image.tar:ro" \
+            -v "$PWD/.image-scan-ignore:/scan/.image-scan-ignore:ro" \
+            "$IMAGE" \
+            image --tar /scan/image.tar \
+            --ignore /scan/.image-scan-ignore \
+            --exclude-unfixable \
+            --fail-on-severity medium
+
   publish-stdio:
+    needs: [release, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -17,12 +113,10 @@ jobs:
       packages: write
       id-token: write       # required for SLSA provenance attestation
       attestations: write   # required for SBOM + provenance attestations
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ needs.release.outputs.publish_current == 'true' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -31,51 +125,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract version
-        id: version
-        env:
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          # Always read version from pyproject.toml as source of truth
-          PYPROJECT_VER=$(python3 -c "import re; m=re.search(r'version\s*=\s*\"([^\"]+)\"', open('pyproject.toml').read()); print(m.group(1))")
-          echo "version=${PYPROJECT_VER}" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "tag=v${PYPROJECT_VER}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${HEAD_BRANCH:-v${PYPROJECT_VER}}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build and push MCP container (stdio)
         id: build-stdio
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          # BuildKit fetches the verified release directly; no release checkout
+          # or release scripts run on the publishing runner.
+          context: https://github.com/${{ github.repository }}.git#${{ needs.release.outputs.release_sha }}
           file: deploy/docker/Dockerfile.mcp
           push: true
           provenance: true
           sbom: true
           build-args: |
-            VERSION=${{ steps.version.outputs.version }}
+            VERSION=${{ needs.release.outputs.version }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/agent-bom:${{ steps.version.outputs.tag }}
-            ghcr.io/${{ github.repository_owner }}/agent-bom:latest
+            ghcr.io/${{ github.repository_owner }}/agent-bom-mcp:${{ needs.release.outputs.release_tag }}
+            ghcr.io/${{ github.repository_owner }}/agent-bom-mcp:latest
           labels: |
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.title=agent-bom
-            org.opencontainers.image.description=Open security scanner for AI supply chain and infrastructure — agents, MCP, packages, containers, cloud, GPU, and runtime. MCP server (stdio).
-            org.opencontainers.image.created=${{ github.event.workflow_run.created_at || github.event.repository.updated_at }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=agent-bom-mcp
+            org.opencontainers.image.description=AI supply-chain BOM: agents, MCP servers, AI packages and recorded reach. MCP server (stdio).
+            org.opencontainers.image.created=${{ needs.release.outputs.published_at }}
+            org.opencontainers.image.revision=${{ needs.release.outputs.release_sha }}
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/${{ github.repository_owner }}/agent-bom
+          subject-name: ghcr.io/${{ github.repository_owner }}/agent-bom-mcp
           subject-digest: ${{ steps.build-stdio.outputs.digest }}
           push-to-registry: true
 
   publish-sse:
+    needs: [release, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -83,12 +165,10 @@ jobs:
       packages: write
       id-token: write       # required for SLSA provenance attestation
       attestations: write   # required for SBOM + provenance attestations
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ needs.release.outputs.publish_current == 'true' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -97,42 +177,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract version
-        id: version
-        env:
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          # Always read version from pyproject.toml as source of truth
-          PYPROJECT_VER=$(python3 -c "import re; m=re.search(r'version\s*=\s*\"([^\"]+)\"', open('pyproject.toml').read()); print(m.group(1))")
-          echo "version=${PYPROJECT_VER}" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "tag=v${PYPROJECT_VER}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${HEAD_BRANCH:-v${PYPROJECT_VER}}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build and push MCP container (SSE)
         id: build-sse
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          # Keep the HTTP image on the same verified Git context as stdio.
+          context: https://github.com/${{ github.repository }}.git#${{ needs.release.outputs.release_sha }}
           file: deploy/docker/Dockerfile.sse
           push: true
           provenance: true
           sbom: true
           build-args: |
-            VERSION=${{ steps.version.outputs.version }}
+            VERSION=${{ needs.release.outputs.version }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/agent-bom-sse:${{ steps.version.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/agent-bom-sse:${{ needs.release.outputs.release_tag }}
             ghcr.io/${{ github.repository_owner }}/agent-bom-sse:latest
           labels: |
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.title=agent-bom-sse
-            org.opencontainers.image.description=Open security scanner for AI supply chain and infrastructure — agents, MCP, packages, containers, cloud, GPU, and runtime. MCP server (streamable HTTP).
-            org.opencontainers.image.created=${{ github.event.workflow_run.created_at || github.event.repository.updated_at }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=AI supply-chain BOM: agents, MCP servers, AI packages and recorded reach. MCP server (streamable HTTP).
+            org.opencontainers.image.created=${{ needs.release.outputs.published_at }}
+            org.opencontainers.image.revision=${{ needs.release.outputs.release_sha }}
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

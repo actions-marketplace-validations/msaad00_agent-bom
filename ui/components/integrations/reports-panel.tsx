@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, FileDown, Loader2, Play } from "lucide-react";
 
@@ -82,14 +83,29 @@ export function ReportsPanel() {
   };
 
   const download = async (job: ReportJobRecord) => {
-    if (!job.download_token) {
+    if (job.artifact_backend !== "s3" && !job.download_token) {
       setNotice({ tone: "error", text: "Download token unavailable for this report." });
       return;
     }
     setDownloadingId(job.job_id);
     setNotice(null);
     try {
-      const blob = await api.downloadReportArtifact(job.job_id, job.download_token);
+      if (job.artifact_backend === "s3") {
+        // Refresh the signed URL on click: terminal jobs are no longer polled.
+        // Navigate without forwarding API credentials or token headers to S3.
+        const fresh = await api.getReportJob(job.job_id);
+        const url = new URL(fresh.download_url ?? "");
+        if (url.protocol !== "https:") throw new Error("Secure report download URL unavailable.");
+        const anchor = document.createElement("a");
+        anchor.href = url.href;
+        anchor.rel = "noreferrer noopener";
+        anchor.download = `findings-${job.job_id.slice(0, 8)}.ndjson.gz`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        return;
+      }
+      const blob = await api.downloadReportArtifact(job.job_id, job.download_token!);
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
@@ -176,6 +192,7 @@ export function ReportsPanel() {
 
   return (
     <div className="space-y-5">
+      <Link href="/brief" className="inline-block text-sm underline">Preview and download an executive brief →</Link>
       <PanelIntro
         title="Reports"
         description="Queue an async findings export (gzipped NDJSON) streamed from the hub, then poll and download. Exports are quota-enforced per tenant; the download token is sent via header, never in the URL."

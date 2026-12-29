@@ -71,13 +71,23 @@ jobs:
           fi
           METRICS_JSON=$(git show "HEAD:docs/PRODUCT_METRICS.json")
           METRICS_VERSION=$(echo "$METRICS_JSON" | jq -er '.version')
-          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er 'first(.metrics[] | select(.name == "MCP tools") | .value)')
+          TOOL_COUNT=$(echo "$METRICS_JSON" | jq -er '(first(.metrics[] | select(.name == "MCP default tools") | .value) // first(.metrics[] | select(.name == "MCP tools") | .value))')
           if [ "$METRICS_VERSION" != "$REPO_VERSION" ]; then
             echo "::error::Release metrics version $METRICS_VERSION does not match $REPO_VERSION"
             exit 1
           fi
           if ! echo "$TOOL_COUNT" | grep -qE '^[1-9][0-9]*$'; then
             echo "::error::Release metrics do not declare a positive MCP tool count"
+            exit 1
+          fi
+          # Exact tool names per auth mode, from the release's own registration
+          # filter: an OAuth server registers only the read-only subset.
+          PYTHONPATH=src python3 scripts/deploy/write_hosted_tool_names.py \
+            --full "$RUNNER_TEMP/hosted-tool-names.json" \
+            --read-only "$RUNNER_TEMP/hosted-read-only-tool-names.json"
+          HOSTED_TOOL_COUNT=$(jq -er length "$RUNNER_TEMP/hosted-tool-names.json")
+          if [ "$HOSTED_TOOL_COUNT" != "$TOOL_COUNT" ]; then
+            echo "::error::Release metrics declare $TOOL_COUNT default MCP tools but the default profile registers $HOSTED_TOOL_COUNT"
             exit 1
           fi
           echo "Checked-out version: $REPO_VERSION"
@@ -102,24 +112,71 @@ jobs:
             railway up --detach
           fi
 
+      # Upload acceptance does not prove the new container started. Verify the
+      # exact release with the configured short-lived OAuth or static credential,
+      # including anonymous rejection, before reporting deployment success.
       - name: Post-deploy exact release contract check
+        id: probe
         shell: bash
         env:
           RAILWAY_MCP_URL: ${{ vars.RAILWAY_MCP_URL }}
           RAILWAY_MCP_BEARER_TOKEN: ${{ secrets.RAILWAY_MCP_BEARER_TOKEN }}
+          MCP_PROBE_OAUTH_ISSUER: ${{ vars.MCP_PROBE_OAUTH_ISSUER }}
+          MCP_PROBE_OAUTH_TOKEN_URL: ${{ vars.MCP_PROBE_OAUTH_TOKEN_URL }}
+          MCP_PROBE_OAUTH_AUDIENCE: ${{ vars.MCP_PROBE_OAUTH_AUDIENCE }}
+          MCP_PROBE_OAUTH_CLIENT_ID: ${{ vars.MCP_PROBE_OAUTH_CLIENT_ID }}
+          MCP_PROBE_OAUTH_CLIENT_SECRET: ${{ secrets.MCP_PROBE_OAUTH_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           echo "Waiting 60s for Railway to rebuild and start..."
           sleep 60
           DEPLOY_URL="${RAILWAY_MCP_URL:-https://agent-bom-mcp.up.railway.app}"
-          echo "Checking the public server card at $DEPLOY_URL"
-          PYTHONPATH=src python3 -m agent_bom.deployment_probe \
+          echo "Checking the server card and authenticated transport at $DEPLOY_URL"
+          set +e
+          PYTHONPATH=src python3 scripts/deploy/probe_with_oauth.py -- \
             --base-url "$DEPLOY_URL" \
-            --bearer-token "${RAILWAY_MCP_BEARER_TOKEN:-}" \
-            --server-card \
+            --server-card --require-mcp-auth \
             --expected-version "$repo_version" \
-            --expected-tool-count "$repo_tool_count" \
+            --expected-tool-names-file "$RUNNER_TEMP/hosted-tool-names.json" \
+            --expected-read-only-tool-names-file "$RUNNER_TEMP/hosted-read-only-tool-names.json" \
             --attempts 5 \
             --backoff-seconds 30 \
-            --timeout 15 >/dev/null
-          echo "Exact release contract confirmed: v${repo_version}, ${repo_tool_count} MCP tool schemas"
+            --timeout 15 > "$RUNNER_TEMP/hosted-server-card.json"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "outcome=verified" >> "$GITHUB_OUTPUT"
+            DEPLOYED_TOOLS=$(jq -r '.tools | length' "$RUNNER_TEMP/hosted-server-card.json" || echo unknown)
+            DEPLOYED_AUTH=$(jq -r '(.authentication.schemes // []) | join(",")' "$RUNNER_TEMP/hosted-server-card.json" || echo unknown)
+            echo "Exact release contract confirmed: v${repo_version}, ${DEPLOYED_TOOLS} MCP tool schemas for ${DEPLOYED_AUTH} (default profile ${repo_tool_count}), authentication enforced"
+          fi
+          exit 0
+
+      - name: Classify a failed post-deploy probe (upload accepted)
+        if: steps.probe.outputs.outcome != 'verified'
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.probe.outputs.probe_outcome }}
+          DETAIL: ${{ steps.probe.outputs.probe_detail }}
+          VERSION: ${{ env.repo_version }}
+        run: |
+          set -euo pipefail
+          OUTCOME="${OUTCOME:-probe_failed}"
+          DETAIL="${DETAIL:-no detail recorded}"
+          if [ "$OUTCOME" = "auth_provider_unavailable" ]; then
+            echo "::warning title=Upload accepted, post-deploy probe deferred::Railway accepted the v${VERSION} upload; rollout remains unverified; the probe could not obtain a token because the OAuth provider was unavailable (${DETAIL}). Re-run the Deployment freshness workflow once the identity provider is back."
+            {
+              echo "## Upload accepted, post-deploy probe deferred"
+              echo
+              echo "Railway accepted the v${VERSION} upload. Rollout remains unverified. The authenticated contract check was not run: ${DETAIL}."
+              echo "Re-run the **Deployment freshness** workflow once the identity provider is reachable."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "::error title=Upload accepted, release contract NOT verified::Railway accepted the v${VERSION} upload but the post-deploy probe failed (${OUTCOME}: ${DETAIL}). The deployed version and tool count are unverified."
+          {
+            echo "## Upload accepted, release contract NOT verified"
+            echo
+            echo "Railway accepted the v${VERSION} upload. Rollout remains unverified. The post-deploy probe failed: ${OUTCOME}: ${DETAIL}."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

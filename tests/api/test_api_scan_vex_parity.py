@@ -45,7 +45,7 @@ def test_finding_from_blast_radius_projects_reachability_and_vex_fields():
     assert row["reachable_affected_symbols"] == ["main.handler"]
     assert row["match_confidence_tier"] == "high"
     assert row["vex_status"] == "fixed"
-    assert row["vex_suppressed"] is True
+    assert row["vex_suppressed"] is False
 
 
 def test_iter_scan_findings_prefers_unified_stream_over_blast_radius():
@@ -76,6 +76,48 @@ def test_iter_scan_findings_prefers_unified_stream_over_blast_radius():
     assert rows[0]["match_confidence_tier"] == "medium"
     assert rows[0]["evidence"]["symbol_reachability"] == "unreachable"
     assert rows[0].get("symbol_reachability") != "reachable"
+
+
+@pytest.mark.parametrize("reachable", [True, False, None])
+def test_blast_graph_evidence_survives_public_finding_projection(reachable):
+    from agent_bom.finding_scope import safe_finding_response_payload
+
+    job = _scan_job()
+    agents = ["agent:cloud:planner"] if reachable is True else []
+    distance = 2 if reachable is True else None
+    job.result = {
+        "blast_radius": [
+            {
+                "vulnerability_id": "CVE-2024-7000",
+                "package": "demo-lib@1.0.0",
+                "severity": "high",
+                "graph_reachable": reachable,
+                "graph_min_hop_distance": distance,
+                "graph_reachable_from_agents": agents,
+            }
+        ]
+    }
+    rows = _iter_scan_findings(job)
+    assert len(rows) == 1
+    public = safe_finding_response_payload(rows[0])
+    assert public["graph_reachable"] is reachable
+    assert public["graph_min_hop_distance"] == distance
+    assert public["graph_reachable_from_agents"] == agents
+
+
+def test_blast_agent_label_alone_does_not_establish_graph_reachability():
+    from agent_bom.finding_scope import safe_finding_response_payload
+
+    row = _finding_from_blast_radius(
+        {
+            "vulnerability_id": "CVE-2024-7000",
+            "package": "demo-lib@1.0.0",
+            "affected_agents": ["planner"],
+            "graph_reachable": True,
+        },
+        _scan_job(),
+    )
+    assert safe_finding_response_payload(row)["graph_reachable"] is None
 
 
 def test_iter_scan_findings_collapses_three_representations_to_canonical():
@@ -224,7 +266,43 @@ def test_api_pipeline_ingests_external_scan(monkeypatch, tmp_path):
     assert "requests" in pkg_names
 
 
+def test_api_pipeline_external_sarif_keeps_sast_type_and_never_invents_packages(monkeypatch, tmp_path):
+    from tests.test_external_scanners import SARIF_MIXED
+
+    class _DummyStore:
+        def put(self, job: ScanJob) -> None:
+            pass
+
+    # A manifest beside the report must not be re-parsed as external inventory.
+    (tmp_path / "requirements.txt").write_text("django==1.0\n", encoding="utf-8")
+    external_path = tmp_path / "scan.sarif"
+    external_path.write_text(json.dumps(SARIF_MIXED), encoding="utf-8")
+    job = ScanJob(
+        job_id="external-sarif-parity",
+        created_at="2026-07-06T00:00:00Z",
+        request=ScanRequest(external_scan=str(external_path), enrich=False, no_scan=True),
+    )
+    monkeypatch.setattr("agent_bom.api.pipeline._get_store", lambda: _DummyStore())
+    monkeypatch.setattr("agent_bom.api.pipeline._sync_scan_agents_to_fleet", lambda _agents, tenant_id="default": None)
+    monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
+
+    _run_scan_sync(job)
+
+    assert job.status == JobStatus.DONE
+    ext_agent = next(agent for agent in job.result["agents"] if agent["name"].startswith("external-scan:"))
+    coords = {(pkg["name"], pkg["version"]) for server in ext_agent["mcp_servers"] for pkg in server.get("packages", [])}
+    assert coords == {("requests", "2.25.0"), ("pyyaml", "5.3")}
+    findings = job.result["findings"]
+    sast = [f for f in findings if f["finding_type"] == "SAST"]
+    assert [(f["source"], f["sources"], f["cve_id"]) for f in sast] == [("EXTERNAL", ["external:CodeScanner"], None)]
+    unresolved = sorted(f["cve_id"] for f in findings if f["evidence"].get("package_resolution") == "unresolved")
+    assert unresolved == ["GHSA-j8r2-6x86-q33q", "PYSEC-2099-1"]
+
+
 def test_api_pipeline_applies_vex_and_rebuilds_findings(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
+
     class _DummyStore:
         def __init__(self) -> None:
             self.jobs: list[ScanJob] = []
@@ -285,7 +363,10 @@ def test_api_pipeline_applies_vex_and_rebuilds_findings(monkeypatch, tmp_path):
     assert job.result is not None
     assert job.result.get("vex") is not None
     finding = job.result["findings"][0]
+    # The API request's ``vex`` field is operator-supplied, so it suppresses.
     assert finding["suppressed"] is True
+    assert finding["suppression_state"] == "vex"
+    assert finding["evidence"]["vex_source"] == "operator"
     assert finding["evidence"]["vex_status"] == "not_affected"
     assert finding["evidence"]["vex_justification"] == "component_not_present"
     br_item = job.result["blast_radius"][0]
@@ -355,7 +436,11 @@ def findings_client(monkeypatch):
         ]
     }
     store.put(job)
-    _jobs[job.job_id] = job
+    _jobs[(job.tenant_id, job.job_id)] = job
+    # Findings never wait on a first graph build; promote it as the post-push warm-up would.
+    from agent_bom.api.stores import _get_graph_store
+
+    assert _get_graph_store().prepare_current(job.tenant_id, seconds=30)
 
     try:
         yield TestClient(app, raise_server_exceptions=False)
@@ -372,4 +457,4 @@ def test_list_findings_api_surfaces_blast_radius_vex_and_reachability(findings_c
     assert row["match_confidence_tier"] == "low"
     assert row["vex_status"] == "not_affected"
     assert row["vex_justification"] == "component_not_present"
-    assert row["vex_suppressed"] is True
+    assert row["vex_suppressed"] is False

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_bom.api.agent_evidence import build_agent_evidence
 from agent_bom.api.fleet_store import FleetAgent, FleetLifecycleState, InMemoryFleetStore
 from agent_bom.api.models import PushPayload
 from agent_bom.api.pipeline import _sync_scan_agents_to_fleet
@@ -22,6 +23,7 @@ from agent_bom.api.routes import fleet as fleet_routes
 from agent_bom.api.stores import set_fleet_store
 from agent_bom.canonical_ids import legacy_agent_id_v1
 from agent_bom.models import Agent, AgentType, MCPServer
+from tests._host_discovery import host_bound_to
 
 
 def _request(tenant_id: str) -> SimpleNamespace:
@@ -136,8 +138,8 @@ async def test_fleet_payload_sync_preserves_distinct_scanner_canonical_ids() -> 
         ],
     )
 
-    first = await fleet_routes.sync_fleet(_request("default"), body)
-    second = await fleet_routes.sync_fleet(_request("default"), body)
+    first = fleet_routes.sync_fleet(_request("default"), body)
+    second = fleet_routes.sync_fleet(_request("default"), body)
 
     rows = store.list_by_tenant("default")
     assert first["new"] == 2
@@ -166,7 +168,7 @@ async def test_fleet_sync_discovery_keys_existing_by_canonical_id() -> None:
     local = _local_claude()
 
     with patch("agent_bom.discovery.discover_all", return_value=[local]):
-        resp = await fleet_routes.sync_fleet(_request("default"))
+        resp = fleet_routes.sync_fleet(_request("default"))
 
     # A genuinely new identity -> one record created, MDM record untouched.
     assert resp["new"] == 1
@@ -209,11 +211,11 @@ def test_build_agents_response_enriches_from_matching_source_record() -> None:
     assert local.canonical_id == match.canonical_id
 
     with (
+        patch.dict("os.environ", host_bound_to("default")),
         patch("agent_bom.discovery.discover_all", return_value=[local]),
         patch("agent_bom.parsers.extract_packages", return_value=[]),
-        patch.object(discovery_routes, "_persist_agent_observations", lambda *a, **k: None),
-        patch.object(discovery_routes, "_build_scan_history_index", return_value={}),
-        patch.object(discovery_routes, "_build_gateway_index", return_value={}),
+        patch.object(discovery_routes, "_live_observation_index", return_value={}),
+        patch.object(discovery_routes, "_agent_evidence", return_value=build_agent_evidence([])),
         patch.object(discovery_routes, "_observation_index", return_value={}),
     ):
         response = discovery_routes._build_agents_response("default")

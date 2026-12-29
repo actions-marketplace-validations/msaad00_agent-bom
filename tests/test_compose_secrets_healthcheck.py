@@ -28,11 +28,6 @@ ENV_EXAMPLE = ROOT / ".env.example"
 # Services that intentionally have no healthcheck — keep this list short and
 # explain each. Anything else missing a healthcheck fails the test.
 HEALTHCHECK_EXEMPT: dict[str, set[str]] = {
-    "docker-compose.yml": {
-        # Scanner runs as a one-shot `agent-bom scan ...` command and exits;
-        # depends_on uses postgres healthcheck for ordering.
-        "agent-bom",
-    },
     "docker-compose.platform.yml": {
         # One-shot Alembic upgrade (stamp init.sql baseline if needed, then
         # upgrade head). Exits 0; API waits on service_completed_successfully.
@@ -52,11 +47,6 @@ HEALTHCHECK_EXEMPT: dict[str, set[str]] = {
         # Overlay applied on top of docker-compose.platform.yml; it only sets
         # hosted-specific environment. Healthchecks are defined once in the
         # base platform compose and inherited at merge time.
-        "api",
-    },
-    "docker-compose.demo-override.yml": {
-        # Public-demo overlay on platform + hosted-poc; environment only.
-        # Healthchecks are defined once in the base platform compose.
         "api",
     },
     "docker-compose.product.yml": {
@@ -178,7 +168,7 @@ def test_env_example_does_not_store_postgres_passwords() -> None:
 
 @pytest.mark.parametrize(
     "compose_name",
-    ("docker-compose.yml", "docker-compose.fullstack.yml", "docker-compose.platform.yml"),
+    ("docker-compose.fullstack.yml", "docker-compose.platform.yml"),
 )
 def test_compose_stacks_never_interpolate_postgres_passwords(compose_name: str) -> None:
     path = COMPOSE_DIR / compose_name
@@ -227,7 +217,7 @@ def test_platform_api_fails_closed_for_auth_docs_and_local_scans() -> None:
     assert env_map.get("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY_FILE") == "/run/secrets/browser_session_signing_key"
     assert env_map.get("AGENT_BOM_CONNECTIONS_KEY_FILE") == "/run/secrets/connections_key"
     assert "AGENT_BOM_API_KEY" not in env_map
-    assert "AGENT_BOM_OIDC_ISSUER" in env_map
+    assert "AGENT_BOM_OIDC_ISSUER" not in env_map
     assert "--allow-insecure-no-auth" not in api.get("command", "")
     assert env_map.get("AGENT_BOM_DISABLE_DOCS") == "1"
     assert env_map.get("AGENT_BOM_API_LOCAL_PATH_SCANS") == "disabled"
@@ -235,19 +225,6 @@ def test_platform_api_fails_closed_for_auth_docs_and_local_scans() -> None:
     assert api.get("ports") == ["${AGENT_BOM_API_BIND_HOST:-127.0.0.1}:${API_PORT:-8422}:8422"]
     secrets = set(api.get("secrets") or [])
     assert {"api_key", "audit_hmac_key", "browser_session_signing_key", "connections_key"} <= secrets
-
-
-def test_deprecated_one_shot_scanner_does_not_receive_maintenance_credentials() -> None:
-    path = COMPOSE_DIR / "docker-compose.yml"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    scanner = data["services"]["agent-bom"]
-    raw_env = scanner.get("environment") or []
-    env = {item.split("=", 1)[0]: item.split("=", 1)[1] for item in raw_env if isinstance(item, str) and "=" in item}
-
-    assert "AGENT_BOM_POSTGRES_MAINTENANCE_URL" not in env
-    assert "AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE" not in env
-    assert "postgres_maintenance_password" not in set(scanner.get("secrets") or [])
-    assert "postgres_maintenance_password" in set(data["services"]["postgres"].get("secrets") or [])
 
 
 def test_platform_migrate_runs_alembic_before_api() -> None:
@@ -355,6 +332,27 @@ def test_fullstack_is_loopback_only_auth_required_and_matches_runtime_user_home(
     "compose_name",
     ("docker-compose.fullstack.yml", "docker-compose.platform.yml"),
 )
+def test_control_plane_compose_loads_oidc_env_and_mounts_only_oidc_secrets_read_only(compose_name: str) -> None:
+    data = yaml.safe_load((COMPOSE_DIR / compose_name).read_text(encoding="utf-8"))
+    api = data["services"]["api"]
+
+    assert {"path": "./secrets/oidc.env", "required": False} in (api.get("env_file") or [])
+    assert "./secrets/oidc:/run/agent-bom/oidc:ro" in (api.get("volumes") or [])
+    assert (COMPOSE_DIR / "secrets" / "oidc").is_dir()
+
+    raw_env = api.get("environment") or {}
+    if isinstance(raw_env, list):
+        env_names = {item.split("=", 1)[0] for item in raw_env if isinstance(item, str)}
+    else:
+        env_names = set(raw_env)
+    assert "AGENT_BOM_OIDC_ISSUER" not in env_names
+    assert "AGENT_BOM_OIDC_AUDIENCE" not in env_names
+
+
+@pytest.mark.parametrize(
+    "compose_name",
+    ("docker-compose.fullstack.yml", "docker-compose.platform.yml"),
+)
 def test_compose_stacks_never_interpolate_control_plane_secrets(compose_name: str) -> None:
     path = COMPOSE_DIR / compose_name
     text = path.read_text(encoding="utf-8")
@@ -376,65 +374,37 @@ def test_hosted_poc_overlay_keeps_api_and_ui_loopback_only() -> None:
     api_env = services["api"]["environment"]
     assert "ports" not in services["api"]
     assert "ui" not in services
-    # Hardening overlay only — anonymous demo flags live in demo-override.yml.
+    # The customer hardening overlay must never enable anonymous sample access.
     assert api_env == [
         "AGENT_BOM_SESSION_COOKIE_SECURE=1",
+        "AGENT_BOM_TRUSTED_PROXY_HOPS=${AGENT_BOM_TRUSTED_PROXY_HOPS:-1}",
+        "AGENT_BOM_TRUSTED_PROXY_CIDRS=${AGENT_BOM_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,192.168.0.0/16}",
     ]
     assert "AGENT_BOM_ALLOW_UNAUTHENTICATED_API" not in "\n".join(api_env)
     assert "AGENT_BOM_DEMO_ESTATE" not in "\n".join(api_env)
 
 
-def test_demo_override_opts_into_anonymous_seeded_estate() -> None:
-    path = COMPOSE_DIR / "docker-compose.demo-override.yml"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    api_env = (data.get("services") or {})["api"]["environment"]
-    assert api_env == [
-        "AGENT_BOM_DEMO_ESTATE=1",
-        "AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1",
-        "AGENT_BOM_NO_AUTH_ROLE=viewer",
-    ]
+def test_retired_anonymous_demo_overlay_is_absent() -> None:
+    assert not (COMPOSE_DIR / "docker-compose.demo-override.yml").exists()
 
 
-def test_cloud_run_demo_opts_into_the_same_anonymous_estate_as_the_compose_overlay() -> None:
-    """Both ways of running the public demo must opt into identical flags.
-
-    The demo can run as the Cloud Run service this project deploys or as the
-    compose overlay a self-hoster layers on. If the two drift, the hosted demo
-    stops matching the estate the overlay documents.
-    """
+def test_static_demo_has_no_api_deployment_credentials() -> None:
     root = Path(__file__).resolve().parents[1]
-    workflow = yaml.safe_load((root / ".github" / "workflows" / "demo-deploy-cloudrun.yml").read_text(encoding="utf-8"))
-    deploy_step = next(step for step in workflow["jobs"]["deploy"]["steps"] if step.get("id") == "deploy")
-    cloud_run_env = [line for line in deploy_step["with"]["env_vars"].splitlines() if line.strip()]
-
-    overlay = yaml.safe_load((COMPOSE_DIR / "docker-compose.demo-override.yml").read_text(encoding="utf-8"))
-    overlay_env = (overlay.get("services") or {})["api"]["environment"]
-
-    assert cloud_run_env == overlay_env
+    workflow = (root / ".github/workflows/docs-build.yml").read_text()
+    assert "NEXT_PUBLIC_STATIC_DEMO: '1'" in workflow
+    assert "DEMO_GCP_" not in workflow
+    assert "google-github-actions/auth" not in workflow
 
 
-def test_cloud_run_demo_deploy_fails_closed_on_a_stale_or_empty_estate() -> None:
-    """Reachability is not health: assert the version served and the data seeded.
-
-    A deploy that returns 200 while serving the previous revision, or one that
-    boots the right version over an estate with no findings, is the failure this
-    automation exists to catch. Both checks must stay in the verify step.
-    """
+def test_pages_demo_verifies_sample_data_before_deployment() -> None:
     root = Path(__file__).resolve().parents[1]
-    workflow = (root / ".github" / "workflows" / "demo-deploy-cloudrun.yml").read_text(encoding="utf-8")
-
-    # Served version must match the image tag being deployed.
-    assert 'if [ "${SERVED}" != "${EXPECTED}" ]; then' in workflow
-    assert "demo serves ${SERVED}, expected ${EXPECTED}" in workflow
-
-    # Empty findings spine is a demo outage — the deploy must fail closed on it.
-    assert "/v1/findings?limit=1" in workflow
-    assert 'if [ "${TOTAL}" -lt 1 ]; then' in workflow
-    assert "its estate has zero findings" in workflow
-
-    # No AWS/SSM remnants: the demo VM is retired.
-    assert "aws ssm" not in workflow
-    assert "DEMO_INSTANCE_ID" not in workflow
+    build = yaml.safe_load((root / ".github/workflows/docs-build.yml").read_text())
+    commands = [step.get("run", "") for job in build["jobs"].values() for step in job.get("steps", [])]
+    for command in ("generate-static-demo-data.mjs", "static-demo-leak-scan.mjs", "verify-static-demo.mjs", "test:static-demo"):
+        assert any(command in run for run in commands)
+    deploy = yaml.safe_load((root / ".github/workflows/docs.yml").read_text())
+    assert deploy["jobs"]["deploy"]["needs"] == "build"
+    assert not any(step.get("continue-on-error") for job in build["jobs"].values() for step in job.get("steps", []))
 
 
 def test_hosted_preflight_gate_stays_platform_plus_hosted_poc_only() -> None:
@@ -494,12 +464,11 @@ def test_postgres_init_distinguishes_empty_vs_unset_app_password() -> None:
 
 def test_active_docker_docs_do_not_mount_config_under_root_home() -> None:
     active_docs = [
-        ROOT / "docs" / "DEPLOYMENT.md",
-        ROOT / "docs" / "ENTERPRISE_DEPLOYMENT.md",
+        ROOT / "docs" / "DEPLOY_PLATFORM.md",
+        ROOT / "docs" / "DEPLOY_PLATFORM.md",
         ROOT / "docs" / "MCP_SERVER.md",
         ROOT / "site-docs" / "getting-started" / "install.md",
         ROOT / "site-docs" / "deployment" / "docker.md",
-        COMPOSE_DIR / "docker-compose.yml",
         COMPOSE_DIR / "docker-compose.fullstack.yml",
     ]
     offenders = [str(path.relative_to(ROOT)) for path in active_docs if "/root/.config" in path.read_text(encoding="utf-8")]
@@ -530,3 +499,47 @@ def test_compose_file_declares_profile_header(path: Path) -> None:
         "lines. Operators rely on this to tell pilot/dev/production-shaped "
         "files apart at a glance."
     )
+
+
+def test_runtime_password_rotation_does_not_require_superuser_attributes() -> None:
+    """Managed Postgres admins can rotate passwords but cannot ALTER SUPERUSER."""
+    import re
+
+    source = (COMPOSE_DIR / "supabase" / "postgres" / "init.sql").read_text()
+    assert not re.search(r"ALTER ROLE agent_bom_(?:app|maintenance)[^;]*\b(?:NOSUPERUSER|NOBYPASSRLS)\b", source)
+    assert "agent_bom_app must be LOGIN NOSUPERUSER NOBYPASSRLS" in source
+    assert "agent_bom_maintenance must be LOGIN NOSUPERUSER NOBYPASSRLS" in source
+
+
+def test_platform_migration_imports_work_with_declared_secret_mounts(tmp_path):
+    """Migration discovery loads audit-aware models before connecting to Postgres."""
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("alembic")
+    data = yaml.safe_load((COMPOSE_DIR / "docker-compose.platform.yml").read_text())
+    migrate = data["services"]["migrate"]
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("AGENT_BOM_", "ALEMBIC_"))}
+    env.update(
+        PYTHONPATH=os.pathsep.join([str(ROOT / "src"), os.environ.get("PYTHONPATH", "")]),
+        AGENT_BOM_POSTGRES_URL="postgresql://agent_bom_app@localhost/demo",
+    )
+    for item in migrate["environment"]:
+        key, _, value = item.partition("=")
+        if key.endswith("_FILE"):
+            name = Path(value).name
+            assert name in migrate["secrets"]
+            secret = tmp_path / name
+            secret.write_text("synthetic-migration-contract-key-0123456789")
+            secret.chmod(0o600)
+            env[key] = str(secret)
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "deploy/supabase/postgres/alembic.ini", "history"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

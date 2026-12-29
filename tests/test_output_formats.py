@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
+from agent_bom.canonical_ids import agent_graph_id_for, mcp_server_graph_id_for
 from agent_bom.finding import Asset, Finding, FindingSource, FindingType, blast_radius_to_finding
 from agent_bom.models import (
     Agent,
@@ -24,7 +25,7 @@ from agent_bom.models import (
     Vulnerability,
 )
 from agent_bom.output import to_badge, to_csv, to_json, to_junit, to_markdown, to_spdx
-from agent_bom.output.exposure_path import exposure_path_for_blast_radius
+from agent_bom.output.exposure_path import blast_radius_exposure_path, exposure_path_for_blast_radius
 from agent_bom.output.html import to_html
 from agent_bom.output.prometheus import to_prometheus
 from agent_bom.output.sarif import to_sarif
@@ -744,7 +745,7 @@ class TestPdf:
         report, brs = _report_with_vulns()
         text = to_pdf(report, brs).decode("latin-1", "replace")
 
-        assert "Top Blast Radius Findings" in text
+        assert "Top package vulnerabilities by blast radius" in text
         assert "CVE-2024-0001" in text
         assert "lodash@4.17.20" in text
         assert "4.17.21" in text
@@ -756,7 +757,7 @@ class TestPdf:
         report.findings = [_make_unified_cve_finding()]
         text = to_pdf(report).decode("latin-1", "replace")
 
-        assert "Top Blast Radius Findings" in text
+        assert "Top package vulnerabilities by blast radius" in text
         assert "CVE-2026-4242" in text
         assert "web-lib@1.0.0" in text
         assert "AWS_SECRET_ACCESS_KEY" in text
@@ -781,11 +782,14 @@ def test_exposure_path_is_embedded_in_sarif_properties():
     assert exposure_path["affectedServers"] == ["prod-mcp"]
     assert exposure_path["reachableTools"] == ["deploy"]
     assert exposure_path["exposedCredentials"] == ["AWS_SECRET_ACCESS_KEY"]
+    agent_id, server_id = agent_graph_id_for(agent), mcp_server_graph_id_for(server, agent)
+    assert agent_id.startswith("agent:cfg-") and agent_id.endswith(":prod-agent")
+    assert server_id.startswith("server:")
     assert {
-        "id": "agent:prod-agent->uses->server:prod-mcp",
+        "id": f"{agent_id}->uses->{server_id}",
         "type": "uses",
-        "source": "agent:prod-agent",
-        "target": "server:prod-mcp",
+        "source": agent_id,
+        "target": server_id,
     } in exposure_path["relationships"]
 
 
@@ -805,7 +809,10 @@ def test_exposure_path_is_embedded_in_json_report():
 
     assert payload["exposure_paths"]["schema_version"] == "1"
     assert payload["exposure_paths"]["path_count"] == 1
-    assert payload["blast_radius"][0]["exposure_path"] == exposure_path
+    row = payload["blast_radius"][0]
+    assert "exposure_path" not in row
+    assert (row["exposure_path_id"], row["exposure_path_rank"]) == (exposure_path["id"], 1)
+    assert blast_radius_exposure_path(payload, row) == exposure_path
     assert exposure_path["label"] == "lodash@4.17.20 -> CVE-2024-0001"
     assert exposure_path["affectedAgents"] == ["prod-agent"]
     assert exposure_path["affectedServers"] == ["prod-mcp"]
@@ -889,7 +896,7 @@ def test_spdx_vulnerability_annotations_preserve_enrichment_and_compliance_metad
     spdx = to_spdx(report)
     assert spdx["@context"] == "https://spdx.org/rdf/3.0.1/spdx-context.jsonld"
     vuln_element = next(element for element in spdx["@graph"] if element.get("type") == "security_Vulnerability")
-    statements = {annotation["statement"] for annotation in vuln_element["annotation"]}
+    statements = {n["statement"] for n in spdx["@graph"] if n.get("type") == "Annotation" and n["subject"] == vuln_element["spdxId"]}
 
     assert "agent-bom:severity-source=nvd:cvss_v3" in statements
     assert "agent-bom:epss-score=0.8123" in statements
@@ -938,7 +945,7 @@ def test_spdx_vulnerability_annotations_use_unified_findings_without_blast_radii
 
     spdx = to_spdx(report)
     vuln_element = next(element for element in spdx["@graph"] if element.get("type") == "security_Vulnerability")
-    statements = {annotation["statement"] for annotation in vuln_element["annotation"]}
+    statements = {n["statement"] for n in spdx["@graph"] if n.get("type") == "Annotation" and n["subject"] == vuln_element["spdxId"]}
 
     assert "agent-bom:compliance-tag=owasp_llm:LLM05" in statements
     assert "agent-bom:compliance-tag=soc2:CC7.1" in statements
@@ -1161,6 +1168,7 @@ def _combination_finding(agent_name: str = "claude") -> Finding:
 
 def test_cytoscape_graph_includes_graph_derived_finding_categories():
     """COMBINATION / policy findings must appear in the graph element list, not just JSON/API."""
+    from agent_bom.canonical_ids import agent_graph_id_for
     from agent_bom.output.graph import build_graph_elements
 
     agent = _make_agent(servers=[_make_server()])
@@ -1177,7 +1185,8 @@ def test_cytoscape_graph_includes_graph_derived_finding_categories():
     assert "AI agent can reach a credential or privileged tool" in node["title"]
     # Edge links the finding to its agent asset node.
     edges = [el["data"] for el in elements if el.get("data", {}).get("type") == "has_finding" and el["data"].get("target") == node["id"]]
-    assert edges and edges[0]["source"] == "a:claude"
+    assert edges and edges[0]["source"] == agent_graph_id_for(agent)
+    assert node["entity_type"] == "misconfiguration"
 
 
 def test_cytoscape_agent_nodes_use_discovery_source_not_reserved_source():
@@ -1229,3 +1238,35 @@ def test_graph_html_starts_with_full_graph_and_preserves_zero_counts(tmp_path):
     assert "String(value ?? '')" in html
     assert "document.getElementById('chip-focus').classList.add('active')" not in html
     assert "setTimeout(function(){ fitAll(); }, 120)" in html
+
+
+def test_cytoscape_server_intelligence_stays_in_its_structured_field_not_the_tooltip():
+    from agent_bom.output.graph import build_graph_elements
+
+    server = _make_server("ticketing")
+    server.security_intelligence = [{"entry_id": "intel-1", "title": "Known malicious MCP fork"}]
+    report = _make_report(agents=[_make_agent(servers=[server])])
+
+    elements = build_graph_elements(report, [])
+    server_nodes = [e["data"] for e in elements if e.get("data", {}).get("securityIntelligenceCount")]
+
+    assert len(server_nodes) == 1
+    node = server_nodes[0]
+    assert json.loads(node["securityIntelligence"]) == ["Known malicious MCP fork"]
+    assert "Known malicious MCP fork" not in node["tip"]
+    assert node["tip"].startswith("MCP Server: ticketing")
+
+
+def test_graph_html_detail_panel_lists_server_intelligence_from_its_field(tmp_path):
+    from agent_bom.output.graph import export_graph_html
+
+    server = _make_server("ticketing")
+    server.security_intelligence = [{"entry_id": "intel-1", "title": "Known malicious MCP fork"}]
+    report = _make_report(agents=[_make_agent(servers=[server])])
+
+    out = tmp_path / "graph.html"
+    export_graph_html(report, [], str(out))
+    html = out.read_text(encoding="utf-8")
+
+    assert "Known malicious MCP fork" in html
+    assert "intelligenceDetail(d)" in html, "the detail panel must render securityIntelligence, escaped"

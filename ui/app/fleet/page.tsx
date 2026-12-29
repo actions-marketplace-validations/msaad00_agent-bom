@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { PaginationBar } from "@/components/pagination-bar";
+import { hiddenQuarantinedCount } from "@/lib/fleet-caption";
 import {
   api,
   type FleetAgent,
@@ -22,9 +23,6 @@ import {
   Users,
   RefreshCw,
   Loader2,
-  ShieldCheck,
-  ShieldAlert,
-  ShieldX,
   ChevronDown,
   ChevronRight,
   Server,
@@ -64,9 +62,9 @@ const STATE_LABELS: Record<FleetLifecycleState, string> = {
 
 const STATE_COLORS: Record<FleetLifecycleState, string> = {
   discovered: "bg-[var(--surface-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
-  pending_review: "bg-yellow-950 text-yellow-300 border-yellow-800",
+  pending_review: "bg-[color:var(--severity-medium-bg)] text-[color:var(--severity-medium)] border-[color:var(--severity-medium-border)]",
   approved: "bg-emerald-950 text-emerald-300 border-emerald-800",
-  quarantined: "bg-red-950 text-red-300 border-red-800",
+  quarantined: "bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)]",
   decommissioned: "bg-[var(--surface)] text-[var(--text-tertiary)] border-[var(--border-subtle)]",
 };
 
@@ -78,7 +76,7 @@ const TRANSITIONS: Record<FleetLifecycleState, FleetLifecycleState[]> = {
   decommissioned: [],
 };
 
-const FLEET_PAGE_SIZE = 100;
+
 
 function trustColor(score: number): string {
   if (score >= 80) return "bg-emerald-500";
@@ -108,6 +106,7 @@ export default function FleetPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [stateFilter, setStateFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
+  const [pageSize, setPageSize] = useState(25);
   const [fleetTotal, setFleetTotal] = useState(0);
   const [fleetOffset, setFleetOffset] = useState(0);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -127,7 +126,7 @@ export default function FleetPage() {
       state: stateFilter === "all" ? undefined : stateFilter,
       search: search.trim() || undefined,
       include_quarantined: stateFilter !== "all",
-      limit: FLEET_PAGE_SIZE,
+      limit: pageSize,
       offset: fleetOffset,
     };
     void Promise.allSettled([api.listFleet(filters), api.getFleetStats()])
@@ -161,7 +160,7 @@ export default function FleetPage() {
         }
       })
       .finally(() => setLoading(false));
-  }, [fleetOffset, search, stateFilter]);
+  }, [fleetOffset, pageSize, search, stateFilter]);
 
   useEffect(() => {
     void load();
@@ -227,8 +226,9 @@ export default function FleetPage() {
   const filtered = agents;
   const pageStart = fleetTotal > 0 ? fleetOffset + 1 : 0;
   const pageEnd = fleetTotal > 0 ? Math.min(fleetOffset + agents.length, fleetTotal) : 0;
-  const pageNumber = Math.floor(fleetOffset / FLEET_PAGE_SIZE) + 1;
-  const totalPages = Math.max(1, Math.ceil(fleetTotal / FLEET_PAGE_SIZE));
+  const pageNumber = Math.floor(fleetOffset / pageSize) + 1;
+  const totalPages = Math.max(1, Math.ceil(fleetTotal / pageSize));
+  const hiddenQuarantined = hiddenQuarantinedCount(stateFilter, search, stats?.by_state.quarantined ?? 0, stats?.total ?? 0, fleetTotal);
 
   return (
     <div className="space-y-6">
@@ -258,7 +258,7 @@ export default function FleetPage() {
             onClick={handleSync}
             disabled={syncing || !canManageFleet}
             title={!canManageFleet ? "Admin role required to sync fleet state" : undefined}
-            className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition-colors"
+            className="flex items-center gap-2 px-4 py-2 bg-[color:var(--accent)] hover:bg-[color:var(--accent-strong)] disabled:opacity-50 text-[color:var(--accent-contrast)] rounded-lg text-sm font-medium transition-colors"
           >
             <RefreshCw className={`w-4 h-4 ${syncing ? "animate-spin" : ""}`} />
             {syncing ? "Syncing..." : "Sync Now"}
@@ -266,11 +266,15 @@ export default function FleetPage() {
         </div>
       </div>
 
-      <EndpointFleetPanel />
+      <details className="rounded-xl border border-outline bg-surface p-3">
+        <summary className="cursor-pointer text-sm font-semibold">Developer endpoint evidence</summary>
+        <div className="mt-3"><EndpointFleetPanel /></div>
+      </details>
 
       {/* Trust Threshold Settings */}
-      <div className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-4">
-        <div className="flex items-center gap-2 mb-3">
+      <details className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-3">
+        <summary className="cursor-pointer text-sm font-semibold">Policy threshold · {trustThreshold}</summary>
+        <div className="flex items-center gap-2 my-3">
           <Settings className="w-4 h-4 text-[var(--text-secondary)]" />
           <h3 className="text-sm font-semibold text-[var(--text-secondary)]">Policy threshold</h3>
         </div>
@@ -295,23 +299,14 @@ export default function FleetPage() {
             </span>
           </div>
         </div>
-      </div>
+      </details>
 
-      {/* Stats */}
-      {stats && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <StatCard label="Total Agents" value={stats.total} icon={Users} color="text-[var(--text-secondary)]" />
-          <StatCard label="Approved" value={stats.by_state.approved ?? 0} icon={ShieldCheck} color="text-emerald-400" />
-          <StatCard label="Low Trust" value={stats.low_trust_count} icon={ShieldAlert} color="text-yellow-400" />
-          <StatCard
-            label="Avg Trust"
-            value={stats.avg_trust_score}
-            icon={ShieldX}
-            color={trustTextColor(stats.avg_trust_score)}
-            suffix="%"
-          />
-        </div>
-      )}
+      {stats && <div aria-label="Fleet summary" className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-ink-secondary">
+        <span><strong className="text-foreground">{stats.total}</strong> agents</span>
+        <span><strong className="text-foreground">{stats.by_state.approved ?? 0}</strong> approved</span>
+        <span><strong className="text-foreground">{stats.low_trust_count}</strong> low trust</span>
+        <span><strong className="text-foreground">{stats.avg_trust_score}%</strong> average trust</span>
+      </div>}
 
       {/* Fleet state distribution chart */}
       {stats && stats.total > 0 && (() => {
@@ -326,8 +321,8 @@ export default function FleetPage() {
           .filter(([, v]) => v > 0)
           .map(([state, count]) => ({ state: STATE_LABELS[state as FleetLifecycleState] ?? state, count, fill: STATE_CHART_COLORS[state] ?? chart.severity.unrated }));
         return (
-          <div className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-5">
-            <h3 className="text-sm font-semibold text-[var(--text-secondary)] mb-1">Lifecycle Distribution</h3>
+          <details className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-3">
+            <summary className="cursor-pointer text-sm font-semibold">Lifecycle distribution</summary>
             <p className="text-[10px] text-[var(--text-tertiary)] mb-4">Agent count by lifecycle state</p>
             <div className="h-36">
               <ResponsiveContainer width="100%" height="100%">
@@ -341,7 +336,7 @@ export default function FleetPage() {
                 </BarChart>
               </ResponsiveContainer>
             </div>
-          </div>
+          </details>
         );
       })()}
 
@@ -362,6 +357,7 @@ export default function FleetPage() {
             <span>
               Showing <span className="font-mono text-[var(--text-secondary)]">{pageStart}-{pageEnd}</span> of{" "}
               <span className="font-mono text-[var(--text-secondary)]">{fleetTotal}</span> agents
+              {hiddenQuarantined > 0 ? ` · ${hiddenQuarantined} quarantined hidden` : null}
             </span>
           ) : (
             <span>No matching agents</span>
@@ -407,18 +403,18 @@ export default function FleetPage() {
       )}
 
       {warning && !loading && !error && (
-        <div className="rounded-xl border border-yellow-900/40 bg-yellow-950/20 px-4 py-3">
-          <p className="text-sm text-yellow-300">Fleet loaded with partial data</p>
-          <p className="mt-1 text-xs text-yellow-100/70">{warning}</p>
+        <div className="rounded-xl border border-[color:var(--severity-medium-border)] bg-[color:var(--severity-medium-bg)] px-4 py-3">
+          <p className="text-sm text-amber-800 dark:text-yellow-300">Fleet loaded with partial data</p>
+          <p className="mt-1 text-xs text-amber-900/80 dark:text-yellow-100/70">{warning}</p>
         </div>
       )}
 
       {notice && (
-        <div className="flex items-start justify-between gap-3 rounded-xl border border-red-900/50 bg-red-950/20 px-4 py-3">
-          <p className="text-sm text-red-200">{notice}</p>
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-[color:var(--severity-critical-border)] bg-[color:var(--severity-critical-bg)] px-4 py-3">
+          <p className="text-sm text-red-800 dark:text-red-200">{notice}</p>
           <button
             onClick={() => setNotice(null)}
-            className="text-xs text-red-300/70 hover:text-red-200"
+            className="text-xs text-red-800/80 hover:text-red-900 dark:text-red-300/70 dark:hover:text-red-200"
           >
             Dismiss
           </button>
@@ -578,43 +574,25 @@ export default function FleetPage() {
         </div>
       )}
 
-      {!loading && fleetTotal > FLEET_PAGE_SIZE && (
+      {!loading && fleetTotal > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="text-xs">Rows per page{" "}
+          <select className="rounded border border-outline bg-surface p-1" value={pageSize}
+            onChange={e => { setFleetOffset(0); setPageSize(Number(e.target.value)); }}>
+            {[25, 50, 100].map(n => <option key={n}>{n}</option>)}
+          </select>
+        </label>
         <PaginationBar
           page={pageNumber}
           totalPages={totalPages}
-          onPrevious={() => setFleetOffset((current) => Math.max(0, current - FLEET_PAGE_SIZE))}
-          onNext={() => setFleetOffset((current) => current + FLEET_PAGE_SIZE)}
+          onPrevious={() => setFleetOffset((current) => Math.max(0, current - pageSize))}
+          onNext={() => setFleetOffset((current) => current + pageSize)}
           previousDisabled={fleetOffset === 0}
           nextDisabled={fleetOffset + agents.length >= fleetTotal}
           className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-4 py-3"
         />
+        </div>
       )}
-    </div>
-  );
-}
-
-// ─── Components ──────────────────────────────────────────────────────────────
-
-function StatCard({
-  label,
-  value,
-  icon: Icon,
-  color,
-  suffix,
-}: {
-  label: string;
-  value: number;
-  icon: React.ElementType;
-  color: string;
-  suffix?: string;
-}) {
-  return (
-    <div className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-xl p-4">
-      <Icon className={`w-4 h-4 mb-2 ${color}`} />
-      <div className="text-2xl font-bold font-mono">
-        {Math.round(value)}{suffix}
-      </div>
-      <div className="text-xs text-[var(--text-tertiary)] mt-0.5">{label}</div>
     </div>
   );
 }

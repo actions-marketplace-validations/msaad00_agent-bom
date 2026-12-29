@@ -36,13 +36,8 @@ from agent_bom.scan_contract import ScanConfig
 # - semver@7.5.2: paired with vulnerable axios@1.4.0 in the demo to show
 #   that not every dependency is on fire.
 #
-# Intentional malicious/typosquat sample (flagged by the typosquat heuristic,
-# not by a CVE advisory — so it correctly resolves to no advisory row):
-# - reqeusts@2.99.0: typosquat of "requests"; demonstrates the
-#   malicious-package differentiator. See test_typosquat_package_is_flagged.
 NO_KNOWN_VULNS_ALLOWLIST: set[tuple[str, str, str]] = {
     ("npm", "semver", "7.5.2"),
-    ("pypi", "reqeusts", "2.99.0"),
 }
 
 
@@ -70,13 +65,13 @@ def test_demo_agents_keep_unique_identity_across_all_inventory_exports() -> None
     assert len(set(ids)) == 5
 
     report_json = to_json(AIBOMReport(agents=agents))
-    assert report_json["canonical_id_schema_version"] == "2"
+    assert report_json["canonical_id_schema_version"] == "3"
     entity_agents = report_json["ai_bom_entities"]["agents"]
     assert len(entity_agents) == 5
     assert len({agent["id"] for agent in entity_agents}) == 5
 
     cyclonedx = to_cyclonedx(AIBOMReport(agents=agents))
-    assert {prop["name"]: prop["value"] for prop in cyclonedx["metadata"]["properties"]}["agent-bom:canonical-id-schema-version"] == "2"
+    assert {prop["name"]: prop["value"] for prop in cyclonedx["metadata"]["properties"]}["agent-bom:canonical-id-schema-version"] == "3"
     agent_components = [
         component
         for component in cyclonedx["components"]
@@ -86,7 +81,7 @@ def test_demo_agents_keep_unique_identity_across_all_inventory_exports() -> None
     assert len({component["bom-ref"] for component in agent_components}) == 5
 
     manifest = build_local_agent_manifest(agents)
-    assert manifest["canonical_id_schema_version"] == "2"
+    assert manifest["canonical_id_schema_version"] == "3"
     assert len(manifest["agents"]) == 5
     assert len({agent["id"] for agent in manifest["agents"]}) == 5
 
@@ -107,7 +102,7 @@ def test_scan_demo_agent_ids_are_stable_across_materializations(
     tmp_path: Path,
 ) -> None:
     """Random temporary inventory paths must not change demo agent identity."""
-    import agent_bom.demo as demo
+    from agent_bom import demo as demo
     from agent_bom.cli.agents._modes import apply_demo_mode
 
     demo_inventory = copy.deepcopy(DEMO_INVENTORY)
@@ -135,7 +130,7 @@ def test_default_scan_demo_agent_ids_are_stable_across_materializations(
     tmp_path: Path,
 ) -> None:
     """The shared SDK/remediation scan path must keep the same demo IDs."""
-    import agent_bom.demo as demo
+    from agent_bom import demo as demo
     from agent_bom.cli._scan_runner import run_default_scan
 
     class CapturedDemoInventoryError(Exception):
@@ -225,9 +220,36 @@ def test_demo_inventory_has_at_least_two_criticals() -> None:
     assert len(criticals) >= 2, f"expected >=2 critical advisories on demo packages, got {criticals}"
 
 
-def test_typosquat_package_is_flagged() -> None:
-    """The intentional typosquat sample must trip the malicious-package heuristic."""
-    from agent_bom.malicious import check_typosquat
+def test_demo_etl_uses_a_published_requests_release() -> None:
+    """Published demos use real package releases rather than invented malware IDs."""
+    assert ("pypi", "requests", "2.28.0") in _all_demo_packages()
+    assert not any(name == "reqeusts" for _, name, _ in _all_demo_packages())
 
-    assert ("pypi", "reqeusts", "2.99.0") in _all_demo_packages(), "typosquat sample missing from demo inventory"
-    assert check_typosquat("reqeusts", "pypi") == "requests"
+
+def test_enterprise_demo_pins_explicit_affected_releases():
+    from packaging.version import Version
+
+    from agent_bom.demo_advisories import DEMO_ADVISORIES
+    from agent_bom.demo_estate.enterprise_risk import vulnerable_version_for
+
+    for advisory in DEMO_ADVISORIES:
+        assert advisory.sample_version
+        sample = vulnerable_version_for(advisory)
+        assert Version(advisory.introduced) <= Version(sample) < Version(advisory.fixed)
+    certifi = next(row for row in DEMO_ADVISORIES if row.package == "certifi")
+    assert vulnerable_version_for(certifi) == "2023.5.7"  # 2023.7.21 was never released.
+
+
+@pytest.mark.parametrize(
+    "version,affected",
+    [("0.8.0", False), ("0.8.1", True), ("0.27.2", True), ("0.28.0", False), ("1.0.0", True), ("1.4.0", True), ("1.6.0", False)],
+)
+def test_axios_demo_respects_both_published_patch_branches(tmp_path, version, affected):
+    conn = init_db(tmp_path / "demo.db")
+    seed_demo_advisories(conn)
+    seed_demo_advisories(conn)  # Refresh must preserve both affected ranges.
+    matches = [v for v in lookup_package(conn, "npm", "axios", version) if v.id == "CVE-2023-45857"]
+    assert bool(matches) is affected
+    if matches:
+        assert matches[0].severity == "medium"
+    conn.close()

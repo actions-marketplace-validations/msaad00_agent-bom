@@ -54,6 +54,7 @@ async def risk_campaign_workflow_impl(
     # wheel, which the packaging smoke exercises.
     from fastapi import HTTPException, Response
 
+    from agent_bom.api.campaign_pagination import campaign_page
     from agent_bom.api.routes.campaigns import (
         CampaignTicketAction,
         CampaignUpdate,
@@ -77,8 +78,7 @@ async def risk_campaign_workflow_impl(
             result: dict[str, Any] = {
                 "schema_version": "risk-campaigns.v1",
                 "tenant_id": resolved_tenant,
-                "campaigns": campaigns,
-                "count": len(campaigns),
+                **campaign_page(resolved_tenant, campaigns, limit=limit, cursor=cursor or None),
                 "membership_complete": not _source_incomplete(source),
             }
         elif normalized_action == "update":

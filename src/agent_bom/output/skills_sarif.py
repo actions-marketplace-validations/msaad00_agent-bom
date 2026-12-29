@@ -55,7 +55,7 @@ def skills_report_to_sarif(report: Any) -> dict[str, Any]:
                 "tool": {
                     "driver": {
                         "name": "agent-bom skills",
-                        "informationUri": "https://github.com/msaad00/agent-bom",
+                        "informationUri": "https://github.com/koda-ai-studio/agent-bom",
                         "rules": rules,
                     }
                 },
@@ -149,10 +149,10 @@ def _relative_path(path: str) -> str:
     p = Path(path)
     if p.is_absolute():
         try:
-            return str(p.relative_to(Path.cwd()))
+            return p.relative_to(Path.cwd()).as_posix()
         except ValueError:
             return p.name
-    return path
+    return path.replace("\\", "/")
 
 
 def _text(field_name: str, value: Any, *, fallback: str = "") -> str:

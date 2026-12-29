@@ -1,17 +1,16 @@
-"""Report command group — history, diff, analytics, and dashboard helpers.
+"""Report command group — history, diff, analytics, and pipeline-event helpers.
 
 Usage::
 
     agent-bom report history             # list saved scan reports
     agent-bom report diff <a> <b>        # diff two scan reports or SBOMs
-    agent-bom report rescan              # re-scan to verify remediation
+    agent-bom report rescan              # recheck advisories for baseline package versions
     agent-bom report compliance-narrative report.json
     agent-bom report query "SELECT ..."  # query the local scan analytics store
     agent-bom report storage              # inspect local mirror size and retention
     agent-bom report prune                # plan or apply bounded whole-run pruning
     agent-bom report analytics           # query vulnerability trends
     agent-bom serve                      # launch bundled API + Next.js dashboard
-    agent-bom report dashboard           # legacy Streamlit compatibility dashboard
 """
 
 from __future__ import annotations
@@ -22,29 +21,48 @@ from typing import Any
 
 import click
 
+from agent_bom.cli._brief import brief_cmd
 from agent_bom.cli._grouped_help import SuggestingGroup
+from agent_bom.cli._impact import write_impact_brief
 
 
 @click.group("report", cls=SuggestingGroup, invoke_without_command=True)
 @click.pass_context
 def report_group(ctx: click.Context) -> None:
-    """Reports — history, diff, analytics, and dashboard helpers.
+    """Reports — history, diff, analytics, and pipeline-event helpers.
 
     \b
     Subcommands:
       history     List saved scan reports
       diff        Diff two scan reports or CycloneDX/SPDX SBOMs
       rescan      Re-scan vulnerable packages to verify remediation
+      impact      Share a bounded impact brief from saved scan evidence
+      brief       Export an executive brief from the authenticated control plane
       compliance-narrative  Generate auditor-facing compliance narrative from a saved scan report
       pipeline-events  Export scan pipeline DAG events as JSONL
       query       Run read-only SQL against the local scan analytics store
       storage     Inspect local scan mirror size, rows, and retention caps
       prune       Plan or apply whole-run pruning; optionally compact SQLite
       analytics   Query vulnerability trends (ClickHouse)
-      dashboard   Launch legacy Streamlit compatibility dashboard; use `agent-bom serve` for the bundled Next.js UI
+
+    For the dashboard, run `agent-bom serve` (API + bundled Next.js UI).
     """
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
+
+
+report_group.add_command(brief_cmd)
+
+
+@report_group.command("impact")
+@click.argument("scan_json", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--before", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Earlier saved scan JSON.")
+@click.option("--limit", type=click.IntRange(1, 50), default=10, show_default=True)
+@click.option("--format", "output_format", type=click.Choice(["html", "json"]), default="html", show_default=True)
+@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path), required=True)
+def impact_cmd(scan_json: Path, before: Path | None, limit: int, output_format: str, output: Path) -> None:
+    """Build a local impact brief; missing findings do not verify remediation."""
+    write_impact_brief(scan_json, before=before, limit=limit, output_format=output_format, output=output)
 
 
 @click.command("pipeline-events")
@@ -125,11 +143,29 @@ def local_storage_cmd(db_path: Path | None, output_format: str) -> None:
         {"metric": "scan runs", "current": stats["scan_runs"], "limit": stats["limits"]["scan_runs"]},
         {"metric": "findings", "current": stats["findings"], "limit": stats["limits"]["findings"]},
         {"metric": "packages", "current": stats["packages"], "limit": stats["limits"]["packages"]},
+        {"metric": "oldest run age (days)", "current": _age_label(stats["oldest_run_age_days"]), "limit": stats["limits"]["run_age_days"]},
+        {"metric": "live bytes", "current": stats["live_bytes"], "limit": stats["limits"]["bytes"]},
+        {"metric": "free bytes", "current": stats["free_bytes"], "limit": ""},
     ]
     click.echo(f"Local analytics: {stats['db_path']}")
     _echo_rows_as_table(rows)
     if stats["over_limit"]:
         click.echo("Retention limit exceeded; run `agent-bom report prune` to preview cleanup.")
+    _echo_free_page_hint(stats["free_bytes"], stats["bytes"])
+
+
+def _age_label(age_days: float | None) -> str:
+    return "" if age_days is None else f"{age_days:.1f}"
+
+
+def _echo_free_page_hint(free_bytes: int, total_bytes: int) -> None:
+    if total_bytes <= 0 or free_bytes * 4 < total_bytes:
+        return
+    percent = round(100 * free_bytes / total_bytes)
+    click.echo(
+        f"Free pages hold {free_bytes} of {total_bytes} bytes ({percent}%); "
+        "run `agent-bom report prune --apply --compact` to return them to the OS."
+    )
 
 
 @click.command("prune")
@@ -137,6 +173,8 @@ def local_storage_cmd(db_path: Path | None, output_format: str) -> None:
 @click.option("--max-runs", type=click.IntRange(min=0), default=None, help="Override the retained scan-run cap.")
 @click.option("--max-packages", type=click.IntRange(min=0), default=None, help="Override the retained package-row cap.")
 @click.option("--max-findings", type=click.IntRange(min=0), default=None, help="Override the retained finding-row cap.")
+@click.option("--max-age-days", type=click.IntRange(min=0), default=None, help="Override the whole-run age cap in days (0 disables).")
+@click.option("--max-bytes", type=click.IntRange(min=0), default=None, help="Override the live-bytes cap (0 disables).")
 @click.option("--apply", "apply_changes", is_flag=True, help="Apply the previewed whole-run deletions.")
 @click.option("--compact", is_flag=True, help="Run SQLite VACUUM after applying deletions; may require temporary disk space.")
 @click.option("--format", "output_format", type=click.Choice(["table", "json"]), default="table", show_default=True)
@@ -145,6 +183,8 @@ def local_prune_cmd(
     max_runs: int | None,
     max_packages: int | None,
     max_findings: int | None,
+    max_age_days: int | None,
+    max_bytes: int | None,
     apply_changes: bool,
     compact: bool,
     output_format: str,
@@ -159,6 +199,8 @@ def local_prune_cmd(
         max_runs=max_runs,
         max_packages=max_packages,
         max_findings=max_findings,
+        max_age_days=max_age_days,
+        max_bytes=max_bytes,
         apply=apply_changes,
         compact=compact,
     )
@@ -168,8 +210,11 @@ def local_prune_cmd(
     action = "Applied" if apply_changes else "Dry run"
     click.echo(f"{action}: {result['deleted_runs']} old scan run(s) selected from {result['db_path']}")
     click.echo(f"Storage: {result['bytes_before']} -> {result['bytes_after']} bytes")
+    click.echo(f"Free: {result['free_bytes_before']} -> {result['free_bytes_after']} bytes")
     if not apply_changes and result["deleted_runs"]:
         click.echo("Re-run with --apply to delete the selected runs.")
+    if not result["compacted"] and result["free_bytes_after"] > 0:
+        click.echo("Pass --apply --compact to return free pages to the OS.")
 
 
 def _echo_rows_as_table(rows: list[dict[str, Any]]) -> None:

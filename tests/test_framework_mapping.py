@@ -74,8 +74,8 @@ def _br(
 
 # A single representative finding exercised across every tagger: a CRITICAL,
 # KEV, fixable vuln on an AI package with exposed credentials and two CWEs —
-# one lowercase (`cwe-798`) to lock the case-normalization behavior of the
-# blast-radius taggers.
+# one lowercase (`cwe-798`) to lock case-insensitive CWE lookup in every
+# tagger.
 def _representative_br() -> BlastRadius:
     return _br(
         ["CWE-89", "cwe-798"],
@@ -94,7 +94,7 @@ def test_cis_tags_unchanged():
     # so a finding no longer fails them (agent_bom.evidence.control_modes).
     assert cis_controls.tag_blast_radius(_representative_br()) == [
         "CIS-02.3",
-        "CIS-02.7",
+        "CIS-02.6",
         "CIS-07.4",
         "CIS-16.1",
         "CIS-16.12",
@@ -141,20 +141,20 @@ def test_iso_27001_tags_use_the_nist_olir_spine():
 
 
 def test_owasp_tags_unchanged():
+    # OWASP LLM Top 10 2025: LLM02 sensitive info (creds / CWE-798), LLM03
+    # supply chain, LLM05 improper output handling (CWE-89).
     assert owasp.tag_blast_radius(_representative_br()) == [
         "LLM02",
-        "LLM04",
+        "LLM03",
         "LLM05",
-        "LLM06",
     ]
 
 
 def test_soc2_tags_unchanged():
+    # CC7.1 is DETECTIVE (evidenced by the scan); CC7.2 needs runtime anomaly
+    # evidence; CC6.8 needs a malicious package, not a severity.
     assert soc2.tag_blast_radius(_representative_br()) == [
         "CC6.1",
-        "CC6.8",
-        "CC7.1",
-        "CC7.2",
         "CC7.4",
         "CC8.1",
         "CC9.1",
@@ -174,7 +174,7 @@ def test_nist_csf_tags_unchanged():
         "PR.AA-01",
         "PR.DS-01",
         "RS.AN-03",
-        "RS.MI-02",
+        "RS.MI-01",
     ]
 
 
@@ -223,9 +223,9 @@ def test_pci_dss_descriptors_are_own_wording_not_copyrighted_text():
 def test_vuln_compliance_tags_unchanged():
     br = _representative_br()
     assert vuln_compliance.tag_vulnerability(br.vulnerability, br.package) == {
-        "owasp_llm": ["LLM02", "LLM04", "LLM05"],
+        "owasp_llm": ["LLM02", "LLM03", "LLM05"],
         "atlas": ["AML.T0010", "AML.T0043"],
-        "nist_ai_rmf": ["GOVERN-1.7", "MANAGE-1.3", "MAP-3.5", "MEASURE-2.5", "MEASURE-2.9"],
+        "nist_ai_rmf": ["GOVERN-6.1", "MANAGE-1.3", "MAP-4.1", "MEASURE-2.7"],
         # The CVE-intrinsic tagger agrees with the blast-radius taggers by
         # construction: both drop the DETECTIVE controls (evidenced by the scan)
         # and the UNEVALUABLE ones (RA-7 / IR-5), and FedRAMP is derived from the
@@ -235,14 +235,17 @@ def test_vuln_compliance_tags_unchanged():
             "GV.SC-07",
             "ID.AM-05",
             "ID.RA-05",
+            "PR.AA-01",
             "PR.DS-01",
             "RS.AN-03",
-            "RS.MI-02",
+            "RS.MI-01",
         ],
-        "nist_800_53": ["CM-6", "IR-6", "SI-10", "SI-2", "SI-3", "SI-4", "SI-5", "SR-11", "SR-3", "SR-4"],
+        "nist_800_53": ["CM-6", "IA-5", "IR-6", "SC-28", "SI-10", "SI-2", "SI-3", "SI-4", "SI-5", "SR-11", "SR-3", "SR-4"],
         "fedramp": [
             "FedRAMP-CM-6",
+            "FedRAMP-IA-5",
             "FedRAMP-IR-6",
+            "FedRAMP-SC-28",
             "FedRAMP-SI-10",
             "FedRAMP-SI-2",
             "FedRAMP-SI-3",
@@ -250,7 +253,7 @@ def test_vuln_compliance_tags_unchanged():
             "FedRAMP-SI-5",
             "FedRAMP-SR-3",
         ],
-        "cis": ["CIS-02.3", "CIS-02.7", "CIS-07.4", "CIS-16.1", "CIS-16.12"],
+        "cis": ["CIS-02.3", "CIS-02.6", "CIS-07.4", "CIS-16.1", "CIS-16.12"],
         "iso_27001": [
             "A.5.10",
             "A.5.16",
@@ -265,10 +268,10 @@ def test_vuln_compliance_tags_unchanged():
             "A.8.7",
             "A.8.8",
         ],
-        "soc2": ["CC6.8", "CC7.1", "CC7.2", "CC7.4", "CC8.1", "CC9.1", "CC9.2"],
-        "eu_ai_act": ["ART-15", "ART-17", "ART-6", "ART-9"],
+        "soc2": ["CC6.1", "CC7.4", "CC8.1", "CC9.1", "CC9.2"],
+        "eu_ai_act": ["ART-15", "ART-17", "ART-9"],
         "owasp_mcp": ["MCP04"],
-        "owasp_agentic": ["ASI01", "ASI04", "ASI09"],
+        "owasp_agentic": ["ASI04"],
     }
 
 
@@ -329,7 +332,7 @@ def test_controls_for_cwe_resolves_per_framework():
     # CWE-89 (SQL injection) evidences these controls per framework.
     assert fm.controls_for_cwe("CWE-89", "cis") == ["CIS-16.1"]
     assert fm.controls_for_cwe("CWE-89", "nist_800_53") == ["SI-10", "SI-3"]
-    assert fm.controls_for_cwe("CWE-89", "owasp_llm") == ["LLM02"]
+    assert fm.controls_for_cwe("CWE-89", "owasp_llm") == ["LLM05"]
     # Unknown CWE / framework -> empty, never KeyError.
     assert fm.controls_for_cwe("CWE-99999", "cis") == []
     assert fm.controls_for_cwe("CWE-89", "no_such_framework") == []
@@ -338,10 +341,8 @@ def test_controls_for_cwe_resolves_per_framework():
 def test_controls_for_cwe_normalizes_case_by_default():
     from agent_bom import framework_mapping as fm
 
-    # Blast-radius taggers historically upper-cased the CWE id.
     assert fm.controls_for_cwe("cwe-798", "cis") == ["CIS-16.1"]
-    # vuln_compliance historically looked up the raw id (no normalization).
-    assert fm.controls_for_cwe("cwe-798", "cis", normalize=False) == []
+    assert fm.controls_for_cwe(" CWE-798 ", "cis") == ["CIS-16.1"]
 
 
 def test_controls_for_cwes_dedupes_and_preserves_order():
@@ -476,7 +477,7 @@ def test_reference_only_frameworks_carry_no_copyrighted_title():
     assert a_spec is not None and a_spec.reference_only is True and a_spec.title is None
     # A CIS/SOC2 spec resolves and carries our own (non-official) descriptor.
     assert fm.control_spec("cis", "CIS-07.1").title == "Vulnerability-management program"
-    assert fm.control_spec("soc2", "CC7.1").title == "Anomaly and event detection"
+    assert fm.control_spec("soc2", "CC7.1").title == "Vulnerability and configuration-change detection"
 
 
 # ─── PR3: check -> NIST 800-53 control curation (vendor-asserted) ─────────────
@@ -555,6 +556,14 @@ def _cloud_cis_benchmark_dir():
     return Path(cloud_pkg.__file__).parent
 
 
+def _cloud_cis_module_sources(module_name: str) -> list[str]:
+    """Source of a benchmark facade plus its split-out ``<provider>_cis`` check package, when present."""
+    facade = _cloud_cis_benchmark_dir() / module_name
+    package = facade.with_name(facade.stem.removesuffix("_benchmark"))
+    paths = [facade, *sorted(package.glob("*.py"))] if package.is_dir() else [facade]
+    return [path.read_text() for path in paths]
+
+
 def _cloud_cis_benchmark_title_literals() -> dict[str, list[str]]:
     """Return every ``title="..."`` string literal passed to a ``CISCheckResult``
     constructor across the four cloud CIS Foundations Benchmark modules.
@@ -567,13 +576,10 @@ def _cloud_cis_benchmark_title_literals() -> dict[str, list[str]]:
     """
     import ast
 
-    cloud_dir = _cloud_cis_benchmark_dir()
     out: dict[str, list[str]] = {}
     for name in _CLOUD_CIS_BENCHMARK_MODULES:
-        source = (cloud_dir / name).read_text()
-        tree = ast.parse(source)
         titles: list[str] = []
-        for node in ast.walk(tree):
+        for node in (node for source in _cloud_cis_module_sources(name) for node in ast.walk(ast.parse(source))):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
@@ -635,8 +641,7 @@ def test_cloud_cis_benchmark_titles_are_own_descriptors_not_copyrighted():
     present = forbidden & set(all_titles)
     assert not present, f"Verbatim copyrighted CIS Foundations Benchmark titles emitted: {sorted(present)}"
 
-    cloud_dir = _cloud_cis_benchmark_dir()
-    joined_source = "\n".join((cloud_dir / name).read_text() for name in _CLOUD_CIS_BENCHMARK_MODULES)
+    joined_source = "\n".join(source for name in _CLOUD_CIS_BENCHMARK_MODULES for source in _cloud_cis_module_sources(name))
     # Plain substring scan (not just quoted literals) so verbatim titles hiding
     # in docstrings or comments are caught too — docstrings feed error-path
     # titles in some modules, so they are an emission surface, not just prose.
@@ -648,9 +653,8 @@ def _cis_check_docstring_descriptors(module_name: str) -> list[str]:
     """Return the post-em-dash descriptor of every ``_check_*`` docstring."""
     import ast
 
-    source = (_cloud_cis_benchmark_dir() / module_name).read_text()
     descriptors: list[str] = []
-    for node in ast.walk(ast.parse(source)):
+    for node in (node for source in _cloud_cis_module_sources(module_name) for node in ast.walk(ast.parse(source))):
         if not isinstance(node, ast.FunctionDef) or not node.name.startswith("_check"):
             continue
         doc = ast.get_docstring(node) or ""
@@ -669,7 +673,7 @@ def test_cis_docstring_derived_titles_are_own_descriptors():
     # Self-updating scope guard: any module that starts deriving titles from
     # __doc__ must be added here (and get own-worded docstrings).
     for name in _CLOUD_CIS_BENCHMARK_MODULES:
-        source = (_cloud_cis_benchmark_dir() / name).read_text()
+        source = "\n".join(_cloud_cis_module_sources(name))
         if "__doc__" in source:
             assert name in docstring_title_modules, f"{name} derives titles from __doc__ but is not docstring-guarded"
 

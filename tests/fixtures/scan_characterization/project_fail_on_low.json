@@ -1,0 +1,24 @@
+{
+ "document": {
+  "sha256": "54241468393c676645eb6d4314663b9a39c4b12d75ae08f7a2ea92c400677668",
+  "summary": {
+   "coverage_warnings": [],
+   "critical_findings": 0,
+   "critical_unified_findings": 0,
+   "high_unified_findings": 0,
+   "installed_unconfigured_agents": 0,
+   "suppressed_unfixed_os_findings": 0,
+   "suppressed_vulnerabilities": 0,
+   "total_agents": 1,
+   "total_findings": 0,
+   "total_mcp_servers": 1,
+   "total_packages": 5,
+   "total_possibly_affected": 0,
+   "total_vulnerabilities": 0,
+   "unique_assets": 0,
+   "unique_packages": 5,
+   "vulnerability_occurrences": 0
+  }
+ },
+ "exit_code": 1
+}

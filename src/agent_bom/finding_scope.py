@@ -24,6 +24,18 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
+from agent_bom.advisory_ids import derive_cve_from_advisory_id
+from agent_bom.compliance_coverage import TAG_MAPPED_FRAMEWORKS, normalize_framework_slug
+from agent_bom.core.sla import finding_kev_dates
+from agent_bom.domain.finding_signal_filters import row_matches_signal_filters
+from agent_bom.domain.framework_evidence import _framework_control_codes as _framework_control_codes
+from agent_bom.domain.framework_evidence import framework_evidence_slugs as framework_evidence_slugs
+from agent_bom.evidence.asset_display import iac_source_label
+from agent_bom.evidence.finding_lanes import finding_lane, lane_response_fields
+from agent_bom.evidence.finding_reach_sources import NOT_ASSESSED_REASON_KEY, safe_not_assessed_reason, safe_reach_sources
+from agent_bom.evidence.finding_response_fields import restore_atlas_receipts, restored_public_fields, safe_lineage_fields
+from agent_bom.evidence.finding_status import public_finding_status
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agent_bom.finding import FindingSource, FindingType
 
@@ -73,18 +85,36 @@ FINDING_SEVERITY_FILTERS: tuple[FindingSeverityFilter, ...] = (
     "unknown",
 )
 
-_VULNERABILITY_TYPES = {"CVE", "MALICIOUS_PACKAGE", "MALICIOUS_MODEL", "SAST"}
+# Exploitable code, content or component: weaknesses, malicious artifacts, observed attacks.
+_VULNERABILITY_TYPES = {"CVE", "MALICIOUS_PACKAGE", "MALICIOUS_MODEL", "SAST", "INJECTION", "MCP_BLOCKLIST", "EXFILTRATION", "CLOAKING"}
+# Posture of how assets are set up or governed; mirrored in ui/lib/finding-issue-type.ts (pinned by test_finding_class_parity.py).
 _MISCONFIGURATION_TYPES = {
     "CIS_FAIL",
     "CIS_ERROR",
     "CLOUD_BEST_PRACTICE_FAIL",
     "CLOUD_BEST_PRACTICE_ERROR",
+    "IAC_MISCONFIGURATION",
+    "PROMPT_SECURITY",
+    "TOOL_DRIFT",
+    "SKILL_RISK",
+    "RATE_LIMIT",
+    "COMBINATION",
+    "MODEL_INTEGRITY",
+    "LICENSE",
+    "BROWSER_EXT",
+    "SHADOW_AI",
+    "EVAL_COVERAGE_GAP",
+    "QUANTUM_READINESS",
 }
+# Cloud best-practice results are cloud posture whichever source carried them
+# (an imported scanner report arrives as EXTERNAL).
+_CLOUD_POSTURE_TYPES = {"CLOUD_BEST_PRACTICE_FAIL", "CLOUD_BEST_PRACTICE_ERROR"}
 _SECRET_TYPES = {"CREDENTIAL_EXPOSURE"}
-# Personal data committed in source is a privacy concern, not a credential. It
-# shares the secret scanner as a *source*, so it must be decided by type first.
-_PII_TYPES = {"PII_EXPOSURE"}
+# Personal / sensitive data is a privacy concern, not a credential. It shares
+# the secret scanner as a *source*, so it must be decided by type first.
+_PII_TYPES = {"PII_EXPOSURE", "SENSITIVE_DATA"}
 _IDENTITY_TYPES = {"CIEM_OVER_PRIVILEGE"}
+_CODE_OR_SECRET_TYPES = {"SAST", "CREDENTIAL_EXPOSURE", "PII_EXPOSURE", "QUANTUM_READINESS"}  # application-security posture
 
 # Back-compat: rows persisted under the pre-rename ``appsec_sca`` key still
 # resolve to the ``aspm`` lane so historical findings are never dropped.
@@ -221,12 +251,18 @@ def _security_domain(
     if source is FindingSource.DSPM or finding_type is FindingType.SENSITIVE_DATA:
         return "dspm"
 
+    if _is_iac_misconfig(source, finding_type, ev):
+        return "aspm"
+
     if source is not None and source in {FindingSource.CLOUD_CIS, FindingSource.CLOUD_SECURITY}:
         provider = str(ev.get("provider") or "").strip().lower()
         # Snowflake governance findings carry a category + no CIS benchmark tag;
         # they describe data-access posture, not infra config → DSPM.
         if provider == "snowflake" and not ev.get("benchmark") and ev.get("category"):
             return "dspm"
+        return "cspm"
+
+    if finding_type.value in _CLOUD_POSTURE_TYPES:
         return "cspm"
 
     if finding_type in (
@@ -241,7 +277,7 @@ def _security_domain(
     if finding_type is FindingType.CIEM_OVER_PRIVILEGE:
         return "cspm"
 
-    if finding_type in (FindingType.SAST, FindingType.CREDENTIAL_EXPOSURE, FindingType.PII_EXPOSURE):
+    if finding_type.value in _CODE_OR_SECRET_TYPES:
         return "aspm"
 
     if source is None:
@@ -274,13 +310,18 @@ def domain_for_row(row: dict) -> Optional[str]:
     a recognizable source/type is present, so callers decide the default.
     """
     dom = canonical_domain(row.get("security_domain"))
-    if dom is not None:
+    if dom is not None and not _stale_vuln_lane(row, dom):
         return dom
     source, ftype = _parse_row_source_and_type(row)
     if ftype is None:
         return None
     evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else None
     return _security_domain(source, ftype, evidence)
+
+
+def _stale_vuln_lane(row: Mapping[str, object], stored: str) -> bool:
+    """A cloud best-practice row stored under ``vuln`` by the earlier source-routed rule."""
+    return stored == "vuln" and str(row.get("finding_type") or "").strip().upper() in _CLOUD_POSTURE_TYPES
 
 
 def _parse_row_source_and_type(row: dict) -> tuple[Optional["FindingSource"], Optional["FindingType"]]:
@@ -331,15 +372,14 @@ def _is_iac_misconfig(source: "FindingSource | None", ftype: "FindingType", ev: 
     """True when a misconfiguration finding describes infrastructure-as-code.
 
     IaC template scanning (Terraform / CloudFormation / K8s manifests in a repo)
-    is an application/code-layer concern, so such misconfigs also belong to the
-    ``aspm`` lens even though their primary cloud-config lane is ``cspm``.
-    Detected from evidence markers only — absent a marker this never fires, so
-    live-cloud CIS findings stay purely ``cspm``.
+    is application/code-layer evidence, so its primary lane is ``aspm``.
+    Declared provider coordinates do not establish observed cloud posture.
+    Live-cloud CIS findings without code evidence remain ``cspm``.
     """
     from agent_bom.finding import FindingType
 
     if ftype != FindingType.CIS_FAIL:
-        return False
+        return ftype == FindingType.IAC_MISCONFIGURATION
     if ev.get("iac"):
         return True
     marker = " ".join(str(ev.get(key) or "") for key in ("category", "scan_type", "framework", "resource_type", "source_kind")).lower()
@@ -390,19 +430,25 @@ def _security_lenses(
     if primary is not None:
         lenses.add(primary)
 
-    is_code_or_secret = finding_type in (FindingType.SAST, FindingType.CREDENTIAL_EXPOSURE, FindingType.PII_EXPOSURE) or source in (
+    is_code_or_secret = finding_type.value in _CODE_OR_SECRET_TYPES or source in (
         FindingSource.SAST,
         FindingSource.SECRET_SCAN,
+        FindingSource.CRYPTO_SCAN,
     )
 
     # Vulnerability-management lens.
     if finding_type in (FindingType.CVE, FindingType.MALICIOUS_PACKAGE, FindingType.MALICIOUS_MODEL, FindingType.LICENSE):
         lenses.add("vuln")
-    if not is_code_or_secret and source in (
-        FindingSource.CONTAINER,
-        FindingSource.SBOM,
-        FindingSource.EXTERNAL,
-        FindingSource.FILESYSTEM,
+    if (
+        not is_code_or_secret
+        and finding_type.value not in _CLOUD_POSTURE_TYPES
+        and source
+        in (
+            FindingSource.CONTAINER,
+            FindingSource.SBOM,
+            FindingSource.EXTERNAL,
+            FindingSource.FILESYSTEM,
+        )
     ):
         lenses.add("vuln")
 
@@ -419,20 +465,26 @@ def _security_lenses(
     return frozenset(lenses)
 
 
+def _is_advisory_identifier(value: str) -> bool:
+    """A CVE/GHSA (or distro-scoped CVE) id, not a scanner rule id such as ``B105``."""
+    text = value.strip().upper()
+    return bool(text) and (text.startswith("GHSA-") or derive_cve_from_advisory_id(text) is not None)
+
+
 def lenses_for_row(row: dict) -> frozenset[str]:
     """Return the overlapping coverage-lens set for a serialized finding row.
 
     Mirrors :func:`domain_for_row`: the stored ``security_domain`` (canonical,
     legacy-aliased) is always in the set, and — when the row carries a parseable
-    source/type — the full derived lens set is unioned in. A row bearing a CVE id
-    always counts under ``vuln``. Returns an empty set only when nothing is
+    source/type — the full derived lens set is unioned in. A row bearing a CVE or
+    GHSA id always counts under ``vuln``; a scanner rule id in ``cve_id`` does not. Returns an empty set only when nothing is
     resolvable, so callers can fall back to a default lane.
     """
     lenses: set[str] = set()
     primary = canonical_domain(row.get("security_domain"))
-    if primary is not None:
+    if primary is not None and not _stale_vuln_lane(row, primary):
         lenses.add(primary)
-    if str(row.get("cve_id") or "").strip():
+    if _is_advisory_identifier(str(row.get("cve_id") or "")):
         lenses.add("vuln")
 
     source, ftype = _parse_row_source_and_type(row)
@@ -460,7 +512,7 @@ def finding_class_for_row(row: Mapping[str, object]) -> FindingClass:
         return "secret"
     if finding_type in _IDENTITY_TYPES:
         return "identity"
-    if finding_type in _MISCONFIGURATION_TYPES or source in {"CLOUD_CIS", "CLOUD_SECURITY"}:
+    if finding_type in _MISCONFIGURATION_TYPES or (finding_type != "CVE" and source in {"CLOUD_CIS", "CLOUD_SECURITY"}):
         return "misconfiguration"
     if finding_type in _VULNERABILITY_TYPES or source == "SAST" or identifier.startswith(("CVE-", "GHSA-")):
         return "vulnerability"
@@ -487,6 +539,7 @@ _CANONICAL_NULLABLE_FINDING_FIELDS: tuple[str, ...] = (
     "provenance",
     "owner",
     "sla_due_at",
+    "sla_due_at_source",
     "graph_reachable",
     "graph_min_hop_distance",
     # --verify-integrity verdict. Explicit null = the check never ran, which is
@@ -499,28 +552,16 @@ _CANONICAL_NULLABLE_FINDING_FIELDS: tuple[str, ...] = (
     "package_provenance_status",
 )
 
+_PRIVATE_ROW_KEYS = frozenset({"ingest_asset", "report_canonical_id"})
 _FINDING_RESPONSE_TIMESTAMPS = (
     "first_seen",
     "last_seen",
     "last_observed",
     "resolved_at",
+    "last_resolved_at",
     "reopened_at",
+    "status_updated_at",
     "sla_due_at",
-)
-_FINDING_RESPONSE_PROVENANCE_KEYS = frozenset(
-    {
-        "source",
-        "source_type",
-        "collector",
-        "provider",
-        "service",
-        "observed_via",
-        "observed_at",
-        "confidence",
-        "scan_id",
-        "job_id",
-        "schema_version",
-    }
 )
 _FINDING_SEARCH_FIELDS = (
     "id",
@@ -542,7 +583,6 @@ _FINDING_SEARCH_FIELDS = (
 )
 _CVSS_VECTOR_RE = re.compile(r"^[A-Za-z0-9.:/_-]{1,256}$")
 _STRUCTURAL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+ -]{0,511}$")
-_LIFECYCLE_STATUSES = frozenset({"open", "reopened", "resolved", "suppressed", "accepted", "not_affected", "fixed"})
 
 
 def _safe_timestamp(value: Any) -> str | None:
@@ -566,18 +606,6 @@ def _safe_optional_text(value: Any, *, max_len: int) -> str | None:
     return sanitize_text(value.strip(), max_len=max_len)
 
 
-def _safe_finding_provenance(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, Mapping):
-        return None
-    from agent_bom.security import sanitize_sensitive_payload
-
-    bounded = {str(key): raw for key, raw in value.items() if str(key) in _FINDING_RESPONSE_PROVENANCE_KEYS}
-    sanitized = sanitize_sensitive_payload(bounded, max_str_len=128)
-    if not isinstance(sanitized, dict):
-        return None
-    return sanitized or None
-
-
 def _safe_structural_text(value: Any, *, max_len: int) -> str | None:
     """Return a bounded display identifier, never a path or credential value."""
     safe = _safe_optional_text(value, max_len=max_len)
@@ -586,21 +614,17 @@ def _safe_structural_text(value: Any, *, max_len: int) -> str | None:
     return safe
 
 
-def _safe_asset_projection(value: Any) -> dict[str, str] | None:
-    """Project only the asset fields required to identify a finding in the UI.
-
-    Raw identifiers and locations can contain account ids, local paths, URLs, or
-    credentials. They remain default-deny. The human label, type, and stable
-    opaque id are enough to avoid a meaningless ``asset`` placeholder while
-    preserving the response's privacy boundary.
-    """
+def _safe_asset_projection(value: Any, evidence: Any = None) -> dict[str, str] | None:
+    """Retain a safe label, type and opaque id; keep raw identifiers private."""
     if not isinstance(value, Mapping):
         return None
     result: dict[str, str] = {}
     name = _safe_optional_text(value.get("name"), max_len=256)
+    if name is not None and value.get("asset_type") == "iac_resource":
+        name = iac_source_label(name, evidence)
     if name is not None and not name.startswith("<"):
         result["name"] = name
-    for key, max_len in (("asset_type", 64), ("stable_id", 128)):
+    for key, max_len in (("asset_type", 64), ("stable_id", 128), ("canonical_id", 128)):
         safe = _safe_structural_text(value.get(key), max_len=max_len)
         if safe is not None:
             result[key] = safe
@@ -638,20 +662,22 @@ def _safe_control_projection(value: Any) -> list[dict[str, Any]]:
 
 
 def safe_finding_response_payload(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the canonical public finding projection without replay-only data.
+    """Project validated public lifecycle/advisory fields over Tier-A redaction.
 
-    Tier-A redaction remains the default-deny base. A narrow set of validated
-    structural fields is restored explicitly so list and export surfaces expose
-    authoritative lifecycle/advisory metadata without leaking descriptions,
-    local paths, raw evidence, or private resource identifiers.
+    Descriptions, local paths, raw evidence and private resource identifiers
+    remain excluded; only validated structural metadata is restored.
     """
+    from agent_bom.advisory_ids import cve_alias_metadata, safe_upstream_enrichment_metadata
     from agent_bom.evidence import EvidenceTier, redact_for_persistence
     from agent_bom.security import mask_email
 
     redacted = redact_for_persistence(dict(row), EvidenceTier.SAFE_TO_STORE)
-    payload = dict(redacted) if isinstance(redacted, dict) else {}
+    payload = {key: value for key, value in redacted.items() if key not in _PRIVATE_ROW_KEYS} if isinstance(redacted, dict) else {}
+    restore_atlas_receipts(payload, row)
+    payload.update(cve_alias_metadata(row.get("aliases")))
+    payload.update(safe_upstream_enrichment_metadata(row))
 
-    asset = _safe_asset_projection(row.get("asset"))
+    asset = _safe_asset_projection(row.get("asset"), row.get("evidence"))
     if asset is not None:
         payload["asset"] = asset
 
@@ -664,10 +690,18 @@ def safe_finding_response_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     controls = _safe_control_projection(row.get("controls"))
     if controls:
         payload["controls"] = controls
+    if type(controls_count := row.get("controls_count")) is int and controls_count >= 0:
+        payload["controls_count"] = controls_count
+
+    from agent_bom.graph.sla import SLA_DUE_SOURCES
+
+    source = row.get("sla_due_at_source")
+    if isinstance(source, str) and source in SLA_DUE_SOURCES:
+        payload["sla_due_at_source"] = source
+    payload.update(finding_kev_dates(row, _safe_timestamp))
 
     for key in _FINDING_RESPONSE_TIMESTAMPS:
-        safe_value = _safe_timestamp(row.get(key))
-        if safe_value is not None:
+        if (safe_value := _safe_timestamp(row.get(key))) is not None:
             payload[key] = safe_value
 
     occurrence = row.get("occurrence_count", row.get("scan_count"))
@@ -679,14 +713,12 @@ def safe_finding_response_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(ordinal, int) and not isinstance(ordinal, bool) and 0 <= ordinal <= 2**63 - 1:
         payload["bulk_ordinal"] = ordinal
 
-    lifecycle_status = str(row.get("lifecycle_status") or row.get("status") or "").strip().lower()
-    if lifecycle_status in _LIFECYCLE_STATUSES:
-        payload["status"] = lifecycle_status
-        payload["lifecycle_status"] = lifecycle_status
+    payload.update({**public_finding_status(row), **safe_lineage_fields(row)})
 
     for key, max_len in (
         ("source", 64),
         ("scan_id", 128),
+        ("resolved_by_scan_id", 128),
         ("canonical_id", 512),
         ("origin", 64),
         ("batch_id", 128),
@@ -721,26 +753,19 @@ def safe_finding_response_payload(row: Mapping[str, Any]) -> dict[str, Any]:
         if (agent_id := _safe_optional_text(value, max_len=512)) is not None
     ]
 
-    # "Reachable" is not a free-standing opinion: `dependency_reach` defines it
-    # as `bool(reachable_from)`, and the engine stamps the agent list from the
-    # same report that sets the flag. A row asserting reachability while naming
-    # nobody therefore contradicts the word, and would still collect
-    # RISK_REACHABLE_BOOST and outrank findings the engine actually proved.
-    # `None` is the model's documented "engine did not run" state and leaves
-    # scoring untouched, so an unsupported claim costs nothing rather than
-    # buying rank. Checked against the sanitised list, not the raw one.
-    #
-    # `False` is deliberately still accepted: a genuinely unreachable finding
-    # carries no corroborating fields either, so rejecting it would break
-    # round-trip of our own export. Telling those apart needs a provenance
-    # field saying the engine ran.
+    # "Reachable" must name what reaches it: an agent, or a server-stamped
+    # inbound-path source (persistence strips client-sent sources). A claim
+    # naming nobody would still collect RISK_REACHABLE_BOOST, so it becomes
+    # `None` ("engine did not run"). `False` is still accepted: a genuinely
+    # unreachable finding carries no corroboration either.
+    sources, source_count = safe_reach_sources(row, lambda value: _safe_optional_text(value, max_len=512))
+    payload["graph_reachable_from"], payload["graph_reachable_from_count"] = sources, source_count
     graph_reachable = row.get("graph_reachable")
-    if not isinstance(graph_reachable, bool):
-        payload["graph_reachable"] = None
-    elif graph_reachable and not payload["graph_reachable_from_agents"]:
+    if not isinstance(graph_reachable, bool) or (graph_reachable and not (payload["graph_reachable_from_agents"] or sources)):
         payload["graph_reachable"] = None
     else:
         payload["graph_reachable"] = graph_reachable
+    payload[NOT_ASSESSED_REASON_KEY] = safe_not_assessed_reason(row, payload["graph_reachable"])
 
     remediation_versions = row.get("remediation_versions")
     if not isinstance(remediation_versions, list):
@@ -767,15 +792,30 @@ def safe_finding_response_payload(row: Mapping[str, Any]) -> dict[str, Any]:
         if token is not None:
             payload[key] = token
 
-    provenance = _safe_finding_provenance(row.get("provenance"))
-    if provenance is not None:
-        payload["provenance"] = provenance
+    payload.update(restored_public_fields(row))
+
+    from agent_bom.evidence.finding_observation import FindingObservationStatus, ReconfirmationReason
+
+    observation = row.get("observation_status")
+    if isinstance(observation, str) and observation in {status.value for status in FindingObservationStatus}:
+        payload["observation_status"] = observation
+        attempt = row.get("reconfirmation")
+        if observation == FindingObservationStatus.UNRECONFIRMED.value and isinstance(attempt, Mapping):
+            allowed_reasons = {reason.value for reason in ReconfirmationReason}
+            raw_reasons = attempt.get("reason_codes")
+            payload["reconfirmation"] = {
+                "scan_id": _safe_optional_text(attempt.get("scan_id"), max_len=128),
+                "attempted_at": _safe_timestamp(attempt.get("attempted_at")),
+                "reason_codes": sorted({value for value in raw_reasons[:20] if isinstance(value, str) and value in allowed_reasons})
+                if isinstance(raw_reasons, list)
+                else [],
+            }
 
     owner = _safe_optional_text(row.get("owner"), max_len=200)
     if owner is not None:
         payload["owner"] = mask_email(owner)
 
-    return canonical_finding_payload(payload)
+    return {**canonical_finding_payload(payload), **lane_response_fields(row)}
 
 
 def canonical_finding_payload(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -786,8 +826,9 @@ def canonical_finding_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     persisted fields (``last_seen`` and ``scan_count``).
     """
     payload = dict(row)
+    payload["lane"] = finding_lane(row)
     payload["finding_class"] = finding_class_for_row(payload)
-    for key in _CANONICAL_NULLABLE_FINDING_FIELDS:
+    for key in (*_CANONICAL_NULLABLE_FINDING_FIELDS, *_FINDING_RESPONSE_TIMESTAMPS):
         payload.setdefault(key, None)
 
     if payload["last_observed"] is None and payload["last_seen"] is not None:
@@ -810,19 +851,9 @@ def canonical_finding_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     # ``None`` when nobody is assigned (rendered "Unassigned" only in the CLI/UI);
     # the deadline stays ``None`` when no anchor or KEV date makes one derivable,
     # never a fabricated date.
-    from agent_bom.graph.sla import sla_due_at
+    from agent_bom.graph.sla import finding_sla_fields
 
-    if payload["sla_due_at"] is None:
-        anchor = payload.get("first_seen") or payload.get("last_seen") or payload.get("last_observed")
-        evidence = payload.get("evidence")
-        kev_due_date = payload.get("kev_due_date")
-        if kev_due_date is None and isinstance(evidence, Mapping):
-            kev_due_date = evidence.get("kev_due_date")
-        payload["sla_due_at"] = sla_due_at(
-            payload.get("effective_severity") or payload.get("severity"),
-            anchor,
-            kev_due_date=kev_due_date,
-        )
+    payload.update(finding_sla_fields(payload))
     return payload
 
 
@@ -840,36 +871,6 @@ def row_matches_search(row: Mapping[str, object], query: str | None) -> bool:
     return False
 
 
-def _framework_control_codes(row: Mapping[str, Any], tag_field: str, framework_key: str) -> set[str]:
-    """Collect one framework's control codes from every representation on a row.
-
-    A scan finding may carry its framework controls three ways: the per-framework
-    tag list (``soc2_tags``), the structured ``controls`` list, and the flattened
-    ``framework_tags`` (``"soc2:CC6.1"``). All are read, but strictly scoped to
-    ``framework_key`` so a code is never matched against another framework's
-    namespace — the flat ``compliance_tags`` union is deliberately NOT consulted.
-    """
-    codes: set[str] = set()
-    raw = row.get(tag_field)
-    if isinstance(raw, (list, tuple, set)):
-        codes.update(str(tag) for tag in raw)
-    controls = row.get("controls")
-    if isinstance(controls, list):
-        for control in controls:
-            if isinstance(control, dict) and str(control.get("framework") or "") == framework_key:
-                code = control.get("control") or control.get("id")
-                if code:
-                    codes.add(str(code))
-    framework_tags = row.get("framework_tags")
-    if isinstance(framework_tags, list):
-        prefix = f"{framework_key}:"
-        for tag in framework_tags:
-            text = str(tag)
-            if text.startswith(prefix):
-                codes.add(text[len(prefix) :])
-    return codes
-
-
 def _row_matches_framework(row: Mapping[str, Any], filters: Mapping[str, str]) -> bool:
     """Framework / control drill-through predicate (compliance → findings).
 
@@ -881,9 +882,9 @@ def _row_matches_framework(row: Mapping[str, Any], filters: Mapping[str, str]) -
     With a ``control`` code the match is exact containment in the framework's
     control codes, mirroring the compliance per-control count (``code in tags``)
     so the drilled queue reconciles with the badge the user clicked. Without a
-    control it is a framework-level match: any control tagged for the framework,
-    or — for bulk-ingested rows whose per-framework tags are redacted at rest —
-    the framework slug present in ``applicable_frameworks``.
+    control it is a framework-level match: any tagged code in the framework's
+    scoring catalog (what ``/v1/compliance`` counts), or — bulk-ingested rows
+    only — the slug in ``applicable_frameworks``.
     """
     tag_field = filters.get("framework_tag_field")
     if tag_field is None:
@@ -897,17 +898,33 @@ def _row_matches_framework(row: Mapping[str, Any], filters: Mapping[str, str]) -
 
     if control:
         return control in codes
-    if codes:
-        return True
-    slug = filters.get("framework_slug")
-    if slug:
-        from agent_bom.compliance_coverage import normalize_framework_slug
+    slug = filters.get("framework_slug") or next((m.slug for m in TAG_MAPPED_FRAMEWORKS if m.tag_field == tag_field), "")
+    return bool(slug) and normalize_framework_slug(slug) in framework_evidence_slugs(row)
 
-        wanted = normalize_framework_slug(slug)
-        applicable = row.get("applicable_frameworks")
-        if isinstance(applicable, (list, tuple, set)):
-            return any(normalize_framework_slug(str(item)) == wanted for item in applicable)
-    return False
+
+def _row_matches_assignment(row: dict, filters: Mapping[str, str]) -> bool:
+    wanted_owner = filters.get("owner")
+    if wanted_owner is not None and str(row.get("owner") or "").strip().lower() != wanted_owner:
+        return False
+    wanted_sla = filters.get("sla")
+    if wanted_sla is not None:
+        raw_due_at = str(row.get("sla_due_at") or "").strip()
+        if wanted_sla == "unassigned":
+            if raw_due_at:
+                return False
+        else:
+            if not raw_due_at:
+                return False
+            try:
+                due_at = datetime.fromisoformat(raw_due_at.replace("Z", "+00:00"))
+            except ValueError:
+                return False
+            if due_at.tzinfo is None:
+                due_at = due_at.replace(tzinfo=timezone.utc)
+            overdue = due_at <= datetime.now(timezone.utc)
+            if (wanted_sla == "overdue") is not overdue:
+                return False
+    return True
 
 
 def row_matches_scope(row: dict, filters: Mapping[str, str]) -> bool:
@@ -930,32 +947,15 @@ def row_matches_scope(row: dict, filters: Mapping[str, str]) -> bool:
         wanted = filters.get(key)
         if wanted is not None and str(row.get(key) or "").strip().lower() != wanted:
             return False
-    wanted_owner = filters.get("owner")
-    if wanted_owner is not None and str(row.get("owner") or "").strip().lower() != wanted_owner:
+    if not _row_matches_assignment(row, filters):
         return False
-    wanted_sla = filters.get("sla")
-    if wanted_sla is not None:
-        raw_due_at = str(row.get("sla_due_at") or "").strip()
-        if wanted_sla == "unassigned":
-            if raw_due_at:
-                return False
-        else:
-            if not raw_due_at:
-                return False
-            try:
-                due_at = datetime.fromisoformat(raw_due_at.replace("Z", "+00:00"))
-            except ValueError:
-                return False
-            if due_at.tzinfo is None:
-                due_at = due_at.replace(tzinfo=timezone.utc)
-            overdue = due_at <= datetime.now(timezone.utc)
-            if (wanted_sla == "overdue") is not overdue:
-                return False
     wanted_domain = filters.get("domain")
     if wanted_domain is not None:
         lenses = lenses_for_row(row) or ({domain_for_row(row) or ""} if domain_for_row(row) else set())
         if wanted_domain not in lenses:
             return False
+    if filters.get("lane") is not None and finding_lane(row) != filters["lane"]:
+        return False
     wanted_class = filters.get("finding_class")
     if wanted_class is not None and finding_class_for_row(row) != wanted_class:
         return False
@@ -965,13 +965,8 @@ def row_matches_scope(row: dict, filters: Mapping[str, str]) -> bool:
     if filters.get("framework_tag_field") is not None or filters.get("framework") is not None:
         if not _row_matches_framework(row, filters):
             return False
-    # KEV leads the executive headline — "actively exploited, fix these first" —
-    # so the list has to be able to answer it. An absent verdict is not a match:
-    # a row nobody checked must never be presented as known-exploited.
-    wanted_kev = filters.get("kev")
-    if wanted_kev is not None:
-        if (row.get("is_kev") is True) is not (str(wanted_kev).strip().lower() in {"true", "1", "yes"}):
-            return False
+    if not row_matches_signal_filters(row, filters):
+        return False
     if not row_matches_search(row, filters.get("q")):
         return False
     return True

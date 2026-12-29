@@ -59,18 +59,24 @@ def _line_number(value: object) -> int:
     return max(line, 1)
 
 
-def _add_rule(rules: dict[str, dict[str, Any]], rule_id: str, title: str, severity: str, category: str) -> None:
+def _add_rule(
+    rules: dict[str, dict[str, Any]], rule_id: str, title: str, severity: str, category: str, cwe_ids: list[str] | None = None
+) -> None:
     if rule_id in rules:
         return
     sev = severity.lower()
+    properties: dict[str, Any] = {
+        "security-severity": _SECURITY_SEVERITY.get(sev, "4.0"),
+        "category": _safe_text(category, max_len=80),
+    }
+    tags = [_safe_text(cwe, max_len=20) for cwe in cwe_ids or [] if str(cwe).startswith("CWE-")]
+    if tags:
+        properties["tags"] = tags
     rules[rule_id] = {
         "id": rule_id,
         "shortDescription": {"text": _safe_text(title, max_len=120) or rule_id},
         "defaultConfiguration": {"level": _LEVELS.get(sev, "warning")},
-        "properties": {
-            "security-severity": _SECURITY_SEVERITY.get(sev, "4.0"),
-            "category": _safe_text(category, max_len=80),
-        },
+        "properties": properties,
     }
 
 
@@ -125,7 +131,8 @@ def convert(data: dict[str, Any]) -> dict[str, Any]:
         line = _line_number(finding.get("line"))
         severity = _severity(finding.get("severity"))
         level = _LEVELS.get(severity, "warning")
-        _add_rule(rules, rule_id, title, severity, category)
+        cwe_ids = finding.get("cwe_ids") if isinstance(finding.get("cwe_ids"), list) else None
+        _add_rule(rules, rule_id, title, severity, category, cwe_ids)
         results.append(_result(rule_id, level, detail, file_path, line, f"{rule_id}:{file_path}:{line}:{detail}"))
 
     ai_components = data.get("ai_components") or {}
@@ -175,14 +182,22 @@ def convert(data: dict[str, Any]) -> dict[str, Any]:
                     "driver": {
                         "name": "agent-bom code",
                         "version": _agent_bom_version(),
-                        "informationUri": "https://github.com/msaad00/agent-bom",
+                        "informationUri": "https://github.com/koda-ai-studio/agent-bom",
                         "rules": list(rules.values()),
                     }
                 },
                 "results": results,
+                # Reviewer-suppressed findings stay in the JSON report with their
+                # marker text; the alerting surface carries only the count.
+                "properties": {"suppressedFlowFindings": len(_suppressed_rows(data))},
             }
         ],
     }
+
+
+def _suppressed_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = data.get("suppressed_flow_findings") or []
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
 def main(argv: list[str] | None = None) -> int:

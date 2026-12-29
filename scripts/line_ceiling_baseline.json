@@ -1,0 +1,8 @@
+{
+  "ceilings": {
+    "file_lines": 1000,
+    "function_lines": 150
+  },
+  "files": {},
+  "python": "allowances come from scripts/architecture-baseline.json (scripts/check_architecture.py)"
+}

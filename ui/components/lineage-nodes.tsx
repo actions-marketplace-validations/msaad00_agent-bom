@@ -1,18 +1,43 @@
 "use client";
 
-import type { ComponentType, ReactNode } from "react";
-import { Handle, Position } from "@xyflow/react";
-import { Bug, KeyRound, Package, Wrench } from "lucide-react";
+import { GraphAttributeBadges } from "@/components/graph-attribute-badges";
+import { SegmentedLabel } from "@/components/graph-segmented-label";
+import { canvasCaption } from "@/lib/graph-canvas-caption";
+import { GraphFindingGroupNode } from "@/components/graph-finding-group-node";
+import { GraphFindingFrameNode } from "@/components/graph-finding-frame-node";
+import { CompactGraphNode, type CompactNodePresentation } from "@/components/graph-compact-node";
+import { CompactClusterNode } from "@/components/graph-compact-cluster";
+import { agentExecutionCaption, type AgentContext } from "@/lib/graph-agent-context";
 
-import { severityColor } from "@/lib/api";
+import { useEffect, useRef, type ComponentType, type ReactNode } from "react";
+import { Handle, Position, useNodeId, useUpdateNodeInternals } from "@xyflow/react";
+import { Bug, FolderGit2, KeyRound, Wrench } from "lucide-react";
+import { graphRepositoryContext } from "@/lib/graph-repository-context";
+
+import { graphNodeKindLine, mcpNodeCaption } from "@/lib/graph-mcp-caption";
+import { GraphCountHint } from "@/components/graph-count-hint";
+import { GraphPackageGlyph } from "@/components/graph-package-glyph";
+import { GraphProviderMark } from "@/components/graph-provider-mark";
+import { GraphBoundaryFrame } from "@/components/graph-boundary-frame";
+import { entitySource } from "@/lib/agent-source";
+import { NodeBadgeRow } from "@/components/graph-node-badges";
+import { ASSET_KINDS } from "@/lib/asset-icon-registry";
+import { findingSeverity, graphNodeTooltip } from "@/lib/graph-node-tooltip";
+import { showsEnvironmentChip, showsProviderMark, type ScopeContext } from "@/lib/graph-scope-context";
+import { GraphScopeNode } from "@/components/graph-scope-node";
+import type { GraphRollupContainer, GraphCompleteness } from "@/lib/api-types";
 import type { ReachBreakdown } from "@/lib/effective-reach";
 import { NODE_COLOR_MAP } from "@/lib/graph-utils";
+import { SEVERITY_RING_CLASSES, findingRingSeverity, nodeBadges } from "@/lib/graph-node-badges";
+import { nodeGlyph } from "@/lib/graph-container-kind";
 import {
   ENTITY_ICONS,
   entityIcon,
   type EntityIcon,
   type LineageNodeType,
 } from "@/lib/entity-icons";
+
+const PackageGlyph = ASSET_KINDS.package.icon;
 
 // ENTITY_ICONS / entityIcon / LineageNodeType / EntityIcon now live in
 // `@/lib/entity-icons` (the shared source of truth). Re-exported here so the
@@ -22,24 +47,75 @@ export type { EntityIcon, LineageNodeType };
 
 export type RuntimeEvidenceTier = "static_scan" | "runtime_observed" | "runtime_blocked";
 
-export type LineageNodeData = {
+export type LineageNodeData = CompactNodePresentation & {
   label: string;
+  /** On a boundary frame: the environment node it stands for. */
+  frameFor?: string | undefined;
+  /** Hidden by the layout because a boundary frame draws it. */
+  framed?: boolean | undefined;
+  /** On a boundary frame: the containment links its boundary stands for. */
+  frameLinks?: number | undefined;
+  semanticPathIndex?: number | undefined;
+  semanticLayout?: boolean | undefined;
+  phoneLayout?: boolean | undefined;
+  phoneSide?: "trunk" | "left" | "right" | undefined;
+  semanticOwner?: string | undefined;
+  evidenceFlow?: boolean;
+  /** A reading caveat a flow adds to the card's caption, such as an unmounted token. */
+  flowNote?: string | undefined;
+  /** Connections of this node not drawn right now, so a quiet card never reads as unconnected. */
+  heldConnections?: number | undefined;
+  displayOnly?: boolean;
+  displayTargetId?: string;
+  evidenceFlowContext?: string | undefined;
+  rollup?: GraphRollupContainer | undefined;
+  rollupCompact?: boolean | undefined;
+  reverseFlow?: boolean;
   nodeType: LineageNodeType;
   entityType?: string | undefined;
   status?: string | undefined;
   riskScore?: number | undefined;
+  riskAssessment?: import("@/lib/node-risk-assessment").NodeRiskAssessment | undefined;
   firstSeen?: string | undefined;
   lastSeen?: string | undefined;
   dataSources?: string[] | undefined;
+  /** Distinguishes same-image container occurrences (inventory vs deployment). */
+  occurrenceRole?: string | undefined;
+  /** Presentation of recorded roles in a bounded cloud hierarchy. */
+  readingFindingsGroup?: boolean;
+  findingFrame?: import("@/lib/graph-finding-frame").FindingFrame | undefined; inFindingFrame?: boolean | undefined;
+  readingFindings?: { count: number; expanded: boolean; severity?: string | undefined; toggle: () => void } | undefined;
+  readingLabel?: string | undefined;
+  readingFinding?: boolean | undefined;
+  readingOwner?: string | undefined;
+  readingGroup?: string | undefined;
+  readingConnections?: { relationship: string; label: string; targets: string[] }[] | undefined;
+  /** Visible distinction for same-name nodes; never substitutes for their IDs. */
+  identityContext?: string | undefined;
+  agentContext?: AgentContext | undefined;
+  dimensions?: import("@/lib/graph-schema").NodeDimensions | undefined;
+  semanticLayer?: string | null | undefined;
+  findingAggregate?: import("@/lib/api-types").GraphRollupAggregate | undefined;
+  soleFinding?: { issue_key?: string | null | undefined; label: string; severity: string } | undefined; // the scope's one disclosed issue, named on a path
+  semanticLayerIssue?: string | undefined;
+  imageSubrow?: boolean | undefined;
+  evidenceSources?: string[] | undefined;
+  /** The Internet display anchor is drawn with a link to this node. */
+  internetAnchored?: boolean;
+  seenIn?: import("@/lib/graph-evidence-fold").SeenIn[] | undefined; // manifests and image inventories that record this package, folded into its card
+  onExploreFindings?: (() => void) | undefined;
+  inspectFindings?: boolean | undefined; // inspection came from the finding count: the drawer opens on its findings
   complianceTags?: string[] | undefined;
   attributes?: Record<string, unknown> | undefined;
   neighborCount?: number | undefined;
+  relationshipCountsPartial?: boolean | undefined;
   sourceCount?: number | undefined;
   incomingEdgeCount?: number | undefined;
   outgoingEdgeCount?: number | undefined;
   impactCount?: number | undefined;
   maxImpactDepth?: number | undefined;
   impactByType?: Record<string, number> | undefined;
+  impactCompleteness?: GraphCompleteness | undefined;
   // Agent / provider
   agentType?: string | undefined;
   agentStatus?: string | undefined;
@@ -47,6 +123,9 @@ export type LineageNodeData = {
   serverCount?: number | undefined;
   packageCount?: number | undefined;
   vulnCount?: number | undefined;
+  vulnCountPartial?: boolean | undefined;
+  countScope?: "loaded_graph" | undefined;
+  countHopLimits?: Partial<Record<"agentCount" | "serverCount" | "packageCount" | "vulnCount" | "toolCount" | "credentialCount", number>> | undefined;
   // Server / Shared Server
   toolCount?: number | undefined;
   credentialCount?: number | undefined;
@@ -83,6 +162,8 @@ export type LineageNodeData = {
   evidenceCaptureReplay?: boolean | undefined;
   evidenceNotAfter?: string | undefined;
   renderBand?: "detail" | "summary" | "cluster" | undefined;
+  /** What the node's parent scope already shows; set by the flow builder. */
+  scopeContext?: ScopeContext | undefined;
 };
 
 type CardProps = {
@@ -90,7 +171,6 @@ type CardProps = {
   borderClass: string;
   bgClass: string;
   ringClass: string;
-  shapeClass?: string;
   iconClass: string;
   source?: boolean;
   target?: boolean;
@@ -105,7 +185,7 @@ const RUNTIME_EVIDENCE_CHIP: Record<
   static_scan: {
     label: "Static",
     className:
-      "border-[var(--border-strong)] bg-[var(--surface-muted)] text-[var(--text-secondary)]",
+      "border-outline-strong bg-surface-muted text-ink-secondary",
   },
   runtime_observed: {
     label: "Observed",
@@ -123,115 +203,139 @@ function RuntimeEvidenceChip({ tier }: { tier: RuntimeEvidenceTier }) {
   const chip = RUNTIME_EVIDENCE_CHIP[tier];
   return (
     <span
-      className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${chip.className}`}
+      className={`rounded border px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide ${chip.className}`}
     >
       {chip.label}
     </span>
   );
 }
 
-function NodeCard({
+function ContextHandles() {
+  return <>
+    <Handle type="source" id="context-up" position={Position.Top} className="!h-1 !w-1 !border-0 !bg-transparent" />
+    <Handle type="source" id="context-down" position={Position.Bottom} className="!h-1 !w-1 !border-0 !bg-transparent" />
+    <Handle type="source" id="context" position={Position.Left} className="!h-1 !w-1 !border-0 !bg-transparent" />
+    <Handle type="target" id="context" position={Position.Right} className="!h-1 !w-1 !border-0 !bg-transparent" />
+  </>;
+}
+
+function NodeCard(props: CardProps) { return props.data.semanticLayout ? <CompactGraphNode {...props} /> : <DetailNodeCard {...props} />; }
+
+function DetailNodeCard({
   data,
   borderClass,
   bgClass,
   ringClass,
-  shapeClass = "rounded-xl",
   iconClass,
   source = true,
   target = true,
   subtitle,
   footer,
 }: CardProps) {
-  // The glyph is keyed by entity type from the shared ENTITY_ICONS map, so the
-  // node and its legend row are always the same icon — even for the renderers
-  // shared across several types (e.g. CredentialNode serves role/policy/grants).
-  const Icon = entityIcon(data.nodeType);
+  const nodeId = useNodeId();
+  const updateNodeInternals = useUpdateNodeInternals();
+  const glyphRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!nodeId || !glyphRef.current || typeof ResizeObserver === "undefined") return;
+    // Readable glyphs resize with zoom. React Flow must remeasure their handles
+    // or arrows land above the visible circle's centre after fitting the view.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => updateNodeInternals(nodeId));
+    });
+    observer.observe(glyphRef.current);
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+  }, [nodeId, updateNodeInternals]);
+  const subrow = data.semanticLayout && data.semanticOwner && ["package", "finding", "runtime_evidence"].includes(data.semanticLayer ?? "");
+  const rowLayout = Boolean(subrow || data.phoneLayout);
+  const compactGlyph = Boolean(rowLayout || data.imageSubrow);
+  const repository = graphRepositoryContext(data);
+  const Icon = repository ? FolderGit2 : nodeGlyph(data.nodeType, data.attributes, data.entityType, data.dimensions?.cloud_provider);
+  const provider = repository?.source ?? (showsProviderMark(data) ? entitySource(data) : null);
+  const severity = findingSeverity(data);
+  const displayTitle = typeof data.attributes?.display_title === "string" && data.attributes.display_title.trim() ? data.attributes.display_title : data.label;
+  const caption = data.evidenceFlow ? mcpNodeCaption(data, displayTitle) : null;
+  const shortTitle = canvasCaption(displayTitle, data.entityType === "vulnerability" || data.entityType === "misconfiguration" ? data.entityType : data.nodeType);
   const isRollupContainer = data.attributes?.rollup_is_container === true;
+  const { badges: allBadges, ring } = nodeBadges(data);
+  const badges = allBadges.filter((badge) => badge.kind !== "provider" && (badge.kind !== "environment" || showsEnvironmentChip(data)));
+  const environmentRaw = allBadges.find((badge) => badge.kind === "environment")?.raw;
+  // The environment chip and the vendor mark already name these; a caption repeating them is noise.
+  const named = [environmentRaw, provider ? data.dimensions?.cloud_provider ?? data.attributes?.cloud_provider : undefined, provider?.label];
+  const shownSubtitle = typeof subtitle === "string" && named.some(value => typeof value === "string" && value && subtitle.trim().toLowerCase() === value.toLowerCase())
+    ? undefined : subtitle;
   return (
-    <div
-      title={data.label}
-      data-rollup-container={isRollupContainer ? "true" : undefined}
-      className={`${shapeClass} border-2 px-4 py-3 min-w-[208px] max-w-[300px] shadow-xl backdrop-blur transition-opacity ${
-        isRollupContainer
-          ? "border-[color:var(--border-strong)] bg-[color:var(--surface-elevated)]"
-          : `${borderClass} ${bgClass}`
-      } ${
-        data.dimmed ? "opacity-25" : ""
-      } ${data.highlighted ? `ring-2 ${ringClass}` : ""}`}
-    >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className={`!w-2 !h-2 !bg-current ${target ? "" : "!opacity-0"}`}
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        className={`!w-2 !h-2 !bg-current ${source ? "" : "!opacity-0"}`}
-      />
-      <div className="mb-1 flex min-w-0 items-start gap-2">
-        <Icon className={`w-[18px] h-[18px] shrink-0 ${iconClass}`} />
-        <span className="min-w-0 flex-1 break-words line-clamp-2 text-[15px] font-semibold leading-5 text-[var(--foreground)]">
-          {data.label}
-        </span>
-        <span className="ml-auto shrink-0 rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-1.5 py-0.5 text-[10px] uppercase tracking-[0.1em] text-[var(--text-secondary)]">
-          {NODE_TYPE_BADGES[data.nodeType]}
-        </span>
-        {data.runtimeEvidenceTier && data.runtimeEvidenceTier !== "static_scan" ? (
-          <RuntimeEvidenceChip tier={data.runtimeEvidenceTier} />
-        ) : null}
+    <div title={[graphNodeTooltip(data), data.evidenceFlowContext, ring?.description, ...(data.readingConnections ?? []).map(summary => `${summary.relationship === "hosts" ? "Hosts" : "Contains"} ${summary.label} in this view`)].filter(Boolean).join(" · ")} data-graph-entity="true" data-graph-subrow={subrow ? data.semanticOwner : undefined} data-evidence-flow={data.evidenceFlow || undefined} data-finding-owner={data.readingOwner} data-rollup-container={isRollupContainer ? "true" : undefined}
+      style={{ width: "var(--graph-node-card-width, 220px)", ...(rowLayout ? { gridTemplateColumns: "var(--graph-context-glyph-size, 48px) minmax(0, 1fr)" } : {}) }}
+      className={`relative w-[220px] ${rowLayout ? "grid items-start gap-x-3 text-left [&>*]:col-start-2" : "flex flex-col items-center text-center"} transition-opacity ${data.dimmed ? "opacity-25" : ""}`}>
+      <div ref={glyphRef} data-image-subrow={data.imageSubrow || undefined} data-severity-ring={severity} style={{ width: compactGlyph ? "var(--graph-context-glyph-size, 48px)" : "var(--graph-node-glyph-size, 72px)", height: compactGlyph ? "var(--graph-context-glyph-size, 48px)" : "var(--graph-node-glyph-size, 72px)", ...(rowLayout ? { gridColumn: 1, gridRow: "1 / span 3" } : {}) }} className={`graph-entity-glyph relative mb-3 flex h-[72px] w-[72px] items-center justify-center rounded-full border-2 shadow-sm ${
+        isRollupContainer ? "border-outline-strong bg-surface-elevated" : `${borderClass} ${bgClass}`
+      } ${data.highlighted ? `ring-2 ring-offset-4 ring-offset-[var(--surface)] ${ringClass}` : ""}`}>
+        {severity && <span className="sr-only" data-finding-severity={severity}>{`${severity} severity`}</span>}
+        <Handle type="target" position={data.phoneLayout ? Position.Top : data.reverseFlow ? Position.Right : Position.Left}
+          className={`!h-1 !w-1 !border-0 !bg-transparent ${target ? "" : "!opacity-0"}`} />
+        <Handle type="source" position={data.phoneLayout ? Position.Bottom : data.reverseFlow ? Position.Left : Position.Right}
+          className={`!h-1 !w-1 !border-0 !bg-transparent ${source ? "" : "!opacity-0"}`} />
+        <ContextHandles />
+        {data.phoneLayout && <>
+          <Handle type="source" id="phone-up" position={Position.Top} className="!h-1 !w-1 !border-0 !bg-transparent" />
+          <Handle type="target" id="phone-down" position={Position.Bottom} className="!h-1 !w-1 !border-0 !bg-transparent" />
+          {[Position.Left, Position.Right].map(position => <span key={position}>
+            <Handle type="source" id={`phone-${position}`} position={position} className="!h-1 !w-1 !border-0 !bg-transparent" />
+            <Handle type="target" id={`phone-${position}`} position={position} className="!h-1 !w-1 !border-0 !bg-transparent" />
+          </span>)}
+        </>}
+        {data.readingFindings && !data.readingFindingsGroup && <span className="absolute -left-5 -top-3"><GraphCountHint text={`${data.label}: ${data.readingFindings.count} distinct open finding${data.readingFindings.count === 1 ? "" : "s"} in this asset's containment scope${data.readingFindings.severity ? ` · highest severity: ${data.readingFindings.severity}` : " · severity not rated"}. Click to ${data.readingFindings.expanded ? "collapse" : "expand"} loaded findings.`}><button type="button" data-finding-disclosure
+          aria-label={`${data.readingFindings.expanded ? "Collapse" : "Expand"} ${data.readingFindings.count} finding${data.readingFindings.count === 1 ? "" : "s"} for ${data.label}`}
+          aria-expanded={data.readingFindings.expanded}
+          title=""
+          onClick={event => { event.stopPropagation(); data.readingFindings!.toggle(); }}
+          className="nodrag nopan flex min-h-10 min-w-10 items-center justify-center rounded-full border-2 border-outline-strong bg-surface-elevated px-2 font-semibold text-foreground shadow-sm"
+          style={{ fontSize: "var(--graph-node-meta-size, 12px)", ...(data.readingFindings.severity ? { borderColor: `var(--severity-ring-${data.readingFindings.severity})` } : {}) }}>
+          {data.readingFindings.count}<span className="sr-only"> findings</span>
+        </button></GraphCountHint></span>}
+        <GraphPackageGlyph ecosystem={data.nodeType === "package" ? allBadges.find(badge => badge.kind === "ecosystem")?.value : undefined} fallback={<Icon aria-hidden="true" style={{ width: compactGlyph ? "var(--graph-context-icon-size, 24px)" : "var(--graph-node-icon-size, 32px)", height: compactGlyph ? "var(--graph-context-icon-size, 24px)" : "var(--graph-node-icon-size, 32px)" }} className={`h-8 w-8 ${iconClass}`} />} />
+        {/* A contrasting vendor badge above the caption, shown once per scope. */}
+        {provider && <GraphProviderMark source={provider} attributes={repository ? undefined : data.attributes} className="graph-provider-mark-node absolute" />}
+        {data.heldConnections ? <span data-testid="graph-held-connections" title={`${data.heldConnections} more ${data.heldConnections === 1 ? "connection" : "connections"} not drawn`} style={{ fontSize: "var(--graph-node-meta-size, 12px)" }}
+          className="absolute -bottom-1 -right-2 rounded-full border border-outline bg-surface px-1.5 font-medium leading-snug text-ink-secondary">+{data.heldConnections}<span className="sr-only"> more connections not drawn</span></span> : null}
       </div>
-      {subtitle && (
-        <div className="text-xs leading-4 text-[var(--text-secondary)] truncate">
-          {subtitle}
-        </div>
-      )}
-      {footer}
+      {data.semanticLayout
+        ? <span data-semantic-name title={displayTitle} className={`mb-1 line-clamp-2 w-full min-w-0 whitespace-normal break-words text-lg font-semibold leading-[1.2] text-foreground ${rowLayout ? "col-start-2" : ""}`} style={{ fontSize: "var(--graph-node-label-size, 18px)" }}>{displayTitle}</span>
+        : <SegmentedLabel caption text={caption?.title ?? (repository?.slug || shortTitle.text)} className="mb-1 line-clamp-3 w-full min-w-0 text-lg font-semibold leading-[1.2] text-foreground" style={{ fontSize: "var(--graph-node-label-size, 18px)" }} />}
+      {shortTitle.shortened && !caption && !repository && <span className="sr-only">{displayTitle}</span>}
+      {/* The vendor mark names the provider; a second text chip would repeat it. */}
+      <NodeBadgeRow badges={badges}>
+        <span data-graph-caption data-entity-role style={{ fontSize: "var(--graph-node-meta-size, 12px)" }} className={data.semanticLayout ? "block w-full truncate text-xs text-ink-secondary" : "text-xs text-ink-secondary"}>
+          {graphNodeKindLine(data, displayTitle, caption?.meta, Boolean(repository))}
+        </span>
+        {data.occurrenceRole && <span style={{ fontSize: "var(--graph-node-meta-size, 12px)" }} data-testid="graph-occurrence-role" className="whitespace-nowrap rounded border border-outline-strong px-1 text-xs font-medium uppercase tracking-wide text-ink-secondary">{data.occurrenceRole}</span>}
+      </NodeBadgeRow>
+      {data.semanticLayout && <GraphAttributeBadges data={data} />}
+      {repository && !repository.source && <span className="text-xs text-ink-secondary" style={{ fontSize: "var(--graph-node-meta-size, 12px)" }}>{repository.host}</span>}
+      {!data.evidenceFlow && data.identityContext && <p data-testid="graph-identity-context" className="mt-1 max-w-full break-words text-xs text-ink-secondary" style={{ fontSize: "var(--graph-node-meta-size, 12px)" }}>{data.identityContext}</p>}
+
+      {data.runtimeEvidenceTier && data.runtimeEvidenceTier !== "static_scan" && <div className="mt-1">
+        <RuntimeEvidenceChip tier={data.runtimeEvidenceTier} />
+      </div>}
+      {!data.evidenceFlow && shownSubtitle && <div style={data.nodeType === "agent" ? { fontSize: "var(--graph-node-meta-size, 12px)", lineHeight: 1.3 } : undefined} title={typeof shownSubtitle === "string" ? shownSubtitle : undefined} className={`${data.nodeType === "agent" ? "" : "graph-node-context "}mt-1 max-w-full truncate text-xs leading-4 text-ink-secondary`}>{shownSubtitle}</div>}
+      {!data.evidenceFlow && footer && <div className={`${data.nodeType === "vulnerability" || data.nodeType === "misconfiguration" ? "" : "graph-node-context "}mt-1 flex max-w-full flex-wrap items-baseline justify-center gap-x-2`} title={data.countScope === "loaded_graph" ? graphCountDescription(data) : undefined}>
+        {footer}
+      </div>}
     </div>
   );
 }
 
-const NODE_TYPE_BADGES: Record<LineageNodeType, string> = {
-  provider: "Provider",
-  agent: "Agent",
-  server: "Server",
-  package: "Package",
-  vulnerability: "CVE",
-  misconfiguration: "Config",
-  credential: "Cred ref",
-  tool: "Tool",
-  model: "Model",
-  framework: "Framework",
-  dataset: "Dataset",
-  container: "Container",
-  cloudResource: "Cloud",
-  org: "Org",
-  account: "Account",
-  user: "User",
-  group: "Group",
-  role: "Role",
-  policy: "Policy",
-  serviceAccount: "Service",
-  servicePrincipal: "Principal",
-  federatedIdentity: "Federated",
-  environment: "Env",
-  fleet: "Fleet",
-  cluster: "Cluster",
-  sharedServer: "Shared",
-  managedIdentity: "Identity",
-  accessGrant: "Grant",
-  accessPolicy: "Policy",
-  driftIncident: "Drift",
-  dataStore: "Data",
-  directory: "Folder",
-  sourceFile: "Source",
-  configFile: "Config",
-  codeModule: "Module",
-  ciJob: "CI job",
-  apiGateway: "Gateway",
-  toolCall: "Tool call",
-  blueprint: "Blueprint",
-};
+function linkedCount(count: number, singular: string): string {
+  return `${count} linked ${singular}${count === 1 ? "" : "s"}`;
+}
+
+function graphCountDescription(data: LineageNodeData): string {
+  const labels = { agentCount: "agents", serverCount: "servers", packageCount: "packages", vulnCount: "findings", toolCount: "tools", credentialCount: "credentials" };
+  const limits = Object.entries(data.countHopLimits ?? {}).map(([key, depth]) => `${labels[key as keyof typeof labels]}: ${depth} hop${depth === 1 ? "" : "s"}`).join("; ");
+  return `${limits.charAt(0).toUpperCase()}${limits.slice(1)}. Distinct entities linked in the loaded graph; these bounded counts are not inventory totals or proof of access.`;
+}
 
 function AgentNode({ data }: { data: LineageNodeData }) {
   const notConfigured = data.agentStatus === "installed-not-configured";
@@ -251,17 +355,17 @@ function AgentNode({ data }: { data: LineageNodeData }) {
       ringClass="ring-emerald-400"
       iconClass="text-emerald-600 dark:text-emerald-400"
       target={false}
-      subtitle={data.agentType}
+      subtitle={data.agentContext?.execution.items.length ? agentExecutionCaption(data.agentContext) : undefined}
       footer={
-        <div className="flex gap-2 mt-1 text-[10px] text-[var(--text-tertiary)]">
+        <div className="mt-1 flex flex-wrap justify-center gap-x-2 gap-y-1 text-xs text-ink-secondary">
           {data.serverCount !== undefined && (
-            <span>{data.serverCount} srv</span>
+            <span>{linkedCount(data.serverCount, "server")}</span>
           )}
           {data.packageCount !== undefined && (
-            <span>{data.packageCount} pkg</span>
+            <span>{linkedCount(data.packageCount, "package")}</span>
           )}
           {(data.vulnCount ?? 0) > 0 && (
-            <span className="text-red-400">{data.vulnCount} finding</span>
+            <span className="text-red-700 dark:text-red-300">{linkedCount(data.vulnCount ?? 0, "finding")}</span>
           )}
         </div>
       }
@@ -273,15 +377,15 @@ function ProviderNode({ data }: { data: LineageNodeData }) {
   return (
     <NodeCard
       data={data}
-      borderClass="border-[var(--border-subtle)]"
-      bgClass="bg-[var(--surface)]"
+      borderClass="border-outline"
+      bgClass="bg-surface"
       ringClass="ring-[var(--border-strong)]"
-      iconClass="text-[var(--text-tertiary)]"
+      iconClass="text-ink-tertiary"
       target={false}
       footer={
         data.agentCount !== undefined ? (
-          <div className="mt-1 text-[10px] text-[var(--text-tertiary)]">
-            {data.agentCount} agents
+          <div className="mt-1 text-xs text-ink-tertiary">
+            {linkedCount(data.agentCount, "agent")}
           </div>
         ) : undefined
       }
@@ -377,12 +481,12 @@ function StructureNode({
       iconClass={iconClass}
       subtitle={data.description}
       footer={
-        <div className="flex gap-2 mt-1 text-[10px] text-[var(--text-tertiary)]">
+        <div className="mt-1 flex flex-wrap justify-center gap-x-2 gap-y-1 text-xs text-ink-secondary">
           {data.agentCount !== undefined && (
-            <span>{data.agentCount} agents</span>
+            <span>{linkedCount(data.agentCount, "agent")}</span>
           )}
           {data.serverCount !== undefined && (
-            <span>{data.serverCount} servers</span>
+            <span>{linkedCount(data.serverCount, "server")}</span>
           )}
         </div>
       }
@@ -435,25 +539,25 @@ function ServerNode({ data }: { data: LineageNodeData }) {
       ringClass="ring-blue-400"
       iconClass="text-blue-600 dark:text-blue-400"
       subtitle={data.command}
-      footer={
-        <div className="flex gap-2 mt-1">
+      footer={(data.toolCount ?? 0) + (data.credentialCount ?? 0) + (data.packageCount ?? 0) > 0 ? (
+        <div className="mt-1 flex flex-wrap justify-center gap-2">
           {data.toolCount !== undefined && data.toolCount > 0 && (
-            <span className="flex items-center gap-0.5 text-[10px] text-purple-400">
+            <span className="flex items-center gap-0.5 text-xs text-purple-700 dark:text-purple-300">
               <Wrench className="w-2.5 h-2.5" /> {data.toolCount}
             </span>
           )}
           {data.credentialCount !== undefined && data.credentialCount > 0 && (
-            <span className="flex items-center gap-0.5 text-[10px] text-amber-400">
+            <span className="flex items-center gap-0.5 text-xs text-amber-800 dark:text-amber-300">
               <KeyRound className="w-2.5 h-2.5" /> {data.credentialCount}
             </span>
           )}
           {data.packageCount !== undefined && data.packageCount > 0 && (
-            <span className="flex items-center gap-0.5 text-[10px] text-[var(--text-secondary)]">
-              <Package className="w-2.5 h-2.5" /> {data.packageCount}
+            <span className="flex items-center gap-0.5 text-xs text-ink-secondary">
+              <PackageGlyph className="w-2.5 h-2.5" /> {data.packageCount}
             </span>
           )}
         </div>
-      }
+      ) : undefined}
     />
   );
 }
@@ -463,29 +567,23 @@ function PackageNode({ data }: { data: LineageNodeData }) {
   const provenance = data.versionSource
     ? `${data.versionSource}${data.versionConfidence ? ` · ${data.versionConfidence}` : ""}`
     : "";
+  const ecosystem = nodeBadges(data).badges.some((badge) => badge.kind === "ecosystem") ? "" : data.ecosystem;
   return (
     <NodeCard
       data={data}
-      borderClass={
-        hasVulns
-          ? "border-red-400 dark:border-red-600/60"
-          : "border-[var(--border-subtle)]"
-      }
-      bgClass={
-        hasVulns
-          ? "bg-red-50 dark:bg-red-950/40"
-          : "bg-[var(--surface)]"
-      }
+      // The full ring belongs to findings; linked vulnerabilities show as the dot and the count below.
+      borderClass="border-outline"
+      bgClass="bg-surface"
       ringClass="ring-[var(--border-strong)]"
-      iconClass="text-[var(--text-tertiary)]"
+      iconClass="text-ink-tertiary"
       subtitle={
         data.version
-          ? `${data.version}${data.ecosystem ? ` · ${data.ecosystem}` : ""}${provenance ? ` · ${provenance}` : ""}`
-          : data.ecosystem
+          ? `${data.version}${ecosystem ? ` · ${ecosystem}` : ""}${provenance ? ` · ${provenance}` : ""}`
+          : ecosystem
       }
       footer={
         hasVulns ? (
-          <div className="mt-1 text-[10px] text-red-400">
+          <div className="mt-1 text-xs text-red-700 dark:text-red-300">
             <Bug className="w-2.5 h-2.5 inline mr-0.5" />
             {data.vulnCount}
           </div>
@@ -495,92 +593,34 @@ function PackageNode({ data }: { data: LineageNodeData }) {
   );
 }
 
-function FindingNode({
-  data,
-  accentClass,
-  borderClass,
-  bgClass,
-}: {
-  data: LineageNodeData;
-  accentClass: string;
-  borderClass: string;
-  bgClass: string;
-}) {
+/** A finding's ring is its one severity indicator (shared ring tokens); KEV is a separate fact. */
+const UNRATED_RING = "border-outline-strong border-dashed";
+
+function FindingNode({ data, accentClass }: { data: LineageNodeData; accentClass: string }) {
+  const severity = findingRingSeverity(data);
   return (
     <NodeCard
       data={data}
-      borderClass={borderClass}
-      bgClass={bgClass}
+      borderClass={severity ? SEVERITY_RING_CLASSES[severity] : UNRATED_RING}
+      bgClass="bg-surface"
       ringClass="ring-white/50"
-      shapeClass={
-        data.nodeType === "misconfiguration" ? "rounded-md" : "rounded-lg"
-      }
       iconClass={accentClass}
       source={false}
-      subtitle={data.description}
-      footer={
-        <div className="flex flex-wrap gap-1 mt-1">
-          {data.severity && (
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded border font-mono uppercase ${severityColor(data.severity)}`}
-            >
-              {data.severity}
-            </span>
-          )}
-          {typeof data.cvssScore === "number" &&
-          Number.isFinite(data.cvssScore) ? (
-            <span className="text-[10px] text-[var(--text-secondary)]">
-              CVSS {data.cvssScore.toFixed(1)}
-            </span>
-          ) : null}
-          {data.isKev && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-900 text-red-300 border border-red-700 font-mono">
-              KEV
-            </span>
-          )}
+      footer={data.isKev ? (
+        <div className="graph-finding-metadata mt-1 flex justify-center">
+          <span title="Listed in the CISA Known Exploited Vulnerabilities catalog" style={{ fontSize: "var(--graph-node-meta-size, 12px)" }} className="rounded border border-red-700 bg-red-900 px-1.5 py-0.5 font-mono text-xs text-red-300">KEV</span>
         </div>
-      }
+      ) : undefined}
     />
   );
 }
 
 function VulnNode({ data }: { data: LineageNodeData }) {
-  const sev = data.severity ?? "medium";
-  const borderClass =
-    sev === "critical"
-      ? "border-red-500"
-      : sev === "high"
-        ? "border-orange-500"
-        : sev === "medium"
-          ? "border-yellow-500"
-          : "border-blue-500";
-  const bgClass =
-    sev === "critical"
-      ? "bg-red-100 dark:bg-red-950/80"
-      : sev === "high"
-        ? "bg-orange-100 dark:bg-orange-950/80"
-        : sev === "medium"
-          ? "bg-yellow-100 dark:bg-yellow-950/80"
-          : "bg-blue-100 dark:bg-blue-950/80";
-  return (
-    <FindingNode
-      data={data}
-      accentClass="text-red-300"
-      borderClass={borderClass}
-      bgClass={bgClass}
-    />
-  );
+  return <FindingNode data={data} accentClass="text-red-700 dark:text-red-300" />;
 }
 
 function MisconfigNode({ data }: { data: LineageNodeData }) {
-  return (
-    <FindingNode
-      data={data}
-      accentClass="text-orange-600 dark:text-orange-300"
-      borderClass="border-orange-500"
-      bgClass="bg-orange-100 dark:bg-orange-950/75"
-    />
-  );
+  return <FindingNode data={data} accentClass="text-orange-600 dark:text-orange-300" />;
 }
 
 function CredentialNode({ data }: { data: LineageNodeData }) {
@@ -590,7 +630,6 @@ function CredentialNode({ data }: { data: LineageNodeData }) {
       borderClass="border-amber-500 border-dashed"
       bgClass="bg-amber-50 dark:bg-amber-950/60"
       ringClass="ring-amber-400"
-      shapeClass="rounded-2xl"
       iconClass="text-amber-600 dark:text-amber-400"
       source={false}
       subtitle={data.serverName}
@@ -605,7 +644,6 @@ function ToolNode({ data }: { data: LineageNodeData }) {
       borderClass="border-purple-500 dark:border-purple-600"
       bgClass="bg-purple-50 dark:bg-purple-950/60"
       ringClass="ring-purple-400"
-      shapeClass="rounded-2xl"
       iconClass="text-purple-600 dark:text-purple-400"
       source={false}
       subtitle={data.description}
@@ -634,6 +672,19 @@ function DatasetNode({ data }: { data: LineageNodeData }) {
       bgClass="bg-cyan-50 dark:bg-cyan-950/70"
       ringClass="ring-cyan-400"
       iconClass="text-cyan-600 dark:text-cyan-300"
+      subtitle={data.description}
+    />
+  );
+}
+
+function EvalSuiteNode({ data }: { data: LineageNodeData }) {
+  return (
+    <NodeCard
+      data={data}
+      borderClass="border-lime-600 dark:border-lime-600"
+      bgClass="bg-lime-50 dark:bg-lime-950/70"
+      ringClass="ring-lime-400"
+      iconClass="text-lime-700 dark:text-lime-300"
       subtitle={data.description}
     />
   );
@@ -676,6 +727,7 @@ function CloudResourceNode({ data }: { data: LineageNodeData }) {
  * land here under that key.
  */
 function ClusterPillNode({ data }: { data: LineageNodeData }) {
+  if (data.semanticLayout) return <CompactClusterNode data={data} />;
   const cluster = data as LineageNodeData & {
     count?: number;
     childType?: LineageNodeType;
@@ -687,30 +739,28 @@ function ClusterPillNode({ data }: { data: LineageNodeData }) {
     <div
       data-testid="cluster-pill"
       data-cluster-count={count}
-      className={`relative rounded-full border border-sky-400/60 bg-sky-500/10 px-3 py-1.5 shadow-lg backdrop-blur transition-opacity hover:border-sky-300 hover:bg-sky-500/15 ${
-        data.dimmed ? "opacity-25" : ""
-      } cluster-pill-pulse cursor-pointer`}
+      className="relative rounded-full border border-sky-400/60 bg-sky-500/10 px-3 py-1.5 shadow-lg backdrop-blur hover:border-sky-300 hover:bg-sky-500/15 cluster-pill-pulse cursor-pointer"
       title="Click to expand"
     >
       <Handle
         type="target"
-        position={Position.Left}
+        position={data.reverseFlow ? Position.Right : Position.Left}
         className="!w-2 !h-2 !bg-sky-300"
       />
       <Handle
         type="source"
-        position={Position.Right}
+        position={data.reverseFlow ? Position.Left : Position.Right}
         className="!w-2 !h-2 !bg-sky-300"
       />
-      <div className="flex items-center gap-1.5">
-        <Icon className="w-3.5 h-3.5 text-sky-200" />
-        <span className="text-xs font-semibold text-sky-100 whitespace-nowrap">
+      <button type="button" aria-label={`Expand ${count} ${childType === "vulnerability" ? "findings" : "members"}`} style={{ fontSize: "var(--graph-group-label-size, 18px)" }} className="nodrag nopan flex items-center gap-1.5 rounded-full focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-500">
+        <Icon className="h-[1em] w-[1em] shrink-0 text-sky-700 dark:text-sky-200" />
+        <span className="text-inherit font-semibold text-sky-900 dark:text-sky-100 whitespace-nowrap">
           {data.label}
         </span>
-        <span className="text-[9px] uppercase tracking-[0.18em] text-sky-300/80">
+        <span className="text-inherit text-sky-800 dark:text-sky-300/80">
           expand
         </span>
-      </div>
+      </button>
     </div>
   );
 }
@@ -722,19 +772,18 @@ function SharedServerNode({ data }: { data: LineageNodeData }) {
       borderClass="border-cyan-400"
       bgClass="bg-cyan-50 dark:bg-cyan-950/80"
       ringClass="ring-cyan-300"
-      shapeClass="rounded-[18px]"
       iconClass="text-cyan-600 dark:text-cyan-300"
       subtitle={data.command}
       footer={
         <div className="flex gap-2 mt-1">
           {data.sharedBy && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-700 border border-cyan-300 font-mono dark:bg-cyan-900/60 dark:text-cyan-300 dark:border-cyan-700">
+            <span className="text-xs px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-700 border border-cyan-300 font-mono dark:bg-cyan-900/60 dark:text-cyan-300 dark:border-cyan-700">
               Shared by {data.sharedBy}
             </span>
           )}
           {data.packageCount !== undefined && data.packageCount > 0 && (
-            <span className="flex items-center gap-0.5 text-[10px] text-[var(--text-secondary)]">
-              <Package className="w-2.5 h-2.5" /> {data.packageCount}
+            <span className="flex items-center gap-0.5 text-xs text-ink-secondary">
+              <PackageGlyph className="w-2.5 h-2.5" /> {data.packageCount}
             </span>
           )}
         </div>
@@ -759,31 +808,34 @@ function SummaryNode({ data }: { data: LineageNodeData }) {
         ? "border-orange-500 bg-orange-100 text-orange-950 dark:bg-orange-950/60 dark:text-orange-200"
         : sev === "medium"
           ? "border-yellow-500 bg-yellow-100 text-yellow-950 dark:bg-yellow-950/55 dark:text-yellow-200"
-          : "border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--foreground)]";
+          : "border-outline bg-surface text-foreground";
   const vulnCount = data.vulnCount ?? 0;
   return (
     <div
       data-testid="summary-node"
+      title={graphNodeTooltip(data)}
+      style={{ maxWidth: "var(--graph-node-card-width, 220px)" }}
       className={`min-w-[112px] max-w-[180px] rounded-lg border px-2.5 py-1.5 shadow transition-opacity ${accent} ${
         data.dimmed ? "opacity-25" : ""
       } ${data.highlighted ? "ring-2 ring-sky-400" : ""}`}
     >
       <Handle
         type="target"
-        position={Position.Left}
+        position={data.reverseFlow ? Position.Right : Position.Left}
         className="!w-1.5 !h-1.5"
       />
       <Handle
         type="source"
-        position={Position.Right}
+        position={data.reverseFlow ? Position.Left : Position.Right}
         className="!w-1.5 !h-1.5"
       />
+      <ContextHandles />
       <div className="flex items-center gap-1">
-        <span className="min-w-0 flex-1 break-words line-clamp-2 text-[11px] font-semibold leading-tight">
+        <span style={{ fontSize: "var(--graph-node-label-size, 18px)" }} className="min-w-0 flex-1 break-words line-clamp-2 text-xs font-semibold leading-tight">
           {data.label}
         </span>
         {vulnCount > 0 && (
-          <span className="ml-auto rounded bg-white/70 px-1 text-[9px] font-mono dark:bg-black/40">
+          <span style={{ fontSize: "var(--graph-node-meta-size, 12px)" }} className="ml-auto rounded bg-white/70 px-1 text-xs font-mono dark:bg-black/40">
             {vulnCount}
           </span>
         )}
@@ -815,14 +867,15 @@ function ClusterBubbleNode({ data }: { data: LineageNodeData }) {
     >
       <Handle
         type="target"
-        position={Position.Left}
+        position={data.reverseFlow ? Position.Right : Position.Left}
         className="!w-1 !h-1 !bg-transparent !border-0"
       />
       <Handle
         type="source"
-        position={Position.Right}
+        position={data.reverseFlow ? Position.Left : Position.Right}
         className="!w-1 !h-1 !bg-transparent !border-0"
       />
+      <ContextHandles />
     </div>
   );
 }
@@ -851,6 +904,7 @@ const DETAIL_RENDERERS: Record<
   model: ModelNode,
   framework: ModelNode,
   dataset: DatasetNode,
+  evalSuite: EvalSuiteNode,
   container: ContainerNode,
   cloudResource: CloudResourceNode,
   org: ProviderNode,
@@ -875,13 +929,16 @@ const DETAIL_RENDERERS: Record<
 };
 
 function AdaptiveLineageNode({ data }: { data: LineageNodeData }) {
+  if (data.rollup && !data.semanticLayout) return <GraphScopeNode item={data.rollup} identityContext={data.identityContext} compact={data.rollupCompact} dimmed={data.dimmed} highlighted={data.highlighted} />;
   if (data.renderBand === "cluster") return <ClusterBubbleNode data={data} />;
   if (data.renderBand === "summary") return <SummaryNode data={data} />;
   const Renderer = DETAIL_RENDERERS[data.nodeType] ?? SummaryNode;
   return <Renderer data={data} />;
 }
 
+const DISPLAY_NODE_TYPES = { findingGroupNode: GraphFindingGroupNode, findingFrameNode: GraphFindingFrameNode, clusterPillNode: ClusterPillNode, boundaryFrame: GraphBoundaryFrame };
 export const lineageNodeTypesAdaptive = {
+  ...DISPLAY_NODE_TYPES,
   providerNode: AdaptiveLineageNode,
   agentNode: AdaptiveLineageNode,
   userNode: AdaptiveLineageNode,
@@ -899,6 +956,7 @@ export const lineageNodeTypesAdaptive = {
   modelNode: AdaptiveLineageNode,
   frameworkNode: AdaptiveLineageNode,
   datasetNode: AdaptiveLineageNode,
+  evalSuiteNode: AdaptiveLineageNode,
   containerNode: AdaptiveLineageNode,
   cloudResourceNode: AdaptiveLineageNode,
   sharedServerNode: AdaptiveLineageNode,
@@ -907,14 +965,11 @@ export const lineageNodeTypesAdaptive = {
   accessPolicyNode: AdaptiveLineageNode,
   driftIncidentNode: AdaptiveLineageNode,
   dataStoreNode: AdaptiveLineageNode,
-  clusterPillNode: ClusterPillNode,
 };
 
-/**
- * Detail-band renderer registry — the full chip-laden cards. This is the
- * "default" map and matches what /graph rendered before LOD existed.
- */
+/** Detail renderers used by bounded investigations, with evidence metadata. */
 export const lineageNodeTypes = {
+  ...DISPLAY_NODE_TYPES,
   providerNode: ProviderNode,
   agentNode: AgentNode,
   userNode: UserNode,
@@ -932,6 +987,7 @@ export const lineageNodeTypes = {
   modelNode: ModelNode,
   frameworkNode: ModelNode,
   datasetNode: DatasetNode,
+  evalSuiteNode: EvalSuiteNode,
   containerNode: ContainerNode,
   cloudResourceNode: CloudResourceNode,
   sharedServerNode: SharedServerNode,
@@ -940,73 +996,4 @@ export const lineageNodeTypes = {
   accessPolicyNode: CredentialNode,
   driftIncidentNode: MisconfigNode,
   dataStoreNode: CloudResourceNode,
-  clusterPillNode: ClusterPillNode,
-};
-
-/**
- * Summary-band registry — every node-type collapses to `SummaryNode`
- * except cluster pills, which keep their dedicated renderer because they
- * already encode "+N children" copy and wouldn't survive the squeeze.
- */
-export const lineageNodeTypesSummary = {
-  providerNode: SummaryNode,
-  agentNode: SummaryNode,
-  userNode: SummaryNode,
-  groupNode: SummaryNode,
-  serviceAccountNode: SummaryNode,
-  environmentNode: SummaryNode,
-  fleetNode: SummaryNode,
-  clusterNode: SummaryNode,
-  serverNode: SummaryNode,
-  packageNode: SummaryNode,
-  vulnNode: SummaryNode,
-  misconfigNode: SummaryNode,
-  credentialNode: SummaryNode,
-  toolNode: SummaryNode,
-  modelNode: SummaryNode,
-  frameworkNode: SummaryNode,
-  datasetNode: SummaryNode,
-  containerNode: SummaryNode,
-  cloudResourceNode: SummaryNode,
-  sharedServerNode: SummaryNode,
-  managedIdentityNode: SummaryNode,
-  accessGrantNode: SummaryNode,
-  accessPolicyNode: SummaryNode,
-  driftIncidentNode: SummaryNode,
-  dataStoreNode: SummaryNode,
-  clusterPillNode: ClusterPillNode,
-};
-
-/**
- * Cluster-band registry — regular node-types collapse to `ClusterBubbleNode`.
- * Aggregation pills keep their summary representation so a materially
- * compressed graph still shows meaningful "+N" cluster affordances.
- */
-export const lineageNodeTypesCluster = {
-  providerNode: ClusterBubbleNode,
-  agentNode: ClusterBubbleNode,
-  userNode: ClusterBubbleNode,
-  groupNode: ClusterBubbleNode,
-  serviceAccountNode: ClusterBubbleNode,
-  environmentNode: ClusterBubbleNode,
-  fleetNode: ClusterBubbleNode,
-  clusterNode: ClusterBubbleNode,
-  serverNode: ClusterBubbleNode,
-  packageNode: ClusterBubbleNode,
-  vulnNode: ClusterBubbleNode,
-  misconfigNode: ClusterBubbleNode,
-  credentialNode: ClusterBubbleNode,
-  toolNode: ClusterBubbleNode,
-  modelNode: ClusterBubbleNode,
-  frameworkNode: ClusterBubbleNode,
-  datasetNode: ClusterBubbleNode,
-  containerNode: ClusterBubbleNode,
-  cloudResourceNode: ClusterBubbleNode,
-  sharedServerNode: ClusterBubbleNode,
-  managedIdentityNode: ClusterBubbleNode,
-  accessGrantNode: ClusterBubbleNode,
-  accessPolicyNode: ClusterBubbleNode,
-  driftIncidentNode: ClusterBubbleNode,
-  dataStoreNode: ClusterBubbleNode,
-  clusterPillNode: ClusterPillNode,
 };

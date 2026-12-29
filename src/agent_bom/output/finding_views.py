@@ -7,8 +7,14 @@ from functools import wraps
 from typing import Any, Callable, ParamSpec, TypeVar
 
 from agent_bom.compliance_coverage import COMPLIANCE_TAG_FIELDS
+from agent_bom.compliance_utils import effective_blast_radius_tags
+from agent_bom.core.packages import canonical_package_key
+from agent_bom.core.severity import normalize_severity
+from agent_bom.core.sla import finding_owner
+from agent_bom.core.suppression_score import risk_rank_key
+from agent_bom.domain.inventory_types import DEV_DEPENDENCY_SCOPES
+from agent_bom.evidence.malicious_basis import malicious_basis
 from agent_bom.finding import Finding, FindingType, blast_radius_to_finding
-from agent_bom.graph.severity import normalize_severity
 from agent_bom.models import AIBOMReport, BlastRadius, Severity
 from agent_bom.security import sanitize_log_label, sanitize_text, text_requires_redaction
 
@@ -88,6 +94,44 @@ def apply_workload_runtime_evidence_for_export(findings: list[Finding]) -> list[
     if pending:
         enrich_findings_workload_runtime_evidence(pending, optional_runtime_workload_evidence_index())
     return findings
+
+
+def anchor_first_seen(findings: list[Finding], report: AIBOMReport) -> list[Finding]:
+    """Stamp scan completion as the first observation of findings with no history.
+
+    ``Finding.to_dict()`` derives ``sla_due_at`` from this anchor (with the KEV
+    override), so every export that renders an SLA shows the same date.
+    """
+    observed_at = report.generated_at.isoformat()
+    for finding in findings:
+        if not finding.first_seen:
+            finding.first_seen = observed_at
+    return findings
+
+
+def export_workflow_fields(finding: Finding, observed_at: object) -> dict[str, Any]:
+    """Owner, SLA deadline with its source, and workflow status, exactly as the JSON export reports them.
+
+    A finding with no recorded first sighting is anchored to ``observed_at``
+    (scan completion, a datetime or ISO string), as ``anchor_first_seen`` does
+    for JSON and HTML, without changing the finding. Empty values are ``None``.
+    """
+    anchor = observed_at.isoformat() if hasattr(observed_at, "isoformat") else (str(observed_at) if observed_at else None)
+    sla = finding.sla_fields(anchor=anchor)
+    return {
+        "owner": finding_owner(finding.owner),
+        "sla_due_at": sla["sla_due_at"],
+        "sla_due_at_source": sla["sla_due_at_source"],
+        "workflow_status": workflow_status(finding) or None,
+    }
+
+
+def export_workflow_metadata(finding: Finding, observed_at: object) -> dict[str, str]:
+    """``export_workflow_fields`` without empty values, for formats that omit absent metadata."""
+    fields = export_workflow_fields(finding, observed_at)
+    if not fields["sla_due_at"]:
+        fields["sla_due_at_source"] = None
+    return {key: str(value) for key, value in fields.items() if value}
 
 
 def machine_export_findings(report: AIBOMReport, blast_radii: list[BlastRadius] | None = None) -> list[Finding]:
@@ -251,8 +295,24 @@ def is_package_direct(finding: Finding) -> bool:
     return bool(evidence(finding, "package_is_direct", False))
 
 
+def is_dev_dependency(finding: Finding) -> bool:
+    """True when the lockfile placed the package in a development-only scope."""
+    return str(evidence(finding, "package_dependency_scope", "") or "").strip().lower() in DEV_DEPENDENCY_SCOPES
+
+
 def is_package_malicious(finding: Finding) -> bool:
     return bool(evidence(finding, "package_is_malicious", False))
+
+
+def package_malicious_reason(finding: Finding) -> str | None:
+    return finding.malicious_reason or evidence(finding, "malicious_reason", None)
+
+
+def package_malicious_basis(finding: Finding) -> str | None:
+    """Evidence kind behind a flagged package; ``None`` on an unflagged one."""
+    if not (finding.is_malicious or is_package_malicious(finding)):
+        return None
+    return malicious_basis(package_malicious_reason(finding))
 
 
 def is_actionable_finding(finding: Finding) -> bool:
@@ -345,12 +405,12 @@ def ranked_cve_findings(
 ) -> list[Finding]:
     """Return top CVE findings by unified risk score for exposure-path views."""
     findings = cve_findings(report, blast_radii)
-    return sorted(findings, key=lambda finding: float(finding.risk_score or 0.0), reverse=True)[:limit]
+    return sorted(findings, key=risk_rank_key)[:limit]
 
 
-def topology_package_key(finding: Finding) -> tuple[str, str]:
-    """Return ``(name, ecosystem)`` for graph/mermaid package nodes."""
-    return package_name(finding), package_ecosystem(finding)
+def topology_package_key(finding: Finding) -> tuple[str, str, str]:
+    """Return ``(name, ecosystem, version)`` for graph/mermaid package nodes."""
+    return package_name(finding), package_ecosystem(finding), package_version(finding)
 
 
 def compliance_row_dict(finding: Finding) -> dict[str, Any]:
@@ -373,3 +433,47 @@ def topology_vuln_dict(finding: Finding) -> dict[str, Any]:
         "fix_version": finding.fixed_version or "",
         **{field: list(getattr(finding, field, []) or []) for field in COMPLIANCE_TAG_FIELDS},
     }
+
+
+def package_graph_node_id(
+    package_name: str,
+    ecosystem: str,
+    version: str = "",
+    *,
+    agent_name: str | None = None,
+    server_name: str | None = None,
+    scoped: bool = False,
+    purl: str | None = None,
+) -> str:
+    """Return a graph node id for a package; unscoped ids are the canonical graph's.
+
+    The collapsed HTML graph uses server-scoped package nodes to avoid the
+    shared-package edge spaghetti that makes larger blast-radius graphs unreadable.
+    """
+    identity = canonical_package_key(package_name, version, ecosystem, purl)
+    if scoped and agent_name and server_name:
+        return f"pkg:{agent_name}:{server_name}:{identity}"
+    return f"pkg:{identity}"
+
+
+def atlas_receipts_by_vulnerability(report: AIBOMReport) -> dict[tuple[str, str, str | None, str], list[dict[str, Any]]]:
+    """Preserve scan-time mapping receipts for each package/finding occurrence."""
+    result: dict[tuple[str, str, str | None, str], list[dict[str, Any]]] = {}
+    for finding in cve_findings(report):
+        receipts = finding.evidence.get("atlas_mapping_evidence")
+        if not isinstance(receipts, dict) or not receipts:
+            continue
+        key = (package_ecosystem(finding), package_name(finding), package_version(finding), finding.cve_id or finding.id)
+        entry = {"finding_id": finding.id, "techniques": receipts}
+        group = result.setdefault(key, [])
+        if entry not in group:
+            group.append(entry)
+    return result
+
+
+def blast_radius_output_tags(br: BlastRadius, finding: Finding) -> dict[str, Any]:
+    """Framework labels and their frozen source qualification travel together."""
+    tags: dict[str, Any] = dict(effective_blast_radius_tags(br))
+    if receipts := finding.evidence.get("atlas_mapping_evidence"):
+        tags["atlas_mapping_evidence"] = receipts
+    return tags

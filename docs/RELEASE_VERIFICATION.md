@@ -10,7 +10,35 @@ For each tagged GitHub Release, expect:
 - SLSA provenance bundles for each distribution: `*.intoto.jsonl`
 - CycloneDX SBOM: `agent-bom-sbom.cdx.json`
 
+## Release-time artifacts
+
+Feature PRs do not touch two files that every PR used to conflict on. The
+release-preparation branch (the one that runs `scripts/bump-version.py`)
+produces them:
+
+1. `python scripts/assemble_changelog.py --version <version>` folds the
+   `changelog.d/*.md` fragments into `## [<version>] - <date>` in
+   `CHANGELOG.md`, advances the compare links and deletes the fragments. Edit
+   the result (Highlights, Upgrade notes) before committing.
+2. `python scripts/product_metrics_snapshot.py --write` (also run by
+   `make preflight-fix`) regenerates `docs/PRODUCT_METRICS.md` and `.json`;
+   then `python scripts/generate_agent_capability_manifest.py --write`.
+
+`scripts/preflight_release.sh` and `release.yml` fail closed if either step was
+skipped: `assemble_changelog.py --check --expect-empty` rejects leftover
+fragments and `product_metrics_snapshot.py --check --release` rejects any
+drifted count. On PRs the metrics check only fails on a version or metric-set
+change and reports drifted counts without failing.
+
 ## Release matrix
+
+Before creating a tag, run `scripts/preflight_release.sh <version>` from the
+candidate commit with an authenticated GitHub CLI. It checks the current main
+SHA against completed push CI, including all Python correctness shards and
+combined coverage, and runtime acceptance. Missing, skipped, pending or failed
+proof exits nonzero; inspect the referenced CI run, fix or rerun it, and retry
+the preflight. The release workflow repeats these checks after tag creation.
+This local check does not prevent an operator from creating a tag manually.
 
 Run this matrix before tagging a release that will back a hosted POC or a
 customer self-hosted deployment. The goal is to prove the exact artifact shape
@@ -19,37 +47,84 @@ signed release evidence.
 
 | Surface | Command | Release bar |
 |---|---|---|
-| Exact main CI | `uv run python scripts/check_release_main_ci.py --repo msaad00/agent-bom --sha "$(git rev-parse HEAD)" --branch main --workflow ci.yml` | Candidate equals current `main` and its exact `CI/CD Pipeline` main-push run is completed successfully; pending, canceled, stale, or PR-only runs fail closed. |
+| Pre-tag preflight | `scripts/preflight_release.sh <version>` | Runs the managed-file checks below plus `check_release_tag_is_new.py`: the version is not already tagged or published and the changelog documents it (this is what caught the 0.99.0 re-tag). |
+| Exact main CI | `uv run python scripts/check_release_main_ci.py --repo koda-ai-studio/agent-bom --sha "$(git rev-parse HEAD)" --branch main --workflow ci.yml` | Candidate equals current `main` and its exact `CI/CD Pipeline` main-push run is completed successfully; a required job that a queue-proven push skipped must have succeeded in the merge-group run for the same SHA. Pending, canceled, stale, or PR-only runs fail closed. The four-version matrix and its coverage floor run inside `release.yml` on the tagged commit (`full-correctness.yml`) before any publish job. |
+| Exact main runtime acceptance | `uv run python scripts/check_release_main_ci.py --repo koda-ai-studio/agent-bom --sha "$(git rev-parse HEAD)" --branch main --workflow runtime-acceptance.yml` | The same main SHA has a successful push run and completed `Gateway ingest and replica reconnect` job. Missing, skipped, stale, failed, or pending runtime evidence blocks tagging. |
 | Version alignment | `uv run python scripts/check_release_consistency.py` | Package, docs, OpenAPI, Docker, Helm, and integration versions agree. |
 | Evidence matrix | `uv run python scripts/check_release_evidence_matrix.py` | Every published surface retains a named pre- or post-publish verification path. |
 | Product contract | `uv run python scripts/check_product_surface_contract.py` | README/product-surface claims match generated metrics and exposed surfaces. |
 | API schema | `uv run python scripts/generate_v1_schemas.py --check` | Published v1 schemas match the Pydantic models. |
 | CLI docs | `uv run python scripts/check_cli_reference_alignment.py` | CLI reference and implemented command tree agree. |
 | Security guards | `uv run python scripts/check_exception_sanitization.py` and `uv run python scripts/check_provisioning_readonly.py` | API/gateway/runtime errors are sanitized and cloud provisioning stays read-only. |
-| Backend tests | `uv run pytest -q` | Python 3.11/3.13/3.14 CI must pass; local focused suites should cover changed areas. |
+| Backend tests | `uv run pytest -q` | Python 3.11/3.12/3.13/3.14 CI must pass; local focused suites should cover changed areas. |
 | UI build | `cd ui && npm run typecheck && npm run lint && npm run build && npm run bundle:check && npm run test:run` | The dashboard builds, tests pass, and client JS stays under budget. |
 | Dashboard bundle | `make build-ui` | Runs the export build (`NEXT_EXPORT=1`) and copies it to `src/agent_bom/ui_dist` with CSP hashes. **Required before the package build** — the UI-build row above leaves nothing in `src/agent_bom/ui_dist`, and `ui_dist` is gitignored, so a `uv build` without this step produces a dashboard-less wheel and a dashboard-less image. |
 | Package build | `make release-build` | Builds the dashboard, wheel, and sdist, then rejects any wheel missing the schemas, dashboard index, CSP manifest, or CSP script hashes. |
-| Packaged dashboard | `uv run python scripts/verify_release_wheel.py dist` | Every wheel passes the same dashboard and CSP contract used by the manual publish targets. |
+| Packaged dashboard | `uv run python scripts/verify_release_wheel.py dist` | Every wheel includes the dashboard and CSP manifest; compiled Docker and Action install pins match the wheel version. |
 | PyPI smoke | `python -m venv /tmp/agent-bom-smoke && /tmp/agent-bom-smoke/bin/pip install agent-bom==<version> && /tmp/agent-bom-smoke/bin/agent-bom --version` | Published package installs in a fresh environment. |
-| Registry surface freshness (post-publish) | `PYTHONPATH=src python scripts/check_surface_freshness.py --out /tmp/agent-bom-surface-freshness.json` | PyPI, Docker, GHCR, Glama, and configured Smithery surfaces report the expected version and a non-empty inventory. Async rebuild acceptance is not release completion. |
-| Quickstart E2E | `agent-bom quickstart --run --offline --force --sample-dir /tmp/agent-bom-quickstart` | Generates a real inventory report, graph, and posture with no coverage warnings; package-CVE lookup is skipped because a fresh install has no local database. Run `agent-bom scan --demo --offline` separately for bundled CVE proof. |
+| Registry surface freshness (post-publish) | `gh workflow run surface-freshness.yml` | Compares distribution surfaces with the latest published release and its exact packaged MCP schemas. Required stale or unavailable surfaces fail the workflow after its `surface-freshness-evidence` artifact and drift issue are published; asynchronous rebuild acceptance is not release completion. |
+| Quickstart E2E | `agent-bom quickstart --run --offline --force --sample-dir /tmp/agent-bom-quickstart` | Generates a sample inventory report and reads back its saved graph. Offline package-CVE lookup is explicitly skipped; zero CVEs is not a clean verdict. Review `scan_run` and `coverage_warnings`, then scan your own repository. Run `agent-bom scan --demo --offline` separately for bundled CVE proof. |
 | Hosted preflight | `python scripts/deploy/hosted_poc_preflight.py --write-secret` | Hosted compose has an HTTPS URL, no unauth mode, non-placeholder secrets, private API/UI binds, and safe CORS. |
 
 Do not publish a release as hosted-ready when any required line above is red.
-After publishing, do not mark the release complete while the surface-freshness
-report is stale or unmonitored. Registry rebuilds may finish asynchronously;
-rerun the check until Glama and every configured public surface reflect the
-released version and expected inventory.
+After publishing, do not mark the release complete or close required-surface
+incidents while a required surface is stale or unmonitored. Registry rebuilds
+may finish asynchronously; rerun the check until required surfaces reflect the released version and expected
+inventory. Advisory results remain visible and do not establish hosted readiness.
+
+Schema expectations come from an isolated installation of the exact published
+PyPI version, checked against the release tag's tool names. The extractor runs
+without publishing credentials, checkout imports, or user pip configuration.
+A hosted server card with the same version string can still contain newer code;
+it is observed deployment evidence, never the schema expectation. Deployment
+Freshness reports that mismatch separately. Reconcile the hosted artifact to
+the published release before retrying; do not publish a candidate to silence it.
+
+The JSON report distinguishes `all_fresh` from `all_required_fresh`. Smithery
+is reported as retired following the provider shutdown on October 31, 2026;
+retirement never counts as verified freshness. A Glama API inventory that contradicts its public schema remains
+a required failure even when the indexed release description matches. Use the
+provider's supported Sync Server control and rerun verification; unresolved
+Directory API discrepancies require provider repair, not a local bypass.
+
+Glama Directory API reads require bearer authentication ([provider reference](https://glama.ai/mcp/reference)).
+Configure `GLAMA_API_KEY` as a managed GitHub Actions secret for registry and
+surface verification; never commit its value. The verifier sends it only to
+`https://glama.ai/api/mcp/`, rejects redirects, and leaves public page requests
+anonymous. Rotate or revoke the key in Glama and update/remove the Actions
+secret together. This integration does not assume provider keys expire or
+claim they are short-lived. Missing credentials do not waive freshness checks.
+
+### Protected MCP deployment and registry recovery
+
+Run `gh workflow run deployment-freshness.yml` after deploying the exact
+published release; inspect the completed run and its drift issue before closing
+an incident. A recorded alert or public server card does not prove authenticated
+MCP calls succeed. Verify anonymous rejection and authenticated initialization,
+tool inventory, and a read-only call with a current credential separately.
+
+Agent-Bom HTTP MCP accepts operator-provisioned bearer credentials with an
+absolute expiry of at most one hour. Rotate the credential and deadline together,
+update its clients, and restart the process through the operator's credential
+workflow. Ordinary restarts must retain the original deadline. See
+[MCP authentication](MCP_SERVER.md#sse-transport-remote--multi-client).
+
+Smithery retired its publishing API, proxy, accounts and CLI on October 31, 2026.
+Use the [direct MCP setup and retirement guide](../site-docs/integrations/smithery.md).
+Active registry verification never removes authentication to satisfy a catalog scan.
 
 ### Source-to-published storefront transition
 
-During the four-PR sequence, code freeze, and after publication, the committed
-README surfaces use lifecycle-neutral wording: examples target the forward
-version, and operators must verify registry availability before copying an
-exact pin. Branch and matching-tag checks require that neutral state, so the
-public repository remains accurate without a fifth post-release documentation
-change.
+Source-built manifests and the Docker Hub storefront track the source version
+being prepared. The storefront uses lifecycle-neutral wording until its image
+is published. Copy-paste commands that fetch released artifacts instead track
+`PUBLISHED_VERSION`, so README Action references, pull-only image pins and Helm
+install commands continue to name an available release during preparation.
+
+After publication, the release workflow opens a follow-up pull request using
+`python scripts/bump-version.py --published <version>` to advance those
+copy-paste surfaces and the Docker MCP pin. Review that generated update and
+verify the published artifacts before merging it.
 
 The protected release workflow then renders a temporary published copy with
 `scripts/render_docker_storefront.py`, promotes exactly the matching version to
@@ -91,10 +166,10 @@ npx playwright test e2e/route-catalog-smoke.spec.ts e2e/jobs-workflow.spec.ts \
 ## Download release assets
 
 ```bash
-TAG=v0.102.0
+TAG=v0.116.0
 VERSION="${TAG#v}"
 mkdir -p /tmp/agent-bom-release && cd /tmp/agent-bom-release
-gh release download "$TAG" --repo msaad00/agent-bom
+gh release download "$TAG" --repo koda-ai-studio/agent-bom
 ```
 
 ## Verify Python release signatures
@@ -106,7 +181,7 @@ release CI:
 cosign verify-blob "agent_bom-${VERSION}-py3-none-any.whl" \
   --bundle "agent_bom-${VERSION}-py3-none-any.whl.sigstore.json" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp 'https://github.com/msaad00/agent-bom/.github/workflows/release.yml@.*'
+  --certificate-identity-regexp '^https://github\.com/(msaad00|koda-ai-studio)/agent-bom/\.github/workflows/release\.yml@.*$'
 ```
 
 Do the same for the source tarball if you consume that artifact:
@@ -115,7 +190,7 @@ Do the same for the source tarball if you consume that artifact:
 cosign verify-blob "agent_bom-${VERSION}.tar.gz" \
   --bundle "agent_bom-${VERSION}.tar.gz.sigstore.json" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp 'https://github.com/msaad00/agent-bom/.github/workflows/release.yml@.*'
+  --certificate-identity-regexp '^https://github\.com/(msaad00|koda-ai-studio)/agent-bom/\.github/workflows/release\.yml@.*$'
 ```
 
 ## Inspect SLSA provenance
@@ -132,17 +207,23 @@ using the exported bundle:
 
 ```bash
 gh attestation verify "agent_bom-${VERSION}-py3-none-any.whl" \
-  --repo msaad00/agent-bom
+  --repo koda-ai-studio/agent-bom
 ```
 
 ## Inspect the self-SBOM
 
 Release CI also publishes a CycloneDX SBOM for the Python environment used to
-build the release:
+build the release. Its root component is the release itself:
 
 ```bash
-jq -r '.metadata.component.name, .metadata.component.version' agent-bom-sbom.cdx.json
+jq -r '.metadata.component.name, .metadata.component.version, .metadata.component.purl' agent-bom-sbom.cdx.json
+# agent-bom
+# <version>
+# pkg:pypi/agent-bom@<version>
 ```
+
+SBOMs attached to releases up to and including 0.115.4 have no root
+component, so this prints `null` for them.
 
 You can also run `agent-bom` against that SBOM directly:
 
@@ -161,9 +242,10 @@ to Docker Hub, release CI:
    the GitHub Release
 
 ```bash
-# both must resolve for the published tag
-docker pull "agentbom/agent-bom:${TAG}"
-docker pull "agentbom/agent-bom-ui:${TAG}"
+# Image tags use the package version without the Git tag's leading v.
+VERSION="${TAG#v}"
+docker pull "agentbom/agent-bom:${VERSION}"
+docker pull "agentbom/agent-bom-ui:${VERSION}"
 ```
 
 | Step | Tool | Default policy |
@@ -195,8 +277,8 @@ OSV/GHSA calls. The preload path is:
 | Step | Command / artifact | Next step |
 |---|---|---|
 | 1. Sync on a connected bastion | `agent-bom db update` | Produces `~/.agent-bom/db/vulns.db`; the OSV all-ecosystems download can exceed 1 GB and the settled database can grow to multiple GB as feeds expand. |
-| 2. Verify freshness | `agent-bom db status` | Confirm OSV/Alpine/Debian/EPSS/KEV rows and sync timestamps |
-| 3. Bundle for transfer | `scripts/release/bundle-vuln-db.sh dist/airgap` | Writes `vulns.db`, `known_exploited_vulnerabilities.json`, `epss_scores-current.csv.gz`, and `sha256sums.txt` |
+| 2. Verify freshness | `agent-bom db status` | Confirm OSV/Alpine/Debian/EPSS/KEV/NVD rows and sync timestamps (a capped NVD run shows partial) |
+| 3. Bundle for transfer | `scripts/release/bundle-vuln-db.sh dist/airgap` | Writes `vulns.db`, `known_exploited_vulnerabilities.json`, `epss_scores-current.csv.gz`, the Node.js core advisory snapshot `nodejs_core_vulns.json`, and `sha256sums.txt` |
 | 4. Import on disconnected host | `cd dist/airgap && sha256sum -c sha256sums.txt` then copy the bundle directory | Mount or copy to the runtime DB path (same directory for sidecar KEV/EPSS feeds) |
 | 5. Point runtime at the cache | `AGENT_BOM_DB_PATH=/var/lib/agent-bom/vulns.db` | Sidecar feeds resolve from the DB parent dir, or set `AGENT_BOM_VULN_DB_BUNDLE_DIR` explicitly |
 | 6. Disable network refresh | `AGENT_BOM_VULN_DB_OFFLINE=1` or CLI `--offline` | Scans use the bundled cache only; rerun step 1–4 on a schedule |
@@ -262,3 +344,406 @@ pytest tests/test_graph_schema_ui_parity.py tests/test_graph_edge_counts.py test
 
 This is the release trust baseline. Runtime trust, container attestations, and
 registry-specific provenance still live in their own workflows and docs.
+
+Repository transfers do not rewrite certificate identities. The default verifier accepts the current `koda-ai-studio` release workflow and the historical `msaad00` release workflow so older signed artifacts remain verifiable. Other repositories and workflow names fail verification unless an operator explicitly configures a different trust policy.
+
+## Publishing registries
+
+How to publish agent-bom to each MCP ecosystem platform.
+
+### Prerequisites
+
+- agent-bom is already published on [PyPI](https://pypi.org/project/agent-bom/) (automated via release CI)
+- Docker images are published to Docker Hub and GHCR (automated via release CI)
+- MCP server supports both **stdio** and **SSE/streamable-http** transports
+
+---
+
+### 1. Smithery (retired)
+
+Smithery shut down its API, accounts, managed proxy and CLI on October 31, 2026.
+See the [provider notice](https://www.smithery.ai/future). Automated publication
+and authorization recovery have been removed. Do not submit the old API token,
+create replacement releases, or weaken the direct MCP endpoint's authentication.
+
+Scheduled deployment and surface monitors pass `--retired-smithery` and record
+`status: retired` without contacting Smithery. This is distinct from `fresh`.
+The remaining public directory is curated by the provider; its listing does not
+prove an Agent-Bom deployment exists. Use the
+[direct MCP setup](../site-docs/integrations/smithery.md) instead.
+
+The protected Railway endpoint remains a required gate: exact published version,
+default tool schemas, authenticated calls, and anonymous rejection. Because the
+endpoint uses OAuth, it serves the read-only subset of the default profile (7
+tools, without `scan`), not the 8 in the `MCP default tools` metric.
+
+---
+
+### 2. Official MCP Registry
+
+`publish-mcp-registry.yml` uses GitHub OIDC. The canonical name is
+`io.github.koda-ai-studio/agent-bom`, matching the current repository owner.
+The former `io.github.msaad00/agent-bom` listing is a separate legacy identity;
+repository redirects do not transfer registry publishing permission.
+
+#### Manual submission
+
+```bash
+python3 scripts/check_mcp_registry_identity.py
+python3 scripts/check_mcp_registry_identity.py --published --repository koda-ai-studio/agent-bom
+```
+
+The first command checks the source identity; the second reads the exact
+manifest version from PyPI and checks package ownership before OIDC is requested.
+Neither command publishes. The workflow validates on a successful release and
+publishes only when `MCP_REGISTRY_PUBLISH_ENABLED=true`, or when an operator
+explicitly dispatches it with `publish=true`.
+
+For PyPI-backed MCP Registry publishing, keep the ownership marker in the
+file referenced by `project.readme` in `pyproject.toml`, not only in
+`README.md`:
+
+```md
+<!-- mcp-name: io.github.koda-ai-studio/agent-bom -->
+```
+
+After a namespace change, publish a new package version with this marker before
+publishing its registry entry. Do not retag an existing release or assume that
+editing the repository README changes an already published wheel's metadata.
+The old listing remains historical; no registry migration or deletion is implied.
+
+#### Verification
+
+```bash
+curl -fsSL 'https://registry.modelcontextprotocol.io/v0.1/servers/io.github.koda-ai-studio%2Fagent-bom/versions/latest'
+```
+
+Check the name, active/latest status, version, repository URL and PyPI installation
+arguments against `integrations/mcp-registry/server.json`. A missing entry or a
+stale version is incomplete distribution, even if other catalogs are current.
+The Surface Freshness workflow checks the official registry using the manifest
+from the exact published release and includes it in `all_required_fresh`.
+Registry metadata is discovery evidence; the separate installed-package MCP
+smoke and exact tool-schema checks establish the advertised server surface.
+
+OIDC namespace rules and package publication order follow the
+[official registry publishing guide](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/github-actions.mdx).
+
+---
+
+### 3. ClawHub / OpenClaw
+
+Automated via `publish-registries.yml` using `CLAWHUB_TOKEN`. The exact
+release version is retried every six hours, and ClawHub's already-published
+response is treated as an idempotent success. This also recovers publication
+when GitHub replaces an older pending workflow run in its concurrency queue.
+
+The public ClawHub surface is intentionally curated. Release automation publishes only:
+- `agent-bom-scan`
+- `agent-bom-registry`
+- `agent-bom-compliance`
+- `agent-bom-runtime`
+
+See [`integrations/openclaw/README.md`](../integrations/openclaw/README.md) for the
+curated publish set and rationale. The oversized omnibus root skill is kept in-repo
+but is not part of the public ClawHub release surface.
+
+#### Manual publish
+
+```bash
+npm install -g clawhub@latest
+clawhub login --token "$CLAWHUB_TOKEN" --no-browser
+clawhub publish integrations/openclaw/scan \
+  --slug agent-bom-scan --name "agent-bom scan" \
+  --version "0.116.0"
+```
+
+Release automation uses the same official `clawhub` CLI flow, not a custom
+multipart API shim, so local publishing and CI stay aligned.
+
+#### Verification
+
+```bash
+clawhub install agent-bom-scan
+```
+
+---
+
+### 4. Glama
+
+Glama indexes the repository README and builds the MCP schema from
+`integrations/glama/Dockerfile`. Glama synchronizes linked GitHub repositories
+automatically at least daily. `publish-registries.yml` verifies the exact
+released version and MCP tool set immediately after a release and every six
+hours; it does not call an undocumented provider endpoint or report stale data
+as published.
+
+For an immediate provider-side refresh, open the server's admin page and use
+**Sync Server**, then dispatch **Publish to Registries** again. Verification
+requires both the released version marker and the exact MCP tool-name set
+parsed from the immutable release commit; the live server card is checked
+independently against the same contract. When Glama's machine inventory is
+reachable, its input schemas must also match the live release-bound server
+card. A user-visible Schema page match with an unreachable machine inventory
+is reported as degraded rather than full parity. The same applies when the API
+returns an empty inventory: an exact public Schema match proves that indexed
+contract, but does not establish Directory API recovery. Inspect
+`inventory_source` and `directory_api` in the freshness JSON for the original
+API status, tool count and schema comparison before retrying or reporting a
+provider issue as resolved.
+
+A Glama hosted release is separate from directory synchronization. Creating
+one remains a maintainer action in Glama: configure the Dockerfile build,
+deploy and pass the build test, then create and publish the Glama release.
+
+```bash
+python scripts/check_glama_listing.py \
+  --expected 0.116.0
+```
+
+---
+
+### 5. Docker Hub
+
+Automated via `.github/workflows/release.yml` on each tag push.
+
+Images published:
+- `agentbom/agent-bom:{version}`
+- `agentbom/agent-bom:latest`
+- `agentbom/agent-bom-ui:{version}`
+- `agentbom/agent-bom-ui:latest`
+
+The Git tag remains `v{version}`. Docker Hub image tags are published without the `v` prefix.
+
+`latest` is also refreshed independently by `.github/workflows/refresh-latest-container.yml`.
+That workflow checks out the newest released tag, rebuilds it with current Alpine packages,
+and republishes only `latest`. This keeps the floating tag current for base-image security
+fixes without rewriting immutable semver image tags.
+
+The daily `.github/workflows/container-rescan.yml` job should be treated as the alerting
+surface for post-release base-image drift. It scans `latest` for fixable `MEDIUM+` and
+`UNKNOWN` image findings, uploads SARIF into GitHub Security, and opens or updates the
+automated base-image vulnerability issue when new actionable findings appear.
+
+---
+
+### 6. Docker Images
+
+`release.yml` publishes the CLI/API image to Docker Hub and GHCR with identical
+digests. After that release succeeds, `publish-mcp.yml` publishes the dedicated
+MCP transports from the exact released commit:
+
+| Image | Entrypoint | Version tag |
+|---|---|---|
+| `agentbom/agent-bom` and `ghcr.io/koda-ai-studio/agent-bom` | CLI/API | `{version}` |
+| `ghcr.io/koda-ai-studio/agent-bom-mcp` | MCP stdio | `v{version}` |
+| `ghcr.io/koda-ai-studio/agent-bom-sse` | MCP HTTP transport | `v{version}` |
+
+Each family has its own `latest` tag. The dedicated stdio repository starts with
+releases produced by this workflow; historical tags are not backfilled. Check
+the completed publish job and registry digest before using a versioned image.
+For a verified stdio image, `docker run --rm -i "$MCP_IMAGE"` starts the MCP
+transport; the MCP client must provide stdin and consume stdout.
+
+Manual MCP workflow runs resolve the latest published stable release. Delayed
+events for superseded releases are skipped. A tag/commit/version mismatch or
+failed ancestry check stops publication; the workflow never substitutes the
+current source version on main. API and MCP images do not share mutable tags.
+
+---
+
+### 7. Creating a Release
+
+Tag push triggers the full pipeline automatically:
+
+```bash
+git tag v0.116.0
+git push origin v0.116.0
+```
+
+This triggers:
+1. **release.yml** → PyPI + Docker Hub + Sigstore signing + SBOM + provenance + GitHub Release
+2. **publish-mcp.yml** → GHCR stdio + SSE containers (via workflow_run)
+3. **publish-registries.yml** → Glama verification + ClawHub (via workflow_run)
+4. **publish-mcp-registry.yml** → Official MCP Registry (via workflow_run)
+5. **deploy-mcp-sse.yml** → Railway deployment (called from the release workflow)
+
+#### Source version vs published version
+
+`python scripts/bump-version.py X.Y.Z` prepares the next release: package,
+chart, Dockerfiles, manifests, and source-built Compose image tags. It does
+**not** move copy-paste surfaces users run against a registry — GitHub Action
+refs, pull-only Compose/Kubernetes image pins, Helm and air-gap bundle
+commands, consumer pre-commit `rev:` and the README "Latest release" line.
+Those track `PUBLISHED_VERSION`, so docs on `main` never point at a tag or image
+that does not exist yet.
+
+After every publish job succeeds, the release run opens a
+`chore/post-release-pins-vX.Y.Z` PR that runs
+`python scripts/bump-version.py --published X.Y.Z` (and syncs the Docker MCP
+submission pin). Merge it to advance the docs. `scripts/check_version_alignment.py`
+fails if `PUBLISHED_VERSION` is ahead of the source version or, when release tags
+are available locally, names a tag that does not exist.
+
+#### Post-release pin sync
+
+The `Sync post-release pins` job of `release.yml` needs two repository settings;
+without them it still pushes the `chore/post-release-pins-vX.Y.Z` branch and
+ends as a labelled skip (a `::notice` on the run and a step-summary entry name
+the manual command) instead of failing the published release:
+
+| Setting | Where | Without it |
+|---|---|---|
+| `AUTOMATION_SSH_SIGNING_KEY` secret: the private SSH key (`ssh-keygen -t ed25519`) whose public half is registered as a **signing key** on the automation account | Settings → Secrets and variables → Actions | the branch is pushed with unsigned commits; re-sign before merging (`git rebase --exec 'git commit --amend --no-edit -S'`) |
+| **Allow GitHub Actions to create and approve pull requests** | Settings → Actions → General → Workflow permissions | the branch is pushed, no PR is opened; `gh pr create --repo <owner>/<repo> --base main --head chore/post-release-pins-vX.Y.Z` opens it by hand |
+
+The job authenticates with the run's `GITHUB_TOKEN` (`contents: write`,
+`pull-requests: write`); no personal token is stored.
+
+#### A tag with no release
+
+A `vX.Y.Z` tag can exist while `gh release view vX.Y.Z` says `release not
+found`: the tag push started `release.yml`, a publish job failed before the
+GitHub Release step, and the fix shipped under the next patch (`v0.112.0` →
+`v0.112.1` is the standing example). Treat it as evidence, not as a release:
+
+1. Record what happened: `gh run list --workflow release.yml --branch vX.Y.Z`
+   and the failing job's log. The tag's commit is `git rev-parse vX.Y.Z^{commit}`.
+2. Check what the partial run published before it failed, because every
+   registry is immutable per version: PyPI (`pip index versions agent-bom`),
+   Docker Hub and GHCR tags, the Helm OCI chart, the MCP registry. Anything
+   published under `X.Y.Z` means that version number is spent.
+3. Never re-tag or move the tag: `scripts/check_release_tag_is_new.py` refuses
+   a version that is already tagged or published, PyPI rejects re-uploads, and
+   a moved tag breaks every consumer that already resolved it. Fix forward on
+   `main` and release the next patch.
+4. Leave the tag in place by default. It documents the attempt, and the
+   version consistency gates (`scripts/check_version_alignment.py`,
+   `bump-version.py --check`) do not read it. Deleting it
+   (`git push origin :refs/tags/vX.Y.Z`) is an owner-only, irreversible call
+   to make only after step 2 shows nothing was published under it; a tag that
+   backs a published artifact stays forever.
+5. Note the dangling tag in the next release's CHANGELOG entry or GitHub
+   Release notes so a reader who finds `vX.Y.Z` in `git tag` knows to use
+   `vX.Y.Z+1`.
+
+#### Release checkouts run their own tag
+
+Because pull-only pins track `PUBLISHED_VERSION`, a checkout of tag `vX` still
+pins the previous release in `deploy/docker-compose.pilot.yml` and
+`deploy/k8s/*.yaml`. Moving those pins to `X` before tagging would make `main`
+name an image that does not exist until the release run publishes it, so the
+release flow does not do that. Instead:
+
+- every image in `deploy/docker-compose.pilot.yml` reads
+  `${AGENT_BOM_IMAGE_TAG:-<published>}`, and the self-host instructions (README,
+  [`DEPLOY_PLATFORM.md`](DEPLOY_PLATFORM.md)) clone `--branch vX` and set
+  `AGENT_BOM_IMAGE_TAG=X` together;
+- [`deploy/k8s/README.md`](../deploy/k8s/README.md) shows the same substitution
+  for raw manifests;
+- `scripts/check_version_alignment.py` (run by CI and the release
+  `version-guard` job) fails if a pilot image ignores the override, and treats
+  the documented `--branch vX` / `AGENT_BOM_IMAGE_TAG=X` values as copy-paste
+  pins that track `PUBLISHED_VERSION`.
+
+The GitHub Action follows the same rule without an override: with
+`agent-bom-version` empty, `koda-ai-studio/agent-bom@vX` installs `agent-bom==X` (the
+version in the action ref's `pyproject.toml`). Installation fails if that version
+cannot be installed; network, index or dependency-resolution errors never select
+a different release. For an unpublished ref, select a published
+`agent-bom-version` explicitly; `install-from-source: 'true'` installs the
+workspace, so it only works when the workspace is a checkout of this repository.
+
+#### Pre-tag release smoke
+
+```bash
+./scripts/release_smoke.sh
+AGENT_BOM_RELEASE_SMOKE_FINDINGS_BENCH=1 ./scripts/release_smoke.sh   # optional read bench
+```
+
+Proves install, offline demo scan and CSV export. When
+`AGENT_BOM_RELEASE_SMOKE_API_URL` is set, it also probes `${URL}/healthz` for JSON
+liveness (`/health` is the same probe).
+
+Each GitHub Release should include these verification assets alongside the
+wheel and source tarball:
+
+- `agent-bom-sbom.cdx.json`
+- `dist/*.sigstore.json`
+- `dist/*.intoto.jsonl`
+
+Use [the release matrix](#release-matrix) for the exact
+verification flow against a tagged release.
+
+Release operators should also review:
+
+- [`docs/IMAGE_SECURITY.md`](IMAGE_SECURITY.md)
+- [`docs/GOLDEN_IMAGE_PROGRAM.md`](GOLDEN_IMAGE_PROGRAM.md)
+- [`docs/security/image-exceptions.yaml`](security/image-exceptions.yaml)
+
+For dependency-heavy or security-driven releases, also verify:
+
+- notable upgrade PRs include a short release-note summary
+- major dependency bumps were reviewed for breaking changes before merge
+- any user-visible install, auth, or deployment changes are called out in the GitHub Release notes
+- deployed health/version/freshness surfaces still report the same release version after publish
+
+---
+
+### Platform Status
+
+| Platform | Entry File | Automated | Trigger |
+|----------|-----------|-----------|---------|
+| **PyPI** | `pyproject.toml` | release.yml | tag push |
+| **Docker Hub** | `Dockerfile` | release.yml | tag push |
+| **GHCR (API/CLI mirror)** | `Dockerfile` | release.yml | tag push |
+| **GHCR (stdio)** | `deploy/docker/Dockerfile.mcp` | publish-mcp.yml | workflow_run |
+| **GHCR (SSE)** | `deploy/docker/Dockerfile.sse` | publish-mcp.yml | workflow_run |
+| **Smithery** | retired 2026-10-31 | provider notice | no publishing |
+| **Glama directory** | `glama.json` + `integrations/glama/Dockerfile` | provider sync + strict verification | provider daily sync / publish-registries.yml every 6 hours |
+| **ClawHub** | curated `integrations/openclaw/*/SKILL.md` set | publish-registries.yml | workflow_run |
+| **MCP Registry** | `integrations/mcp-registry/server.json` | publish-mcp-registry.yml | workflow_run |
+| **Railway** | `deploy/docker/Dockerfile.sse` | deploy-mcp-sse.yml | release workflow_call / workflow_dispatch |
+
+#### Daily schema verification
+
+Both freshness monitors compare marketplace input schemas with the public server
+card after validating its version and tool names against the published release.
+New releases bind the expected names to the immutable default-profile metadata
+and the `MCP default tools` metric. Older releases without that metadata retain
+their full-catalog contract. A smaller next-release default must not make the
+currently published full catalog appear stale. Custom full-profile deployments
+and the default marketplace endpoint have distinct expected catalogs.
+The Railway release gate checks exact tool names for the deployment's
+authentication mode. A server using OAuth registers only read-only tools, so it
+must list exactly the default profile's read-only subset, each tool marked
+`readOnlyHint: true`. A server using a static bearer token must list the full
+default profile. The probe takes the scheme from the credential it used, and the
+server card must declare the same scheme. The release deploy reads both name sets
+from the tagged checkout's registration filter and checks the full set against
+the `MCP default tools` metric. Deployment Freshness exports both schema sets from
+the published package in an isolated install, running that release's own
+read-only filter. During a rolling deployment, the gate retries old-version
+responses and incomplete contracts within the same bounded attempt budget as
+transport failures. An HTTP 200 alone does not pass the gate: the exact version,
+tool names, and schemas must match before the budget is exhausted.
+Legacy Smithery catalog parsing remains available for explicitly requested
+historical diagnostics; scheduled checks use `--retired-smithery` and perform no
+Smithery request. No retired surface is reported as freshly verified.
+
+
+### Isolated first-run continuity
+
+From a clean installation of `agent-bom[ui]` and Playwright, run
+`python scripts/verify_first_run.py --expected-version VERSION --output /path/to/new-evidence`.
+The script writes `receipt.json`, command logs and four graph screenshots. It rejects
+editable installs and existing output directories. It checks the base-only repository
+scan, incomplete offline coverage, default loopback authentication, a rendered sample
+graph, restart retention, and a distinct second complete sample scan. Inspect the
+receipt and screenshots before using them in release qualification. The bundled
+sample is automated local evidence, not external-user adoption or production proof.
+
+Opt-in installation adoption summaries retain failed and partial scan events but
+only complete scans derive CI, control-plane and repeat-use milestones. Repeat use
+requires two complete scans; it counts an installation milestone, not unique users.
+Existing recorded milestones remain historical observations and are not rewritten.

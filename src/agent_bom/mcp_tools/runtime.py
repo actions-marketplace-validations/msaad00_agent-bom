@@ -8,11 +8,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from agent_bom.api.route_offload import call_route as _call_route
 from agent_bom.config import MCP_MAX_FILE_SIZE as _MAX_FILE_SIZE
+from agent_bom.core.experimental import disabled_message, is_enabled
+from agent_bom.mcp_errors import CODE_VALIDATION_INVALID_PATH, mcp_error_json
+from agent_bom.mcp_server_runtime import safe_path
 from agent_bom.mcp_tenant import resolve_mcp_tool_tenant_id
+from agent_bom.mcp_tools.audit import tool_risk_assessment_impl as tool_risk_assessment_impl
+from agent_bom.mcp_tools.audit_integrity import audit_integrity_impl as audit_integrity_impl
+from agent_bom.mcp_tools.dispatch import resolve_tool_path
+from agent_bom.mcp_tools.host_local import HostLocalForbiddenError, ensure_host_local_allowed
 from agent_bom.security import sanitize_error
 
 logger = logging.getLogger(__name__)
+__all__ = ["audit_integrity_impl", "tool_risk_assessment_impl"]  # fmt: skip
 
 
 def _request_for_tenant(tenant_id: str | None = None, actor: str | None = None) -> SimpleNamespace:
@@ -29,14 +38,7 @@ def _has_shield_write_scope(operator_scopes: str) -> bool:
 
 
 def _authorize_shield_write(
-    *,
-    action: str,
-    operator_role: str,
-    operator_scopes: str,
-    reason: str,
-    tenant_id: str,
-    session_id: str,
-    authenticated_actor: str = "",
+    *, action: str, operator_role: str, operator_scopes: str, reason: str, tenant_id: str, session_id: str, authenticated_actor: str = ""
 ) -> tuple[bool, dict[str, Any]]:
     normalized_role = (operator_role or "").strip().lower()
     clean_reason = (reason or "").strip()
@@ -122,7 +124,7 @@ async def runtime_production_index_impl(
     try:
         from agent_bom.api.routes.proxy import runtime_production_index
 
-        payload = await runtime_production_index(cast(Any, _request_for_tenant(tenant_id)))
+        payload = await _call_route(runtime_production_index, _request_for_tenant(tenant_id))
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP runtime production index error")
@@ -144,11 +146,11 @@ async def runtime_blueprints_impl(
         request = _request_for_tenant(tenant_id)
         if blueprint_id.strip():
             try:
-                payload = await get_runtime_blueprint(cast(Any, request), blueprint_id.strip())
+                payload = await _call_route(get_runtime_blueprint, request, blueprint_id.strip())
             except HTTPException as exc:
                 return json.dumps({"error": sanitize_error(exc.detail)})
         else:
-            payload = await list_runtime_blueprints(cast(Any, request))
+            payload = await _call_route(list_runtime_blueprints, request)
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP runtime blueprints error")
@@ -168,7 +170,7 @@ async def runtime_blueprint_drift_impl(
         from agent_bom.api.routes.runtime_blueprints import get_runtime_blueprint_drift
 
         try:
-            payload = await get_runtime_blueprint_drift(cast(Any, _request_for_tenant(tenant_id)), blueprint_id.strip())
+            payload = await _call_route(get_runtime_blueprint_drift, _request_for_tenant(tenant_id), blueprint_id.strip())
         except HTTPException as exc:
             return json.dumps({"error": sanitize_error(exc.detail)})
         return _truncate_response(json.dumps(payload, indent=2, default=str))
@@ -187,7 +189,7 @@ async def drift_incidents_impl(
     try:
         from agent_bom.api.routes.runtime_blueprints import list_drift_incidents
 
-        payload = await list_drift_incidents(cast(Any, _request_for_tenant(tenant_id)), include_resolved=include_resolved)
+        payload = await _call_route(list_drift_incidents, _request_for_tenant(tenant_id), include_resolved=include_resolved)
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP drift incidents error")
@@ -202,9 +204,9 @@ async def anomaly_scan_impl(
 ) -> str:
     """Implementation of the anomaly_scan tool: cost + behavior anomalies."""
     try:
-        from agent_bom.api.routes.observability import get_anomalies
+        from agent_bom.api.routes.observability_finops import get_anomalies
 
-        payload = await get_anomalies(cast(Any, _request_for_tenant(tenant_id)), z_threshold=z_threshold)
+        payload = await _call_route(get_anomalies, _request_for_tenant(tenant_id), z_threshold=z_threshold)
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP anomaly scan error")
@@ -219,7 +221,7 @@ async def cost_report_impl(
 ) -> str:
     """Implementation of the cost_report tool: tenant LLM spend + budget posture."""
     try:
-        from agent_bom.api.routes.observability import get_llm_costs
+        from agent_bom.api.routes.observability_finops import get_llm_costs
 
         payload = await get_llm_costs(cast(Any, _request_for_tenant(tenant_id)), agent=agent.strip() or None)
         return _truncate_response(json.dumps(payload, indent=2, default=str))
@@ -237,7 +239,7 @@ async def proxy_status_impl(
     try:
         from agent_bom.api.routes.proxy import proxy_status
 
-        payload = await proxy_status(cast(Any, _request_for_tenant(tenant_id)))
+        payload = await _call_route(proxy_status, _request_for_tenant(tenant_id))
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP proxy status error")
@@ -257,8 +259,9 @@ async def proxy_alerts_impl(
         from agent_bom.api.routes.proxy import proxy_alerts
 
         bounded_limit = max(1, min(int(limit), 1000))
-        payload = await proxy_alerts(
-            cast(Any, _request_for_tenant(tenant_id)),
+        payload = await _call_route(
+            proxy_alerts,
+            _request_for_tenant(tenant_id),
             severity=severity.strip() or None,
             detector=detector.strip() or None,
             limit=bounded_limit,
@@ -278,7 +281,7 @@ async def shield_status_impl(
     try:
         from agent_bom.api.routes.proxy import shield_status
 
-        payload = await shield_status(cast(Any, _request_for_tenant(None)), session_id=session_id or "default")
+        payload = await _call_route(shield_status, _request_for_tenant(None), session_id=session_id or "default")
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP shield status error")
@@ -312,10 +315,8 @@ async def shield_start_impl(
         from agent_bom.api.routes.proxy import shield_start
 
         bounded_window = max(1.0, min(float(correlation_window), 3600.0))
-        payload = await shield_start(
-            cast(Any, _request_for_tenant(context["tenant_id"])),
-            session_id=session_id or "default",
-            correlation_window=bounded_window,
+        payload = await _call_route(
+            shield_start, _request_for_tenant(context["tenant_id"]), session_id=session_id or "default", correlation_window=bounded_window
         )
         payload["mcp_write_policy"] = {
             "required_role": "admin",
@@ -357,7 +358,7 @@ async def shield_unblock_impl(
     try:
         from agent_bom.api.routes.proxy import shield_unblock
 
-        payload = await shield_unblock(cast(Any, _request_for_tenant(context["tenant_id"])), session_id=session_id or "default")
+        payload = await _call_route(shield_unblock, _request_for_tenant(context["tenant_id"]), session_id=session_id or "default")
         payload["mcp_write_policy"] = {
             "required_role": "admin",
             "required_scope": "shield:write",
@@ -400,7 +401,7 @@ async def shield_break_glass_impl(
 
         request = _request_for_tenant(context["tenant_id"], context["actor"])
         request.state.api_key_role = context["actor_role"]
-        payload = await break_glass(cast(Any, request), session_id=session_id or "default", reason=context["reason"])
+        payload = await _call_route(break_glass, request, session_id=session_id or "default", reason=context["reason"])
         payload["mcp_write_policy"] = {
             "required_role": "admin",
             "required_scope": "shield:write",
@@ -429,7 +430,7 @@ async def gateway_status_impl(
         from agent_bom.api.routes.gateway import gateway_stats
 
         request = _request_for_tenant(tenant_id)
-        payload = await gateway_stats(cast(Any, request))
+        payload = await _call_route(gateway_stats, request)
         if include_activity:
             from agent_bom.api.routes.gateway_feed import gateway_feed
 
@@ -464,8 +465,9 @@ async def audit_query_impl(
 
         bounded_limit = max(1, min(int(limit), 1000))
         bounded_offset = max(0, int(offset))
-        payload = await list_audit_entries(
-            cast(Any, _request_for_tenant(tenant_id)),
+        payload = await _call_route(
+            list_audit_entries,
+            _request_for_tenant(tenant_id),
             action=action.strip() or None,
             resource=resource.strip() or None,
             since=since.strip() or None,
@@ -475,29 +477,6 @@ async def audit_query_impl(
         return _truncate_response(json.dumps(payload, indent=2, default=str))
     except Exception as exc:
         logger.exception("MCP audit query error")
-        return json.dumps({"error": sanitize_error(exc)})
-
-
-async def audit_integrity_impl(
-    *,
-    tenant_id: str = "default",
-    limit: int = 1000,
-    include_runtime: bool = True,
-    _truncate_response,
-) -> str:
-    """Implementation of the audit_integrity tool."""
-    try:
-        from agent_bom.api.routes.enterprise import audit_integrity
-
-        bounded_limit = max(1, min(int(limit), 10_000))
-        payload = await audit_integrity(
-            cast(Any, _request_for_tenant(tenant_id)),
-            limit=bounded_limit,
-            include_runtime=include_runtime,
-        )
-        return _truncate_response(json.dumps(payload, indent=2, default=str))
-    except Exception as exc:
-        logger.exception("MCP audit integrity error")
         return json.dumps({"error": sanitize_error(exc)})
 
 
@@ -544,6 +523,13 @@ def firewall_check_impl(
         return json.dumps({"error": sanitize_error(exc)})
 
 
+def _otel_trace_allowed(otel_trace: str, result: dict) -> bool:
+    if otel_trace and not is_enabled("traces"):
+        result["ml_api_error"] = disabled_message("traces")
+        return False
+    return bool(otel_trace)
+
+
 async def runtime_correlate_impl(
     *,
     config_path: str = "auto",
@@ -554,6 +540,8 @@ async def runtime_correlate_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the runtime_correlate tool."""
+    safe_audit = resolve_tool_path(_safe_path, audit_log, argument="audit_log") if audit_log else None
+    safe_trace = resolve_tool_path(_safe_path, otel_trace, argument="otel_trace") if otel_trace else None
     try:
         # Normalize "auto" -> None so _run_scan_pipeline uses default discovery
         effective_config = None if config_path == "auto" else config_path
@@ -566,9 +554,7 @@ async def runtime_correlate_impl(
             },
         }
 
-        if audit_log:
-            # Validate audit_log path to prevent directory traversal
-            safe_audit = _safe_path(audit_log)
+        if safe_audit is not None:
             from agent_bom.runtime_correlation import correlate as _correlate
 
             corr = _correlate(blast_radii, audit_log_path=str(safe_audit))
@@ -580,12 +566,9 @@ async def runtime_correlate_impl(
             }
 
         # ML API provenance via OTel trace
-        if otel_trace:
-            import json as _json
-
+        if _otel_trace_allowed(otel_trace, result) and safe_trace is not None:
             from agent_bom.otel_ingest import flag_deprecated_models, parse_ml_api_spans
 
-            safe_trace = _safe_path(otel_trace)
             try:
                 from agent_bom.otel_ingest import _MAX_TRACE_FILE_BYTES
 
@@ -596,7 +579,7 @@ async def runtime_correlate_impl(
                         f"OTel trace file too large ({file_size / 1024 / 1024:.1f} MB, max {_MAX_TRACE_FILE_BYTES // 1024 // 1024} MB)"
                     )
                     return _truncate_response(json.dumps(result, indent=2, default=str))
-                trace_data = _json.loads(safe_trace.read_text())
+                trace_data = json.loads(safe_trace.read_text(encoding="utf-8"))
                 ml_calls = parse_ml_api_spans(trace_data)
                 flagged = flag_deprecated_models(ml_calls)
                 result["ml_api_calls"] = [
@@ -639,6 +622,8 @@ async def runtime_correlate_impl(
             result["ml_api_note"] = "Pass otel_trace path to extract ML API provenance from OTel spans."
 
         return _truncate_response(json.dumps(result, indent=2, default=str))
+    except HostLocalForbiddenError:
+        raise
     except Exception as exc:
         logger.exception("Runtime correlation failed")
         return json.dumps({"error": f"Correlation failed: {sanitize_error(exc)}"})
@@ -702,6 +687,7 @@ def where_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the where tool."""
+    ensure_host_local_allowed()
     try:
         import platform
 
@@ -740,14 +726,19 @@ def where_impl(
 def inventory_impl(
     *,
     config_path: str | None = None,
+    _safe_path=None,
     _truncate_response,
 ) -> str:
     """Implementation of the inventory tool."""
+    if config_path:
+        config_path = str(resolve_tool_path(_safe_path or safe_path, config_path, argument="config_path"))
+    else:
+        ensure_host_local_allowed()
     try:
         from agent_bom.canonical_ids import CANONICAL_ID_SCHEMA_VERSION
         from agent_bom.discovery import discover_all
         from agent_bom.models import AIBOMReport
-        from agent_bom.output.json_fmt import _build_ai_bom_entities_snapshot
+        from agent_bom.output.json_inventory import _build_ai_bom_entities_snapshot, inventory_package_row
         from agent_bom.parsers import extract_packages
 
         def _inventory_payload(agents: list[Any], legacy_agents: list[dict[str, Any]], *, status: str | None = None) -> dict[str, Any]:
@@ -755,7 +746,8 @@ def inventory_impl(
             # exact canonical entity snapshot emitted by CLI JSON. MCP clients
             # can join tool -> server -> agent/package without surface-specific
             # identities, including for an empty inventory.
-            entities = _build_ai_bom_entities_snapshot(AIBOMReport(agents=agents))
+            # inventory never looks up vulnerabilities; counts are unknown, not zero.
+            entities = _build_ai_bom_entities_snapshot(AIBOMReport(agents=agents), vulnerabilities_scanned=False)
             payload = {
                 "schema_version": "1.0",
                 "canonical_id_schema_version": CANONICAL_ID_SCHEMA_VERSION,
@@ -767,6 +759,12 @@ def inventory_impl(
                 payload["status"] = status
             return payload
 
+        if config_path and not Path(config_path).expanduser().exists():
+            return mcp_error_json(
+                CODE_VALIDATION_INVALID_PATH,
+                "config_path does not exist; nothing was inventoried.",
+                details={"argument": "config_path"},
+            )
         agents = discover_all(project_dir=config_path)
         if not agents:
             return _truncate_response(json.dumps(_inventory_payload([], [], status="no_agents_found"), indent=2, default=str))
@@ -785,7 +783,7 @@ def inventory_impl(
                         "name": s.name,
                         "command": s.command,
                         "transport": s.transport.value,
-                        "packages": [{"name": p.name, "version": p.version, "ecosystem": p.ecosystem} for p in s.packages],
+                        "packages": [inventory_package_row(p) for p in s.packages],
                     }
                 )
             result.append(
@@ -802,37 +800,6 @@ def inventory_impl(
         return json.dumps({"error": sanitize_error(exc)})
 
 
-def tool_risk_assessment_impl(
-    *,
-    config_path: str | None = None,
-    timeout: float = 10.0,
-    _truncate_response,
-) -> str:
-    """Implementation of the tool_risk_assessment tool."""
-    try:
-        from agent_bom.discovery import discover_all
-        from agent_bom.mcp_introspect import introspect_servers_sync
-
-        agents = discover_all(project_dir=config_path)
-        servers = [s for a in agents for s in a.mcp_servers]
-        if not servers:
-            return json.dumps({"status": "no_servers_found", "servers": []})
-
-        report = introspect_servers_sync(servers, timeout=timeout)
-        results = [r.to_dict(include_runtime_objects=True) for r in report.results]
-        summary = {
-            "total_servers": report.total_servers,
-            "successful": report.successful,
-            "failed": report.failed,
-            "critical_or_high": sum(1 for r in report.results if r.capability_risk_level in ("critical", "high")),
-            "max_capability_risk_score": max((r.capability_risk_score for r in report.results), default=0.0),
-        }
-        return _truncate_response(json.dumps({"summary": summary, "servers": results}, indent=2))
-    except Exception as exc:
-        logger.exception("MCP tool error")
-        return json.dumps({"error": sanitize_error(exc)})
-
-
 def skill_trust_impl(
     *,
     skill_path: str,
@@ -840,14 +807,10 @@ def skill_trust_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the skill_trust tool."""
+    p = resolve_tool_path(_safe_path, skill_path, argument="skill_path")
     try:
         from agent_bom.skills_service import scan_skill_targets
 
-        try:
-            p = _safe_path(skill_path)
-        except ValueError as exc:
-            logger.exception("MCP tool error")
-            return json.dumps({"error": sanitize_error(exc)})
         if not p.is_file():
             return json.dumps({"error": f"File not found: {skill_path}"})
         if p.stat().st_size > _MAX_FILE_SIZE:
@@ -874,14 +837,9 @@ def skill_scan_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the skill_scan tool."""
+    target = resolve_tool_path(_safe_path, path, argument="path")
     try:
         from agent_bom.skills_service import scan_skill_targets
-
-        try:
-            target = _safe_path(path)
-        except ValueError as exc:
-            logger.exception("MCP tool error")
-            return json.dumps({"error": sanitize_error(exc)})
 
         report = scan_skill_targets([target]).to_dict()
         if report["summary"]["files_scanned"] == 0:
@@ -899,14 +857,9 @@ def skill_verify_impl(
     _truncate_response,
 ) -> str:
     """Implementation of the skill_verify tool."""
+    target = resolve_tool_path(_safe_path, path, argument="path")
     try:
         from agent_bom.skills_service import verify_skill_targets
-
-        try:
-            target = _safe_path(path)
-        except ValueError as exc:
-            logger.exception("MCP tool error")
-            return json.dumps({"error": sanitize_error(exc)})
 
         results = verify_skill_targets([target])
         if not results:

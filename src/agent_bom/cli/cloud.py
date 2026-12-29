@@ -16,14 +16,16 @@ import click
 
 from agent_bom import __version__
 from agent_bom.cli._entry import make_entry_point
+from agent_bom.cli._focused_options import verbose_option
 from agent_bom.cli._grouped_help import GroupedGroup
+from agent_bom.cli._param_source import invoke_forwarding
 
 # ── Help categories ──────────────────────────────────────────────────────────
 
 CLOUD_CATEGORIES: OrderedDict[str, list[str]] = OrderedDict(
     [
         ("Cloud Providers", ["scan", "aws", "azure", "gcp"]),
-        ("AI Platforms", ["snowflake", "databricks", "huggingface", "ollama"]),
+        ("AI Platforms", ["snowflake", "databricks", "huggingface", "ollama", "supabase", "vercel"]),
         ("Posture", ["posture", "resilience"]),
     ]
 )
@@ -39,7 +41,9 @@ CLOUD_CATEGORIES: OrderedDict[str, list[str]] = OrderedDict(
 @click.version_option(
     version=__version__,
     prog_name="agent-cloud",
-    message=(f"agent-cloud {__version__}\nPython {sys.version.split()[0]} · {sys.platform}\nPart of: https://github.com/msaad00/agent-bom"),
+    message=(
+        f"agent-cloud {__version__}\nPython {sys.version.split()[0]} · {sys.platform}\nPart of: https://github.com/koda-ai-studio/agent-bom"
+    ),
 )
 def cloud():
     """agent-cloud — Cloud infrastructure scanning for AI workloads.
@@ -59,16 +63,27 @@ def cloud():
       agent-cloud posture                Unified cross-cloud summary
 
     \b
-    Docs: https://github.com/msaad00/agent-bom
+    Docs: https://koda-ai-studio.github.io/agent-bom/
     """
-    pass
+    click.get_current_context().meta["cloud_inventory_providers"] = ()
 
 
 # ── Register cloud provider commands (reuse from _cloud_group.py) ────────────
 
-from agent_bom.cli._cloud_group import aws_cmd, azure_cmd, gcp_cmd, resilience_cmd, scan_cmd  # noqa: E402
+from agent_bom.cli._cloud_group import (  # noqa: E402
+    aws_cmd,
+    azure_cmd,
+    cloud_group,
+    gcp_cmd,
+    resilience_cmd,
+    scan_cmd,
+    supabase_cmd,
+    vercel_cmd,
+)
 
 cloud.add_command(scan_cmd, "scan")
+cloud.add_command(supabase_cmd, "supabase")
+cloud.add_command(vercel_cmd, "vercel")
 cloud.add_command(aws_cmd, "aws")
 cloud.add_command(azure_cmd, "azure")
 cloud.add_command(gcp_cmd, "gcp")
@@ -83,18 +98,23 @@ cloud.add_command(resilience_cmd, "resilience")
 @click.option("--cis", is_flag=True, default=True, help="Run CIS benchmark (default: on)")
 @click.option("--no-cis", is_flag=True, help="Skip CIS benchmark")
 @click.option("--quiet", "-q", is_flag=True)
-def snowflake_cmd(output_format: str, output_path: Optional[str], cis: bool, no_cis: bool, quiet: bool) -> None:
+@verbose_option
+def snowflake_cmd(output_format: str, output_path: Optional[str], cis: bool, no_cis: bool, quiet: bool, verbose: bool) -> None:
     """Scan Snowflake for Cortex Agents, MCP servers, and CIS compliance."""
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         snowflake_flag=True,
         snowflake_cis_benchmark=cis and not no_cis,
         output_format=output_format,
         output=output_path,
         quiet=quiet,
+        verbose=verbose,
     )
 
 
@@ -102,18 +122,23 @@ def snowflake_cmd(output_format: str, output_path: Optional[str], cis: bool, no_
 @click.option("-f", "--format", "output_format", default="console", help="Output format")
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--quiet", "-q", is_flag=True)
-def databricks_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> None:
+@verbose_option
+def databricks_cmd(output_format: str, output_path: Optional[str], quiet: bool, verbose: bool) -> None:
     """Scan Databricks for clusters, libraries, and security best practices."""
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         databricks_flag=True,
         databricks_security=True,
         output_format=output_format,
         output=output_path,
         quiet=quiet,
+        verbose=verbose,
     )
 
 
@@ -122,18 +147,23 @@ def databricks_cmd(output_format: str, output_path: Optional[str], quiet: bool) 
 @click.option("-f", "--format", "output_format", default="console", help="Output format")
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--quiet", "-q", is_flag=True)
-def huggingface_cmd(verify_hashes: bool, output_format: str, output_path: Optional[str], quiet: bool) -> None:
+@verbose_option
+def huggingface_cmd(verify_hashes: bool, output_format: str, output_path: Optional[str], quiet: bool, verbose: bool) -> None:
     """Scan HuggingFace for model provenance, hash verification, and licensing."""
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         hf_flag=True,
         verify_model_hashes=verify_hashes,
         output_format=output_format,
         output=output_path,
         quiet=quiet,
+        verbose=verbose,
     )
 
 
@@ -141,17 +171,22 @@ def huggingface_cmd(verify_hashes: bool, output_format: str, output_path: Option
 @click.option("-f", "--format", "output_format", default="console", help="Output format")
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--quiet", "-q", is_flag=True)
-def ollama_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> None:
+@verbose_option
+def ollama_cmd(output_format: str, output_path: Optional[str], quiet: bool, verbose: bool) -> None:
     """Scan Ollama for local model registry and provenance."""
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         ollama_flag=True,
         output_format=output_format,
         output=output_path,
         quiet=quiet,
+        verbose=verbose,
     )
 
 
@@ -159,7 +194,8 @@ def ollama_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> N
 @click.option("-f", "--format", "output_format", default="console", help="Output format")
 @click.option("-o", "--output", "output_path", help="Output file path")
 @click.option("--quiet", "-q", is_flag=True)
-def posture_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> None:
+@verbose_option
+def posture_cmd(output_format: str, output_path: Optional[str], quiet: bool, verbose: bool) -> None:
     """Unified cross-cloud AI security posture summary.
 
     Auto-detects available cloud credentials and scans all configured providers.
@@ -169,8 +205,11 @@ def posture_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> 
     from agent_bom.cli.agents import scan
 
     ctx = click.get_current_context()
-    ctx.invoke(
+    invoke_forwarding(
+        ctx,
         scan,
+        no_discover=True,
+        no_skill=True,
         aws=bool(shutil.which("aws")),
         azure_flag=bool(shutil.which("az")),
         gcp_flag=bool(shutil.which("gcloud")),
@@ -180,6 +219,7 @@ def posture_cmd(output_format: str, output_path: Optional[str], quiet: bool) -> 
         output_format=output_format,
         output=output_path,
         quiet=quiet,
+        verbose=verbose,
     )
 
 
@@ -188,6 +228,10 @@ cloud.add_command(databricks_cmd, "databricks")
 cloud.add_command(huggingface_cmd, "huggingface")
 cloud.add_command(ollama_cmd, "ollama")
 cloud.add_command(posture_cmd, "posture")
+
+# ``agent-bom cloud`` serves every provider command, not only the standalone ``agent-cloud``.
+for _name, _command in cloud.commands.items():
+    cloud_group.commands.setdefault(_name, _command)
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 

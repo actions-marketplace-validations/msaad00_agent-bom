@@ -29,7 +29,7 @@ defined in `agent_bom.mcp_errors.mcp_error_payload`:
 - `code` — machine-readable identifier; clients pin against this directly.
 - `category` — coarse-grained bucket for catch-all branches; one of
   `auth`, `validation`, `timeout`, `upstream`, `rate_limited`, `not_found`,
-  `unsupported`, `internal`.
+  `unsupported`, `conflict`, `internal`.
 - `message` — operator-readable text, already passed through
   `agent_bom.security.sanitize_error` so it's safe to log.
 - `details` — optional structured context (argument name, retry-after
@@ -41,7 +41,7 @@ defined in `agent_bom.mcp_errors.mcp_error_payload`:
 | Code | Category | When emitted |
 |---|---|---|
 | `AGENTBOM_MCP_VALIDATION_INVALID_ARGUMENT` | validation | Generic bad input where no more specific code fits. |
-| `AGENTBOM_MCP_VALIDATION_INVALID_PATH` | validation | A path argument failed `safe_path` (traversal, oversize, missing). |
+| `AGENTBOM_MCP_VALIDATION_INVALID_PATH` | validation | A path argument failed `safe_path` (traversal, oversize, missing, or outside HOME and `AGENT_BOM_MCP_WORKSPACE_ROOTS`). Every path-taking tool returns it as `isError` text `AGENTBOM_MCP_VALIDATION_INVALID_PATH: <reason> (argument: <name>)`. |
 | `AGENTBOM_MCP_VALIDATION_INVALID_ECOSYSTEM` | validation | Ecosystem not in the supported set. |
 | `AGENTBOM_MCP_VALIDATION_INVALID_VULN_ID` | validation | CVE/GHSA identifier failed format validation. |
 | `AGENTBOM_MCP_VALIDATION_INVALID_IMAGE_REF` | validation | Container image reference failed `validate_image_ref`. |
@@ -58,6 +58,8 @@ defined in `agent_bom.mcp_errors.mcp_error_payload`:
 | `AGENTBOM_MCP_NOT_FOUND_AGENTS` | not_found | No agents discovered in the current scan scope. |
 | `AGENTBOM_MCP_UNSUPPORTED_BACKEND` | unsupported | Tool requires a backend that is not configured (analytics, ClickHouse, etc.). |
 | `AGENTBOM_MCP_UNSUPPORTED_QUERY_TYPE` | unsupported | The supplied `query_type` is not in the allowed enum. |
+| `AGENTBOM_MCP_CONFLICT_STALE_CURSOR` | conflict | The snapshot generation a cursor or `current-estate:` id pinned was replaced or retired (REST `409`); restart from the first page or the current estate. |
+| `AGENTBOM_MCP_CONFLICT_STATE` | conflict | A REST-backed read answered `409`: the addressed resource is in a conflicting state (a stale cursor or retired snapshot generation, or a scan that has not completed). |
 | `AGENTBOM_MCP_INTERNAL_UNEXPECTED` | internal | Unhandled server-side error; treat as a bug. |
 
 ## Client branching pattern
@@ -122,8 +124,10 @@ matrix records what each surface exposes and why.
 
 ### Why the asymmetry is deliberate
 
-agent-bom's MCP server is a **read-only scanner surface** that an LLM can
-invoke on behalf of a user. The API is the **control plane** for the
+agent-bom's MCP server is a **scanner-first surface** that an LLM can
+invoke on behalf of a user. Its few state-changing tools are annotated as
+writes and stay gated as described in
+[SECURITY.md](../SECURITY.md#trust-model-and-permissions). The API is the **control plane** for the
 deployed product. The split is not "MCP is incomplete" — it's intentional
 defense-in-depth so an MCP host compromise cannot mutate enforcement
 state, rotate keys, or ingest false audit entries.

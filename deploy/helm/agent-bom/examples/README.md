@@ -14,13 +14,13 @@ product split.
 | `enterprise-demo` | `eks-mcp-pilot-values.yaml` + `eks-enterprise-demo-overlay.yaml` | Focused pilot plus scheduled AWS estate inventory (IRSA, `AGENT_BOM_AWS_INVENTORY=1`) |
 | `byo-postgres` | `byo-postgres-values.yaml` | Overlay for operator-owned Postgres-compatible databases, including Snowflake Postgres candidates |
 | `production` | `eks-production-values.yaml` | Postgres-backed production EKS rollout with autoscaling, backup, and ExternalSecrets |
-| `keda-autoscaling` | `eks-production-values.yaml` + `eks-keda-values.yaml` + `gateway-upstreams.example.yaml` | Production overlay with KEDA-backed API and gateway autoscaling |
+| `keda-autoscaling` | `eks-production-values.yaml` + `eks-keda-values.yaml` | Production overlay with KEDA-backed control-plane API autoscaling |
 | `eks-vanilla` | `eks-vanilla-values.yaml` | Postgres-backed production EKS rollout with ALB, IRSA, Kubernetes Secrets, and no service mesh / ESO / cert-manager requirement |
 | `mesh-hardening` | `eks-istio-kyverno-values.yaml` | Overlay for Istio mTLS/authz and Kyverno policy-controller packaging |
 | `collector-mtls` | `collector-mtls-values.yaml` | Scanner fleet-sync push with client TLS + delegated control-plane mTLS posture env |
 | `oidc-discovery-shim` | `eks-mcp-pilot-values.yaml` + `gateway-upstreams.example.yaml` + `oidc-discovery-shim-values.yaml` | Gateway-hosted `/.well-known/openid-configuration` for legacy IdPs (MCP OAuth interop) |
 | `snowflake-backend` | `eks-snowflake-values.yaml` | Overlay for Snowflake governance and selected store parity, not a claim of full control-plane replacement |
-| `gateway-runtime` | `eks-mcp-pilot-values.yaml` + `gateway-upstreams.example.yaml` | Focused pilot plus central gateway rendering for shared MCP relay/policy |
+| `gateway-runtime` | `eks-mcp-pilot-values.yaml` + `gateway-upstreams.example.yaml` | Focused pilot plus one PVC-backed gateway writer for shared MCP relay/policy; pre-create the `agent-bom-gateway-audit` claim |
 | `control-plane-identity` | `control-plane-identity-values.yaml` | Keyless control-plane cloud identity (EKS IRSA / EC2-ECS instance role / AKS + GKE workload identity) that assumes read-only connect roles — zero static keys. See `docs/DEPLOY_PLATFORM.md` "Connect your cloud (zero keys)" |
 
 ## Validate the shipped profiles
@@ -115,15 +115,29 @@ Which keys each profile requires, and its first-run login posture:
 |---|---|---|---|
 | `focused-pilot` (`eks-mcp-pilot`) | `agent-bom-control-plane-db` + `agent-bom-control-plane-maintenance` + `agent-bom-control-plane-admin` + `agent-bom-control-plane-auth` | app: `AGENT_BOM_POSTGRES_URL`; maintenance: `AGENT_BOM_POSTGRES_MAINTENANCE_URL`; admin: `ALEMBIC_DATABASE_URL`; auth: browser-session, connections, and API keys | Seeded `AGENT_BOM_API_KEYS` admin key |
 | `eks-vanilla` | same four split Secrets | app: `AGENT_BOM_POSTGRES_URL`; maintenance: `AGENT_BOM_POSTGRES_MAINTENANCE_URL`; admin: `ALEMBIC_DATABASE_URL`; auth: `AGENT_BOM_BROWSER_SESSION_SIGNING_KEY`, `AGENT_BOM_AUDIT_HMAC_KEY`, `AGENT_BOM_CONNECTIONS_KEY`, `AGENT_BOM_API_KEYS` | Seeded `AGENT_BOM_API_KEYS` admin key |
-| `sqlite-pilot` | `agent-bom-control-plane` (demo) | `AGENT_BOM_CONNECTIONS_KEY` only (sqlite, replicas 1) | Anonymous — the profile sets a **visible, demo-only** `AGENT_BOM_ALLOW_UNAUTHENTICATED_API=1` (viewer role). Not for production |
-| `synthetic-enterprise-story` | `agent-bom-control-plane` (demo) | `AGENT_BOM_CONNECTIONS_KEY` only (sqlite, replicas 1) | Anonymous viewer — synthetic fixture only, explicitly labeled, and not for production or live collection |
+| `sqlite-pilot` | `agent-bom-control-plane` (demo) | `AGENT_BOM_CONNECTIONS_KEY`, `AGENT_BOM_API_KEYS` (sqlite, replicas 1) | Seeded `AGENT_BOM_API_KEYS` key. Not for production |
+| `synthetic-enterprise-story` | `agent-bom-control-plane` (demo) | `AGENT_BOM_CONNECTIONS_KEY`, `AGENT_BOM_API_KEYS` (sqlite, replicas 1) | Seeded `AGENT_BOM_API_KEYS` key — synthetic fixture only, explicitly labeled, and not for production or live collection |
 
 Swap `AGENT_BOM_API_KEYS` for the OIDC block
 (`AGENT_BOM_OIDC_ISSUER` / `AGENT_BOM_OIDC_CLIENT_ID` /
-`AGENT_BOM_OIDC_REDIRECT_URI` / `AGENT_BOM_OIDC_CLIENT_SECRET`) on the API env
-when an IdP is available. Session cookies are marked `Secure` automatically on
+`AGENT_BOM_OIDC_REDIRECT_URI` / `AGENT_BOM_OIDC_CLIENT_SECRET_FILE`) on the API
+env when an IdP is available. Set the file variable to a runtime path such as
+`/run/agent-bom/oidc/client_secret`, then mount a dedicated Kubernetes Secret
+at that path with `controlPlane.api.extraVolumes` and `extraVolumeMounts`
+(`readOnly: true`). Do not place the secret value in the env block. Session cookies are marked `Secure` automatically on
 the clustered/production profiles (replicas > 1), so no cookie flag is needed;
 the sqlite demo intentionally leaves it off so login works over plain HTTP.
+
+The shipped `oidc-secret-file-values.yaml` overlay wires the read-only mount.
+Create its referenced Secret from an operator-managed file, then layer the
+overlay on the chosen control-plane profile:
+
+```bash
+kubectl -n agent-bom create secret generic agent-bom-oidc-client \
+  --from-file=client_secret=/secure/path/to/oidc-client-secret
+helm upgrade --install agent-bom ../ \
+  -f eks-mcp-pilot-values.yaml -f oidc-secret-file-values.yaml
+```
 
 ## Operator guidance
 

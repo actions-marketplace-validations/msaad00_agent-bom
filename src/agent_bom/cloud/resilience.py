@@ -38,9 +38,9 @@ _PROFILES: tuple[ProviderResilienceProfile, ...] = (
         pagination="boto3 paginators for list/describe APIs",
         retry_backoff="delegated to botocore retry configuration plus per-call warning capture",
         partial_failure="non-fatal service exceptions are returned as warnings while other providers continue",
-        max_page_safety="SDK paginator exhaustion; synthetic tests cover 10k resources without live credentials",
+        max_page_safety="SDK paginator exhaustion; 10k synthetic provider proof remains outstanding",
         synthetic_scale_target=10_000,
-        status="verified",
+        status="partial",
         evidence=("src/agent_bom/cloud/aws.py", "tests/cloud/test_cloud_resilience.py"),
     ),
     ProviderResilienceProfile(
@@ -95,18 +95,21 @@ _PROFILES: tuple[ProviderResilienceProfile, ...] = (
         partial_failure="unreachable Hub metadata becomes explicit warning/error evidence",
         max_page_safety="metadata fetches are bounded by discovered model set",
         synthetic_scale_target=10_000,
-        status="verified",
+        status="partial",
         evidence=("src/agent_bom/cloud/huggingface.py", "src/agent_bom/model_hash.py"),
     ),
     ProviderResilienceProfile(
         provider="openai",
-        surface="OpenAI assistants, vector stores, model and file inventory",
+        surface=(
+            "OpenAI completed fine-tuning jobs with referenced training-file IDs; "
+            "retired Assistants and Responses inventory are not collected"
+        ),
         pagination="cursor-based pagination via has_more/after loops",
         retry_backoff="OpenAI SDK/client retry behavior plus scanner warnings",
         partial_failure="per-surface failures are warning-bearing partial coverage",
-        max_page_safety="cursor exhaustion with page-loop tests",
+        max_page_safety="bounded 100-page loops; multi-page 10k completeness proof remains outstanding",
         synthetic_scale_target=10_000,
-        status="verified",
+        status="partial",
         evidence=("src/agent_bom/cloud/openai_provider.py", "tests/cloud/test_cloud_resilience.py"),
     ),
     ProviderResilienceProfile(
@@ -126,9 +129,9 @@ _PROFILES: tuple[ProviderResilienceProfile, ...] = (
         pagination="page_token loops for experiments and registered models",
         retry_backoff="MLflow client behavior; scanner returns warning-bearing partial coverage",
         partial_failure="failed experiments/runs keep discovered inventory and add warnings",
-        max_page_safety="page-token exhaustion with contract coverage",
+        max_page_safety="page-token exhaustion; multi-page 10k completeness proof remains outstanding",
         synthetic_scale_target=10_000,
-        status="verified",
+        status="partial",
         evidence=("src/agent_bom/cloud/mlflow_provider.py", "tests/cloud/test_cloud_resilience.py"),
     ),
     ProviderResilienceProfile(
@@ -139,7 +142,7 @@ _PROFILES: tuple[ProviderResilienceProfile, ...] = (
         partial_failure="API failures surface as warnings/errors rather than empty success",
         max_page_safety="cursor exhaustion with explicit token handling",
         synthetic_scale_target=10_000,
-        status="verified",
+        status="partial",
         evidence=("src/agent_bom/cloud/nebius.py", "tests/cloud/test_cloud_resilience.py"),
     ),
     ProviderResilienceProfile(
@@ -163,6 +166,17 @@ _PROFILES: tuple[ProviderResilienceProfile, ...] = (
         synthetic_scale_target=None,
         status="not_applicable",
         evidence=("src/agent_bom/cloud/ollama.py",),
+    ),
+    ProviderResilienceProfile(
+        provider="serving",
+        surface="Operator-named self-hosted model serving endpoints",
+        pagination="not applicable: one bounded model-listing request per endpoint",
+        retry_backoff="no retries; a 5 second timeout reports the endpoint as timed out",
+        partial_failure="denied, timed-out or unavailable endpoints become explicit incomplete warnings with no records",
+        max_page_safety="responses capped at 4 MiB; redirects are not followed",
+        synthetic_scale_target=None,
+        status="not_applicable",
+        evidence=("src/agent_bom/cloud/serving_runtimes.py",),
     ),
     ProviderResilienceProfile(
         provider="lambda",

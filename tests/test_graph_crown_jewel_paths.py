@@ -9,14 +9,16 @@ graph cockpit humans use.
 from __future__ import annotations
 
 from agent_bom.api.routes.graph import _derived_attack_paths, _derived_toxic_combination_paths
+from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
 
 
-def _crown_jewel_graph() -> UnifiedGraph:
+def _crown_jewel_graph(*, evidence_backed: bool = True) -> UnifiedGraph:
     g = UnifiedGraph(scan_id="cj", tenant_id="t")
+    g.analysis_status["attack_path_fusion"] = GraphAnalysisStatus(status=GraphAnalysisState.COMPLETE)
     # An internet-exposed, vulnerable VM that reaches a PCI data store.
     g.add_node(
         UnifiedNode(
@@ -43,8 +45,31 @@ def _crown_jewel_graph() -> UnifiedGraph:
             attributes={"data_sensitivity": "sensitive", "data_regulatory_frameworks": ["PCI-DSS"]},
         )
     )
-    g.add_edge(UnifiedEdge(source="cloud:vm", target="vuln:rce", relationship=RelationshipType.VULNERABLE_TO))
-    g.add_edge(UnifiedEdge(source="cloud:vm", target="ds:pay", relationship=RelationshipType.EXPOSED_TO))
+    edge_evidence = (
+        {
+            "source_scan_id": "cj",
+            "evidence": {"source_kind": "cloud_inventory", "freshness": "fresh"},
+            "provenance": {"source": "test-cloud-inventory"},
+        }
+        if evidence_backed
+        else {}
+    )
+    g.add_edge(
+        UnifiedEdge(
+            source="cloud:vm",
+            target="vuln:rce",
+            relationship=RelationshipType.VULNERABLE_TO,
+            **edge_evidence,
+        )
+    )
+    g.add_edge(
+        UnifiedEdge(
+            source="cloud:vm",
+            target="ds:pay",
+            relationship=RelationshipType.EXPOSED_TO,
+            **edge_evidence,
+        )
+    )
     return g
 
 
@@ -54,7 +79,7 @@ def test_three_factor_resource_is_a_crown_jewel():
     assert paths, "a 3-factor resource must surface a toxic-combination path"
     cj = paths[0]
     assert "Crown jewel" in cj.summary
-    assert "internet-exposed" in cj.summary
+    assert "recorded public exposure" in cj.summary
     assert "exploitable vulnerability" in cj.summary
     assert "PCI-DSS" in cj.summary  # regulation named
     assert cj.composite_risk >= 95
@@ -66,6 +91,17 @@ def test_crown_jewel_ranks_at_top_of_derived_paths():
     assert all_paths
     top = max(all_paths, key=lambda p: p.composite_risk)
     assert "Crown jewel" in top.summary and top.composite_risk >= 95
+    assert top.reachability == "likely"
+    assert all(receipt["complete"] for receipt in top.hop_evidence)
+
+
+def test_structural_crown_jewel_remains_visible_but_is_not_presented_as_confirmed():
+    paths = _derived_attack_paths(_crown_jewel_graph(evidence_backed=False))
+
+    crown_jewel = next(path for path in paths if "Crown jewel" in path.summary)
+    assert crown_jewel.reachability == "unknown"
+    assert crown_jewel.composite_risk >= 95
+    assert "incomplete_hop_evidence" in crown_jewel.reachability_basis
 
 
 def test_single_factor_is_not_a_toxic_combination():
@@ -92,17 +128,42 @@ def test_two_factor_is_a_toxic_combination_not_crown_jewel():
             attributes={"internet_exposed": True},
         )
     )
-    g.add_node(
-        UnifiedNode(
-            id="vuln:x",
-            entity_type=EntityType.VULNERABILITY,
-            label="CVE-X",
-            severity="high",
-            attributes={"reachability": "likely", "reachability_basis": ["dependency_path"]},
-        )
-    )
-    g.add_edge(UnifiedEdge(source="cloud:vm", target="vuln:x", relationship=RelationshipType.VULNERABLE_TO))
+    g.add_node(UnifiedNode(id="ds:pii", entity_type=EntityType.DATA_STORE, label="pii", attributes={"data_sensitivity": "pii"}))
+    g.add_edge(UnifiedEdge(source="cloud:vm", target="ds:pii", relationship=RelationshipType.EXPOSED_TO))
     paths = _derived_toxic_combination_paths(g)
     assert len(paths) == 1
+    assert paths[0].hops == ["cloud:vm", "ds:pii"]
     assert "Toxic combination" in paths[0].summary
     assert 80 <= paths[0].composite_risk < 95
+
+
+def test_open_sensitivity_vocabulary_marks_a_store_as_a_crown_jewel():
+    """``data_sensitivity`` is a label, not a boolean — any verdict counts."""
+    from agent_bom.graph.attack_path_fusion import _is_crown_jewel
+
+    for label in ("sensitive", "review", "restricted", "high", "pii"):
+        node = UnifiedNode(
+            id="ds:x",
+            entity_type=EntityType.DATA_STORE,
+            label="store",
+            attributes={"data_sensitivity": label},
+        )
+        assert _is_crown_jewel(node), label
+
+
+def test_explicit_non_sensitive_verdict_is_not_a_crown_jewel():
+    """A store the classifier sampled and cleared is not sensitive data.
+
+    "none" means sampled-and-clean and "unevaluable" means not sampled; reading
+    either as truthy would make every unclassified data store a crown jewel.
+    """
+    from agent_bom.graph.attack_path_fusion import _is_crown_jewel
+
+    for label in ("", "none", "unevaluable", "unknown", "false", None):
+        node = UnifiedNode(
+            id="ds:x",
+            entity_type=EntityType.DATA_STORE,
+            label="store",
+            attributes={"data_sensitivity": label},
+        )
+        assert not _is_crown_jewel(node), label

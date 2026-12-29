@@ -25,108 +25,18 @@ additive aliases and guidance, not a restructure.
 
 from __future__ import annotations
 
+import contextlib
 import os
-from dataclasses import dataclass
 from typing import Any
 
 import click
 
+from agent_bom.cli._connect_links import detected_login_files, source_link, terraform_command
+from agent_bom.cli._connect_sources import _CONNECT_FIELDS, _CONNECT_SOURCES, _ConnectSource
+
 # ---------------------------------------------------------------------------
 # `connect` — read-only onboarding guidance + credential detection
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _ConnectSource:
-    """Static description of one connectable cloud/source.
-
-    All values are documentation pointers — ``connect`` never mutates anything
-    and never calls a cloud API. ``cred_env_vars`` are the standard provider
-    credential variables we look for to report whether a local scan will have
-    something to read.
-    """
-
-    name: str
-    title: str
-    terraform_module: str
-    provision_path: str
-    cli_hint: str
-    cloudshell_hint: str
-    inventory_env: str
-    inventory_value: str
-    cred_env_vars: tuple[str, ...]
-    scan_command: str
-    role_summary: str
-    audit_trail_note: str = ""
-
-
-# Ordered to match the documented onboarding story (cloud → data platforms).
-_CONNECT_SOURCES: dict[str, _ConnectSource] = {
-    "aws": _ConnectSource(
-        name="aws",
-        title="Amazon Web Services",
-        terraform_module="deploy/terraform/connect-aws",
-        provision_path="scripts/provision/aws_readonly_policy.json",
-        cli_hint="aws iam create-policy/role + SecurityAudit (see scripts/provision/README.md)",
-        cloudshell_hint="Open AWS CloudShell → paste the CLI grant (no local Terraform required)",
-        inventory_env="AGENT_BOM_AWS_INVENTORY",
-        inventory_value="1",
-        cred_env_vars=("AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"),
-        scan_command="agent-bom scan --aws",
-        role_summary="IAM principal with AWS-managed SecurityAudit (+ ViewOnlyAccess). List/Describe/Get only.",
-        audit_trail_note=(
-            "Reuses this SAME SecurityAudit role — no new role. cloudtrail:LookupEvents is "
-            "already granted by the AWS-managed SecurityAudit policy, so enabling it adds zero new permission."
-        ),
-    ),
-    "azure": _ConnectSource(
-        name="azure",
-        title="Microsoft Azure",
-        terraform_module="deploy/terraform/connect-azure",
-        provision_path="scripts/provision/azure_readonly_role.json",
-        cli_hint="az ad sp create-for-rbac --role Reader (see scripts/provision/README.md)",
-        cloudshell_hint="Open Azure Cloud Shell → paste the az grant (no local Terraform required)",
-        inventory_env="AGENT_BOM_AZURE_INVENTORY",
-        inventory_value="1",
-        cred_env_vars=("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID"),
-        scan_command="agent-bom scan --azure",
-        role_summary="Service principal with the built-in Reader role. Read-only; no write/delete grants.",
-        audit_trail_note=(
-            "Reuses this SAME Reader/Security Reader role — no new role. The Activity Log read "
-            "(Microsoft.Insights/eventtypes/values/read) sits inside the existing Reader grant in standard setups."
-        ),
-    ),
-    "gcp": _ConnectSource(
-        name="gcp",
-        title="Google Cloud Platform",
-        terraform_module="deploy/terraform/connect-gcp",
-        provision_path="scripts/provision/gcp_readonly_role.yaml",
-        cli_hint="gcloud iam service-accounts create + roles/viewer (see scripts/provision/README.md)",
-        cloudshell_hint="Open Google Cloud Shell → paste the gcloud grant (no local Terraform required)",
-        inventory_env="AGENT_BOM_GCP_INVENTORY",
-        inventory_value="1",
-        cred_env_vars=("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT"),
-        scan_command="agent-bom scan --gcp",
-        role_summary="Service account with roles/viewer (+ roles/iam.securityReviewer). Read-only.",
-        audit_trail_note=(
-            "Reuses this SAME roles/viewer role — no new role. The audit-log read "
-            "(logging.logEntries.list) sits inside the existing roles/viewer grant in standard setups."
-        ),
-    ),
-    "snowflake": _ConnectSource(
-        name="snowflake",
-        title="Snowflake",
-        terraform_module="deploy/terraform/connect-snowflake",
-        provision_path="scripts/provision/snowflake_readonly.sql",
-        cli_hint="snow sql -f scripts/provision/snowflake_readonly.sql",
-        cloudshell_hint="Snowsight SQL worksheet → paste snowflake_readonly.sql",
-        inventory_env="SNOWFLAKE_ACCOUNT",
-        inventory_value="<your-account-locator>",
-        cred_env_vars=("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PRIVATE_KEY_PATH"),
-        scan_command="agent-bom scan --snowflake",
-        role_summary="Read-only role (warehouse USAGE + governance views). No DML/DDL grants.",
-    ),
-}
 
 
 def _detected_cred_vars(source: _ConnectSource) -> list[str]:
@@ -146,11 +56,17 @@ def _render_connect_guidance(con: object, source: _ConnectSource) -> None:
         "[bold]1. Provision the read-only grant[/bold] [dim]— pick one path based on your rights[/dim]",
         "   [bold]CLI[/bold]",
         f"   [cyan]{source.cli_hint}[/cyan]",
-        f"   [dim]Recipe + policy: {source.provision_path}[/dim]",
+        f"   [dim]Recipe + policy: {source_link(source.provision_path)}[/dim]",
         "   [bold]CloudShell / console[/bold]",
         f"   [cyan]{source.cloudshell_hint}[/cyan]",
-        "   [bold]Terraform[/bold] [dim](when IaC owns apply rights)[/dim]",
-        f"   [cyan]terraform -chdir={source.terraform_module} init && terraform -chdir={source.terraform_module} apply[/cyan]",
+        *(
+            [
+                "   [bold]Terraform[/bold] [dim](when IaC owns apply rights; run in an empty directory)[/dim]",
+                f"   [cyan]{terraform_command(source.terraform_module)}[/cyan]",
+            ]
+            if source.terraform_module
+            else []
+        ),
         "   [dim]Read-only role only — agent-bom never writes to your account.[/dim]",
         "",
         "[bold]2. Opt in to inventory[/bold] [dim](default-off)[/dim]",
@@ -169,12 +85,12 @@ def _render_connect_guidance(con: object, source: _ConnectSource) -> None:
             ]
         )
 
-    detected = _detected_cred_vars(source)
+    detected = _detected_cred_vars(source) + detected_login_files(source.name)
     if detected:
-        body_lines.extend(["", f"[green]Credentials detected:[/green] {', '.join(detected)}"])
+        body_lines.extend(["", f"[green]Credentials detected:[/green] {', '.join(detected)} [dim](not verified)[/dim]"])
     else:
         expected = ", ".join(source.cred_env_vars)
-        body_lines.extend(["", f"[yellow]No credentials detected.[/yellow] Set one of: [dim]{expected}[/dim]"])
+        body_lines.extend(["", f"[yellow]No credentials detected.[/yellow] Log in with the provider CLI or set: [dim]{expected}[/dim]"])
 
     render_connect_card(
         con,  # type: ignore[arg-type]
@@ -247,50 +163,6 @@ def connect_group(ctx: click.Context) -> None:
 # the single write-only secret and are never echoed.
 
 
-@dataclass(frozen=True)
-class _ConnectField:
-    """One provider flag and how it maps onto the canonical connection schema.
-
-    ``kind`` selects the canonical target: ``role_ref`` and ``secret`` set the
-    two required columns, ``secret_file`` reads the secret from a file path,
-    ``regions`` is a repeatable list, and ``auth_param`` writes into the
-    non-secret ``auth_params`` blob under ``auth_key``.
-    """
-
-    flag: str
-    param: str
-    kind: str
-    help: str
-    auth_key: str = ""
-
-
-_CONNECT_FIELDS: dict[str, tuple[_ConnectField, ...]] = {
-    "aws": (
-        _ConnectField("--role-arn", "role_arn", "role_ref", "IAM role ARN to assume, read-only (the connection role_ref)."),
-        _ConnectField("--external-id", "external_id", "secret", "STS ExternalId — write-only secret; never printed or logged."),
-        _ConnectField("--region", "regions", "regions", "Region to scan (repeatable)."),
-    ),
-    "azure": (
-        _ConnectField("--client-id", "client_id", "role_ref", "App/service-principal client id (the connection role_ref)."),
-        _ConnectField("--client-secret", "client_secret", "secret", "Client secret — write-only; never printed or logged."),
-        _ConnectField("--tenant-id", "tenant_id", "auth_param", "Azure AD tenant id.", auth_key="tenant_id"),
-        _ConnectField("--subscription-id", "subscription_id", "auth_param", "Azure subscription id.", auth_key="subscription_id"),
-    ),
-    "gcp": (
-        _ConnectField("--service-account", "service_account", "role_ref", "Service-account email (the connection role_ref)."),
-        _ConnectField("--key-file", "key_file", "secret_file", "Path to the service-account key JSON — write-only; never printed."),
-        _ConnectField("--project", "project", "auth_param", "GCP project id.", auth_key="project_id"),
-    ),
-    "snowflake": (
-        _ConnectField("--account", "account", "role_ref", "Snowflake account or account/user (the connection role_ref)."),
-        _ConnectField("--private-key-file", "private_key_file", "secret_file", "Path to the PEM private key — write-only; never printed."),
-        _ConnectField("--user", "user", "auth_param", "Snowflake user.", auth_key="user"),
-        _ConnectField("--role", "role", "auth_param", "Snowflake role.", auth_key="role"),
-        _ConnectField("--warehouse", "warehouse", "auth_param", "Snowflake warehouse.", auth_key="warehouse"),
-    ),
-}
-
-
 def _connect_options(source: _ConnectSource) -> list[click.Parameter]:
     """Build the Click options for one provider's establish + verify flags."""
     from agent_bom.cloud.onboarding import default_emit_format
@@ -304,28 +176,28 @@ def _connect_options(source: _ConnectSource) -> list[click.Parameter]:
             options.append(click.Option(decls, type=click.Path(exists=True, dir_okay=False), help=field.help))
         else:
             options.append(click.Option(decls, help=field.help))
-    # ── Emit a ready-to-run, read-only deploy artifact (provisioning-time) ──
-    default_fmt = default_emit_format(source.name)
-    options.append(
-        click.Option(
-            ["--emit"],
-            is_flag=False,
-            flag_value=default_fmt,
-            default=None,
-            help=(
-                f"Emit a ready-to-run, read-only deploy artifact ({default_fmt}) that "
-                f"provisions the role/app this connection uses, then exit. Bare --emit "
-                f"uses the default format."
-            ),
+    if source.terraform_module:
+        default_fmt = default_emit_format(source.name)
+        options.append(
+            click.Option(
+                ["--emit"],
+                is_flag=False,
+                flag_value=default_fmt,
+                default=None,
+                help=(
+                    f"Emit a ready-to-run, read-only deploy artifact ({default_fmt}) that "
+                    f"provisions the role/app this connection uses, then exit. Bare --emit "
+                    f"uses the default format."
+                ),
+            )
         )
-    )
-    options.append(
-        click.Option(
-            ["--out"],
-            type=click.Path(dir_okay=False, writable=True),
-            help="Write the emitted artifact to this file (default: stdout).",
+        options.append(
+            click.Option(
+                ["--out"],
+                type=click.Path(dir_okay=False, writable=True),
+                help="Write the emitted artifact to this file (default: stdout).",
+            )
         )
-    )
     # ── Snowflake: read-only role (default) vs Snowpark native-app (SPCS) ──
     if source.name == "snowflake":
         options.append(
@@ -575,38 +447,22 @@ def _control_plane_detail(body: str) -> str:
     return detail[:_MAX_DETAIL_CHARS]
 
 
-def _readonly_probe(provider: str, brokered: object, regions: list[str]) -> str:
-    """Run a trivial, bounded, read-only call against a brokered credential.
+def _readonly_probe(
+    provider: str,
+    brokered: object,
+    regions: list[str],
+    auth_params: dict[str, str],
+) -> str:
+    """Run the shared provider-specific read-capability probe."""
+    from agent_bom.cloud.capability_probe import probe_read_capability
 
-    Proves the read-only credential actually works. Returns a short, non-secret
-    description of what the probe saw (e.g. the AWS account id) — never the
-    connection secret.
-    """
-    if provider == "aws":
-        identity = brokered.client("sts").get_caller_identity()  # type: ignore[attr-defined]
-        account = str(identity.get("Account") or "").strip()
-        return f"AWS account {account}" if account else "AWS caller identity confirmed"
-    if provider == "azure":
-        # Bounded token acquisition against ARM — read-only, no resource calls.
-        brokered.get_token("https://management.azure.com/.default")  # type: ignore[attr-defined]
-        return "Azure Reader credential acquired a management token"
-    if provider == "gcp":
-        import google.auth.transport.requests as _ga_requests
-
-        brokered.refresh(_ga_requests.Request())  # type: ignore[attr-defined]
-        return "GCP read-only service-account credential refreshed"
-    if provider == "snowflake":
-        try:
-            cursor = brokered.cursor()  # type: ignore[attr-defined]
-            cursor.execute("SELECT CURRENT_VERSION()")
-            cursor.fetchone()
-        finally:
-            try:
-                brokered.close()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 - close best-effort
-                pass
-        return "Snowflake read-only key-pair connection opened"
-    return "credential brokered"
+    result = probe_read_capability(
+        provider,
+        brokered,
+        regions=regions,
+        auth_params=auth_params,
+    )
+    return ", ".join(result.capabilities)
 
 
 def _local_verify(
@@ -644,7 +500,7 @@ def _local_verify(
             auth_params=auth_params,
         ) as record:
             brokered = broker_session(record, session_name="agent-bom-cli-verify")
-            detail = _readonly_probe(source.name, brokered, regions)
+            detail = _readonly_probe(source.name, brokered, regions, auth_params)
     except CloudDiscoveryError as exc:
         # Missing SDK extra — the broker's own install hint is already actionable.
         # Escape so the ``[extra]`` in the hint is not swallowed as rich markup.
@@ -693,40 +549,41 @@ def _register_via_server(
 
     from agent_bom.client import AgentBomApiError, AgentBomClient
 
-    client = AgentBomClient(base_url=server, api_key=api_key, tenant_id=tenant or None)
-    try:
-        created = client.create_cloud_connection(
-            provider=source.name,
-            display_name=display_name,
-            role_ref=role_ref,
-            external_id=external_id,
-            regions=regions,
-            auth_params=auth_params,
-            inventory_scope=inventory_scope,
-            scan_mode=scan_mode,
-            auto_scan_on_create=auto_scan_on_create,
-        )
-        connection_id = str(created.get("id") or "")
-        con.print(f"[green]Registered[/green] {source.title} connection [bold]{connection_id}[/bold] on {server}.")  # type: ignore[attr-defined]
-        test = client.test_cloud_connection(connection_id)
-        con.print(f"[green]Test:[/green] read-only broker check -> {test.get('status', 'ok')}.")  # type: ignore[attr-defined]
-        if do_scan:
-            scan = client.scan_cloud_connection(connection_id)
-            con.print(f"[green]Scan:[/green] launched (scan_id {scan.get('scan_id', '?')}).")  # type: ignore[attr-defined]
-    except AgentBomApiError as exc:
-        detail = _control_plane_detail(exc.body)
-        suffix = f" {escape(detail)}" if detail else " Re-run with the control plane's logs available for detail."
-        con.print(f"[red]Control plane rejected the request ({exc.status_code}).[/red]{suffix}")  # type: ignore[attr-defined]
-        code = _EXIT_USAGE if exc.status_code in _USAGE_STATUSES else _EXIT_OPERATIONAL
-        raise click.exceptions.Exit(code) from None
-    except httpx.RequestError as exc:
-        con.print(  # type: ignore[attr-defined]
-            f"[red]Could not reach the agent-bom control plane at {escape(server)}.[/red] "
-            f"Check --server, network reachability, and that the API is running: {escape(type(exc).__name__)}."
-        )
-        raise click.exceptions.Exit(_EXIT_OPERATIONAL) from None
-    finally:
-        client.close()
+    with contextlib.closing(AgentBomClient(base_url=server, api_key=api_key, tenant_id=tenant or None)) as client:
+        try:
+            created = client.create_cloud_connection(
+                provider=source.name,
+                display_name=display_name,
+                role_ref=role_ref,
+                external_id=external_id,
+                regions=regions,
+                auth_params=auth_params,
+                inventory_scope=inventory_scope,
+                scan_mode=scan_mode,
+                auto_scan_on_create=auto_scan_on_create,
+            )
+            connection_id = str(created.get("id") or "")
+            con.print(f"[green]Registered[/green] {source.title} connection [bold]{connection_id}[/bold] on {server}.")  # type: ignore[attr-defined]
+            test = client.test_cloud_connection(connection_id)
+            raw_capabilities = test.get("verified_capabilities", [])
+            capabilities = ", ".join(str(item) for item in raw_capabilities) if isinstance(raw_capabilities, list) else ""
+            detail = f" ({capabilities})" if capabilities else ""
+            con.print(f"[green]Test:[/green] read-only capability probe -> {test.get('capability_probe_status', 'unknown')}{detail}.")  # type: ignore[attr-defined]
+            if do_scan:
+                scan = client.scan_cloud_connection(connection_id)
+                con.print(f"[green]Scan:[/green] launched (scan_id {scan.get('scan_id', '?')}).")  # type: ignore[attr-defined]
+        except AgentBomApiError as exc:
+            detail = _control_plane_detail(exc.body)
+            suffix = f" {escape(detail)}" if detail else " Re-run with the control plane's logs available for detail."
+            con.print(f"[red]Control plane rejected the request ({exc.status_code}).[/red]{suffix}")  # type: ignore[attr-defined]
+            code = _EXIT_USAGE if exc.status_code in _USAGE_STATUSES else _EXIT_OPERATIONAL
+            raise click.exceptions.Exit(code) from None
+        except httpx.RequestError as exc:
+            con.print(  # type: ignore[attr-defined]
+                f"[red]Could not reach the agent-bom control plane at {escape(server)}.[/red] "
+                f"Check --server, network reachability, and that the API is running: {escape(type(exc).__name__)}."
+            )
+            raise click.exceptions.Exit(_EXIT_OPERATIONAL) from None
 
 
 def _make_connect_subcommand(source: _ConnectSource) -> click.Command:
@@ -799,8 +656,8 @@ def _make_connect_subcommand(source: _ConnectSource) -> click.Command:
         params=_connect_options(source),
         help=(
             f"Read-only onboarding for {source.title}.\n\n"
-            f"With no connection flags: prints CLI, CloudShell, and Terraform grant "
-            f"options ({source.terraform_module} / {source.provision_path}), the opt-in "
+            f"With no connection flags: prints the provider setup guidance "
+            f"({source.provision_path}), the inventory "
             f"inventory env var ({source.inventory_env}), and the scan command, then reports "
             f"whether local credentials are detectable.\n\n"
             f"With connection flags (e.g. {_CONNECT_FIELDS[source.name][0].flag} + the write-only "

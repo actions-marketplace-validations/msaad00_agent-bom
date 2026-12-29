@@ -46,6 +46,10 @@ from agent_bom.graph.rollup import (
 )
 from agent_bom.graph.types import EntityType, RelationshipType
 
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
+
 TENANT = "rollup-tenant"
 # The tenant the API middleware establishes for an unauthenticated test request.
 API_TENANT = "default"
@@ -332,7 +336,7 @@ class TestRollupEndpointScopesItsFetch:
 
     def _calls(self, api_store, monkeypatch) -> list[str]:
         seen: list[str] = []
-        for name in ("load_graph", "traverse_subgraph"):
+        for name in ("load_graph", "load_rollup_graph", "traverse_subgraph"):
             original = getattr(type(api_store), name)
 
             def _spy(self, *args, _name=name, _original=original, **kwargs):
@@ -350,26 +354,56 @@ class TestRollupEndpointScopesItsFetch:
         assert calls == ["traverse_subgraph"], calls
 
     def test_the_drill_down_response_is_the_full_materialisation_answer(self, api_store, client):
-        expected = drill_down(_full_materialisation(api_store, API_TENANT), "acct-0")
+        expected = drill_down(_full_materialisation(api_store, API_TENANT), "acct-0", limit=200)
         response = client.get("/v1/graph/rollup", params={"scan_id": SCAN, "node": "acct-0"})
         assert response.status_code == 200, response.text
-        assert response.json() == expected
+        assert response.json() == expected | {
+            "snapshot_generation": api_store.snapshot_identity(tenant_id=API_TENANT, scan_id=SCAN, for_paging=True)[1]
+        }
 
     def test_attack_path_mode_drill_down_is_scoped_too(self, api_store, client, monkeypatch):
         """``node`` wins over ``mode`` in the payload, so it must win in the fetch."""
-        expected = drill_down(_full_materialisation(api_store, API_TENANT), "acct-0")
+        expected = drill_down(_full_materialisation(api_store, API_TENANT), "acct-0", limit=200)
         calls = self._calls(api_store, monkeypatch)
         response = client.get("/v1/graph/rollup", params={"scan_id": SCAN, "node": "acct-0", "mode": "attack_path"})
         assert response.status_code == 200, response.text
         assert calls == ["traverse_subgraph"], calls
-        assert response.json() == expected
+        assert response.json() == expected | {
+            "snapshot_generation": api_store.snapshot_identity(tenant_id=API_TENANT, scan_id=SCAN, for_paging=True)[1]
+        }
 
     def test_the_top_level_rollup_still_loads_the_estate(self, api_store, client, monkeypatch):
         """No ``node``: the roll-up aggregates the whole estate and must fetch it."""
         calls = self._calls(api_store, monkeypatch)
         response = client.get("/v1/graph/rollup", params={"scan_id": SCAN})
         assert response.status_code == 200, response.text
-        assert calls == ["load_graph"], calls
+        assert calls == ["load_rollup_graph"], calls
+
+    def test_attack_path_mode_keeps_evidence_load(self, api_store, client, monkeypatch):
+        calls = self._calls(api_store, monkeypatch)
+        response = client.get("/v1/graph/rollup", params={"scan_id": SCAN, "mode": "attack_path"})
+        assert response.status_code == 200, response.text
+        assert calls == ["load_graph"]
+
+    def test_top_level_projection_matches_full_payload(self, api_store, client):
+        from agent_bom.graph.rollup import rollup_view
+
+        expected = rollup_view(_full_materialisation(api_store, API_TENANT), limit=200)
+        response = client.get("/v1/graph/rollup", params={"scan_id": SCAN})
+        assert response.status_code == 200, response.text
+        assert response.json() == expected | {
+            "snapshot_generation": api_store.snapshot_identity(tenant_id=API_TENANT, scan_id=SCAN, for_paging=True)[1]
+        }
+
+    def test_backend_without_projection_keeps_full_load(self, api_store, client, monkeypatch):
+        monkeypatch.setattr(type(api_store), "load_rollup_graph", None)
+        response = client.get("/v1/graph/rollup", params={"scan_id": SCAN})
+        assert response.status_code == 200, response.text
+        from agent_bom.graph.rollup import rollup_view
+
+        assert response.json() == rollup_view(_full_materialisation(api_store, API_TENANT), limit=200) | {
+            "snapshot_generation": api_store.snapshot_identity(tenant_id=API_TENANT, scan_id=SCAN, for_paging=True)[1]
+        }
 
 
 class TestPartialBackendsKeepTheirAnswer:
@@ -456,4 +490,5 @@ class TestTraversalEdgeLookupIsSargable:
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(graph_edges)")}
         finally:
             conn.close()
-        assert {"idx_ge_tenant_scan_source", "idx_ge_tenant_scan_target"} <= indexes, indexes
+        assert {"idx_ge_adjacency_out", "idx_ge_adjacency_in"} <= indexes, indexes
+        assert not {"idx_ge_tenant_scan", "idx_ge_tenant_scan_source", "idx_ge_tenant_scan_target"} & indexes, indexes

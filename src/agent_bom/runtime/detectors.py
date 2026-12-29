@@ -11,16 +11,15 @@ Pluggable detectors that analyze MCP JSON-RPC traffic in real-time:
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from pathlib import Path
 
+from agent_bom.runtime.cross_agent import CrossAgentCorrelator as CrossAgentCorrelator
+from agent_bom.runtime.drift_baseline import ToolFingerprints, baseline_path, definition_drift_details, persist_baseline, restore_baseline
 from agent_bom.runtime.patterns import (
     CREDENTIAL_PATTERNS,
     DANGEROUS_ARG_PATTERNS,
@@ -39,6 +38,7 @@ from agent_bom.runtime.patterns import (
 from agent_bom.runtime.patterns import (
     PII_PATTERNS as _PII_PATTERNS,
 )
+from agent_bom.runtime.pii_numbers import pii_matches, redact_pii_matches
 from agent_bom.security import sanitize_sensitive_payload, sanitize_text
 
 
@@ -59,9 +59,11 @@ class Alert:
     message: str
     details: dict = field(default_factory=dict)
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # Set only when enforcement acted on this detection: "blocked" or "stripped".
+    action: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        record = {
             "type": "runtime_alert",
             "ts": self.timestamp,
             "detector": sanitize_text(self.detector, max_len=100),
@@ -69,6 +71,9 @@ class Alert:
             "message": sanitize_text(self.message, max_len=500),
             "details": sanitize_sensitive_payload(self.details),
         }
+        if self.action:
+            record["action"] = self.action
+        return record
 
 
 # ─── Detector Telemetry ───────────────────────────────────────────────────
@@ -113,6 +118,7 @@ class DetectorMetrics:
 
 # Global metrics registry — one entry per detector name
 _DETECTOR_METRICS: dict[str, DetectorMetrics] = {}
+__all__ = ["CrossAgentCorrelator"]  # fmt: skip
 
 
 def get_detector_metrics(detector_name: str) -> DetectorMetrics:
@@ -166,66 +172,45 @@ def is_detector_enabled(detector_name: str) -> bool:
 
 
 class ToolDriftDetector:
-    """Detect new tools appearing after initial tools/list (rug pull detection).
+    """Detect changed tool names and definitions after initial tools/list.
 
     Compares the initial tools/list snapshot against subsequent ones.
     New tools that weren't in the initial set trigger HIGH alerts.
-    Persists baseline to disk so it survives engine restarts.
+    Persists only an explicitly identified server's baseline across restarts.
+    Unidentified sessions keep their baseline in memory.
     """
 
-    def __init__(self, *, restore: bool = False) -> None:
+    def __init__(self, *, restore: bool = False, server_id: str | None = None) -> None:
         self._baseline: set[str] | None = None
+        self._definitions: ToolFingerprints | None = None
+        self._path = baseline_path(server_id)
         if restore:
-            self._restore_baseline()
-
-    @staticmethod
-    def _baseline_path() -> Path:
-        state_dir = Path(os.environ.get("AGENT_BOM_STATE_DIR", Path.home() / ".agent-bom"))
-        state_dir.mkdir(parents=True, exist_ok=True)
-        return state_dir / "drift_baseline.json"
-
-    def _persist_baseline(self) -> None:
-        try:
-            path = self._baseline_path()
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(sorted(self._baseline or [])))
-            tmp.replace(path)
-        except OSError:
-            pass
-
-    def _restore_baseline(self) -> None:
-        try:
-            path = self._baseline_path()
-            if path.exists():
-                tools = json.loads(path.read_text())
-                if isinstance(tools, list):
-                    self._baseline = set(tools)
-        except (OSError, json.JSONDecodeError):
-            pass
+            self._baseline = restore_baseline(self._path)
 
     def set_baseline(self, tools: list[str]) -> None:
         """Set the initial tool baseline from the first tools/list response."""
         self._baseline = set(tools)
-        self._persist_baseline()
+        persist_baseline(self._path, self._baseline)
 
-    def check(self, current_tools: list[str]) -> list[Alert]:
-        """Compare current tools against baseline. Returns alerts for new tools."""
+    def check(self, current_tools: list[str], *, complete: bool = True, fingerprints: ToolFingerprints | None = None) -> list[Alert]:
+        """Compare against baseline; an incomplete catalog never sets the baseline nor reports removals."""
+        definition_alerts = self._check_definitions(fingerprints, complete)
         if self._baseline is None:
-            self.set_baseline(current_tools)
+            if complete:
+                self.set_baseline(current_tools)
             return []
 
-        current = set(current_tools)
-        new_tools = current - self._baseline
-        removed_tools = self._baseline - current
+        new_tools = set(current_tools) - self._baseline
+        removed_tools = self._baseline - set(current_tools) if complete else set()
 
-        alerts: list[Alert] = []
+        alerts: list[Alert] = definition_alerts
         if new_tools:
             alerts.append(
                 Alert(
                     detector="tool_drift",
                     severity=AlertSeverity.HIGH,
                     message=f"New tools detected after startup: {', '.join(sorted(new_tools))}",
-                    details={"new_tools": sorted(new_tools), "baseline_count": len(self._baseline)},
+                    details={"new_tools": sorted(new_tools), "baseline_count": len(self._baseline), "catalog_complete": complete},
                 )
             )
         if removed_tools:
@@ -238,6 +223,21 @@ class ToolDriftDetector:
                 )
             )
         return alerts
+
+    def _check_definitions(self, fingerprints: ToolFingerprints | None, complete: bool) -> list[Alert]:
+        if self._definitions is None or fingerprints is None:
+            if complete and fingerprints is not None:
+                self._definitions = {name: dict(fields) for name, fields in fingerprints.items()}
+            return []
+        return [
+            Alert(
+                detector="tool_drift",
+                severity=AlertSeverity.HIGH,
+                message="Tool definitions changed after startup",
+                details={**details, "catalog_complete": complete},
+            )
+            for details in definition_drift_details(self._definitions, fingerprints)
+        ]
 
     @property
     def baseline(self) -> set[str] | None:
@@ -339,7 +339,7 @@ class CredentialLeakDetector:
                 )
         # PII detection
         for pii_name, pattern in _PII_PATTERNS:
-            matches = pattern.findall(response_text)
+            matches = pii_matches(pii_name, pattern, response_text)
             if matches:
                 alerts.append(
                     Alert(
@@ -366,7 +366,7 @@ class CredentialLeakDetector:
         for cred_name, pattern in CREDENTIAL_PATTERNS:
             result = pattern.sub(f"[REDACTED:{cred_name}]", result)
         for pii_name, pattern in _PII_PATTERNS:
-            result = pattern.sub(f"[REDACTED:{pii_name}]", result)
+            result = redact_pii_matches(pii_name, pattern, result, f"[REDACTED:{pii_name}]")
         return result
 
 
@@ -771,116 +771,3 @@ class VectorDBInjectionDetector:
                 alerts.append(alert)
 
         return alerts
-
-
-# ─── Cross-Agent Correlator ──────────────────────────────────────────────────
-
-
-class CrossAgentCorrelator:
-    """Detect suspicious patterns across multiple agent sessions.
-
-    Maintains per-agent tool call history and detects lateral movement
-    when multiple agents converge on the same sensitive tools within a
-    short time window — a strong signal of coordinated compromise or
-    credential-sharing between agents.
-    """
-
-    def __init__(self) -> None:
-        self._agent_calls: dict[str, list[dict]] = {}  # agent_id -> recent calls
-        self._baselines: dict[str, dict] = {}  # agent_id -> tool frequency baseline
-        self._max_history = 1000
-
-    def record_call(self, agent_id: str, tool_name: str, timestamp: float) -> None:
-        """Record a tool call for cross-agent analysis."""
-        if agent_id not in self._agent_calls:
-            self._agent_calls[agent_id] = []
-        self._agent_calls[agent_id].append(
-            {
-                "tool": tool_name,
-                "timestamp": timestamp,
-            }
-        )
-        # Trim history to bounded size to prevent unbounded memory growth
-        if len(self._agent_calls[agent_id]) > self._max_history:
-            self._agent_calls[agent_id] = self._agent_calls[agent_id][-self._max_history :]
-
-    def detect_lateral_movement(self) -> list[dict]:
-        """Detect when multiple agents access the same sensitive tools in sequence.
-
-        Flags tools used by 3 or more distinct agents within a 5-minute window.
-        This pattern indicates lateral movement, credential sharing, or a
-        coordinated attack across agent sessions.
-
-        Returns:
-            List of alert dicts with type ``cross_agent_tool_convergence``.
-        """
-        alerts: list[dict] = []
-        recent_window = time.time() - 300  # 5-minute window
-
-        # Collect which agents used each tool in the window
-        tool_agents: dict[str, list[str]] = {}
-        for agent_id, calls in self._agent_calls.items():
-            for call in calls:
-                if call["timestamp"] > recent_window:
-                    tool = call["tool"]
-                    if tool not in tool_agents:
-                        tool_agents[tool] = []
-                    if agent_id not in tool_agents[tool]:
-                        tool_agents[tool].append(agent_id)
-
-        # Flag tools used by 3+ different agents in the window
-        for tool, agents in tool_agents.items():
-            if len(agents) >= 3:
-                alerts.append(
-                    {
-                        "type": "cross_agent_tool_convergence",
-                        "tool": tool,
-                        "agents": agents,
-                        "severity": "high",
-                        "message": (
-                            f"Tool '{tool}' used by {len(agents)} agents in 5-minute window — "
-                            "possible lateral movement or coordinated access"
-                        ),
-                    }
-                )
-
-        return alerts
-
-    def compute_baseline(self, agent_id: str) -> dict:
-        """Compute tool frequency baseline for anomaly detection.
-
-        Returns a dict mapping tool name to its relative frequency (0.0–1.0)
-        in the agent's historical call log.
-        """
-        calls = self._agent_calls.get(agent_id, [])
-        freq: dict[str, int] = {}
-        for call in calls:
-            freq[call["tool"]] = freq.get(call["tool"], 0) + 1
-        total = sum(freq.values()) or 1
-        return {tool: count / total for tool, count in freq.items()}
-
-    def update_baseline(self, agent_id: str) -> None:
-        """Compute and store the tool frequency baseline for an agent.
-
-        Should be called periodically (e.g. after every N calls) to keep
-        the baseline current without paying compute cost on every call.
-        """
-        self._baselines[agent_id] = self.compute_baseline(agent_id)
-
-    def detect_anomaly(self, agent_id: str, tool_name: str) -> bool:
-        """Check if a tool call is anomalous based on historical baseline.
-
-        Returns True when the tool has never been seen in the stored baseline,
-        which indicates either a new capability being exercised or an agent
-        behaving outside its normal operational envelope.
-
-        The baseline must be stored via ``update_baseline()`` before this
-        method will return meaningful results.  Returns False (not anomalous)
-        when no baseline exists for the agent.
-        """
-        baseline = self._baselines.get(agent_id)
-        if not baseline:
-            return False
-        expected_freq = baseline.get(tool_name, 0.0)
-        # Tool never seen in baseline = anomalous
-        return expected_freq == 0.0

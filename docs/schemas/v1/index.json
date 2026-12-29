@@ -12,6 +12,16 @@
       "schema": "AIProvenance.json"
     },
     {
+      "doc": "Typed identity/count boundary; other manifest sections remain additive.",
+      "name": "AgentBomManifestResponse",
+      "schema": "AgentBomManifestResponse.json"
+    },
+    {
+      "doc": "Identified server entity with preserved observation membership.",
+      "name": "AgentBomManifestServerResponse",
+      "schema": "AgentBomManifestServerResponse.json"
+    },
+    {
       "doc": "",
       "name": "AnalyticsHealth",
       "schema": "AnalyticsHealth.json"
@@ -62,6 +72,11 @@
       "schema": "ComplianceThreatModel.json"
     },
     {
+      "doc": "Signed assignment for one external producer in an immutable cohort.",
+      "name": "CorrelationCohortChildReceipt",
+      "schema": "CorrelationCohortChildReceipt.json"
+    },
+    {
       "doc": "",
       "name": "CreateKeyRequest",
       "schema": "CreateKeyRequest.json"
@@ -97,7 +112,12 @@
       "schema": "EvaluateRequest.json"
     },
     {
-      "doc": "",
+      "doc": "Public contract for explicit collection and analysis completeness.",
+      "name": "EvidenceCompletenessLedger",
+      "schema": "EvidenceCompletenessLedger.json"
+    },
+    {
+      "doc": "A vulnerability exception (``vuln_id`` + ``package_name``) or an IaC exception (``iac_rule_id`` + path/resource).",
       "name": "ExceptionRequest",
       "schema": "ExceptionRequest.json"
     },
@@ -140,6 +160,21 @@
       "doc": "",
       "name": "HealthResponse",
       "schema": "HealthResponse.json"
+    },
+    {
+      "doc": "Public shape for evidence-backed cross-provider identity/resource joins.",
+      "name": "IdentityResourceJoinContract",
+      "schema": "IdentityResourceJoinContract.json"
+    },
+    {
+      "doc": "One package occurrence in the scanned estate; empty IDs are unknown.",
+      "name": "InventoryPackageResponse",
+      "schema": "InventoryPackageResponse.json"
+    },
+    {
+      "doc": "",
+      "name": "InventoryResponse",
+      "schema": "InventoryResponse.json"
     },
     {
       "doc": "Body for POST /v1/auth/invitations \u2014 admin provisions a NEW tenant.",
@@ -202,7 +237,7 @@
       "schema": "ReportJob.json"
     },
     {
-      "doc": "Request body for ``POST /v1/reports``.",
+      "doc": "Public findings report request schema.",
       "name": "ReportJobRequest",
       "schema": "ReportJobRequest.json"
     },
@@ -257,9 +292,24 @@
       "schema": "ScheduleCreate.json"
     },
     {
+      "doc": "Public contract keeping security dimensions and evidence independent.",
+      "name": "SecurityDimensions",
+      "schema": "SecurityDimensions.json"
+    },
+    {
       "doc": "Trigger one cross-cloud (Azure/GCP) agentless disk side-scan (#4158 Wave 2).",
       "name": "SideScanTriggerRequest",
       "schema": "SideScanTriggerRequest.json"
+    },
+    {
+      "doc": "Exact registered sources to scan and correlate as one immutable cohort.",
+      "name": "SourceCohortRunRequest",
+      "schema": "SourceCohortRunRequest.json"
+    },
+    {
+      "doc": "",
+      "name": "SourceCohortRunResponse",
+      "schema": "SourceCohortRunResponse.json"
     },
     {
       "doc": "",

@@ -59,6 +59,7 @@ def _restore_runtime_modules():
 
 
 def _clear_rate_limit_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_BOM_API_HOST", raising=False)
     monkeypatch.delenv("AGENT_BOM_RATE_LIMIT_KEY", raising=False)
     monkeypatch.delenv("AGENT_BOM_AUDIT_HMAC_KEY", raising=False)
     monkeypatch.delenv("AGENT_BOM_RATE_LIMIT_KEY_LAST_ROTATED", raising=False)
@@ -99,7 +100,6 @@ def _clear_rate_limit_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _reload_config() -> None:
-    import importlib
 
     import agent_bom.config as _cfg
 
@@ -264,7 +264,9 @@ def test_auth_policy_surface_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     assert body["proxy_control_plane_mtls"]["mtls_mode"] == "none"
     assert body["proxy_control_plane_mtls"]["status"] == "disabled"
     assert body["proxy_control_plane_mtls"]["app_native_mtls"]["complete"] is False
-    assert body["proxy_control_plane_mtls"]["direct_listener"]["status"] == "ok"
+    assert body["proxy_control_plane_mtls"]["direct_listener"]["status"] == "unknown"
+    assert body["proxy_control_plane_mtls"]["direct_listener"]["host"] == "unknown"
+    assert body["proxy_control_plane_mtls"]["direct_listener"]["loopback"] is False
     assert body["security_headers"]["hsts"]["preload"] is False
     assert body["security_headers"]["hsts"]["header"] == "max-age=31536000; includeSubDomains"
     assert body["security_headers"]["csp"]["dashboard"]["mode"] in {"inline_compat", "hash_manifest"}
@@ -399,6 +401,7 @@ def test_proxy_control_plane_mtls_posture_requires_delegated_evidence(monkeypatc
 
 def test_proxy_control_plane_mtls_posture_reports_ok_when_delegated_and_attested(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_rate_limit_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BOM_API_HOST", "0.0.0.0")
     monkeypatch.setenv("AGENT_BOM_PROXY_CONTROL_PLANE_MTLS_MODE", "delegated")
     monkeypatch.setenv("AGENT_BOM_PROXY_CONTROL_PLANE_MTLS_PROVIDER", "istio")
     monkeypatch.setenv("AGENT_BOM_PROXY_CONTROL_PLANE_MTLS_CLIENT_CA_REF", "secret/agent-bom/proxy-client-ca")
@@ -656,7 +659,9 @@ def test_auth_secret_rotation_plan_is_non_secret_and_actionable(monkeypatch: pyt
 
 def test_auth_secret_rotation_plan_supports_vault_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_rate_limit_env(monkeypatch)
+    monkeypatch.setattr(app, "middleware_stack", None)
     monkeypatch.setattr("agent_bom.api.middleware.clustered_control_plane_required", lambda: False)
+    monkeypatch.setattr("agent_bom.api.middleware_limits.clustered_control_plane_required", lambda: False)
     monkeypatch.setenv("AGENT_BOM_BROWSER_SESSION_SIGNING_KEY", "browser-secret")
     monkeypatch.setenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", "2")
     monkeypatch.setenv("AGENT_BOM_SECRET_PROVIDER", "hashicorp_vault")
@@ -674,7 +679,9 @@ def test_auth_secret_rotation_plan_supports_vault_adapter(monkeypatch: pytest.Mo
 
 def test_auth_secret_rotation_plan_supports_kubernetes_secret_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_rate_limit_env(monkeypatch)
+    monkeypatch.setattr(app, "middleware_stack", None)
     monkeypatch.setattr("agent_bom.api.middleware.clustered_control_plane_required", lambda: False)
+    monkeypatch.setattr("agent_bom.api.middleware_limits.clustered_control_plane_required", lambda: False)
     monkeypatch.setenv("AGENT_BOM_CONTROL_PLANE_REPLICAS", "2")
     monkeypatch.setenv("AGENT_BOM_SECRET_PROVIDER", "kubernetes_secret")
 
@@ -985,7 +992,7 @@ def test_readyz_red_when_postgres_unreachable(monkeypatch) -> None:
 
 def test_readyz_red_when_shared_auth_schema_is_unavailable(monkeypatch) -> None:
     monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://stub")
-    monkeypatch.setattr("agent_bom.api.postgres_common._get_pool", lambda: _HealthyReadinessPool())
+    monkeypatch.setattr("agent_bom.api.postgres_common._get_pool", _HealthyReadinessPool)
     monkeypatch.setattr("agent_bom.api.shared_auth_state.PostgresAuthState._ensure_schema", lambda _self: False)
     from agent_bom.api.readiness import evaluate_control_plane_readiness
     from agent_bom.api.shared_auth_state import reset_auth_state_for_tests
@@ -997,3 +1004,17 @@ def test_readyz_red_when_shared_auth_schema_is_unavailable(monkeypatch) -> None:
         reset_auth_state_for_tests()
     assert not status.ready
     assert status.reason == "shared_auth_state_unavailable"
+
+
+@pytest.mark.parametrize("listener_host", ["127.0.0.1", "0.0.0.0"])
+@pytest.mark.parametrize("configured_environment", [None, "192.0.2.1"])
+def test_auth_policy_uses_actual_configured_listener(monkeypatch, listener_host, configured_environment):
+    _clear_rate_limit_env(monkeypatch)
+    if configured_environment is not None:
+        monkeypatch.setenv("AGENT_BOM_API_HOST", configured_environment)
+    _server_mod.configure_api(api_key="listener-policy-test-key", allow_unauthenticated=False, listener_host=listener_host)
+    response = TestClient(app, base_url="http://127.0.0.1:8422").get("/v1/auth/policy", headers={"X-API-Key": "listener-policy-test-key"})
+    assert response.status_code == 200
+    direct = response.json()["proxy_control_plane_mtls"]["direct_listener"]
+    assert direct["host"] == listener_host
+    assert direct["loopback"] is (listener_host == "127.0.0.1")

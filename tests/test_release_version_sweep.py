@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "check_release_consistency.py"
 BUMP = ROOT / "scripts" / "bump-version.py"
@@ -67,6 +69,14 @@ class TestTheSweepIsStructural:
     def test_compose_profiles_are_covered_by_a_glob(self):
         globs = [glob for glob, _p, _l in crc.VERSION_SWEEP]
         assert any("docker-compose" in glob for glob in globs)
+
+    def test_pull_only_image_pins_are_swept_against_the_published_release(self):
+        """The pilot compose and k8s manifests pull from Docker Hub, so they must name a published tag."""
+        problems = crc.sweep_version_drift(_release_version(), published="0.0.1")
+        flagged = " ".join(problems)
+        assert "deploy/docker-compose.pilot.yml" in flagged
+        assert "deploy/k8s/daemonset.yaml" in flagged
+        assert "deploy/docker-compose.fullstack.yml" not in flagged, "source-built compose must track the source version"
 
     def test_sdk_packages_are_covered_by_a_glob(self):
         globs = [glob for glob, _p, _l in crc.VERSION_SWEEP]
@@ -137,3 +147,17 @@ class TestIndependentVersionsAreDeclared:
         monkeypatch.setattr(crc, "INDEPENDENTLY_VERSIONED", {})
         problems = crc.sweep_version_drift(_release_version())
         assert any("sdks/typescript" in problem for problem in problems)
+
+
+def test_openclaw_release_checker_accepts_only_published_install_pins(tmp_path, monkeypatch):
+    skill = tmp_path / "integrations/openclaw/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("version: 0.111.0\ndocker: ghcr.io/koda-ai-studio/agent-bom:0.110.0\n`agent-bom verify agent-bom@0.110.0`\n")
+    monkeypatch.setattr(crc, "ROOT", tmp_path)
+    crc._assert_openclaw_versions("0.111.0", "0.110.0")
+    for old, new in (("agent-bom:0.110.0", "agent-bom:0.111.0"), ("agent-bom@0.110.0", "agent-bom@0.111.0")):
+        prepared = skill.read_text()
+        skill.write_text(prepared.replace(old, new))
+        with pytest.raises(SystemExit):
+            crc._assert_openclaw_versions("0.111.0", "0.110.0")
+        skill.write_text(prepared)

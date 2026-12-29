@@ -8,6 +8,8 @@ describe("CoverageCockpit", () => {
   it("renders deployment, accounts, and scans pillars with enterprise-console coverage copy", async () => {
     vi.spyOn(api, "listCloudConnections").mockResolvedValue({
       schema_version: "cloud.connections.v1",
+      connections_scheduler_enabled: false,
+      workload_auth_modes: {},
       tenant_id: "default",
       count: 1,
       connections: [
@@ -18,6 +20,7 @@ describe("CoverageCockpit", () => {
           display_name: "Prod AWS",
           role_ref: "arn:aws:iam::123:role/read",
           has_external_id: true,
+          credential_present: true,
           regions: ["us-east-1"],
           status: "active",
           status_detail: "",
@@ -27,6 +30,8 @@ describe("CoverageCockpit", () => {
           last_event_at: null,
           last_scan_id: "scan-1",
           scan_interval_minutes: 1440,
+          capability_probe_status: "verified",
+          verified_capabilities: ["bedrock:list-agents"],
         },
       ],
     });
@@ -53,8 +58,8 @@ describe("CoverageCockpit", () => {
     );
 
     expect(screen.getByRole("heading", { name: "Onboard & coverage" })).toBeInTheDocument();
-    expect(screen.getByText(/Deployment is your control plane/i)).toBeInTheDocument();
-    expect(screen.getByText("Deployment")).toBeInTheDocument();
+    expect(screen.getByText(/Evidence sources show where inventory was collected/i)).toBeInTheDocument();
+    expect(screen.getByText("Evidence sources")).toBeInTheDocument();
     expect(screen.getByText("Cloud accounts")).toBeInTheDocument();
     expect(screen.getByText("Scans")).toBeInTheDocument();
     await waitFor(() => {
@@ -62,4 +67,20 @@ describe("CoverageCockpit", () => {
     });
     expect(screen.getByRole("link", { name: /Scan account/i })).toHaveAttribute("href", "/scan?connection=conn-1");
   });
+});
+
+it("keeps an unavailable account collection distinct from an empty estate", async () => {
+  vi.spyOn(api, "listCloudConnections").mockRejectedValue(new Error("unavailable"));
+  render(<CoverageCockpit counts={null} scanCount={null} latestScanLabel={null} />);
+  await waitFor(() => expect(screen.getByText("Account coverage unavailable")).toBeInTheDocument());
+  expect(screen.queryByText(/0 connected/)).not.toBeInTheDocument();
+  expect(screen.queryByText("No accounts connected")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Review connections" })).toHaveAttribute("href", "/connections");
+});
+
+
+it("does not infer hosting or local collection from missing evidence", () => {
+  render(<CoverageCockpit counts={null} scanCount={null} latestScanLabel={null} connections={[]} />);
+  expect(screen.getByText("Not observed")).toBeVisible();
+  expect(screen.queryByText(/Local control plane|Self-hosted on this host|Hybrid —/)).not.toBeInTheDocument();
 });

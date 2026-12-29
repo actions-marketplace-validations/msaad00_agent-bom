@@ -1,4 +1,4 @@
-.PHONY: help install test lint lint-ruff lint-mypy format format-check preflight preflight-fix docker-build docker-run scan clean build-ui release-build publish-test publish analytics dev check-dupes clean-dupes secrets platform-up fullstack-up
+.PHONY: help plugin-submission-check install test lint lint-ruff lint-mypy format format-check preflight preflight-fix ci-local ci-smoke docker-build docker-run scan clean build-ui release-build publish-test publish analytics dev check-dupes clean-dupes secrets platform-up fullstack-up
 
 help:  ## Show this help message
 	@echo 'Usage: make [target]'
@@ -26,14 +26,14 @@ _dev-ui:
 	@cd ui && npm run dev 2>&1
 
 test:  ## Run unit tests
-	pytest tests/ -v --cov=agent_bom
+	pytest tests/ -v --cov=agent_bom --cov-fail-under=75
 
 # Every Python directory that ships or gates a release. `scripts/` was outside
 # this set, so a dead local in `generate_doc_architecture_svgs.py` sat on main
 # unnoticed — release gates, drift checks and the SVG generators all live there.
 # CI's Ruff step calls `lint-ruff` rather than repeating the paths, so the two
 # cannot disagree about what gets linted.
-LINT_PATHS := src/ tests/ scripts/ fuzz/
+LINT_PATHS := src/ tests/ scripts/ .clusterfuzzlite/fuzz/
 
 lint-ruff:  ## Ruff over every linted path
 	ruff check $(LINT_PATHS)
@@ -50,30 +50,59 @@ format-check:  ## Fail if anything is unformatted (what CI runs)
 	ruff format --check $(LINT_PATHS)
 
 preflight:  ## Run the drift gates that CI's "Version Alignment" job runs — do this before pushing a PR
+	@echo "→ architecture boundaries and complexity ratchet"; python scripts/check_architecture.py
+	@echo "→ line ceiling (files/functions)";      python scripts/check_line_ceiling.py
 	@echo "→ OpenAPI artifacts (docs/openapi/)";   python scripts/export_openapi.py --check
+	@echo "→ UI API schema source receipt";       python scripts/check_api_schema_source.py
 	@echo "→ v1 schemas (docs/schemas/v1/)";        python scripts/generate_v1_schemas.py --check
+	@echo "→ per-agent BOM schema";                python scripts/generate_agent_bom_schema.py --check
+	@echo "→ ATLAS dashboard labels";              python scripts/generate_atlas_labels.py --check
+	@echo "→ Postgres migration contracts";         python -m pytest tests/test_postgres_migrations.py tests/test_postgres_schema_authority.py tests/test_upgrade_migration_guide.py -q
+	@echo "→ tenant-owned route contracts";        python -m pytest tests/api/test_http_tenant_isolation_by_id.py -q
 	@echo "→ agent capability manifest";             python scripts/generate_agent_capability_manifest.py --check
+	@echo "→ documented surface counts";            python scripts/check-counts.py
 	@echo "→ product surface contract";             python scripts/check_product_surface_contract.py
 	@echo "→ graph proof fixtures";                 python scripts/check_graph_epic_proof.py
+	@echo "→ reference evidence lab";               python scripts/generate_reference_evidence_lab.py --check
 	@echo "→ enterprise demo surfaces";             python scripts/check_enterprise_demo_surfaces.py
 	@echo "→ release/README consistency";           python scripts/check_release_consistency.py
 	@echo "→ release evidence matrix";              python scripts/check_release_evidence_matrix.py
 	@echo "→ published counts vs shipped build";    python scripts/check_published_counts.py
 	@echo "→ CI pipefail policy";                   python scripts/check_ci_pipefail.py
+	@echo "→ default MCP argument inventory";       python scripts/generate_mcp_profile_catalog.py --check
 	@echo "→ product metrics snapshot";             python scripts/product_metrics_snapshot.py --check
+	@echo "→ vendor coverage matrix";               python scripts/generate_vendor_coverage.py --check
+	@echo "→ banner + integration tables";          python scripts/render_social_preview_svg.py --check
 	@echo "→ CVE matching accuracy";                python scripts/cve_matching_accuracy.py --check
+	@echo "→ skill audit accuracy";                 python scripts/skill_audit_accuracy.py --check
+	python scripts/build_claude_directory.py --check
 	@echo "→ env-var reference";                    python scripts/generate_env_var_reference.py --check
+	@echo "→ experimental-feature reference";       python scripts/generate_experimental_docs.py --check
 	@echo "→ SDK patterns.json";                    python sdks/shared/generate-patterns.py --check
 	@echo "→ documentation SVGs";                    python scripts/generate_doc_architecture_svgs.py --check
 	@echo "→ blast-radius SVGs";                     python scripts/generate_blast_radius_svgs.py --check
 	@echo "✓ preflight passed — CI's Version Alignment gate will be green (run 'make lint' separately for ruff/mypy)"
 
+ci-local:  ## Run every gating CI job locally, step for step from ci.yml (lint, security, version-check, ui, 4 test shards)
+	uv run --no-sync python scripts/ci_local.py
+
+ci-smoke:  ## Fast pre-push tier: CI's lint, version-check and changed-domain smoke jobs
+	uv run --no-sync python scripts/ci_local.py --jobs lint,version-check,test-smoke
+
 preflight-fix:  ## Regenerate every drift artifact so you never push stale OpenAPI/schemas/patterns; then review + commit
 	python scripts/export_openapi.py
+	cd ui && npm run codegen:api-schema
 	python scripts/generate_v1_schemas.py
+	python scripts/generate_agent_bom_schema.py
+	python scripts/generate_atlas_labels.py
 	python scripts/generate_env_var_reference.py
+	python scripts/generate_experimental_docs.py
 	python sdks/shared/generate-patterns.py
 	python scripts/product_metrics_snapshot.py --write
+	python scripts/generate_agent_capability_manifest.py --write
+	python scripts/generate_vendor_coverage.py --write
+	python scripts/generate_mcp_profile_catalog.py
+	python scripts/generate_reference_evidence_lab.py
 	@echo "✓ regenerated — run 'git status', review, and commit the artifacts"
 
 docker-build:  ## Build Docker image
@@ -95,20 +124,14 @@ e2e-test:  ## Run end-to-end tests
 	chmod +x test_e2e.sh
 	./test_e2e.sh
 
-docker-compose-up:  ## Start Docker Compose services
-	docker-compose -f deploy/docker-compose.yml up -d
-
-docker-compose-down:  ## Stop Docker Compose services
-	docker-compose -f deploy/docker-compose.yml down -v
-
 secrets:  ## Generate the mounted Docker secret files (idempotent; run before platform/fullstack up)
 	python scripts/deploy/hosted_poc_preflight.py --write-secret --skip-compose
 
 platform-up: secrets  ## Bring up the production-shaped platform stack (generates secrets first)
-	docker compose -f deploy/docker-compose.platform.yml up --build -d
+	AGENT_BOM_SECRETS_GID=$$(id -g) docker compose -f deploy/docker-compose.platform.yml up --build -d
 
 fullstack-up: secrets  ## Bring up the dev full-stack (API + UI + Postgres); generates secrets first
-	docker compose -f deploy/docker-compose.fullstack.yml up --build -d
+	AGENT_BOM_SECRETS_GID=$$(id -g) docker compose -f deploy/docker-compose.fullstack.yml up --build -d
 
 build-ui:  ## Build Next.js dashboard and bundle into package
 	bash scripts/build-ui.sh
@@ -191,12 +214,16 @@ analytics:  ## Show adoption metrics (PyPI downloads, GitHub traffic, stars)
 		|| echo "  (pypistats rate-limited)"
 	@echo ""
 	@echo "=== GitHub traffic (last 14 days) ==="
-	@gh api /repos/msaad00/agent-bom/traffic/views 2>/dev/null \
+	@gh api /repos/koda-ai-studio/agent-bom/traffic/views 2>/dev/null \
 		| python3 -c "import json,sys; d=json.load(sys.stdin); print(f\"  Views:  {d['count']:>8,}  unique: {d['uniques']:,}\")" \
 		|| echo "  (requires repo write access)"
-	@gh api /repos/msaad00/agent-bom/traffic/clones 2>/dev/null \
+	@gh api /repos/koda-ai-studio/agent-bom/traffic/clones 2>/dev/null \
 		| python3 -c "import json,sys; d=json.load(sys.stdin); print(f\"  Clones: {d['count']:>8,}  unique: {d['uniques']:,}\")" \
 		|| true
 	@echo ""
 	@echo "=== GitHub stars & forks ==="
-	@gh api /repos/msaad00/agent-bom --jq '"  Stars: " + (.stargazers_count|tostring) + "   Forks: " + (.forks_count|tostring)' 2>/dev/null || true
+	@gh api /repos/koda-ai-studio/agent-bom --jq '"  Stars: " + (.stargazers_count|tostring) + "   Forks: " + (.forks_count|tostring)' 2>/dev/null || true
+
+plugin-submission-check:  ## Stop a plugin directory submission that would ship stale pins or draft legal pages
+	python scripts/check_plugin_submission_ready.py
+	python scripts/build_claude_directory.py --check

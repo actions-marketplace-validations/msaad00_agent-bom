@@ -2,19 +2,40 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import inspect
 import logging
 import os
+import shutil
+import sqlite3
 import sys
 import tempfile
 import types
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+# Seeded demo-estate clients: per-test ``demo_estate_client`` and per-module
+# ``shared_demo_estate_client`` for read-only suites.
+pytest_plugins = [
+    "tests._ci_selection",
+    "tests._demo_estate_fixtures",
+    "tests._registry_isolation",
+    "tests._tenant_env_isolation",
+    "tests._vuln_db_isolation",
+]
+
 os.environ.setdefault("AGENT_BOM_ALLOW_UNAUTHENTICATED_API", "1")
 os.environ.setdefault("AGENT_BOM_NO_AUTH_ROLE", "admin")
+
+# Graph fixtures carry fixed calendar dates. Under the 180-day default retention a
+# snapshot dated 2026-06-01 drops out of history reads on 2026-11-28, so suites
+# start failing as the calendar advances. Keep fixture history readable for the
+# session; retention tests remove this and exercise the real default.
+os.environ.setdefault("AGENT_BOM_GRAPH_RETENTION_DAYS", "36500")
 
 # Force a wide, deterministic console width. Under pytest-xdist there is no TTY,
 # so Rich defaults to 80 cols and wraps long output (e.g. file paths) across
@@ -28,10 +49,151 @@ os.environ.setdefault("COLUMNS", "200")
 # CRITICAL state to the real home dir, and a later ProtectionEngine.start() on
 # the same xdist worker restores it — leaking "critical" into unrelated shield
 # tests. Each worker process gets its own dir, so workers never collide.
-os.environ.setdefault(
-    "AGENT_BOM_STATE_DIR",
-    tempfile.mkdtemp(prefix="agent-bom-test-state-"),
+#
+# The suite must never read or write the real home either: several stores
+# default to ``Path.home()`` paths, and module-level path constants are computed
+# at import time. Point HOME at a throwaway per-process dir BEFORE any agent_bom
+# import, and force (not setdefault) the state dir so a developer's exported
+# AGENT_BOM_STATE_DIR / store paths can never be the suite's write target.
+_TEST_HOME = str(Path(tempfile.mkdtemp(prefix="agent-bom-test-home-")).resolve())
+_TEST_STATE_DIR = str(Path(tempfile.mkdtemp(prefix="agent-bom-test-state-")).resolve())
+
+
+def _remove_test_dirs() -> None:
+    # Each worker's state dir reaches ~2 GB; leaving them behind fills the disk.
+    for path in (_TEST_HOME, _TEST_STATE_DIR):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_remove_test_dirs)
+os.environ["HOME"] = _TEST_HOME
+os.environ["AGENT_BOM_STATE_DIR"] = _TEST_STATE_DIR
+# The suite's state dir doubles as the pinned demo data dir, so demo-estate
+# tests run "isolated" without ever resolving a product directory.
+os.environ["AGENT_BOM_DEMO_STATE_DIR"] = _TEST_STATE_DIR
+_REAL_STORE_PATH_ENVS = (
+    "AGENT_BOM_DB",
+    "AGENT_BOM_GRAPH_DB",
+    "AGENT_BOM_LOCAL_ANALYTICS_DB",
+    "AGENT_BOM_SCAN_CACHE",
+    "AGENT_BOM_DELIVERY_DB",
+    "AGENT_BOM_POSTURE_WEBHOOK_OUTBOX_DB",
+    "AGENT_BOM_ADOPTION_EVENTS_DB",
+    "AGENT_BOM_SIDE_SCAN_STATE_DB",
+    "AGENT_BOM_REPORT_ARTIFACT_DIR",
+    "AGENT_BOM_MITRE_CATALOG_PATH",
+    "AGENT_BOM_ATLAS_CATALOG_PATH",
+    "AGENT_BOM_DEMO_ESTATE",
 )
+for _var in _REAL_STORE_PATH_ENVS:
+    os.environ.pop(_var, None)
+# Commits made by tests need an identity; the throwaway HOME has no config.
+for _var, _value in (
+    ("GIT_AUTHOR_NAME", "agent-bom tests"),
+    ("GIT_AUTHOR_EMAIL", "tests@example.invalid"),
+    ("GIT_COMMITTER_NAME", "agent-bom tests"),
+    ("GIT_COMMITTER_EMAIL", "tests@example.invalid"),
+):
+    os.environ.setdefault(_var, _value)
+
+
+_ISOLATED_ENV = {
+    "HOME": _TEST_HOME,
+    "AGENT_BOM_STATE_DIR": _TEST_STATE_DIR,
+    "AGENT_BOM_DEMO_STATE_DIR": _TEST_STATE_DIR,
+}
+
+
+_TEMP_ROOTS = tuple({Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()})
+
+
+def _is_temporary_path(value: str | None) -> bool:
+    if not value:
+        return False
+    resolved = Path(value).expanduser().resolve()
+    return any(resolved.is_relative_to(root) for root in _TEMP_ROOTS)
+
+
+def _pin_isolated_env() -> None:
+    # A broader-scoped fixture may already point these at its own temp dir;
+    # keep that. Anything missing or non-temporary is re-pinned.
+    for name, value in _ISOLATED_ENV.items():
+        if not _is_temporary_path(os.environ.get(name)):
+            os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _reset_current_graph_prewarm():
+    """An app started by an earlier test can leave the warm-up `running`, holding readiness for 120 s."""
+    prewarm = sys.modules.get("agent_bom.api.current_graph_prewarm")
+    if prewarm is not None:
+        prewarm.reset_current_graph_prewarm()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _clear_egress_resolution_cache():
+    """A resolver stub in one test must not answer for the same host in the next."""
+    resolution = sys.modules.get("agent_bom.core.egress_resolution")
+    if resolution is not None:
+        resolution.clear_resolution_cache()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _drain_auth_failure_receipts():
+    """Receipts are written after the response; none may land in the next test's audit store."""
+    yield
+    receipts = sys.modules.get("agent_bom.api.auth_failure_receipts")
+    if receipts is not None:
+        receipts.RECEIPTS.flush(timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home_and_state_dir():
+    """Guarantee HOME and the data dirs are temporary around every test.
+
+    A test that deletes them or points them at a non-temporary path is reset
+    before the next test, so no test can resolve the real home through a
+    leaked environment. Restores by hand rather than via ``monkeypatch`` for
+    the teardown-ordering reason given in ``_no_vuln_db_download``.
+    """
+    _pin_isolated_env()
+    try:
+        yield
+    finally:
+        _pin_isolated_env()
+
+
+_CONNECTIONS_KEY_ENVS = (
+    "AGENT_BOM_CONNECTIONS_KEY",
+    "AGENT_BOM_CONNECTIONS_KEY_FILE",
+    "AGENT_BOM_CONNECTIONS_KEY_PROVIDER",
+    "AGENT_BOM_CONNECTIONS_KEY_REF",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_connections_key_env():
+    """Put the at-rest key settings back after every test.
+
+    Booting ``serve`` on loopback seeds a local key and writes
+    ``AGENT_BOM_CONNECTIONS_KEY_FILE`` straight into ``os.environ``; without
+    this, every later test on the worker would seal secrets with it.
+    """
+    before = {name: os.environ.get(name) for name in _CONNECTIONS_KEY_ENVS}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    # A test's monkeypatch can restore the environment before this teardown
+    # while leaving resolved key material cached. Always reset that cache.
+    crypto = sys.modules.get("agent_bom.api.connection_crypto")
+    if crypto is not None:
+        crypto.reset_key_cache()
+
 
 # The control-plane lifecycle stores (agent identity, JIT grants, runtime
 # session/event) are durable-by-default in production: without config they now
@@ -42,43 +204,78 @@ os.environ.setdefault(
 # default and the SQLite/Postgres tiers are exercised directly by the stores'
 # own tests, which construct the backends explicitly. Production never sets this.
 os.environ.setdefault("AGENT_BOM_EPHEMERAL_STORE", "1")
+os.environ.setdefault("AGENT_BOM_DEMO_STORY_PREWARM", "0")
+# Write-time posture precompute runs on a background thread; tests that count
+# read-time computations opt in explicitly.
+os.environ.setdefault("AGENT_BOM_POSTURE_PRECOMPUTE", "0")
+# The post-seed/post-push exec-read warm-up is a background thread too; its own tests opt in.
+os.environ.setdefault("AGENT_BOM_EXEC_PREWARM", "0")
+# The start-up current-graph prewarm reads jobs on a background thread after the lifespan
+# starts; tests that count store reads would see it. Its own tests opt in.
+os.environ.setdefault("AGENT_BOM_CURRENT_GRAPH_PREWARM", "0")
+# Admitted pushes and current-estate rebuilds ingest in spawned child interpreters when the
+# stores are a shared SQLite file. Each child imports the whole API, and a pool lives until its
+# test worker exits, so the suite keeps them in process; tests/api/test_push_ingest_process.py
+# (and any test that clears this) exercises the child path.
+os.environ.setdefault("AGENT_BOM_PUSH_INGEST_ISOLATION", "thread")
+# A plain scan joins the CISA KEV catalog; keep the suite hermetic by reading
+# only local caches (the isolated state dir has none, so KEV reads "unknown").
+os.environ.setdefault("AGENT_BOM_KEV_DEFAULT_JOIN", "cache")
+# The same for the EPSS join a plain scan runs.
+os.environ.setdefault("AGENT_BOM_EPSS_DEFAULT_JOIN", "cache")
+# Fixture scan reports carry fixed historical timestamps; the 90-day whole-run
+# age cap on the local analytics mirror would silently drop them on write.
+# Tests of the cap itself set the variable explicitly.
+os.environ.setdefault("AGENT_BOM_ANALYTICS_MAX_RUN_AGE_DAYS", "0")
+# Every graph producer must satisfy the relationship contract under test;
+# production defaults to warn and records counts in analysis_status. A module
+# opts out with ``pytest.mark.graph_contract("warn")`` (see pytest_runtest_setup).
+os.environ.setdefault("AGENT_BOM_GRAPH_CONTRACT", "strict")
+
+
+# Captured when this conftest is imported, before any fixture of any scope runs.
+_AGENT_BOM_LOGGING_BASELINE = (
+    logging.getLogger("agent_bom").level,
+    tuple(logging.getLogger("agent_bom").handlers),
+    logging.getLogger("agent_bom").propagate,
+    logging.getLogger().level,
+)
+
+
+def _apply_agent_bom_logging_baseline() -> None:
+    level, handlers, propagate, root_level = _AGENT_BOM_LOGGING_BASELINE
+    logger = logging.getLogger("agent_bom")
+    logger.setLevel(level)
+    logger.handlers = list(handlers)
+    logger.propagate = propagate
+    logging.getLogger().setLevel(root_level)
 
 
 @pytest.fixture(autouse=True)
 def _restore_agent_bom_logging():
-    """Undo any global logging reconfiguration a test leaves behind.
+    """Run every test against the session's original ``agent_bom`` logging.
 
     ``setup_logging`` mutates the process-global ``agent_bom`` logger: it sets
-    the level and replaces the handler list. ``monkeypatch.setenv`` restores
-    ``AGENT_BOM_LOG_LEVEL`` but cannot restore the logger, so one test calling
-    ``setup_logging(level="ERROR")`` silently raises the level for every test
-    that runs after it in the same process.
+    the level and replaces the handler list. ``agent-bom scan --quiet`` calls
+    ``setup_logging(level="ERROR")``, so any CLI scan raises the level for
+    every later test in the same process, and ``caplog`` then sees no
+    ``agent_bom.*`` warnings (the record is dropped at the logger's own level).
 
-    Anything later asserting on a warning through ``caplog`` then fails: the
-    record is dropped at the logger's own level before any handler sees it, and
-    the assertion reads as "the warning was never emitted". With
-    ``pytest-randomly`` shuffling order on every run, whether a given test lands
-    after the polluter changes run to run — which is what made this look like
-    flaky CI rather than order dependence. Reproduced deterministically by
-    running a ``setup_logging(level="ERROR")`` test immediately before
-    ``test_unreadable_database_does_not_masquerade_as_a_clean_scan``.
-
-    Restoring here fixes the whole class at once rather than hardening each
-    assertion against a polluter it cannot see.
+    The baseline is the state at conftest import, not a snapshot taken when
+    each test starts: module- and session-scoped fixtures run before this
+    function-scoped fixture, so a module fixture that runs a quiet CLI scan
+    (``tests/graph/test_occurrence_applicability.py``,
+    ``tests/test_output_render_characterization.py``) would otherwise become
+    the "saved" state and be re-applied after every later test on the worker.
+    Reproduced with ``pytest -p no:randomly -n 0
+    tests/graph/test_occurrence_applicability.py
+    tests/test_gcp_inventory_characterization.py``.
     """
-    logger = logging.getLogger("agent_bom")
-    saved_level = logger.level
-    saved_handlers = list(logger.handlers)
-    saved_propagate = logger.propagate
-    root = logging.getLogger()
-    saved_root_level = root.level
+    _apply_agent_bom_logging_baseline()
     try:
         yield
     finally:
-        logger.setLevel(saved_level)
-        logger.handlers = saved_handlers
-        logger.propagate = saved_propagate
-        root.setLevel(saved_root_level)
+        _apply_agent_bom_logging_baseline()
 
 
 @pytest.fixture(autouse=True)
@@ -119,17 +316,72 @@ def _no_vuln_db_download(request):
         db_sync.sync_db = original
 
 
-def _reset_runtime_state() -> None:
-    # Remove the kill-switch state file between tests so a blocked/CRITICAL
-    # state from one test never restores into the next on the same worker.
-    try:
-        from pathlib import Path
+@pytest.fixture(autouse=True)
+def _no_pypi_resolution():
+    """Keep unlocked-Python resolution off the network.
 
+    An online scan of a project with no lockfile and no virtualenv resolves its
+    declared ranges against PyPI. In the suite every such lookup fails as if the
+    registry were unreachable (a named coverage gap); tests that exercise the
+    resolver patch ``fetch_pypi_json`` with an in-memory index. Restored by hand
+    for the same fixture-ordering reason as ``_no_vuln_db_download``.
+    """
+    from agent_bom.parsers import pypi_resolution
+
+    def _unreachable(url: str):
+        raise pypi_resolution.PyPIUnavailableError("network disabled in the test suite")
+
+    original = pypi_resolution.fetch_pypi_json
+    pypi_resolution.fetch_pypi_json = _unreachable
+    try:
+        yield
+    finally:
+        pypi_resolution.fetch_pypi_json = original
+
+
+@pytest.fixture(autouse=True)
+def _no_live_registry_pulls():
+    """Keep daemonless image pulls off the network.
+
+    ``scan_image`` tries the image's registry before the Docker daemon. In the
+    suite every registry request fails as if the registry were unreachable, so
+    daemon-path tests keep exercising the daemon; registry tests swap in the
+    in-memory registry from ``tests/_oci_registry_fake.py``.
+    """
+    import httpx
+
+    from agent_bom.oci_registry import client as registry_client
+
+    def _unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network disabled in the test suite", request=request)
+
+    original = registry_client._default_transport
+    registry_client._default_transport = lambda: httpx.MockTransport(_unreachable)
+    try:
+        yield
+    finally:
+        registry_client._default_transport = original
+
+
+def _reset_runtime_state() -> None:
+    # Keep both throttling and the caller's latest result local to each test.
+    mcp_server = sys.modules.get("agent_bom.mcp_server")
+    if mcp_server is not None:
+        mcp_server._caller_rate_windows.clear()
+
+    # Only the worker's private database, never an environment-supplied path.
+    # A separate MCP server or reloaded module can write through a different
+    # store. Preserve the schema for every instance that has cached readiness.
+    path = Path(_TEST_STATE_DIR) / "mcp-scan-results.db"
+    if path.is_file() and not path.is_symlink():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("DELETE FROM mcp_scan_results")
+    try:
         state_dir = Path(os.environ["AGENT_BOM_STATE_DIR"])
         (state_dir / "killswitch.json").unlink(missing_ok=True)
         (state_dir / "killswitch.tmp").unlink(missing_ok=True)
     except Exception:
-        pass
+        pass  # best-effort cleanup of per-test runtime state files
 
 
 def _reset_enrichment_posture_state() -> None:
@@ -145,7 +397,16 @@ def _reset_enrichment_posture_state() -> None:
 
         reset_enrichment_posture_for_tests()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
+    # A scan that reaches the live CISA KEV / EPSS / NVD feeds caches them in
+    # memory and under the per-process state dir for 24h; every later offline
+    # scan on the worker would join that catalog instead of its own fixtures.
+    try:
+        from tests.enrichment_cache_reset import reset_enrichment_caches
+
+        reset_enrichment_caches()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_scan_warning_state() -> None:
@@ -154,12 +415,15 @@ def _reset_scan_warning_state() -> None:
     # offline_ecosystem_gap dict (no "reason") that makes a later assertion on
     # consume_coverage_warnings()[0]["reason"] raise KeyError. Drain both
     # channels between tests.
+    # Scan-performance counters (e.g. unfixed OS findings suppressed) feed the
+    # zero-findings verdict, so a prior scan's count must not leak either.
     try:
-        from agent_bom.scanners.state import reset_scan_warnings
+        from agent_bom.scanners.state import reset_scan_performance, reset_scan_warnings
 
         reset_scan_warnings()
+        reset_scan_performance()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_resolver_state() -> None:
@@ -176,7 +440,7 @@ def _reset_resolver_state() -> None:
         resolver._NPM_RATE_LIMIT_HITS = 0
         resolver.reset_performance_stats()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_registry_state() -> None:
@@ -185,14 +449,14 @@ def _reset_registry_state() -> None:
 
         reset_registry_cache_for_tests()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     try:
-        import agent_bom.parsers as parsers
+        from agent_bom import parsers as parsers
 
         parsers._registry_cache = None
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     # Cloud provider entry-point registry is process-global. A test that
     # registers a fake entry-point provider (and toggles entrypoints_enabled)
@@ -203,7 +467,7 @@ def _reset_registry_state() -> None:
 
         cloud_registry._reset_provider_registry_for_tests()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_identity_cache_state() -> None:
@@ -217,7 +481,7 @@ def _reset_identity_cache_state() -> None:
         with agent_identity._jwks_lock:
             agent_identity._jwks_cache.clear()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _sync_test_auth_config_from_env() -> None:
@@ -234,16 +498,30 @@ def _sync_test_auth_config_from_env() -> None:
         role = (os.environ.get("AGENT_BOM_NO_AUTH_ROLE") or "admin").strip()
         config.NO_AUTH_ROLE = role
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_api_runtime_state() -> None:
+    # Drop the preceding HTTP app's source blocks and thresholds before
+    # rebuilding middleware. WebSocket handshakes share its policy lazily.
+    policy = sys.modules.get("agent_bom.api.auth_failure_policy")
+    if policy is not None:
+        with policy._active_policy_lock:
+            policy._active_policy = None
+
     try:
         from agent_bom.api.stores import set_scim_store
 
         set_scim_store(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    try:
+        from agent_bom.api.finding_reachability import clear_reachability_index_cache
+
+        clear_reachability_index_cache()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     # Read-path count caches are process-global and TTL'd, so a count captured
     # against one test's store would otherwise be served to the next test on the
@@ -255,7 +533,49 @@ def _reset_api_runtime_state() -> None:
         job_status_count_cache.reset()
         reset_findings_count_cache()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    # Adaptive backpressure controllers are process-global: slow reads in one
+    # test can open a path's cooldown and turn the next test's first request
+    # into a 429 on the same worker.
+    try:
+        from agent_bom.backpressure import reset_backpressure_for_tests
+
+        reset_backpressure_for_tests()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    try:
+        from agent_bom.api.routes.graph_routes import path_count
+
+        path_count.clear()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    try:
+        from agent_bom.api.read_cache import clear_read_cache
+
+        clear_read_cache()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    # Sidebar responses include agent IDs derived from the current test's
+    # discovery inputs. Keeping them across tests makes detail reads resolve
+    # another app's IDs against newly reset stores and return spurious 404s.
+    try:
+        from agent_bom.api.routes.discovery import _clear_agents_response_cache_for_tests
+
+        _clear_agents_response_cache_for_tests()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    # Request activity from one test must not defer the next test's background work.
+    try:
+        from agent_bom.api import foreground_activity
+
+        foreground_activity.reset()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     # The API key store and the "env keys already seeded" flag are
     # process-global. A test that seeds API keys (or configures auth) would
@@ -272,7 +592,7 @@ def _reset_api_runtime_state() -> None:
         api_server._api_key = None
         api_server.set_dev_api_key(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     _sync_test_auth_config_from_env()
 
@@ -297,7 +617,7 @@ def _reset_api_runtime_state() -> None:
 
         app.dependency_overrides.clear()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
     # The in-memory scan-job hot cache (_jobs) is process-global. list_jobs()
     # consults it directly even when the store is mocked, so a job left behind
@@ -312,7 +632,19 @@ def _reset_api_runtime_state() -> None:
             api_stores._jobs.clear()
             api_stores._job_locks.clear()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+    # Local dispatch claims live until the submitted Future completes. Tests
+    # commonly replace the submitter with a synchronous recorder, so no Future
+    # callback exists to release those claims. Clear the process-local registry
+    # with its production lock between tests; real workers release in the done
+    # callback or on submission failure.
+    try:
+        from agent_bom.api import scan_queue
+
+        scan_queue.reset_local_dispatches_for_tests()
+    except Exception:
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _drain_scan_executor() -> None:
@@ -331,7 +663,56 @@ def _drain_scan_executor() -> None:
 
         pipeline.shutdown_scan_executor(wait=True, cancel_futures=True)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
+
+
+# Drains return as soon as the work is idle; the bound only stops a hung reader, and a loaded
+# shared runner can take well over ten seconds to finish a warm-up queued by the test before.
+_DRAIN_SECONDS = 60
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _posture_precompute_starts_at_once():
+    """In process the precompute waits for requests to pause; teardown drains it, so every test would wait that pause."""
+    from agent_bom.api import posture_counts_cache
+
+    posture_counts_cache.PRECOMPUTE_QUIET_SECONDS = 0.0
+    yield
+
+
+def _drain_graph_warmups() -> None:
+    # A scan commit queues background readers that resolve the active stores.
+    # Finish them before restoring those stores: otherwise an earlier test's
+    # warm-up can read the next test's graph and alter its cache/load counts.
+    for name in (
+        "agent_bom.api.graph_rollup_prewarm",
+        "agent_bom.api.finding_reachability_prewarm",
+        "agent_bom.api.exec_read_prewarm",
+        "agent_bom.api.findings_first_page_prewarm",
+    ):
+        module = sys.modules.get(name)
+        if module is not None:
+            assert module.wait_idle(_DRAIN_SECONDS), f"Background graph warm-up did not finish: {name}"
+    posture = sys.modules.get("agent_bom.api.posture_counts_cache")
+    if posture is not None:
+        assert posture.wait_for_running_posture_precompute(_DRAIN_SECONDS), "Posture precompute did not finish"
+    # Current-estate refresh has its own queue. Drain it before fixture cleanup
+    # restores store pointers or another performance test starts measuring.
+    module = sys.modules.get("agent_bom.api.current_graph_builds")
+    if module is not None:
+        assert module._QUEUE.wait_idle(_DRAIN_SECONDS), "Current graph projection build did not finish"
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    """Finish readers before fixture finalizers restore their stores and patches."""
+    del item, nextitem
+    try:
+        _drain_scan_executor()
+        _drain_graph_warmups()
+    finally:
+        # Preserve fixture cleanup and still propagate a failed drain.
+        yield
 
 
 def _reset_proxy_route_state() -> None:
@@ -356,11 +737,31 @@ def _reset_proxy_route_state() -> None:
         proxy_routes._proxy_metrics = None
         proxy_routes._proxy_metrics_by_tenant.clear()
         proxy_routes._reset_audit_dedupe_for_tests()
+        proxy_routes._reset_ws_handshake_rate_limit_for_tests()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _reset_durable_store_singletons() -> None:
+    from agent_bom.api.blueprint_store import set_blueprint_store
+    from agent_bom.api.export_destination_store import set_export_destination_store
+    from agent_bom.api.export_schedule_store import set_export_schedule_store
+    from agent_bom.api.kspm_posture_store import set_kspm_posture_store
+    from agent_bom.api.report_job_store import reset_report_job_store
+    from agent_bom.api.skills_scan_store import set_skills_scan_store
+    from agent_bom.cloud.side_scan_lifecycle import reset_side_scan_state_store
+    from agent_bom.ticketing.connection_store import set_ticketing_store
+
+    # A successful test's tmp_path may already be deleted when the next test
+    # selects a backend. Never retain those SQLite paths across test boundaries.
+    set_blueprint_store(None)
+    set_export_destination_store(None)
+    set_export_schedule_store(None)
+    set_kspm_posture_store(None)
+    set_skills_scan_store(None)
+    set_ticketing_store(None)
+    reset_report_job_store()
+    reset_side_scan_state_store()
     # The agent-identity, JIT-grant, and runtime session/event stores are now
     # durable by default (SQLite under AGENT_BOM_STATE_DIR — the isolated temp
     # dir set above — instead of in-memory). Their selectors memoize a
@@ -374,31 +775,31 @@ def _reset_durable_store_singletons() -> None:
 
         set_agent_identity_store(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
     try:
         from agent_bom.api.runtime_event_store import set_runtime_event_store
 
         set_runtime_event_store(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
     try:
         from agent_bom.api.gateway_activity_store import set_gateway_activity_store
 
         set_gateway_activity_store(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
     try:
         from agent_bom.api.cost_store import set_cost_store
 
         set_cost_store(None)
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
     try:
         from agent_bom.api.shared_auth_state import reset_auth_state_for_tests
 
         reset_auth_state_for_tests()
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 # Auth-influencing env vars. ``configure_api`` re-derives whether the API key
@@ -470,6 +871,13 @@ def pytest_fixture_setup(fixturedef: pytest.FixtureDef[Any], request: pytest.Fix
 
 
 @pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Pin the graph contract mode before any fixture, including module-scoped ones, builds a graph."""
+    marker = item.get_closest_marker("graph_contract")
+    os.environ["AGENT_BOM_GRAPH_CONTRACT"] = marker.args[0] if marker else "strict"
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item: pytest.Item) -> None:
     """Finalize cached API auth middleware after all test fixtures are ready."""
     del item
@@ -492,7 +900,6 @@ _STORAGE_ENV_VARS = (
 # repo_scan, which then demands an explicit host allowlist. Snapshot + revert.
 _SERVER_RUNTIME_ENV_VARS = (
     "AGENT_BOM_MCP_REMOTE_BIND",
-    "AGENT_BOM_CORS_ALL",
     # `serve --no-ui` sets this directly on os.environ (cli/_server.py), so it
     # must be snapshot/restored like its siblings or it leaks the dashboard gate
     # into later tests that read `_ui_disabled()` — the `/` root-route tests then
@@ -521,12 +928,14 @@ _SERVER_RUNTIME_ENV_VARS = (
 # modules are covered automatically.
 _STORE_SINGLETON_MODULES = (
     "agent_bom.api.stores",
+    "agent_bom.api.tenant_graph_retention_store",
     "agent_bom.api.auth",
     "agent_bom.api.audit_log",
     "agent_bom.api.proxy_replay_store",
     "agent_bom.api.agent_identity_store",
     "agent_bom.api.connection_store",
     "agent_bom.api.drift_incident_store",
+    "agent_bom.api.behaviour_profile_store",
     "agent_bom.api.cost_store",
     "agent_bom.api.webhook_store",
     "agent_bom.api.dataset_version_store",
@@ -536,6 +945,9 @@ _STORE_SINGLETON_MODULES = (
     "agent_bom.api.hitl_approval_store",
     "agent_bom.api.runtime_event_store",
     "agent_bom.api.compliance_hub_store",
+    # Lazily memoized on first use; without a restore one test's snapshot rows
+    # (often under shared ids such as tenant-a/job-1) outlive it on the worker.
+    "agent_bom.api.scan_snapshot_store",
 )
 
 # Swappable process-globals in the modules above whose identifier does not end
@@ -586,6 +998,10 @@ def _snapshot_store_singletons() -> list[tuple[Any, str, Any]]:
                 continue
             if inspect.isroutine(value) or inspect.isclass(value):
                 continue
+            if getattr(getattr(getattr(value, "_backend", value), "_pool", None), "closed", False) is True:
+                # An earlier lifespan may have closed the shared pool after teardown.
+                value = None
+                setattr(mod, name, None)
             snapshot.append((mod, name, value))
     return snapshot
 
@@ -593,9 +1009,16 @@ def _snapshot_store_singletons() -> list[tuple[Any, str, Any]]:
 def _restore_store_singletons(snapshot: list[tuple[Any, str, Any]]) -> None:
     for mod, name, value in snapshot:
         try:
+            # A restart can close the pool while the captured store stays alive.
+            # Reselect its configured backend instead of reviving a dead handle.
+            if getattr(getattr(getattr(value, "_backend", value), "_pool", None), "closed", False) is True:
+                value = None
             setattr(mod, name, value)
         except Exception:
-            pass
+            pass  # best-effort isolation reset; the module may be absent in this environment
+
+
+_OUTPUT_CONSOLE_BASELINE: Any = None
 
 
 def _snapshot_output_console() -> Any:
@@ -608,14 +1031,18 @@ def _snapshot_output_console() -> Any:
     console into later CLI tests, whose output then lands in the stale console
     instead of Click's captured stdout — surfacing as empty ``result.output``
     (e.g. test_diff_quiet_prints_compact_summary asserting on missing text).
-    Snapshot the barrel console and restore it verbatim after each test.
+    Restore the console captured before the first test, not a per-test
+    snapshot: once one test leaks, every later per-test snapshot is the leak.
     """
-    try:
-        import agent_bom.output as output_mod
+    global _OUTPUT_CONSOLE_BASELINE
+    if _OUTPUT_CONSOLE_BASELINE is None:
+        try:
+            import agent_bom.output as output_mod
 
-        return getattr(output_mod, "console", None)
-    except Exception:
-        return None
+            _OUTPUT_CONSOLE_BASELINE = getattr(output_mod, "console", None)
+        except Exception:
+            return None
+    return _OUTPUT_CONSOLE_BASELINE
 
 
 def _restore_output_console(console_obj: Any) -> None:
@@ -626,7 +1053,7 @@ def _restore_output_console(console_obj: Any) -> None:
 
         output_mod.console = console_obj
     except Exception:
-        pass
+        pass  # best-effort isolation reset; the module may be absent in this environment
 
 
 def _snapshot_config_auth() -> dict[str, Any]:
@@ -646,7 +1073,7 @@ def _restore_config_auth(snapshot: dict[str, Any]) -> None:
         try:
             setattr(config, name, value)
         except Exception:
-            pass
+            pass  # best-effort restore of state a test may have replaced
 
 
 # Scanner offline/unfixed module globals. Both the `agent_bom.scanners` package
@@ -661,7 +1088,6 @@ _SCANNER_GLOBAL_TARGETS = (
 
 
 def _snapshot_scanner_globals() -> list[tuple[Any, str, Any]]:
-    import importlib
 
     snapshot: list[tuple[Any, str, Any]] = []
     for module_name, attr in _SCANNER_GLOBAL_TARGETS:
@@ -679,7 +1105,7 @@ def _restore_scanner_globals(snapshot: list[tuple[Any, str, Any]]) -> None:
         try:
             setattr(module, attr, value)
         except Exception:
-            pass
+            pass  # best-effort restore of state a test may have replaced
 
 
 # Optional provider SDKs that tests fake by writing synthetic modules straight
@@ -710,11 +1136,11 @@ def _is_stub_module(module: Any) -> bool:
 
 
 def _snapshot_stub_sdk_modules() -> dict[str, Any]:
-    return {name: module for name, module in sys.modules.items() if name.split(".", 1)[0] in _STUB_SDK_ROOTS}
+    return {name: module for name, module in sys.modules.copy().items() if name.split(".", 1)[0] in _STUB_SDK_ROOTS}
 
 
 def _restore_stub_sdk_modules(snapshot: dict[str, Any]) -> None:
-    for name in [name for name in sys.modules if name.split(".", 1)[0] in _STUB_SDK_ROOTS]:
+    for name in [name for name in sys.modules.copy() if name.split(".", 1)[0] in _STUB_SDK_ROOTS]:
         current = sys.modules[name]
         if name not in snapshot:
             if _is_stub_module(current):
@@ -723,9 +1149,38 @@ def _restore_stub_sdk_modules(snapshot: dict[str, Any]) -> None:
             sys.modules[name] = snapshot[name]
 
 
-@pytest.fixture(autouse=True)
-def reset_global_test_state():
-    """Reset process-global caches so test order does not affect outcomes."""
+def _evicted_agent_bom_submodules() -> dict[str, types.ModuleType]:
+    """agent_bom submodules a parent package still holds but ``sys.modules`` lost.
+
+    ``mock.patch.dict(sys.modules, ...)`` restores the dict by clearing it and
+    re-inserting its snapshot, so an ``agent_bom`` module first imported inside
+    the block vanishes from ``sys.modules`` while its parent package keeps the
+    attribute. The next dotted import then builds a second module object:
+    ``from agent_bom.x import y`` keeps handing out the stale one, and a patch
+    on it never reaches code that imports ``agent_bom.x.y`` at call time.
+    """
+    evicted: dict[str, types.ModuleType] = {}
+    for name, module in sys.modules.copy().items():
+        if not (name == "agent_bom" or name.startswith("agent_bom.")) or not isinstance(module, types.ModuleType):
+            continue
+        for attr, value in list(vars(module).items()):
+            if not isinstance(value, types.ModuleType):
+                continue
+            child = f"{name}.{attr}"
+            if getattr(value, "__name__", None) == child and sys.modules.get(child) is None:
+                evicted[child] = value
+    return evicted
+
+
+def _resync_agent_bom_submodules() -> int:
+    """Re-register evicted agent_bom submodules so one import name maps to one object."""
+    evicted = _evicted_agent_bom_submodules()
+    for name, module in evicted.items():
+        sys.modules[name] = module
+    return len(evicted)
+
+
+def _reset_worker_state() -> None:
     _reset_resolver_state()
     _reset_registry_state()
     _reset_identity_cache_state()
@@ -736,12 +1191,14 @@ def reset_global_test_state():
     _reset_enrichment_posture_state()
     _reset_scan_warning_state()
 
-    # Snapshot auth env AFTER module-scoped setup has run (setup_module fires
-    # before this function-scoped fixture), so module-level auth env is captured
-    # and preserved across the module's tests. Anything a *test body* sets is not
-    # in the snapshot and is reverted on teardown below — so a test that enables
-    # auth and skips its own cleanup (e.g. on an assertion error) cannot leak a
-    # 401-inducing env var into the next test on the same worker.
+
+@pytest.fixture(autouse=True)
+def reset_global_test_state():
+    """Reset process-global caches so test order does not affect outcomes."""
+    _reset_worker_state()
+
+    # Snapshot after module setup so its auth environment survives between
+    # cases while test-body mutations are reverted even after an assertion.
     auth_env_snapshot = {var: os.environ.get(var) for var in _AUTH_ENV_VARS}
     storage_env_snapshot = {var: os.environ.get(var) for var in _STORAGE_ENV_VARS}
     server_env_snapshot = {var: os.environ.get(var) for var in _SERVER_RUNTIME_ENV_VARS}
@@ -783,7 +1240,9 @@ def reset_global_test_state():
     # Drain first: stop any scan worker thread the test left running before we
     # restore globals it may still be mutating (scanner offline flags, stores).
     _drain_scan_executor()
+    _drain_graph_warmups()
     _restore_stub_sdk_modules(stub_sdk_modules_snapshot)
+    _resync_agent_bom_submodules()
     root_logger.handlers[:] = logging_handlers_snapshot
     root_logger.setLevel(logging_level_snapshot)
     _restore_scanner_globals(scanner_offline_snapshot)
@@ -801,12 +1260,17 @@ def reset_global_test_state():
         else:
             os.environ[var] = value
 
-    _reset_resolver_state()
-    _reset_registry_state()
-    _reset_identity_cache_state()
-    _reset_api_runtime_state()
-    _reset_durable_store_singletons()
-    _reset_proxy_route_state()
-    _reset_runtime_state()
-    _reset_enrichment_posture_state()
-    _reset_scan_warning_state()
+    _reset_worker_state()
+
+
+@pytest.fixture
+def enable_experimental_traces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt a test into the flag-gated ``traces`` experimental feature (off by default)."""
+    monkeypatch.setenv("AGENT_BOM_EXPERIMENTAL", "traces")
+
+
+def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
+    """Stop any ingest or rebuild child a test left running, so a worker never exits holding them."""
+    module = sys.modules.get("agent_bom.api.push_ingest_process")
+    if module is not None:
+        module.shutdown_pool()

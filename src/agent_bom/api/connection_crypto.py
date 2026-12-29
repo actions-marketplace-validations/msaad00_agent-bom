@@ -73,16 +73,35 @@ This is the standard zero-downtime rotation procedure:
 
 ``reset_key_cache`` must be called after changing the configured keys so the
 next operation re-resolves the rotated list.
+
+Ciphertext format (v2)
+----------------------
+
+New writes use ``v2:`` + base64url(nonce || ciphertext || tag): AES-256-GCM
+with a random 96-bit nonce, under a key derived with HKDF-SHA-256 from each
+configured Fernet key (distinct info string, no new operator secret). Every
+write binds the owning tenant and record id as associated data, so a ciphertext
+copied to another tenant's or record's row does not decrypt.
+
+Callers read through :func:`agent_bom.api.stored_secrets.binding.open_stored_secret`,
+which also opens rows written before binding and counts them;
+``agent-bom db reencrypt-secrets`` rewrites those rows.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from agent_bom.config import resolved_vault_addr
 
@@ -366,17 +385,84 @@ def _fernet() -> Any:
         raise ConnectionSecretError("The resolved connection encryption key is not a valid Fernet key.") from exc
 
 
-def encrypt_secret(plaintext: str) -> str:
-    """Encrypt a connection secret, returning a Fernet token (base64 text).
+V2_PREFIX = "v2:"
+_V2_NONCE_BYTES = 12
+_V2_TAG_BYTES = 16
+_V2_HKDF_INFO = b"agent-bom/stored-secret/aes-256-gcm/v2"
+_V2_AAD_DOMAIN = "agent-bom/stored-secret/v2"
 
-    Raises :class:`ConnectionSecretError` when no key is configured, so an
-    unconfigured deployment fails closed instead of persisting plaintext.
+
+def _aead_keys() -> list[bytes]:
+    """Derive one AES-256-GCM key per configured Fernet key, primary first.
+
+    HKDF-SHA-256 over the full 32 bytes of each Fernet key with a dedicated
+    info string, so no new operator secret is needed and the derived key is
+    never the Fernet key itself.
+    """
+    keys = _split_keys(_load_key())
+    if not keys:
+        raise ConnectionSecretError("No connection encryption key is configured; refusing to operate on plaintext.")
+    derived: list[bytes] = []
+    for key in keys:
+        try:
+            material = base64.urlsafe_b64decode(key)
+        except ValueError:
+            material = b""
+        if len(material) != 32:
+            # Never echo the key or its decode error detail; only the failure mode.
+            raise ConnectionSecretError("The resolved connection encryption key is not a valid Fernet key.")
+        derived.append(HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_V2_HKDF_INFO).derive(material))
+    return derived
+
+
+def _v2_aad(tenant_id: str, record_id: str) -> bytes:
+    return json.dumps([_V2_AAD_DOMAIN, tenant_id, record_id], separators=(",", ":")).encode("utf-8")
+
+
+def encrypt_secret(plaintext: str, *, tenant_id: str, record_id: str) -> str:
+    """Encrypt a stored secret into the v2 envelope: ``v2:`` + base64url(nonce || ciphertext || tag).
+
+    AES-256-GCM with a random 96-bit nonce. ``tenant_id`` and ``record_id`` are
+    bound as associated data, so a ciphertext copied to another tenant or row
+    does not decrypt; both are required, so no new write is unbound. Raises
+    :class:`ConnectionSecretError` when no key is configured, so an unconfigured
+    deployment fails closed instead of persisting plaintext.
     """
     if plaintext == "":
         raise ConnectionSecretError("Refusing to encrypt an empty connection secret.")
-    fernet = _fernet()
-    token = fernet.encrypt(plaintext.encode("utf-8"))
-    return str(token.decode("ascii"))
+    if not tenant_id or not record_id:
+        raise ConnectionSecretError("A stored secret must be bound to its owning tenant and record id.")
+
+    nonce = os.urandom(_V2_NONCE_BYTES)
+    sealed = AESGCM(_aead_keys()[0]).encrypt(nonce, plaintext.encode("utf-8"), _v2_aad(tenant_id, record_id))
+    return V2_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+
+
+def needs_reencrypt(token: str) -> bool:
+    """True for legacy Fernet ciphertext; re-encrypting it writes the v2 envelope."""
+    return bool(token) and not token.startswith(V2_PREFIX)
+
+
+def open_v2(token: str, tenant_id: str, record_id: str) -> tuple[str, int]:
+    """Return the plaintext and the index of the configured key that opened it."""
+    try:
+        raw = base64.urlsafe_b64decode(token[len(V2_PREFIX) :].encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        raise ConnectionSecretError("Connection secret ciphertext is malformed.") from None
+    if len(raw) < _V2_NONCE_BYTES + _V2_TAG_BYTES:
+        raise ConnectionSecretError("Connection secret ciphertext is malformed.")
+    nonce, sealed = raw[:_V2_NONCE_BYTES], raw[_V2_NONCE_BYTES:]
+    aad = _v2_aad(tenant_id, record_id)
+    for index, key in enumerate(_aead_keys()):
+        try:
+            return AESGCM(key).decrypt(nonce, sealed, aad).decode("utf-8"), index
+        except InvalidTag:
+            continue
+    raise ConnectionSecretError("Connection secret ciphertext could not be decrypted with the configured key and context.")
+
+
+def _decrypt_v2(token: str, tenant_id: str, record_id: str) -> str:
+    return open_v2(token, tenant_id, record_id)[0]
 
 
 def seed_local_connection_key(directory: Path) -> Path:
@@ -401,7 +487,7 @@ def seed_local_connection_key(directory: Path) -> Path:
         try:
             os.chmod(path, 0o600)
         except OSError:
-            pass
+            pass  # best-effort permission tightening on an existing key file
         return path
     key = Fernet.generate_key()
     try:
@@ -416,15 +502,17 @@ def seed_local_connection_key(directory: Path) -> Path:
     return path
 
 
-def decrypt_secret(token: str) -> str:
-    """Decrypt a Fernet token back to the plaintext connection secret.
+def decrypt_secret(token: str, *, tenant_id: str = "", record_id: str = "") -> str:
+    """Decrypt a v2 envelope or a legacy Fernet token back to plaintext.
 
-    The only caller is the credential broker, immediately before it presents
-    the value to the cloud provider. The result is never logged or returned to
-    an API client.
+    v2 ciphertext only opens with the same ``tenant_id``/``record_id`` it was
+    sealed with. Legacy Fernet tokens carry no associated data and decrypt as
+    before. The result is never logged or returned to an API client.
     """
     if not token:
         raise ConnectionSecretError("No connection secret ciphertext to decrypt.")
+    if token.startswith(V2_PREFIX):
+        return _decrypt_v2(token, tenant_id, record_id)
     fernet = _fernet()
     try:
         plaintext = fernet.decrypt(token.encode("ascii"))

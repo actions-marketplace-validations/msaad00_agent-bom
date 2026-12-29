@@ -815,8 +815,10 @@ def test_graph_emits_inventory_nodes_and_overlays(monkeypatch: pytest.MonkeyPatc
     assert nodes[f"data_store:{bucket_id}"].entity_type == EntityType.DATA_STORE
 
     # Compute instance + firewall present.
-    inst_id = "cloud_resource:gcp:compute:instance:123"
-    fw_id = "cloud_resource:gcp:compute:firewall:allow-ssh"
+    inst_id = next(
+        n.id for n in graph.nodes.values() if n.attributes.get("resource_type") == "instance" and n.attributes.get("resource_id") == "123"
+    )
+    fw_id = "cloud_resource:gcp:compute:firewall:projects/proj-1/global/firewalls/allow-ssh"
     assert inst_id in nodes
     assert fw_id in nodes
     assert nodes[fw_id].attributes["internet_exposed"] is True
@@ -919,20 +921,24 @@ def test_graph_promotes_editor_sa_privilege(monkeypatch: pytest.MonkeyPatch) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_graph_marks_instance_exposed_with_edge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An external-IP instance + a 0.0.0.0/0 firewall on its network is exposed."""
+def test_graph_records_firewall_binding_without_effective_reachability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scoped allow rule is configuration; full ingress and outcomes remain unknown."""
     monkeypatch.setenv(gcp_inventory.INVENTORY_ENV_FLAG, "1")
     with _install_fake_gcp():
         payload = gcp_inventory.discover_inventory(project_id="proj-1")
     graph = _build_graph_from_inventory(payload)
     from agent_bom.graph.types import RelationshipType
 
-    inst_id = "cloud_resource:gcp:compute:instance:123"
-    fw_id = "cloud_resource:gcp:compute:firewall:allow-ssh"
-    assert graph.nodes[inst_id].attributes["internet_exposed"] is True
+    inst_id = next(
+        n.id for n in graph.nodes.values() if n.attributes.get("resource_type") == "instance" and n.attributes.get("resource_id") == "123"
+    )
+    fw_id = "cloud_resource:gcp:compute:firewall:projects/proj-1/global/firewalls/allow-ssh"
+    assert graph.nodes[inst_id].attributes.get("internet_exposed") is not True
     exposed_edges = [e for e in graph.edges if e.relationship == RelationshipType.EXPOSED_TO and e.source == fw_id and e.target == inst_id]
     assert len(exposed_edges) == 1
     assert exposed_edges[0].evidence.get("reason") == "permissive_firewall_external_ip"
+    assert exposed_edges[0].traversable is False
+    assert exposed_edges[0].evidence["network_reachability"] == "unknown"
 
 
 def test_no_exposure_without_external_ip() -> None:
@@ -962,7 +968,11 @@ def test_no_exposure_without_external_ip() -> None:
     graph = _build_graph_from_inventory(payload)
     from agent_bom.graph.types import RelationshipType
 
-    inst_id = "cloud_resource:gcp:compute:instance:i-private"
+    inst_id = next(
+        n.id
+        for n in graph.nodes.values()
+        if n.attributes.get("resource_type") == "instance" and n.attributes.get("resource_id") == "i-private"
+    )
     assert not graph.nodes[inst_id].attributes.get("internet_exposed")
     assert not any(e.relationship == RelationshipType.EXPOSED_TO and e.target == inst_id for e in graph.edges)
 
@@ -993,10 +1003,17 @@ def test_target_tag_scopes_firewall_to_matching_instance() -> None:
         "service_accounts": [],
     }
     graph = _build_graph_from_inventory(payload)
-    web_id = "cloud_resource:gcp:compute:instance:i-web"
-    db_id = "cloud_resource:gcp:compute:instance:i-db"
-    assert graph.nodes[web_id].attributes["internet_exposed"] is True
-    # The db instance does not carry the http-server tag → not exposed by this rule.
+    web_id = next(
+        n.id for n in graph.nodes.values() if n.attributes.get("resource_type") == "instance" and n.attributes.get("resource_id") == "i-web"
+    )
+    db_id = next(
+        n.id for n in graph.nodes.values() if n.attributes.get("resource_type") == "instance" and n.attributes.get("resource_id") == "i-db"
+    )
+    assert graph.nodes[web_id].attributes.get("internet_exposed") is not True
+    bindings = [e for e in graph.edges if e.evidence.get("reason") == "permissive_firewall_external_ip"]
+    assert [e.target for e in bindings] == [web_id]
+    assert bindings[0].traversable is False
+    # The db instance does not carry the tag; even a configured binding is absent.
     assert not graph.nodes[db_id].attributes.get("internet_exposed")
 
 
@@ -1122,35 +1139,36 @@ def test_graph_emits_estate_nodes_and_owns_edges(monkeypatch: pytest.MonkeyPatch
     from agent_bom.graph.types import EntityType, RelationshipType
 
     nodes = graph.nodes
+    estate_ids = {n.attributes.get("resource_name"): n.id for n in nodes.values() if n.id.startswith("cloud_resource:gcp:")}
     account_id = "account:gcp:proj-1"
 
     # GKE cluster → CLOUD_RESOURCE, public endpoint exposed.
-    gke_id = "cloud_resource:gcp:gke:container_cluster:c-1"
+    gke_id = estate_ids["public-gke"]
     assert gke_id in nodes
     assert nodes[gke_id].entity_type == EntityType.CLOUD_RESOURCE
     assert nodes[gke_id].attributes["internet_exposed"] is True
 
     # Cloud Run public service exposed.
-    run_id = "cloud_resource:gcp:run:function:public-api"
+    run_id = estate_ids["public-api"]
     assert run_id in nodes
     assert nodes[run_id].attributes["internet_exposed"] is True
 
     # Cloud SQL → DATA_STORE, public IP exposed (feeds CNAPP/attack-paths).
-    sql_id = "cloud_resource:gcp:cloudsql:database:public-db"
+    sql_id = estate_ids["public-db"]
     assert sql_id in nodes
     assert nodes[sql_id].entity_type == EntityType.DATA_STORE
     assert nodes[sql_id].attributes["internet_exposed"] is True
 
     # VPC, disk, Pub/Sub topic present.
-    assert "cloud_resource:gcp:compute:virtual_network:default" in nodes
-    assert "cloud_resource:gcp:compute:storage:web-disk" in nodes
-    assert "cloud_resource:gcp:pubsub:messaging:abom-demo-topic" in nodes
+    assert estate_ids["default"] in nodes
+    assert estate_ids["web-disk"] in nodes
+    assert estate_ids["abom-demo-topic"] in nodes
 
     # Every estate node is OWNS-linked from the project/account node.
     owns_targets = {e.target for e in graph.edges if e.relationship == RelationshipType.OWNS and e.source == account_id}
     assert gke_id in owns_targets
     assert sql_id in owns_targets
-    assert "cloud_resource:gcp:pubsub:messaging:abom-demo-topic" in owns_targets
+    assert estate_ids["abom-demo-topic"] in owns_targets
 
 
 # ---------------------------------------------------------------------------
@@ -1319,8 +1337,21 @@ def test_graph_gcp_group_binding_surfaces_effective_permission() -> None:
     graph = _build_graph_from_inventory(payload)
     group_node = "group:gcp:admins@example.com"
     assert graph.nodes[group_node].entity_type == EntityType.GROUP
-    # The admin group reaches the project's bucket (effective permission).
     bucket_node = "cloud_resource:gcp:gcs:bucket:data-lake"
+    assert any(e.source == group_node and e.relationship == RelationshipType.ATTACHED for e in graph.edges)
+    # Summary privilege alone cannot prove a grant. Exercise the positive
+    # permission overlay separately with an explicit resource relationship.
+    from agent_bom.graph.edge import UnifiedEdge
+    from agent_bom.graph.effective_permissions import apply_effective_permissions
+
+    assert not any(
+        e.source == group_node
+        and e.target == bucket_node
+        and e.relationship in {RelationshipType.CAN_ACCESS, RelationshipType.HAS_PERMISSION}
+        for e in graph.edges
+    )
+    graph.add_edge(UnifiedEdge(source=group_node, target=bucket_node, relationship=RelationshipType.CAN_ACCESS))
+    apply_effective_permissions(graph)
     group_perms = [
         e for e in graph.edges if e.relationship == RelationshipType.HAS_PERMISSION and e.source == group_node and e.target == bucket_node
     ]

@@ -30,6 +30,16 @@ warehouse-native governance is the goal, not as a prerequisite for analytics
 scale-out. A typical fully self-hostable stack is `Postgres` + OSS `ClickHouse`
 + optional `S3`-compatible object storage.
 
+## Bring existing lake evidence into Agent-Bom
+
+Use `agent-bom ingest lake` to normalize explicitly mapped JSON/NDJSON finding
+snapshots from local exports or version-pinned S3 objects, then optionally push
+the retained report into the authenticated control plane. Findings retain source
+record IDs, account/region scope, observation times and digest receipts. See
+[Lake evidence ingestion](lake-evidence-ingestion.md) for the first command,
+mapping contract, permissions and limits. This inbound path is separate from
+the outbound warehouse and Iceberg exports below.
+
 ## The product contract
 
 `agent-bom` should not require operators to choose between:
@@ -123,6 +133,49 @@ a required requested artifact: catalog publication failure returns non-zero and
 leaves the Parquet file available for retry. Catalog credentials remain in
 `AGENT_BOM_ICEBERG_CREDENTIAL` or `AGENT_BOM_ICEBERG_TOKEN`; they are never CLI
 arguments or output fields.
+
+### Apache Polaris authentication
+
+For Polaris, set the warehouse to the catalog name and activate the principal's
+assigned roles with an explicit OAuth scope. Supply the credential through the
+existing secret environment variable:
+
+```bash
+export AGENT_BOM_ICEBERG_CATALOG_URL="https://polaris.example/api/catalog"
+export AGENT_BOM_ICEBERG_WAREHOUSE="security_evidence"
+export AGENT_BOM_ICEBERG_SCOPE="PRINCIPAL_ROLE:ALL"
+export AGENT_BOM_ICEBERG_OAUTH2_SERVER_URI="https://polaris.example/api/catalog/v1/oauth/tokens"
+agent-bom scan . --format parquet --output findings.parquet
+```
+
+The principal needs permission to create the namespace/table, write table data,
+and commit snapshots. Authentication alone does not grant catalog or storage
+access. Scope and token-endpoint settings are optional for other REST catalogs;
+no Polaris-specific scope is imposed by default. A pre-issued bearer token can
+still be supplied through `AGENT_BOM_ICEBERG_TOKEN`.
+
+See the [Polaris PyIceberg connection guide](https://polaris.apache.org/releases/1.7.0/getting-started/using-polaris/)
+for role assignment and catalog storage configuration. After export, load the
+configured `agent_bom.findings` table with an Iceberg client and inspect its
+current snapshot and rows. Hosted catalog and cloud-storage permissions must be
+verified in the target environment.
+
+### Lake schema evolution
+
+Parquet schema version 5 appends nullable `sla_due_at_source` after the original
+40 columns, retaining their names and types. Read the
+`agent_bom.parquet_schema_version` metadata and select columns by name.
+Version 0.104.0 emitted that extra field inside the version-4 column block;
+its positional layout must not be assumed to match the earlier 40-column v4
+layout. Iceberg evolution matches names and retains existing field IDs, so
+existing catalog tables keep their original column identity and row values.
+The new field is nullable for older snapshots; it does not infer SLA provenance.
+
+Parquet schema version 6 appends nullable `malicious_basis` (known or
+suspected malicious package) after `sla_due_at_source`. Version 0.114.0
+emitted that field at position 11 under version-5 metadata, so its positional
+layout must not be assumed to match the version-5 or version-6 layouts.
+Iceberg tables keep their existing field IDs and add the column at the end.
 
 ## Snowflake and Databricks
 

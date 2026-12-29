@@ -26,6 +26,9 @@
 #         deploy/secrets/browser_session_signing_key
 #         deploy/secrets/connections_key
 #     Placeholders live at deploy/secrets/*.example for documentation only.
+#   - Secret files are mode 0640, owner plus the operator's primary group. Services
+#     join that group through group_add; `make platform-up` sets AGENT_BOM_SECRETS_GID.
+#     Without it, those Linux services cannot read the files and fail to start.
 #
 # Usage:
 #   # 1. Generate the mounted secret files FIRST — `up` hard-fails without them:
@@ -38,7 +41,11 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: agent-bom-platform-db
+    # Started as the postgres user directly: the image's privilege drop discards
+    # supplementary groups, which its init scripts need to read the secret files.
+    user: postgres
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agent_bom}
       # Bootstrap role for image init only — API never connects as this user.
@@ -84,7 +91,8 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: agent-bom:latest
-    container_name: agent-bom-migrate
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     working_dir: /opt/agent-bom
     entrypoint: ["python"]
     command: ["deploy/supabase/postgres/compose_migrate.py"]
@@ -95,10 +103,13 @@ services:
       - AGENT_BOM_POSTGRES_PASSWORD_FILE=/run/secrets/postgres_app_password
       - AGENT_BOM_POSTGRES_MAINTENANCE_URL=postgresql://agent_bom_maintenance@postgres:5432/${POSTGRES_DB:-agent_bom}
       - AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE=/run/secrets/postgres_maintenance_password
+      # Migration imports include audit-aware models; preserve signed-audit requirements.
+      - AGENT_BOM_AUDIT_HMAC_KEY_FILE=/run/secrets/audit_hmac_key
     secrets:
       - postgres_password
       - postgres_app_password
       - postgres_maintenance_password
+      - audit_hmac_key
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,25 +118,35 @@ services:
     restart: "no"
 
   api:
+    # Docker's default 10 s stop kills the API mid-drain; 60 s matches the Helm grace period (25 s drain budget).
+    stop_grace_period: 60s
     build:
       context: ..
       dockerfile: Dockerfile
     image: agent-bom:latest
-    container_name: agent-bom-api
+    group_add:
+      - "${AGENT_BOM_SECRETS_GID:-65534}"
     command: api --host 0.0.0.0 --port 8422
     ports:
       - "${AGENT_BOM_API_BIND_HOST:-127.0.0.1}:${API_PORT:-8422}:8422"
+    env_file:
+      # Optional until OIDC browser SSO is configured. The setup wizard writes
+      # this non-secret file; the client secret stays in the read-only mount.
+      - path: ./secrets/oidc.env
+        required: false
     environment:
       - AGENT_BOM_POSTGRES_URL=postgresql://agent_bom_app@postgres:5432/${POSTGRES_DB:-agent_bom}
       - AGENT_BOM_POSTGRES_PASSWORD_FILE=/run/secrets/postgres_app_password
       - AGENT_BOM_POSTGRES_MAINTENANCE_URL=postgresql://agent_bom_maintenance@postgres:5432/${POSTGRES_DB:-agent_bom}
       - AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE=/run/secrets/postgres_maintenance_password
       - AGENT_BOM_API_KEY_FILE=/run/secrets/api_key
-      - AGENT_BOM_OIDC_ISSUER=${AGENT_BOM_OIDC_ISSUER:-}
-      - AGENT_BOM_OIDC_AUDIENCE=${AGENT_BOM_OIDC_AUDIENCE:-}
       - AGENT_BOM_AUDIT_HMAC_KEY_FILE=/run/secrets/audit_hmac_key
       - AGENT_BOM_REQUIRE_AUDIT_HMAC=${AGENT_BOM_REQUIRE_AUDIT_HMAC:-1}
       - AGENT_BOM_CONNECTIONS_KEY_FILE=/run/secrets/connections_key
+      # Set both when a proxy fronts the API, or every client behind it shares one
+      # authentication failure budget. See docs/RUNTIME_FAIL_MODES.md.
+      - AGENT_BOM_TRUSTED_PROXY_HOPS=${AGENT_BOM_TRUSTED_PROXY_HOPS:-}
+      - AGENT_BOM_TRUSTED_PROXY_CIDRS=${AGENT_BOM_TRUSTED_PROXY_CIDRS:-}
       # Role for any request that reaches the API without an authenticated
       # identity. This stack ships with API-key auth (above), so unauthenticated
       # requests fail closed (401) and this never applies — it only takes effect
@@ -137,6 +158,8 @@ services:
       - AGENT_BOM_DISABLE_DOCS=1
       - AGENT_BOM_SKIP_UPDATE_CHECK=1
       - AGENT_BOM_API_LOCAL_PATH_SCANS=disabled
+      # 1 makes every log line one JSON object, including access logs.
+      - AGENT_BOM_LOG_JSON=${AGENT_BOM_LOG_JSON:-0}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://ui:3000}
       - NVD_API_KEY=${NVD_API_KEY:-}
     secrets:
@@ -148,6 +171,7 @@ services:
       - connections_key
     volumes:
       - agent-bom-state:/home/abom/.agent-bom
+      - ./secrets/oidc:/run/agent-bom/oidc:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -169,15 +193,14 @@ services:
     build:
       context: ../ui
       dockerfile: Dockerfile
-    image: agentbom/agent-bom-ui:0.102.0
-    container_name: agent-bom-ui
+    image: agentbom/agent-bom-ui:0.116.0
     ports:
       - "${AGENT_BOM_UI_BIND_HOST:-127.0.0.1}:${UI_PORT:-3000}:3000"
     environment:
       # The browser same-origins to this UI; the UI's Node server proxies
-      # /v1,/health,/ws to NEXT_PUBLIC_API_URL, which must be the API
+      # /v1,/health,/version,/ws to AGENT_BOM_API_URL, which must be the API
       # container's in-network DNS name — not the browser's localhost.
-      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://api:8422}
+      - AGENT_BOM_API_URL=${AGENT_BOM_API_URL:-${NEXT_PUBLIC_API_URL:-http://api:8422}}
     depends_on:
       api:
         condition: service_healthy

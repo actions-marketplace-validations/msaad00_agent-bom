@@ -192,3 +192,127 @@ describe("sigma graph overview", () => {
     expect(model.summary.criticalFindings).toBe(1);
   });
 });
+
+describe("environment map groups", () => {
+  it("keeps account boundaries and unknown metadata without inventing graph entities", () => {
+    const nodes = [
+      node("a", { dimensions: { cloud_provider: "aws", environment: "prod" }, attributes: { account_id: "one" } }),
+      node("b", { dimensions: { cloud_provider: "aws", environment: "prod" }, attributes: { account_id: "two" } }),
+      node("c", { dataSources: ["production-import"] }),
+    ];
+    const edges = [edge("cross", "a", "b")];
+    const model = buildSigmaGraphOverviewModel(nodes, edges, "environment");
+    expect(model.groups.map((group) => group.label)).toContain("aws / one / prod");
+    expect(model.groups.map((group) => group.label)).toContain("aws / two / prod");
+    expect(model.groups.map((group) => group.label)).toContain("Provider unknown / Account unknown / Environment unknown");
+    expect(model.graph.order).toBe(3);
+    expect(model.graph.size).toBe(1);
+    expect(model.graph.source("cross")).toBe("a");
+    expect(model.graph.target("cross")).toBe("b");
+    expect(new Set(model.overview.nodes.map((item) => `${item.x}:${item.y}`)).size).toBe(3);
+    expect(buildSigmaGraphOverviewModel(nodes, edges, "environment").groups).toEqual(model.groups);
+  });
+});
+
+it.each(["type", "environment"] as const)("packs %s clusters organically, with stable positions and separated bounds", grouping => {
+  const types = ["agent", "package", "vulnerability"] as const;
+  const nodes = types.flatMap((type, group) => Array.from({ length: [1, 60, 35][group]! }, (_, index) => node(`${type}-${index.toString().padStart(3, "0")}`, {
+    nodeType: type, severity: "critical", dimensions: { cloud_provider: "aws", environment: `scope-${group}` },
+  })));
+  const links = [edge("recorded", "agent-000", "package-000", "uses")];
+  const model = buildSigmaGraphOverviewModel(nodes, links, grouping);
+  const reordered = buildSigmaGraphOverviewModel([...nodes].reverse(), links, grouping);
+  for (const node of model.overview.nodes) {
+    expect(reordered.graph.getNodeAttribute(node.id, "x")).toBe(node.x);
+    expect(reordered.graph.getNodeAttribute(node.id, "y")).toBe(node.y);
+  }
+  const disks = types.map(type => {
+    const members = model.overview.nodes.filter(node => node.nodeType === type);
+    const center = model.graph.getNodeAttributes(`${type}-000`);
+    const radius = Math.max(...members.map(node => Math.hypot(node.x - center.x, node.y - center.y) + node.size));
+    return { x: center.x, y: center.y, radius };
+  });
+  for (let a = 0; a < disks.length; a++) for (let b = a + 1; b < disks.length; b++) {
+    expect(Math.hypot(disks[a]!.x - disks[b]!.x, disks[a]!.y - disks[b]!.y)).toBeGreaterThan(disks[a]!.radius + disks[b]!.radius + 90);
+  }
+  const packages = model.overview.nodes.filter(node => node.nodeType === "package");
+  expect(new Set(packages.map(node => node.x)).size).toBe(packages.length);
+  expect(new Set(packages.map(node => node.y)).size).toBe(packages.length);
+  for (let a = 0; a < packages.length; a++) for (let b = a + 1; b < packages.length; b++) {
+    expect(Math.hypot(packages[a]!.x - packages[b]!.x, packages[a]!.y - packages[b]!.y)).toBeGreaterThan(packages[a]!.size + packages[b]!.size);
+  }
+  expect(model.graph.order).toBe(nodes.length);
+  expect(model.graph.edges()).toEqual(["recorded"]);
+  expect(model.graph.source("recorded")).toBe("agent-000");
+  expect(model.graph.target("recorded")).toBe("package-000");
+});
+
+it("keeps a bounded estate of many environment clusters finite and distinct", () => {
+  const nodes = Array.from({ length: 3000 }, (_, index) => node(`node-${index}`, { dimensions: { environment: `scope-${index}` } }));
+  const model = buildSigmaGraphOverviewModel(nodes, [], "environment");
+  expect(model.graph.order).toBe(100);
+  expect(model.graph.size).toBe(0);
+  expect(model.groups).toHaveLength(100);
+  expect(model.overview.nodes.every(node => Number.isFinite(node.x) && Number.isFinite(node.y))).toBe(true);
+  expect(new Set(model.overview.nodes.map(node => `${node.x}:${node.y}`)).size).toBe(100);
+});
+
+it("bounds a large inventory without inventing connections or losing total counts", () => {
+  const nodes = Array.from({ length: 100_000 }, (_, i) => node(`asset-${i}`));
+  const edges = nodes.slice(1).map((item, i) => edge(`edge-${i}`, nodes[i]!.id, item.id));
+  const started = performance.now();
+  const model = buildSigmaGraphOverviewModel(nodes, edges);
+  console.info(`100k inventory overview projection: ${Math.round(performance.now() - started)} ms`);
+  expect(model.graph.order).toBeLessThanOrEqual(100);
+  expect(model.graph.size).toBeLessThanOrEqual(6000);
+  expect(model.summary.nodes).toBe(100_000);
+  expect(model.overview.omittedNodeCount + model.graph.order).toBe(100_000);
+  const sourceEdges = new Map(edges.map(item => [item.id, item]));
+  model.graph.forEachEdge((id, _attributes, source, target) => {
+    expect(sourceEdges.get(id)).toMatchObject({ source, target });
+  });
+});
+
+
+describe("scope exploration before draw budgeting", () => {
+  it("keeps omitted scopes searchable and drills into their full loaded membership", () => {
+    const nodes = Array.from({ length: 5000 }, (_, i) => node(`asset:${i}`, {
+      attributes: { provider: "aws", account_id: i < 4000 ? "large" : "small", environment: "prod" },
+    }));
+    const all = buildSigmaGraphOverviewModel(nodes, [], "environment");
+    const small = all.scopes.find(scope => scope.label.includes("small"))!;
+    expect(small.count).toBe(1000);
+    expect(all.overview.nodes).toHaveLength(100);
+    const focused = buildSigmaGraphOverviewModel(nodes, [], "environment", small.key);
+    expect(focused.overview.nodes).toHaveLength(100);
+    expect(focused.groups[0]!.loadedCount).toBe(1000);
+    expect(focused.overview.omittedNodeCount).toBe(900);
+  });
+  it("does not turn evidence source into location or invent cluster relationships", () => {
+    const model = buildSigmaGraphOverviewModel([node("a", { attributes: { source: "aws" } }), node("b")], [], "environment");
+    expect(model.scopes[0]!.label).toBe("Provider unknown / Account unknown / Environment unknown");
+    expect(model.graph.size).toBe(0);
+  });
+});
+
+it.each([5000, 25000, 100000])("bounds a %i-asset loaded estate before renderer allocation", (count) => {
+  const nodes = Array.from({ length: count }, (_, i) => node(`asset:${i}`, {
+    attributes: { provider: "aws", account_id: `account:${i % 100}`, environment: "prod" },
+  }));
+  const edges = nodes.slice(1).map((n, i) => edge(`edge:${i}`, nodes[i]!.id, n.id));
+  const start = performance.now();
+  const model = buildSigmaGraphOverviewModel(nodes, edges, "environment");
+  console.info(JSON.stringify({ assets: count, modelMs: Math.round(performance.now() - start), renderedNodes: model.graph.order, renderedEdges: model.graph.size }));
+  expect(model.graph.order).toBeLessThanOrEqual(100);
+  expect(model.graph.size).toBeLessThanOrEqual(6000);
+  expect(model.scopes.reduce((sum, scope) => sum + scope.count, 0)).toBe(count);
+});
+
+
+it("aggregates only recorded directed relationships between loaded groups", () => {
+  const nodes = [node("a", { nodeType: "agent" }), node("b"), node("c")];
+  const model = buildSigmaGraphOverviewModel(nodes, [edge("ab", "a", "b"), edge("ac", "a", "c"), edge("bc", "b", "c")]);
+  expect(model.connections).toEqual([{ source: '["agent"]', target: '["package"]', count: 2 }]);
+  expect(buildSigmaGraphOverviewModel(nodes, [], "type").connections).toEqual([]);
+  expect(buildSigmaGraphOverviewModel(nodes, [edge("ab", "a", "b")], "type", '["agent"]').connections).toEqual([]);
+});

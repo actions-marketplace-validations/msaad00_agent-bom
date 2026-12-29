@@ -19,9 +19,10 @@ import {
   formatDate,
 } from "@/lib/api";
 import type { GovernanceReport, GovernanceFinding } from "@/lib/api";
+import { ApiError } from "@/lib/api-errors";
 import { useChartTheme } from "@/lib/theme-colors";
-import { IntegrationRequiredState } from "@/components/integration-required-state";
-import { PageEmptyState } from "@/components/states/page-state";
+
+import { PageEmptyState, PageErrorState } from "@/components/states/page-state";
 import { useDemoMode } from "@/hooks/use-demo-mode";
 import {
   ResponsiveContainer,
@@ -40,6 +41,7 @@ export default function GovernancePage() {
   const [report, setReport] = useState<GovernanceReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [blocked, setBlocked] = useState<"not_enabled" | "admin_only" | null>(null);
   const [days, setDays] = useState(30);
   const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<string | null>(null);
@@ -51,10 +53,17 @@ export default function GovernancePage() {
     }
     setLoading(true);
     setError(null);
+    setBlocked(null);
     api
       .getGovernance(days)
       .then(setReport)
-      .catch((e) => setError(e.message))
+      .catch((reason: unknown) => {
+        // These reads spend the deployment's own Snowflake identity: 404 means the
+        // operator has not opted in, 403 means the caller is not an admin.
+        if (reason instanceof ApiError && reason.status === 404) setBlocked("not_enabled");
+        else if (reason instanceof ApiError && reason.status === 403) setBlocked("admin_only");
+        else setError("Governance evidence unavailable");
+      })
       .finally(() => setLoading(false));
   };
 
@@ -69,8 +78,9 @@ export default function GovernancePage() {
     return (
       <PageEmptyState
         data-testid="governance-public-demo"
-        title="Cloud governance telemetry is not configured on this public demo"
-        detail="The showcase remains read-only and does not disclose operator integration details. Self-hosted deployments can connect their own telemetry source and keep credentials inside their boundary."
+        titleAs="h1"
+        title="Cloud governance telemetry is not shown to anonymous viewers"
+        detail="This instance allows anonymous read-only access, so it does not disclose operator integration details. Signed-in operators of a self-hosted deployment can connect their own telemetry source and keep credentials inside their boundary."
         action={{ label: "Explore compliance evidence", href: "/compliance" }}
       />
     );
@@ -85,20 +95,36 @@ export default function GovernancePage() {
     );
   }
 
+  if (blocked === "not_enabled") {
+    return (
+      <PageEmptyState
+        data-testid="governance-not-enabled"
+        titleAs="h1"
+        title="Snowflake governance reads are not enabled"
+        detail="This page reads access history, grants, tags and Cortex usage with this deployment's own Snowflake identity, so it is off by default. An operator can set AGENT_BOM_SNOWFLAKE_GOVERNANCE=1 on the API to let admins use it."
+        action={{ label: "Review connections", href: "/connections" }}
+      />
+    );
+  }
+
+  if (blocked === "admin_only") {
+    return (
+      <PageEmptyState
+        data-testid="governance-admin-only"
+        titleAs="h1"
+        title="Snowflake governance is limited to admins"
+        detail="This page reads the deployment's own Snowflake account, so only admins can open it. Ask an admin for access, or review findings from your tenant's connections."
+        action={{ label: "Explore compliance evidence", href: "/compliance" }}
+      />
+    );
+  }
+
   if (error) {
     return (
-      <IntegrationRequiredState
-        title="Governance integration is not configured"
-        summary="This page mines access history, grants, data classifications, and agent usage from a cloud telemetry source. Core agent-bom scans do not depend on it. The current backend integration for this page uses Snowflake."
-        requirement="Cloud governance integration on the API host"
-        command={"pip install 'agent-bom[cloud]'\nexport SNOWFLAKE_ACCOUNT=...\nagent-bom api"}
-        capabilities={[
-          "Access-history review across users, roles, and objects",
-          "Privilege and classification findings with severity filters",
-          "Cortex agent usage and governance-focused summaries",
-        ]}
-        detail={error}
-        onRetry={load}
+      <PageErrorState
+        title="Governance evidence unavailable"
+        detail="The current request did not return governance evidence. Check access and source health, then retry. An unavailable response does not establish that the integration is missing."
+        actions={[{ label: "Retry", onClick: load }, { label: "Review connections", href: "/connections" }]}
       />
     );
   }
@@ -118,13 +144,14 @@ export default function GovernancePage() {
         <div className="min-w-0">
           <h1 className="text-2xl font-bold text-[var(--foreground)] flex items-center gap-2">
             <Eye className="w-6 h-6 text-emerald-400" />
-            Governance Posture
+            Cloud Governance
           </h1>
           <p className="mt-1 break-words text-sm text-[var(--text-tertiary)]">
             Account: {report.account} | Discovered: {formatDate(report.discovered_at)}
           </p>
         </div>
         <select
+          aria-label="Governance time window"
           value={days}
           onChange={(e) => setDays(Number(e.target.value))}
           className="bg-[var(--surface)] border border-[var(--border-subtle)] rounded-md px-3 py-1.5 text-sm text-[var(--text-secondary)]"
@@ -214,7 +241,7 @@ export default function GovernancePage() {
 
       {/* Warnings */}
       {report.warnings.length > 0 && (
-        <div className="rounded-lg border border-yellow-800/50 bg-yellow-950/20 p-4">
+        <div className="rounded-lg border border-[color:var(--severity-medium-border)] bg-[color:var(--severity-medium-bg)] p-4">
           <p className="text-xs font-medium text-yellow-400 mb-2">Warnings</p>
           {report.warnings?.map((w, i) => (
             <p key={i} className="text-xs text-yellow-300/70">{w}</p>

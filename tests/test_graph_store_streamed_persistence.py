@@ -26,7 +26,12 @@ from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
 from agent_bom.graph.container import AttackPath, InteractionRisk, UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
+from agent_bom.graph.snapshot_paths import prepare_snapshot_paths
 from agent_bom.graph.types import EntityType, RelationshipType
+
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
 
 
 def _sample_graph(scan_id: str) -> UnifiedGraph:
@@ -58,7 +63,11 @@ def _snapshot_rows(conn, scan_id: str, tenant_id: str) -> dict[str, list]:
     return {
         "nodes": rows("SELECT * FROM graph_nodes WHERE tenant_id=? AND scan_id=? ORDER BY id"),
         "edges": rows("SELECT * FROM graph_edges WHERE tenant_id=? AND scan_id=? ORDER BY source_id,target_id,relationship"),
-        "attack_paths": rows("SELECT * FROM attack_paths WHERE tenant_id=? AND scan_id=? ORDER BY source_node,target_node"),
+        "attack_paths": rows("SELECT * FROM attack_paths WHERE tenant_id=? AND scan_id=? ORDER BY path_key"),
+        "graph_attack_paths": rows(
+            "SELECT path_key, path_kind, rank_index, queue_rank, path_json FROM graph_attack_paths "
+            "WHERE tenant_id=? AND scan_id=? ORDER BY path_key"
+        ),
         "interaction_risks": rows("SELECT * FROM interaction_risks WHERE tenant_id=? AND scan_id=? ORDER BY pattern"),
         "snapshot": rows(
             "SELECT node_count, edge_count, risk_summary, node_type_counts, analysis_status "
@@ -67,10 +76,31 @@ def _snapshot_rows(conn, scan_id: str, tenant_id: str) -> dict[str, list]:
     }
 
 
+@pytest.mark.parametrize("node_budget", [None, 4])
+def test_snapshot_receipt_is_independent_of_sqlite_query_direction(tmp_path, node_budget) -> None:
+    """Planner changes must not change receipts for the same stored evidence."""
+    from agent_bom.graph.correlation import CorrelationSnapshot
+
+    with gs.open_graph_db(tmp_path / "ordered.db") as conn:
+        graph = _sample_graph("ordered")
+        graph.attack_paths.append(AttackPath(source="server:s", target="vuln:v", hops=["server:s", "pkg:p", "vuln:v"]))
+        graph.interaction_risks.append(InteractionRisk(pattern="shared-tool", agents=["agent:a"], risk_score=3.0, description="tool"))
+        gs.save_graph(conn, graph)
+        forward = gs.load_graph(conn, scan_id="ordered", tenant_id="acme", node_budget=node_budget)
+        conn.execute("PRAGMA reverse_unordered_selects = ON")
+        reverse = gs.load_graph(conn, scan_id="ordered", tenant_id="acme", node_budget=node_budget)
+
+    assert CorrelationSnapshot.from_graph(forward).digest == CorrelationSnapshot.from_graph(reverse).digest
+    assert forward.to_dict() == reverse.to_dict()
+
+
 def test_streaming_persist_matches_save_graph(tmp_path) -> None:
     """save_graph_streaming writes byte-identical rows to save_graph."""
+    from copy import deepcopy
+
+    # Compare identical observations, including their collection time.
     baseline = _sample_graph("s1")
-    streamed = _sample_graph("s1")
+    streamed = deepcopy(baseline)
 
     db_a = tmp_path / "a.db"
     db_b = tmp_path / "b.db"
@@ -79,6 +109,8 @@ def test_streaming_persist_matches_save_graph(tmp_path) -> None:
         rows_a = _snapshot_rows(conn, "s1", "acme")
 
     with gs.open_graph_db(db_b) as conn:
+        # Streaming callers supply the snapshot path index save_graph derives.
+        snapshot_paths = prepare_snapshot_paths(streamed)
         gs.save_graph_streaming(
             conn,
             scan_id="s1",
@@ -89,6 +121,7 @@ def test_streaming_persist_matches_save_graph(tmp_path) -> None:
             attack_paths=iter(streamed.attack_paths),
             interaction_risks=iter(streamed.interaction_risks),
             analysis_status=streamed.analysis_status,
+            snapshot_paths=snapshot_paths,
         )
         rows_b = _snapshot_rows(conn, "s1", "acme")
 
@@ -96,7 +129,7 @@ def test_streaming_persist_matches_save_graph(tmp_path) -> None:
 
 
 def test_streaming_persist_preserves_temporal_reconciliation(tmp_path) -> None:
-    """The streamed path reconciles valid_from/valid_to against the prior snapshot."""
+    """Exact positive observations retain history; absence does not end it."""
     from datetime import datetime, timedelta, timezone
 
     # Recent timestamps within the retention window so the prior snapshot is not
@@ -109,16 +142,37 @@ def test_streaming_persist_preserves_temporal_reconciliation(tmp_path) -> None:
         # prior snapshot has edge a->b and a->c
         g1 = UnifiedGraph(scan_id="v1", tenant_id="acme", created_at=t1)
         for nid in ("a", "b", "c"):
-            g1.add_node(UnifiedNode(id=nid, entity_type=EntityType.PACKAGE, label=nid))
-        g1.add_edge(UnifiedEdge(source="a", target="b", relationship=RelationshipType.DEPENDS_ON, first_seen=t1))
-        g1.add_edge(UnifiedEdge(source="a", target="c", relationship=RelationshipType.DEPENDS_ON, first_seen=t1))
+            g1.add_node(
+                UnifiedNode(
+                    id=nid, entity_type=EntityType.PACKAGE, label=nid, attributes={"cloud_provider": "fixture", "account_id": "account1"}
+                )
+            )
+        g1.add_edge(
+            UnifiedEdge(
+                source="a", target="b", relationship=RelationshipType.DEPENDS_ON, first_seen=t1, evidence={"source": "fixture-collector"}
+            )
+        )
+        g1.add_edge(
+            UnifiedEdge(
+                source="a", target="c", relationship=RelationshipType.DEPENDS_ON, first_seen=t1, evidence={"source": "fixture-collector"}
+            )
+        )
         gs.save_graph(conn, g1)
 
-        # new snapshot keeps a->b (should preserve first_seen/valid_from), drops a->c (valid_to set on prior)
+        # Re-observing a->b in the same namespace preserves its first observation.
+        # Omitting a->c does not establish a native end or revocation.
         g2 = UnifiedGraph(scan_id="v2", tenant_id="acme", created_at=t2)
         for nid in ("a", "b"):
-            g2.add_node(UnifiedNode(id=nid, entity_type=EntityType.PACKAGE, label=nid))
-        g2.add_edge(UnifiedEdge(source="a", target="b", relationship=RelationshipType.DEPENDS_ON, first_seen=t2))
+            g2.add_node(
+                UnifiedNode(
+                    id=nid, entity_type=EntityType.PACKAGE, label=nid, attributes={"cloud_provider": "fixture", "account_id": "account1"}
+                )
+            )
+        g2.add_edge(
+            UnifiedEdge(
+                source="a", target="b", relationship=RelationshipType.DEPENDS_ON, first_seen=t2, evidence={"source": "fixture-collector"}
+            )
+        )
         gs.save_graph_streaming(
             conn,
             scan_id="v2",
@@ -137,8 +191,8 @@ def test_streaming_persist_preserves_temporal_reconciliation(tmp_path) -> None:
         dropped = conn.execute(
             "SELECT valid_to, activity_id FROM graph_edges WHERE scan_id='v1' AND source_id='a' AND target_id='c'"
         ).fetchone()
-        assert dropped["valid_to"] == t2
-        assert dropped["activity_id"] == 3
+        assert dropped["valid_to"] is None
+        assert dropped["activity_id"] == 1
 
 
 def test_streaming_load_iterators_match_load_graph(tmp_path) -> None:
@@ -270,11 +324,12 @@ def test_streaming_snapshot_stats_are_golden_and_match_unified_graph_stats(tmp_p
     risk_summary = json.loads(row["risk_summary"])
     node_type_counts = json.loads(row["node_type_counts"])
 
-    # Golden values — pkg:p has no severity so it is absent from risk_summary
-    # (mirrors stats(): severity_counts only counts truthy severities).
+    # Golden values — only finding nodes count toward risk_summary (mirrors
+    # stats()): the agent's and server's rolled-up severities stay out, and
+    # pkg:p has no severity.
     assert node_count == 4
     assert edge_count == 3
-    assert risk_summary == {"high": 1, "medium": 1, "critical": 1}
+    assert risk_summary == {"critical": 1}
     assert node_type_counts == {"agent": 1, "server": 1, "package": 1, "vulnerability": 1}
 
     # And they must match UnifiedGraph.stats() exactly, not just each other.

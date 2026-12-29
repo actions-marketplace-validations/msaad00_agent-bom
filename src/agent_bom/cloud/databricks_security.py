@@ -8,8 +8,9 @@ Based on Databricks Security Best Practices documentation.
 Note: Databricks does not have an official CIS Benchmark. These checks
 are derived from Databricks' own published security hardening guidance.
 
-Required permissions (all read-only):
-    CAN MANAGE on workspace (admin or security admin role) for full coverage.
+Permission boundary:
+    Calls are read-only; some admin APIs require a privileged workspace identity.
+    Such an identity is not itself a read-only credential.
     Non-admin users will see partial results (checks marked ERROR where
     insufficient permissions exist).
 
@@ -23,17 +24,16 @@ Install: ``pip install 'agent-bom[databricks]'``
 
 from __future__ import annotations
 
-import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_bom.security import sanitize_text
+from agent_bom.security import sanitize_error
 
-from .aws_cis_benchmark import CheckStatus, CISCheckResult
+from .aws_cis_benchmark import CheckStatus, CISCheckResult, not_applicable_if_empty
 from .base import CloudDiscoveryError
-
-logger = logging.getLogger(__name__)
+from .databricks_connection import resolved_workspace_host, sdk_value
+from .databricks_iam import _check_1_3, _check_1_4
 
 
 @dataclass
@@ -51,6 +51,18 @@ class DatabricksSecurityReport:
     @property
     def failed(self) -> int:
         return sum(1 for c in self.checks if c.status == CheckStatus.FAIL)
+
+    @property
+    def errored(self) -> int:
+        return sum(1 for c in self.checks if c.status == CheckStatus.ERROR)
+
+    @property
+    def no_data(self) -> int:
+        return sum(1 for c in self.checks if c.status == CheckStatus.NO_DATA)
+
+    @property
+    def not_applicable(self) -> int:
+        return sum(1 for c in self.checks if c.status == CheckStatus.NOT_APPLICABLE)
 
     @property
     def total(self) -> int:
@@ -73,6 +85,9 @@ class DatabricksSecurityReport:
             "pass_rate": round(self.pass_rate, 1),
             "passed": self.passed,
             "failed": self.failed,
+            "errored": self.errored,
+            "no_data": self.no_data,
+            "not_applicable": self.not_applicable,
             "total": self.total,
             "checks": [
                 {
@@ -89,20 +104,6 @@ class DatabricksSecurityReport:
                 for c in self.checks
             ],
         }
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _safe(func: Any, *args: Any, **kwargs: Any) -> Any:
-    """Call a Databricks SDK method, returning None on permission/API errors."""
-    try:
-        return func(*args, **kwargs)
-    except Exception as exc:
-        logger.debug("Databricks API call failed: %s", sanitize_text(exc))
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -124,22 +125,27 @@ def _check_1_1(ws: Any) -> CISCheckResult:
     )
     try:
         admin_users = []
-        for user in ws.users.list(attributes="id,userName,roles"):
+        users = 0
+        for user in ws.users.list(attributes="id,userName,roles,groups"):
+            users += 1
             roles = getattr(user, "roles", None) or []
             role_values = [getattr(r, "value", str(r)) for r in roles]
-            if any("admin" in str(v).lower() for v in role_values):
+            groups = getattr(user, "groups", None) or []
+            is_workspace_admin = any(getattr(group, "display", "") == "admins" for group in groups)
+            if is_workspace_admin or any("admin" in str(v).lower() for v in role_values):
                 admin_users.append(getattr(user, "user_name", str(user.id)))
         count = len(admin_users)
         if count <= 3:
             result.status = CheckStatus.PASS
             result.evidence = f"{count} admin user(s) — within recommended limit."
+            not_applicable_if_empty(result, users, "workspace user")
         else:
             result.status = CheckStatus.FAIL
             result.evidence = f"{count} admin users exceed recommended limit of 3."
             result.resource_ids = admin_users[:10]
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not enumerate users: {exc}"
+        result.evidence = f"Could not enumerate users: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -155,7 +161,7 @@ def _check_1_2(ws: Any) -> CISCheckResult:
         "See: Settings > Security > IP Access List.",
     )
     try:
-        ip_lists = list(_safe(ws.ip_access_lists.list) or [])
+        ip_lists = list(ws.ip_access_lists.list() or [])
         enabled = [acl for acl in ip_lists if getattr(acl, "enabled", False)]
         if not ip_lists:
             result.status = CheckStatus.FAIL
@@ -170,82 +176,7 @@ def _check_1_2(ws: Any) -> CISCheckResult:
             result.resource_ids = [getattr(a, "label", str(i)) for i, a in enumerate(enabled[:5])]
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check IP access lists: {exc}"
-    return result
-
-
-def _check_1_3(ws: Any) -> CISCheckResult:
-    """1.3 — Ensure Personal Access Token expiry policy is enforced."""
-    result = CISCheckResult(
-        check_id="1.3",
-        title="Enforce Personal Access Token expiry policy",
-        status=CheckStatus.ERROR,
-        severity="medium",
-        cis_section=_IAM_SECTION,
-        recommendation="Set a PAT expiry policy: Workspace Settings > Advanced > "
-        "Access tokens > Token lifetime (maximum 90 days recommended).",
-    )
-    try:
-        # Try workspace settings API
-        settings = _safe(ws.settings.personal_access_token_expiry.get)
-        if settings is not None:
-            max_lifetime = getattr(settings, "setting_value", None)
-            if max_lifetime and max_lifetime != "0":
-                result.status = CheckStatus.PASS
-                result.evidence = f"PAT expiry enforced: maximum lifetime = {max_lifetime}s."
-            else:
-                result.status = CheckStatus.FAIL
-                result.evidence = "PAT expiry not enforced — tokens may never expire."
-        else:
-            # Fallback: check token list for tokens with no expiry
-            tokens = list(_safe(ws.token_management.list) or [])
-            non_expiring = [t for t in tokens if getattr(t, "expiry_time", -1) in (-1, None, 0)]
-            if non_expiring:
-                result.status = CheckStatus.FAIL
-                result.evidence = f"{len(non_expiring)} token(s) with no expiry found."
-                result.resource_ids = [getattr(t, "comment", str(i)) for i, t in enumerate(non_expiring[:5])]
-            else:
-                result.status = CheckStatus.PASS
-                result.evidence = "All enumerable tokens have expiry dates set."
-    except Exception as exc:
-        result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check PAT policy: {exc}"
-    return result
-
-
-def _check_1_4(ws: Any) -> CISCheckResult:
-    """1.4 — Ensure service principals use short-lived tokens."""
-    result = CISCheckResult(
-        check_id="1.4",
-        title="Ensure service principals use short-lived or federated tokens",
-        status=CheckStatus.ERROR,
-        severity="medium",
-        cis_section=_IAM_SECTION,
-        recommendation="Replace long-lived service principal PATs with OAuth M2M tokens or workload identity federation where possible.",
-    )
-    try:
-        sps = list(_safe(ws.service_principals.list) or [])
-        if not sps:
-            result.status = CheckStatus.PASS
-            result.evidence = "No service principals found."
-            return result
-        # Check tokens for service principals — look for tokens with distant expiry
-        import time
-
-        tokens = list(_safe(ws.token_management.list) or [])
-        now_ms = int(time.time() * 1000)
-        ninety_days_ms = 90 * 24 * 60 * 60 * 1000
-        long_lived = [t for t in tokens if getattr(t, "expiry_time", 0) and (getattr(t, "expiry_time", 0) - now_ms) > ninety_days_ms]
-        if long_lived:
-            result.status = CheckStatus.FAIL
-            result.evidence = f"{len(long_lived)} token(s) valid for more than 90 days detected."
-            result.resource_ids = [getattr(t, "comment", f"token-{i}") for i, t in enumerate(long_lived[:5])]
-        else:
-            result.status = CheckStatus.PASS
-            result.evidence = f"{len(sps)} service principal(s) found — no long-lived tokens detected."
-    except Exception as exc:
-        result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check service principal tokens: {exc}"
+        result.evidence = f"Could not check IP access lists: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -268,12 +199,12 @@ def _check_2_1(ws: Any) -> CISCheckResult:
         "(recommended: 30-60 minutes). Job clusters terminate automatically.",
     )
     try:
-        clusters = list(_safe(ws.clusters.list) or [])
-        interactive = [c for c in clusters if getattr(c, "cluster_source", "") not in ("JOB", "PIPELINE")]
+        clusters = list(ws.clusters.list() or [])
+        interactive = [c for c in clusters if sdk_value(getattr(c, "cluster_source", "")) not in ("JOB", "PIPELINE")]
         no_term = [c for c in interactive if not getattr(c, "auto_termination_minutes", 0)]
         if not interactive:
             result.status = CheckStatus.PASS
-            result.evidence = "No interactive clusters found."
+            not_applicable_if_empty(result, 0, "interactive cluster")
         elif no_term:
             result.status = CheckStatus.FAIL
             result.evidence = f"{len(no_term)}/{len(interactive)} interactive cluster(s) lack auto-termination."
@@ -283,7 +214,7 @@ def _check_2_1(ws: Any) -> CISCheckResult:
             result.evidence = f"All {len(interactive)} interactive cluster(s) have auto-termination configured."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not enumerate clusters: {exc}"
+        result.evidence = f"Could not enumerate clusters: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -299,22 +230,27 @@ def _check_2_2(ws: Any) -> CISCheckResult:
         "Avoid NONE (no-isolation) which allows cross-user data access.",
     )
     try:
-        clusters = list(_safe(ws.clusters.list) or [])
-        running = [c for c in clusters if getattr(c, "state", "") in ("RUNNING", "RESIZING", "RESTARTING")]
-        no_isolation = [c for c in running if str(getattr(c, "data_security_mode", "NONE")).upper() in ("NONE", "LEGACY_PASSTHROUGH", "")]
+        clusters = list(ws.clusters.list() or [])
+        running = [c for c in clusters if sdk_value(getattr(c, "state", "")) in ("RUNNING", "RESIZING", "RESTARTING")]
+        unsafe = {"NONE", "LEGACY_PASSTHROUGH"}
+        safe = {"USER_ISOLATION", "SINGLE_USER", "DATA_SECURITY_MODE_STANDARD", "DATA_SECURITY_MODE_DEDICATED"}
+        no_isolation = [c for c in running if sdk_value(getattr(c, "data_security_mode", None)) in unsafe]
+        unknown = [c for c in running if sdk_value(getattr(c, "data_security_mode", None)) not in unsafe | safe]
         if not running:
             result.status = CheckStatus.PASS
-            result.evidence = "No running clusters found."
+            not_applicable_if_empty(result, 0, "running cluster")
         elif no_isolation:
             result.status = CheckStatus.FAIL
             result.evidence = f"{len(no_isolation)} running cluster(s) use no-isolation or legacy passthrough mode."
             result.resource_ids = [getattr(c, "cluster_name", getattr(c, "cluster_id", str(i))) for i, c in enumerate(no_isolation[:10])]
+        elif unknown:
+            result.evidence = f"Isolation cannot be established for {len(unknown)} running cluster(s) from the returned access mode."
         else:
             result.status = CheckStatus.PASS
             result.evidence = f"All {len(running)} running cluster(s) use isolated data security mode."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check cluster security modes: {exc}"
+        result.evidence = f"Could not check cluster security modes: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -329,7 +265,7 @@ def _check_2_3(ws: Any) -> CISCheckResult:
         recommendation="Create cluster policies that enforce auto-termination, security mode, instance types, and other security controls.",
     )
     try:
-        policies = list(_safe(ws.cluster_policies.list) or [])
+        policies = list(ws.cluster_policies.list() or [])
         # Filter to non-default policies (user-created)
         custom = [p for p in policies if not getattr(p, "is_default", False)]
         if custom:
@@ -341,7 +277,7 @@ def _check_2_3(ws: Any) -> CISCheckResult:
             result.evidence = "No custom cluster policies configured — clusters can be created without security controls."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check cluster policies: {exc}"
+        result.evidence = f"Could not check cluster policies: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -357,31 +293,38 @@ def _check_2_4(ws: Any) -> CISCheckResult:
         "Clusters should not have public IP addresses.",
     )
     try:
-        clusters = list(_safe(ws.clusters.list) or [])
-        running = [c for c in clusters if getattr(c, "state", "") in ("RUNNING", "RESIZING")]
-        public_ip = [c for c in running if getattr(c, "enable_elastic_disk", None) is not None and not getattr(c, "no_public_ips", False)]
-        # Also check via AWS/Azure attributes
-        public_ip_clusters = [
-            c
-            for c in running
-            if getattr(c, "aws_attributes", None) is not None
-            and getattr(getattr(c, "aws_attributes", None), "ebs_volume_count", 0) == 0
-            and not getattr(c, "no_public_ips", True)
-        ]
-        combined = {getattr(c, "cluster_id", str(i)): c for i, c in enumerate(public_ip + public_ip_clusters)}
+        clusters = list(ws.clusters.list() or [])
+        running = [c for c in clusters if sdk_value(getattr(c, "state", "")) in ("RUNNING", "RESIZING")]
+        public_ids, unknown_ids = [], []
+        for cluster in running:
+            cluster_id = getattr(cluster, "cluster_id", "unknown")
+            nodes = [getattr(cluster, "driver", None), *(getattr(cluster, "executors", None) or [])]
+            public_dns = any(isinstance(getattr(node, "public_dns", None), str) and node.public_dns for node in nodes)
+            no_public_ips = getattr(cluster, "no_public_ips", None)
+            if public_dns or no_public_ips is False:
+                public_ids.append(cluster_id)
+            elif no_public_ips is not True:
+                unknown_ids.append(cluster_id)
         if not running:
             result.status = CheckStatus.PASS
-            result.evidence = "No running clusters found."
-        elif combined:
+            not_applicable_if_empty(result, 0, "running cluster")
+        elif public_ids:
             result.status = CheckStatus.FAIL
-            result.evidence = f"{len(combined)} running cluster(s) may have public IPs."
-            result.resource_ids = list(combined.keys())[:10]
+            result.evidence = f"{len(public_ids)} running cluster(s) expose public DNS or explicitly permit public IPs."
+            result.resource_ids = public_ids[:10]
+            if unknown_ids:
+                result.evidence += f" Networking evidence is also unavailable for {len(unknown_ids)} cluster(s)."
+        elif unknown_ids:
+            result.evidence = (
+                f"Private networking cannot be established for {len(unknown_ids)} running cluster(s) from the returned fields."
+            )
+            result.resource_ids = unknown_ids[:10]
         else:
             result.status = CheckStatus.PASS
-            result.evidence = f"All {len(running)} running cluster(s) appear to use private networking."
+            result.evidence = f"All {len(running)} running cluster(s) explicitly disable public IPs."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check cluster networking: {exc}"
+        result.evidence = f"Could not check cluster networking: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -403,7 +346,7 @@ def _check_3_1(ws: Any) -> CISCheckResult:
         recommendation="Assign a Unity Catalog metastore to enable fine-grained data access controls, auditing, and lineage tracking.",
     )
     try:
-        metastore = _safe(ws.metastores.current)
+        metastore = ws.metastores.current()
         if metastore is not None and getattr(metastore, "metastore_id", None):
             result.status = CheckStatus.PASS
             result.evidence = (
@@ -414,7 +357,7 @@ def _check_3_1(ws: Any) -> CISCheckResult:
             result.evidence = "No Unity Catalog metastore assigned — workspace uses legacy Hive metastore without centralized governance."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check metastore assignment: {exc}"
+        result.evidence = f"Could not check metastore assignment: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -436,12 +379,15 @@ def _check_4_1(ws: Any) -> CISCheckResult:
         recommendation="Configure audit log delivery to S3, ADLS, or GCS. Enable workspace and account-level audit logs.",
     )
     try:
-        log_configs = list(_safe(ws.log_delivery.list) or [])
+        if not hasattr(ws, "log_delivery"):
+            result.status = CheckStatus.NO_DATA
+            result.evidence = "Audit log delivery requires account-level evidence; the workspace client does not expose this API."
+            return result
+        log_configs = list(ws.log_delivery.list() or [])
         audit_configs = [
             lc
             for lc in log_configs
-            if str(getattr(lc, "log_type", "")).upper() in ("AUDIT_LOGS", "BILLABLE_USAGE")
-            and str(getattr(lc, "status", "")).upper() == "ENABLED"
+            if sdk_value(getattr(lc, "log_type", "")) == "AUDIT_LOGS" and sdk_value(getattr(lc, "status", "")) == "ENABLED"
         ]
         if audit_configs:
             result.status = CheckStatus.PASS
@@ -454,7 +400,7 @@ def _check_4_1(ws: Any) -> CISCheckResult:
             result.evidence = "No log delivery configurations found — workspace activity is not being audited externally."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check log delivery: {exc}"
+        result.evidence = f"Could not check log delivery: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -477,7 +423,7 @@ def _check_5_1(ws: Any) -> CISCheckResult:
         "hardcoded credentials in notebooks or cluster environment variables.",
     )
     try:
-        scopes = list(_safe(ws.secrets.list_scopes) or [])
+        scopes = list(ws.secrets.list_scopes() or [])
         if scopes:
             result.status = CheckStatus.PASS
             scope_names = [getattr(s, "name", str(i)) for i, s in enumerate(scopes[:5])]
@@ -488,7 +434,7 @@ def _check_5_1(ws: Any) -> CISCheckResult:
             result.evidence = "No Databricks secret scopes configured — credentials may be hardcoded in notebooks or env vars."
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check secret scopes: {exc}"
+        result.evidence = f"Could not check secret scopes: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -509,7 +455,7 @@ def _check_5_2(ws: Any) -> CISCheckResult:
         re.IGNORECASE,
     )
     try:
-        clusters = list(_safe(ws.clusters.list) or [])
+        clusters = list(ws.clusters.list() or [])
         exposed = []
         for cluster in clusters:
             env_vars: dict = getattr(cluster, "spark_env_vars", None) or {}
@@ -524,9 +470,10 @@ def _check_5_2(ws: Any) -> CISCheckResult:
         else:
             result.status = CheckStatus.PASS
             result.evidence = f"Checked {len(clusters)} cluster(s) — no plaintext credentials detected in environment variables."
+            not_applicable_if_empty(result, len(clusters), "cluster")
     except Exception as exc:
         result.status = CheckStatus.ERROR
-        result.evidence = f"Could not check cluster environment variables: {exc}"
+        result.evidence = f"Could not check cluster environment variables: {sanitize_error(exc, generic=True)}"
     return result
 
 
@@ -553,6 +500,9 @@ _ALL_CHECKS = [
 def run_security_checks(
     host: str | None = None,
     token: str | None = None,
+    *,
+    workspace_client: Any = None,
+    checks: list[str] | None = None,
 ) -> DatabricksSecurityReport:
     """Run all Databricks security checks and return a benchmark report.
 
@@ -581,14 +531,17 @@ def run_security_checks(
         ws_kwargs["token"] = token
 
     try:
-        ws = WorkspaceClient(**ws_kwargs)
+        ws = workspace_client if workspace_client is not None else WorkspaceClient(**ws_kwargs)
     except Exception as exc:
-        raise CloudDiscoveryError(f"Could not connect to Databricks workspace: {exc}") from exc
+        raise CloudDiscoveryError(f"Could not connect to Databricks workspace: {sanitize_error(exc, generic=True)}") from exc
 
-    resolved_host = host if host is not None else (os.environ.get("DATABRICKS_HOST") or "unknown")
+    resolved_host = resolved_workspace_host(ws, host or os.environ.get("DATABRICKS_HOST", "")) or "unknown"
     report = DatabricksSecurityReport(workspace_host=resolved_host)
 
     for check_fn in _ALL_CHECKS:
+        check_id = check_fn.__name__.replace("_check_", "").replace("_", ".")
+        if checks is not None and check_id not in checks:
+            continue
         try:
             result = check_fn(ws)
         except Exception as exc:
@@ -598,7 +551,7 @@ def run_security_checks(
                 title=f"Check {check_id}",
                 status=CheckStatus.ERROR,
                 severity="medium",
-                evidence=f"Unexpected error: {exc}",
+                evidence=f"Unexpected error: {sanitize_error(exc, generic=True)}",
             )
         report.checks.append(result)
 

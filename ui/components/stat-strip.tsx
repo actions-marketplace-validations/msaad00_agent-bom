@@ -1,5 +1,6 @@
 "use client";
 
+import { formatCount } from "@/lib/count-label";
 import Link from "next/link";
 import type { ElementType, ReactNode } from "react";
 
@@ -37,6 +38,8 @@ export type StatStripItem = {
   href?: string;
   /** Makes the cell a button. */
   onClick?: () => void;
+  /** Native tooltip on the cell, e.g. the basis a count derives from. */
+  title?: string;
 };
 
 export type StatStripProps = {
@@ -85,6 +88,7 @@ function StatCell({ item }: { item: StatStripItem }) {
     icon: Icon,
     href,
     onClick,
+    title,
   } = item;
 
   const tinted =
@@ -93,15 +97,15 @@ function StatCell({ item }: { item: StatStripItem }) {
 
   const inner = (
     <>
-      <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-[color:var(--text-tertiary)]">
-        {Icon ? <Icon className={ICON_SIZE.xs} aria-hidden="true" /> : null}
-        <span className="truncate">{label}</span>
+      <div className="flex items-start gap-1.5 text-[11px] font-medium uppercase leading-tight tracking-[0.1em] text-[color:var(--text-tertiary)]">
+        {Icon ? <Icon className={`${ICON_SIZE.xs} mt-px shrink-0`} aria-hidden="true" /> : null}
+        <span className="min-w-0 break-words">{label}</span>
       </div>
       <div className={`mt-1 font-mono text-2xl font-semibold tabular-figures ${valueClass}`}>
-        {value}
+        {formatCount(value)}
       </div>
       {hint ? (
-        <div className="mt-0.5 truncate text-xs text-[color:var(--text-tertiary)]">{hint}</div>
+        <div className="mt-0.5 break-words text-xs leading-snug text-[color:var(--text-tertiary)]">{hint}</div>
       ) : null}
     </>
   );
@@ -111,7 +115,7 @@ function StatCell({ item }: { item: StatStripItem }) {
 
   if (href) {
     return (
-      <Link href={href} className={`${base} hover:bg-[color:var(--surface-elevated)]`}>
+      <Link href={href} title={title} className={`${base} hover:bg-[color:var(--surface-elevated)]`}>
         {inner}
       </Link>
     );
@@ -121,11 +125,12 @@ function StatCell({ item }: { item: StatStripItem }) {
       <button
         type="button"
         onClick={onClick}
+        title={title}
         className={`${base} w-full hover:bg-[color:var(--surface-elevated)]`}
       >
         {inner}
       </button>
     );
   }
-  return <div className={base}>{inner}</div>;
+  return <div className={base} title={title}>{inner}</div>;
 }

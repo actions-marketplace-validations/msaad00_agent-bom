@@ -47,8 +47,13 @@ def _proxy_headers(role: str = "admin", tenant: str = "tenant-alpha") -> dict[st
 
 
 @pytest.fixture(autouse=True)
-def _connection_env() -> Iterator[None]:
+def _connection_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Configure trusted-proxy auth + an encryption key, isolated per test."""
+    from agent_bom.api import stores
+    from agent_bom.api.store import InMemoryJobStore
+
+    # Provider credentials and mocked SDKs do not configure this fixture's job DB.
+    monkeypatch.setattr(stores, "_store", InMemoryJobStore())
     prior = {
         "AGENT_BOM_ALLOW_UNAUTHENTICATED_API": os.environ.get("AGENT_BOM_ALLOW_UNAUTHENTICATED_API"),
         "AGENT_BOM_TRUST_PROXY_AUTH": os.environ.get("AGENT_BOM_TRUST_PROXY_AUTH"),
@@ -86,14 +91,20 @@ def _connection_env() -> Iterator[None]:
         set_connection_store(None)
 
 
+def _seal(record: CloudConnectionRecord, value: str) -> str:
+    """Encrypt a connection secret bound to the record's tenant and id, as the API does."""
+    return connection_crypto.encrypt_secret(value, tenant_id=record.tenant_id, record_id=record.id)
+
+
 def _record(tenant_id: str, *, provider: str = "aws") -> CloudConnectionRecord:
+    record_id = str(uuid.uuid4())
     return CloudConnectionRecord(
-        id=str(uuid.uuid4()),
+        id=record_id,
         tenant_id=tenant_id,
         provider=provider,
         display_name="prod-readonly",
         role_ref="arn:aws:iam::123456789012:role/agent-bom-readonly",
-        external_id_encrypted=connection_crypto.encrypt_secret("super-secret-external-id"),
+        external_id_encrypted=connection_crypto.encrypt_secret("super-secret-external-id", tenant_id=tenant_id, record_id=record_id),
         regions=["us-east-1"],
         status=STATUS_PENDING,
         created_at="2026-06-26T00:00:00+00:00",
@@ -117,7 +128,8 @@ def test_store_crud_round_trip() -> None:
     assert fetched.last_scan_id is None
     assert [r.id for r in store.list_for_tenant("tenant-a")] == [record.id]
 
-    assert store.delete("tenant-a", record.id) is True
+    deleted = store.delete("tenant-a", record.id)
+    assert deleted is True
     assert store.get("tenant-a", record.id) is None
     assert store.list_for_tenant("tenant-a") == []
 
@@ -133,7 +145,8 @@ def test_store_tenant_isolation() -> None:
     assert store.get("tenant-a", b.id) is None
     assert [r.id for r in store.list_for_tenant("tenant-a")] == [a.id]
     # Cross-tenant delete is a no-op.
-    assert store.delete("tenant-a", b.id) is False
+    deleted = store.delete("tenant-a", b.id)
+    assert deleted is False
     assert store.get("tenant-b", b.id) is not None
 
 
@@ -148,7 +161,8 @@ def test_sqlite_store_crud_and_isolation(tmp_path: Any) -> None:
     assert store.get("tenant-a", a.id) is not None
     assert store.get("tenant-a", b.id) is None
     assert [r.id for r in store.list_for_tenant("tenant-b")] == [b.id]
-    assert store.delete("tenant-b", b.id) is True
+    deleted = store.delete("tenant-b", b.id)
+    assert deleted is True
     assert store.get("tenant-b", b.id) is None
 
 
@@ -226,20 +240,20 @@ def test_db_column_holds_ciphertext_not_plaintext(tmp_path: Any) -> None:
     assert "super-secret-external-id" not in stored
     assert stored == record.external_id_encrypted
     # And it decrypts back to the plaintext.
-    assert connection_crypto.decrypt_secret(stored) == "super-secret-external-id"
+    assert connection_crypto.decrypt_secret(stored, tenant_id=record.tenant_id, record_id=record.id) == "super-secret-external-id"
 
 
 def test_encrypt_decrypt_round_trip() -> None:
-    token = connection_crypto.encrypt_secret("value-123")
+    token = connection_crypto.encrypt_secret("value-123", tenant_id="tenant-test", record_id="row-test")
     assert token != "value-123"
-    assert connection_crypto.decrypt_secret(token) == "value-123"
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "value-123"
 
 
 def test_missing_key_refuses_to_encrypt() -> None:
     os.environ.pop(connection_crypto.CONNECTIONS_KEY_ENV, None)
     assert connection_crypto.connections_key_configured() is False
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("would-be-plaintext")
+        connection_crypto.encrypt_secret("would-be-plaintext", tenant_id="tenant-test", record_id="row-test")
 
 
 def test_invalid_key_raises_clear_error() -> None:
@@ -249,7 +263,7 @@ def test_invalid_key_raises_clear_error() -> None:
     # exercises the invalid material installed above, independent of fixture order.
     connection_crypto.reset_key_cache()
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("x")
+        connection_crypto.encrypt_secret("x", tenant_id="tenant-test", record_id="row-test")
 
 
 # --------------------------------------------------------------------------- #
@@ -301,8 +315,8 @@ def test_aws_secrets_provider_round_trip(monkeypatch: Any) -> None:
     connection_crypto.reset_key_cache()
 
     assert connection_crypto.connections_key_configured() is True
-    token = connection_crypto.encrypt_secret("ext-id")
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
     # Resolved once, then served from cache (decrypt did not re-fetch).
     assert fake.calls == 1
 
@@ -316,7 +330,7 @@ def test_aws_secrets_missing_ref_fails_closed(monkeypatch: Any) -> None:
 
     assert connection_crypto.connections_key_configured() is False
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     # Never attempted a provider call without a ref.
     assert fake.calls == 0
 
@@ -330,7 +344,7 @@ def test_aws_secrets_denial_fails_closed_without_leaking(monkeypatch: Any) -> No
     connection_crypto.reset_key_cache()
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     message = str(excinfo.value)
     assert "conn-key" not in message
     assert "AccessDenied" not in message
@@ -347,8 +361,8 @@ def test_aws_kms_provider_unwraps_data_key(monkeypatch: Any) -> None:
     connection_crypto.reset_key_cache()
 
     assert connection_crypto.connections_key_configured() is True
-    token = connection_crypto.encrypt_secret("ext-id")
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
     assert fake.calls == 1
 
 
@@ -361,7 +375,7 @@ def test_aws_kms_denial_fails_closed_without_leaking(monkeypatch: Any) -> None:
     connection_crypto.reset_key_cache()
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     message = str(excinfo.value)
     assert "arn:aws:kms" not in message
     assert "AccessDenied" not in message
@@ -375,7 +389,7 @@ def test_aws_kms_malformed_wrapped_key_fails_closed(monkeypatch: Any) -> None:
     connection_crypto.reset_key_cache()
 
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     # Malformed base64 is rejected before any KMS call.
     assert fake.calls == 0
 
@@ -387,13 +401,15 @@ def test_resolved_key_cached_until_reset(monkeypatch: Any) -> None:
     _patch_client(monkeypatch, fake)
     connection_crypto.reset_key_cache()
 
-    connection_crypto.encrypt_secret("a")
-    connection_crypto.encrypt_secret("b")
-    connection_crypto.decrypt_secret(connection_crypto.encrypt_secret("c"))
+    connection_crypto.encrypt_secret("a", tenant_id="tenant-test", record_id="row-test")
+    connection_crypto.encrypt_secret("b", tenant_id="tenant-test", record_id="row-test")
+    connection_crypto.decrypt_secret(
+        connection_crypto.encrypt_secret("c", tenant_id="tenant-test", record_id="row-test"), tenant_id="tenant-test", record_id="row-test"
+    )
     assert fake.calls == 1  # one fetch served every operation
 
     connection_crypto.reset_key_cache()
-    connection_crypto.encrypt_secret("d")
+    connection_crypto.encrypt_secret("d", tenant_id="tenant-test", record_id="row-test")
     assert fake.calls == 2  # reset forces a fresh resolution
 
 
@@ -403,7 +419,7 @@ def test_unknown_provider_fails_closed() -> None:
 
     assert connection_crypto.connections_key_configured() is False
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
 
 
 # --------------------------------------------------------------------------- #
@@ -463,8 +479,8 @@ def test_vault_provider_round_trip(monkeypatch: Any) -> None:
     captured = _patch_vault_get(monkeypatch, _FakeVaultResponse(payload=_vault_payload(_TEST_KEY)))
 
     assert connection_crypto.connections_key_configured() is True
-    token = connection_crypto.encrypt_secret("ext-id")
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
     # KV v2 data path + token header; resolved once then served from cache.
     assert captured["url"] == "https://vault.internal:8200/v1/secret/data/agent-bom/conn-key"
     assert captured["headers"]["X-Vault-Token"] == "s.super-secret-vault-token"
@@ -475,8 +491,8 @@ def test_vault_custom_field(monkeypatch: Any) -> None:
     _configure_vault(monkeypatch, ref="secret/agent-bom/conn#fernet")
     _patch_vault_get(monkeypatch, _FakeVaultResponse(payload=_vault_payload(_TEST_KEY, field="fernet")))
 
-    token = connection_crypto.encrypt_secret("ext-id")
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
 
 
 def test_vault_missing_addr_fails_closed(monkeypatch: Any) -> None:
@@ -487,7 +503,7 @@ def test_vault_missing_addr_fails_closed(monkeypatch: Any) -> None:
 
     assert connection_crypto.connections_key_configured() is False
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     assert captured["calls"] == 0  # never reached the network without an address
 
 
@@ -499,7 +515,7 @@ def test_vault_missing_token_fails_closed(monkeypatch: Any) -> None:
 
     assert connection_crypto.connections_key_configured() is False
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     assert captured["calls"] == 0
 
 
@@ -509,7 +525,7 @@ def test_vault_missing_field_fails_closed(monkeypatch: Any) -> None:
     _patch_vault_get(monkeypatch, _FakeVaultResponse(payload=_vault_payload(_TEST_KEY, field="other")))
 
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
 
 
 def test_vault_non_200_fails_closed_without_leaking(monkeypatch: Any) -> None:
@@ -517,7 +533,7 @@ def test_vault_non_200_fails_closed_without_leaking(monkeypatch: Any) -> None:
     _patch_vault_get(monkeypatch, _FakeVaultResponse(status_code=403, payload={"errors": ["permission denied"]}))
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     message = str(excinfo.value)
     assert "s.super-secret-vault-token" not in message
     assert _TEST_KEY not in message
@@ -529,7 +545,7 @@ def test_vault_malformed_body_fails_closed(monkeypatch: Any) -> None:
     _patch_vault_get(monkeypatch, _FakeVaultResponse(payload="not-a-dict"))
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     assert "s.super-secret-vault-token" not in str(excinfo.value)
 
 
@@ -539,7 +555,7 @@ def test_vault_unreachable_fails_closed_without_leaking(monkeypatch: Any) -> Non
     _patch_vault_get(monkeypatch, None)
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     assert "s.super-secret-vault-token" not in str(excinfo.value)
 
 
@@ -549,7 +565,7 @@ def test_vault_transport_error_does_not_leak_token(monkeypatch: Any) -> None:
     _patch_vault_get(monkeypatch, boom)
 
     with pytest.raises(connection_crypto.ConnectionSecretError) as excinfo:
-        connection_crypto.encrypt_secret("ext-id")
+        connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
     assert "s.super-secret-vault-token" not in str(excinfo.value)
 
 
@@ -565,12 +581,12 @@ def test_rotation_old_ciphertext_decrypts_after_new_primary() -> None:
     # Encrypt under the original single key.
     os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = old_key
     connection_crypto.reset_key_cache()
-    token = connection_crypto.encrypt_secret("ext-id")
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
 
     # Rotate: new key becomes primary, old key retained for decrypt.
     os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = f"{new_key},{old_key}"
     connection_crypto.reset_key_cache()
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
 
 
 def test_rotation_encrypts_with_primary_key() -> None:
@@ -579,15 +595,17 @@ def test_rotation_encrypts_with_primary_key() -> None:
 
     os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = f"{new_key},{old_key}"
     connection_crypto.reset_key_cache()
-    token = connection_crypto.encrypt_secret("ext-id")
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
 
     # The token must decrypt under the primary (new) key alone...
-    assert Fernet(new_key.encode("ascii")).decrypt(token.encode("ascii")).decode() == "ext-id"
+    os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = new_key
+    connection_crypto.reset_key_cache()
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
     # ...and NOT under the retired (old) key alone.
     os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = old_key
     connection_crypto.reset_key_cache()
     with pytest.raises(connection_crypto.ConnectionSecretError):
-        connection_crypto.decrypt_secret(token)
+        connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test")
 
 
 def test_rotation_round_trip_with_multiple_keys() -> None:
@@ -595,9 +613,9 @@ def test_rotation_round_trip_with_multiple_keys() -> None:
     os.environ[connection_crypto.CONNECTIONS_KEY_ENV] = keys
     connection_crypto.reset_key_cache()
 
-    token = connection_crypto.encrypt_secret("value-123")
+    token = connection_crypto.encrypt_secret("value-123", tenant_id="tenant-test", record_id="row-test")
     assert token != "value-123"
-    assert connection_crypto.decrypt_secret(token) == "value-123"
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "value-123"
 
 
 def test_single_key_unchanged_is_plain_fernet() -> None:
@@ -619,10 +637,12 @@ def test_rotation_via_vault_resolved_list(monkeypatch: Any) -> None:
     _configure_vault(monkeypatch)
     _patch_vault_get(monkeypatch, _FakeVaultResponse(payload=_vault_payload(f"{new_key},{old_key}")))
 
-    token = connection_crypto.encrypt_secret("ext-id")
-    # Primary (new) key encrypts; round-trips through the MultiFernet.
-    assert connection_crypto.decrypt_secret(token) == "ext-id"
-    assert Fernet(new_key.encode("ascii")).decrypt(token.encode("ascii")).decode() == "ext-id"
+    token = connection_crypto.encrypt_secret("ext-id", tenant_id="tenant-test", record_id="row-test")
+    # Primary (new) key encrypts; round-trips through the rotation list.
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
+    _patch_vault_get(monkeypatch, _FakeVaultResponse(payload=_vault_payload(new_key)))
+    connection_crypto.reset_key_cache()
+    assert connection_crypto.decrypt_secret(token, tenant_id="tenant-test", record_id="row-test") == "ext-id"
 
 
 # --------------------------------------------------------------------------- #
@@ -682,7 +702,8 @@ def test_api_viewer_can_list_and_get_but_not_mutate() -> None:
         ).status_code
         == 403
     )
-    assert client.delete(f"/v1/cloud/connections/{record.id}", headers=headers).status_code == 403
+    response = client.delete(f"/v1/cloud/connections/{record.id}", headers=headers)
+    assert response.status_code == 403
 
 
 def test_api_create_response_never_contains_secret() -> None:
@@ -737,8 +758,10 @@ def test_api_list_get_delete_tenant_scoped() -> None:
     assert listing["connections"] == []
 
     # Cross-tenant delete is a 404; same-tenant delete works.
-    assert client.delete(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-beta")).status_code == 404
-    assert client.delete(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-alpha")).status_code == 204
+    response = client.delete(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-beta"))
+    assert response.status_code == 404
+    response = client.delete(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-alpha"))
+    assert response.status_code == 204
     assert client.get(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-alpha")).status_code == 404
 
 
@@ -836,7 +859,7 @@ def test_api_create_defaults_scan_mode_full_and_auto_scan_on_create_true(
 ) -> None:
     # Omit auto_scan_on_create so the API default (true) applies. The request
     # reserves a durable job but never runs the provider broker inline.
-    monkeypatch.setattr("agent_bom.api.routes.scan.dispatch_scan_job", lambda job: None)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.dispatch_scan_job", lambda job: None)
     client = TestClient(_app())
     body = _create_body()
     del body["auto_scan_on_create"]
@@ -848,7 +871,7 @@ def test_api_create_defaults_scan_mode_full_and_auto_scan_on_create_true(
 
 
 def test_api_create_accepts_continuous_scan_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("agent_bom.api.routes.scan.dispatch_scan_job", lambda job: None)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.dispatch_scan_job", lambda job: None)
     client = TestClient(_app())
     body = _create_body()
     body["scan_mode"] = "continuous"
@@ -872,7 +895,7 @@ def test_api_create_rejects_invalid_scan_mode() -> None:
 def test_api_create_persists_auto_scan_on_create_false(monkeypatch: pytest.MonkeyPatch) -> None:
     scanned: list[str] = []
     monkeypatch.setattr(
-        "agent_bom.api.routes.cloud_connections._run_connection_scan",
+        "agent_bom.api.connection_scan_worker._run_connection_scan",
         lambda record, tenant_id: scanned.append(record.id) or {"scan_id": "should-not-run"},
     )
     client = TestClient(_app())
@@ -887,7 +910,7 @@ def test_api_create_persists_auto_scan_on_create_false(monkeypatch: pytest.Monke
 
 def test_api_create_auto_scan_on_create_true_dispatches_durable_job(monkeypatch: pytest.MonkeyPatch) -> None:
     dispatched: list[Any] = []
-    monkeypatch.setattr("agent_bom.api.routes.scan.dispatch_scan_job", dispatched.append)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.dispatch_scan_job", dispatched.append)
     client = TestClient(_app())
     body = _create_body()
     body["auto_scan_on_create"] = True
@@ -902,7 +925,7 @@ def test_api_create_auto_scan_on_create_true_dispatches_durable_job(monkeypatch:
 def test_api_create_auto_scan_on_create_false_does_not_invoke_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     scanned: list[str] = []
     monkeypatch.setattr(
-        "agent_bom.api.routes.cloud_connections._run_connection_scan",
+        "agent_bom.api.connection_scan_worker._run_connection_scan",
         lambda record, tenant_id: scanned.append(record.id) or {"scan_id": "x"},
     )
     client = TestClient(_app())
@@ -920,7 +943,7 @@ def test_api_create_auto_scan_failure_marks_error_connection_still_exists(
     def _boom(job: Any) -> None:
         raise RuntimeError("dispatch credential super-secret-dispatch-token")
 
-    monkeypatch.setattr("agent_bom.api.routes.scan.dispatch_scan_job", _boom)
+    monkeypatch.setattr("agent_bom.api.scan_job_dispatch.dispatch_scan_job", _boom)
     client = TestClient(_app())
     body = _create_body()
     body["auto_scan_on_create"] = True
@@ -1002,20 +1025,28 @@ def test_sqlite_scan_mode_and_auto_scan_columns_migrate_and_round_trip(tmp_path:
     assert legacy is not None
     assert legacy.scan_mode == "full"
     assert legacy.auto_scan_on_create is True
+    assert legacy.capability_probe_status == "not_run"
+    assert legacy.verified_capabilities == []
 
     columns = {row[1] for row in sqlite3.connect(db_path).execute("PRAGMA table_info(cloud_connections)").fetchall()}
     assert "scan_mode" in columns
     assert "auto_scan_on_create" in columns
+    assert "capability_probe_status" in columns
+    assert "verified_capabilities" in columns
 
     updated = _record("tenant-a")
     updated.id = "legacy-sm"
     updated.scan_mode = "continuous"
     updated.auto_scan_on_create = False
+    updated.capability_probe_status = "verified"
+    updated.verified_capabilities = ["bedrock:list-agents"]
     store.put(updated)
     fetched = store.get("tenant-a", "legacy-sm")
     assert fetched is not None
     assert fetched.scan_mode == "continuous"
     assert fetched.auto_scan_on_create is False
+    assert fetched.capability_probe_status == "verified"
+    assert fetched.verified_capabilities == ["bedrock:list-agents"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1111,7 +1142,7 @@ def _install_fake_module(monkeypatch: pytest.MonkeyPatch, dotted: str, leaf: typ
 def _azure_record() -> CloudConnectionRecord:
     record = _record("tenant-a", provider="azure")
     record.role_ref = "app-client-id-123"
-    record.external_id_encrypted = connection_crypto.encrypt_secret("super-secret-client-secret")
+    record.external_id_encrypted = _seal(record, "super-secret-client-secret")
     record.auth_params = {"tenant_id": "tenant-guid", "subscription_id": "sub-guid"}
     return record
 
@@ -1119,7 +1150,7 @@ def _azure_record() -> CloudConnectionRecord:
 def _gcp_record() -> CloudConnectionRecord:
     record = _record("tenant-a", provider="gcp")
     record.role_ref = "sa@project.iam.gserviceaccount.com"
-    record.external_id_encrypted = connection_crypto.encrypt_secret('{"type": "service_account", "project_id": "proj"}')
+    record.external_id_encrypted = _seal(record, '{"type": "service_account", "project_id": "proj"}')
     record.auth_params = {"project_id": "proj"}
     return record
 
@@ -1127,7 +1158,7 @@ def _gcp_record() -> CloudConnectionRecord:
 def _snowflake_record(pem: str) -> CloudConnectionRecord:
     record = _record("tenant-a", provider="snowflake")
     record.role_ref = "ACME-ACCT"
-    record.external_id_encrypted = connection_crypto.encrypt_secret(pem)
+    record.external_id_encrypted = _seal(record, pem)
     record.auth_params = {"user": "ABOM_SVC", "role": "ABOM_READONLY", "warehouse": "ABOM_WH"}
     return record
 
@@ -1137,10 +1168,6 @@ def test_broker_azure_uses_decrypted_client_secret(monkeypatch: pytest.MonkeyPat
 
     captured: dict[str, Any] = {}
     sentinel = object()
-
-    class _FakeClientSecretCredential:
-        def __init__(self, **kwargs: Any) -> None:
-            captured.update(kwargs)
 
     def _factory(**kwargs: Any) -> Any:
         captured.update(kwargs)
@@ -1205,7 +1232,7 @@ def test_broker_gcp_bad_key_json_fails_closed(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(sys.modules["google.oauth2"], "service_account", sa_mod, raising=False)
 
     record = _gcp_record()
-    record.external_id_encrypted = connection_crypto.encrypt_secret("not-json-at-all")
+    record.external_id_encrypted = _seal(record, "not-json-at-all")
     with pytest.raises(connection_broker.ConnectionBrokerError) as exc:
         connection_broker.broker_session(record)
     assert "not-json-at-all" not in str(exc.value)
@@ -1392,19 +1419,21 @@ def _wait_for_scan_job(client: TestClient, job_id: str, *, tenant: str = "tenant
     """Poll the durable store until the queued test scan is terminal."""
     from agent_bom.api.stores import _get_store
 
-    for _ in range(300):
+    # A deadline, not a poll count: a loaded shared runner can take seconds to start the job.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
         job = _get_store().get(job_id, tenant_id=tenant)
         if job is not None and job.status.value in {"done", "failed", "cancelled"}:
             return job.model_dump(mode="json")
         time.sleep(0.01)
-    pytest.fail(f"scan job {job_id} did not become terminal")
+    raise AssertionError(f"scan job {job_id} did not become terminal")
 
 
 def test_manual_connection_scan_enqueues_without_running_broker_inline(monkeypatch: pytest.MonkeyPatch) -> None:
     """The request returns an accepted durable job before provider I/O runs."""
+    from agent_bom.api import scan_job_dispatch, scan_job_submission
     from agent_bom.api.models import ScanJob, ScanRequest
     from agent_bom.api.routes import cloud_connections as routes
-    from agent_bom.api.routes import scan as scan_routes
 
     cid = _seed_connection("tenant-alpha")
     captured: dict[str, Any] = {}
@@ -1423,8 +1452,8 @@ def test_manual_connection_scan_enqueues_without_running_broker_inline(monkeypat
     def _must_not_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
         pytest.fail("the HTTP request must not run the connection broker inline")
 
-    monkeypatch.setattr(scan_routes, "enqueue_scan_job", _fake_enqueue)
-    monkeypatch.setattr(scan_routes, "dispatch_scan_job", lambda job: None)
+    monkeypatch.setattr(scan_job_submission, "enqueue_scan_job", _fake_enqueue)
+    monkeypatch.setattr(scan_job_dispatch, "dispatch_scan_job", lambda job: None)
     monkeypatch.setattr(routes, "_run_connection_scan", _must_not_run)
 
     response = TestClient(_app()).post(
@@ -1448,8 +1477,8 @@ def test_manual_connection_scan_enqueues_without_running_broker_inline(monkeypat
 
 def test_manual_connection_scan_idempotency_key_replays_accepted_job(monkeypatch: pytest.MonkeyPatch) -> None:
     """A network retry returns the first durable job instead of duplicating work."""
+    from agent_bom.api import scan_job_dispatch
     from agent_bom.api.idempotency_store import InMemoryIdempotencyStore
-    from agent_bom.api.routes import scan as scan_routes
     from agent_bom.api.store import InMemoryJobStore
     from agent_bom.api.stores import _get_store, set_idempotency_store, set_job_store
 
@@ -1457,7 +1486,7 @@ def test_manual_connection_scan_idempotency_key_replays_accepted_job(monkeypatch
     job_store = InMemoryJobStore()
     set_job_store(job_store)
     set_idempotency_store(InMemoryIdempotencyStore())
-    monkeypatch.setattr(scan_routes, "submit_scan_job", lambda job: None)
+    monkeypatch.setattr(scan_job_dispatch, "submit_scan_job", lambda job: None)
     try:
         cid = _seed_connection("tenant-alpha")
         client = TestClient(_app())
@@ -1479,7 +1508,7 @@ def test_manual_connection_scan_idempotency_key_replays_accepted_job(monkeypatch
 
 def test_manual_connection_scan_dispatch_failure_is_terminal_and_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed handoff never leaves an ambiguous pending job or leaks text."""
-    from agent_bom.api.routes import scan as scan_routes
+    from agent_bom.api import scan_job_dispatch
     from agent_bom.api.store import InMemoryJobStore
     from agent_bom.api.stores import _get_store, set_job_store
 
@@ -1490,7 +1519,7 @@ def test_manual_connection_scan_dispatch_failure_is_terminal_and_sanitized(monke
     def _fail_dispatch(job: Any) -> None:
         raise RuntimeError("dispatch credential super-secret-dispatch-token")
 
-    monkeypatch.setattr(scan_routes, "submit_scan_job", _fail_dispatch)
+    monkeypatch.setattr(scan_job_dispatch, "submit_scan_job", _fail_dispatch)
     try:
         cid = _seed_connection("tenant-alpha")
         response = TestClient(_app()).post(
@@ -1684,7 +1713,7 @@ def test_scan_missing_connection_404(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_connection_test_brokers_without_scan_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bom.api.store import InMemoryJobStore
     from agent_bom.api.stores import _get_store, set_job_store
-    from agent_bom.cloud import connection_broker
+    from agent_bom.cloud import capability_probe, connection_broker
 
     calls: dict[str, Any] = {}
     set_job_store(InMemoryJobStore())
@@ -1695,6 +1724,11 @@ def test_connection_test_brokers_without_scan_persistence(monkeypatch: pytest.Mo
         return _BROKER_SESSION_SENTINEL
 
     monkeypatch.setattr(connection_broker, "broker_session", _fake_broker)
+    monkeypatch.setattr(
+        capability_probe,
+        "probe_read_capability",
+        lambda *args, **kwargs: capability_probe.CapabilityProbeResult(("bedrock:list-agents",)),
+    )
     client = TestClient(_app())
     cid = _seed_connection("tenant-alpha")
 
@@ -1870,7 +1904,7 @@ def test_scan_gcp_brokers_runs_persists_and_marks_active(monkeypatch: pytest.Mon
     assert fetched["status"] == "active"
 
 
-def test_scan_snowflake_brokers_runs_persists_and_marks_active(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scan_snowflake_persists_without_claiming_unobserved_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bom.cloud import connection_broker, snowflake_cis_benchmark
     from agent_bom.cloud import snowflake as snowflake_discovery
 
@@ -1912,7 +1946,12 @@ def test_scan_snowflake_brokers_runs_persists_and_marks_active(monkeypatch: pyte
     assert job.result.get("scan_sources") == ["cloud_connection", "cloud:snowflake"]
     assert job.result.get("cloud_inventory", {}).get("agent_count") == 0
     fetched = client.get(f"/v1/cloud/connections/{cid}", headers=_proxy_headers(tenant="tenant-alpha")).json()
-    assert fetched["status"] == "active"
+    # An aggregate account count without collection receipts does not establish
+    # permission coverage, even when the job itself completed successfully.
+    assert fetched["status"] == "pending"
+    assert fetched["capability_probe_status"] == "unavailable"
+    assert fetched["verified_capabilities"] == []
+    assert fetched["last_scan_id"] == accepted["job_id"]
 
 
 def test_scan_snowflake_sweeps_estate_into_graph(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2111,7 +2150,7 @@ def test_create_503_on_encryption_failure_never_leaks_exception(monkeypatch: Any
     from agent_bom.api.connection_crypto import ConnectionSecretError
     from agent_bom.api.routes import cloud_connections as routes
 
-    def _boom(_value: str) -> str:
+    def _boom(_value: str, **_context: str) -> str:
         raise ConnectionSecretError(_LEAKY_SECRET)
 
     monkeypatch.setattr(routes, "encrypt_secret", _boom)
@@ -2128,3 +2167,194 @@ def test_create_503_on_encryption_failure_never_leaks_exception(monkeypatch: Any
     assert "AKIASECRETVALUE" not in blob
     assert "master.pem" not in blob
     assert "kms-key-id" not in blob
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"client_secret": "private-canary-value"},
+        {"password": "private-canary-value"},
+        {"tenant_id": "-----BEGIN PRIVATE KEY-----private-canary-value"},
+        {"subscription_id": '{"private_key":"private-canary-value"}'},
+        {"project_id": "private-canary-value"},
+    ],
+)
+def test_connection_rejects_undeclared_or_secret_metadata_without_echo(params: dict[str, str]) -> None:
+    client = TestClient(_app())
+    body = {**_create_body(), "provider": "azure", "auth_params": params, "auto_scan_on_create": False}
+    response = client.post("/v1/cloud/connections", json=body, headers=_proxy_headers())
+    assert response.status_code == 400
+    assert "private-canary-value" not in response.text
+    assert client.get("/v1/cloud/connections", headers=_proxy_headers()).json()["connections"] == []
+
+
+def test_connection_legacy_public_metadata_drops_undeclared_and_secret_values() -> None:
+    record = CloudConnectionRecord(
+        id="legacy",
+        tenant_id="tenant-alpha",
+        provider="azure",
+        display_name="Legacy",
+        role_ref="app-id",
+        external_id_encrypted="ciphertext",
+        auth_params={
+            "tenant_id": "tenant-guid",
+            "subscription_id": "-----BEGIN PRIVATE KEY-----private-canary-value",
+            "client_secret": "private-canary-value",
+            "custom": "private-canary-value",
+        },
+    )
+    assert record.to_public_dict()["auth_params"] == {"tenant_id": "tenant-guid"}
+    assert record.auth_params["client_secret"] == "private-canary-value"
+
+
+@pytest.mark.parametrize("native_mode", [False, True])
+def test_create_workload_connection_without_storing_secret(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, native_mode: bool) -> None:
+    monkeypatch.setenv("AGENT_BOM_SNOWFLAKE_NATIVE_APP", "true" if native_mode else "false")
+    path = tmp_path / "bindings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "bindings": {
+                    "azure-read": {
+                        "tenant_id": "tenant-alpha",
+                        "provider": "azure",
+                        "auth_mode": "managed_identity",
+                        "role_ref": "app-id",
+                        "scope_id": "sub-id",
+                        "directory_tenant_id": "directory-id",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("AGENT_BOM_CONNECTION_WORKLOAD_BINDINGS_FILE", str(path))
+    monkeypatch.delenv(connection_crypto.CONNECTIONS_KEY_ENV, raising=False)
+    connection_crypto.reset_key_cache()
+    client = TestClient(_app())
+    body = {
+        "provider": "azure",
+        "display_name": "Federated",
+        "role_ref": "app-id",
+        "auto_scan_on_create": False,
+        "auth_params": {
+            "tenant_id": "directory-id",
+            "subscription_id": "sub-id",
+            "auth_mode": "managed_identity",
+            "credential_binding": "azure-read",
+        },
+    }
+    response = client.post("/v1/cloud/connections", json=body, headers=_proxy_headers())
+    assert response.status_code == 201
+    assert response.json()["credential_present"] is True
+    assert response.json()["has_external_id"] is False
+    assert response.json()["status"] == "pending"
+    assert response.json()["capability_probe_status"] == "not_run"
+    capabilities = client.get("/v1/cloud/connections", headers=_proxy_headers()).json()["workload_auth_modes"]
+    expected_modes = {
+        "azure": ["managed_identity", "workload_identity"],
+        "gcp": ["workload_identity"],
+    }
+    if native_mode:
+        expected_modes["snowflake"] = ["workload_identity"]
+    assert capabilities == expected_modes
+    assert str(path) not in response.text
+    forbidden = client.post("/v1/cloud/connections", json=body, headers=_proxy_headers(tenant="other-tenant"))
+    assert forbidden.status_code == 400
+    assert str(path) not in forbidden.text
+    assert client.post("/v1/cloud/connections", json={**body, "external_id": "secret-canary"}, headers=_proxy_headers()).status_code == 400
+
+
+def test_native_workload_connection_dispatch_persists_result(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bom.api.stores import _get_store
+    from agent_bom.cloud import snowflake as discovery
+    from agent_bom.cloud import snowflake_cis_benchmark
+
+    binding_path = tmp_path / "bindings.json"
+    binding_path.write_text(
+        json.dumps(
+            {
+                "bindings": {
+                    "native-read": {
+                        "tenant_id": "tenant-alpha",
+                        "provider": "snowflake",
+                        "auth_mode": "workload_identity",
+                        "role_ref": "account-a",
+                        "scope_id": "account-a",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("AGENT_BOM_CONNECTION_WORKLOAD_BINDINGS_FILE", str(binding_path))
+    monkeypatch.setenv("AGENT_BOM_SNOWFLAKE_NATIVE_APP", "true")
+    monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "account-a")
+    monkeypatch.setenv("SNOWFLAKE_HOST", "account-a.snowflakecomputing.com")
+    conn = _FakeSnowflakeConn()
+    connector = types.ModuleType("snowflake.connector")
+    connector.connect = lambda **kw: conn  # type: ignore[attr-defined]
+    package = types.ModuleType("snowflake")
+    package.connector = connector  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "snowflake", package)
+    monkeypatch.setitem(sys.modules, "snowflake.connector", connector)
+    monkeypatch.setattr(discovery, "discover", lambda **kw: ([], []))
+    monkeypatch.setattr(discovery, "enrich_report_with_snowflake_estate", lambda *args, **kw: None)
+    monkeypatch.setattr(snowflake_cis_benchmark, "run_benchmark", lambda **kw: _FakeProviderCIS())
+    body = {
+        "provider": "snowflake",
+        "display_name": "Native account",
+        "role_ref": "account-a",
+        "auto_scan_on_create": False,
+        "auth_params": {"account": "account-a", "auth_mode": "workload_identity", "credential_binding": "native-read"},
+    }
+    client = TestClient(_app())
+    assert client.post("/v1/cloud/connections", json=body).status_code in {401, 403}
+    assert client.post("/v1/cloud/connections", json=body, headers=_proxy_headers(tenant="other")).status_code == 400
+    created = client.post("/v1/cloud/connections", json=body, headers=_proxy_headers())
+    assert created.status_code == 201
+    assert created.json()["has_external_id"] is False
+    cid = created.json()["id"]
+    assert client.post(f"/v1/cloud/connections/{cid}/scan").status_code in {401, 403}
+    accepted = client.post(f"/v1/cloud/connections/{cid}/scan", headers=_proxy_headers())
+    assert accepted.status_code == 202
+    job_id = accepted.json()["job_id"]
+    result = _wait_for_scan_job(client, job_id)
+    assert result["status"] == "done"
+    job = _get_store().get(job_id, "tenant-alpha")
+    assert job is not None and job.result is not None
+    assert job.source_id == f"cloud-connection:{cid}"
+    assert job.result["scan_sources"] == ["cloud_connection", "cloud:snowflake"]
+    assert job.result["snowflake_cis_benchmark"]["total"] == 2
+    assert _get_store().get(job_id, "other") is None
+    assert conn.closed
+
+
+def test_databricks_create_encrypts_and_preserves_tenant_boundary() -> None:
+    from agent_bom.api.connection_store import get_connection_store
+
+    client = TestClient(_app())
+    body = dict(
+        provider="databricks",
+        display_name="Workspace",
+        role_ref="https://Example.cloud.databricks.com/",
+        external_id="workspace-private-token",
+        auto_scan_on_create=False,
+        scan_interval_minutes=60,
+    )
+    created = client.post("/v1/cloud/connections", json=body, headers=_proxy_headers())
+    assert created.status_code == 201
+    result = created.json()
+    assert result["role_ref"] == "https://example.cloud.databricks.com"
+    assert "workspace-private-token" not in created.text
+    record = get_connection_store().get("tenant-alpha", result["id"])
+    assert record is not None
+    assert record.external_id_encrypted != body["external_id"]
+    assert (
+        connection_crypto.decrypt_secret(record.external_id_encrypted, tenant_id=record.tenant_id, record_id=record.id)
+        == body["external_id"]
+    )
+    assert client.get(f"/v1/cloud/connections/{record.id}", headers=_proxy_headers(tenant="other")).status_code == 404
+    for patch in ({"scan_mode": "continuous"}, {"inventory_scope": "organization"}):
+        assert client.patch(f"/v1/cloud/connections/{record.id}", json=patch, headers=_proxy_headers()).status_code == 400
+    assert client.post("/v1/cloud/connections", json=body, headers=_proxy_headers(role="viewer")).status_code == 403

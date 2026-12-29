@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 
-from agent_bom.graph.severity import severity_worst_first_rank
+from agent_bom.core.severity import severity_rank, severity_worst_first_rank
+from agent_bom.domain.report_payloads import LicenseCoveragePayload, LicenseReportPayload, LicenseSummaryPayload
 from agent_bom.models import Agent
 
 if TYPE_CHECKING:
@@ -192,17 +193,28 @@ class LicenseReport:
     """Aggregated license compliance report."""
 
     findings: list[LicenseFinding] = field(default_factory=list)
-    summary: dict = field(default_factory=dict)
+    summary: LicenseSummaryPayload = field(default_factory=LicenseSummaryPayload)
     compliant: bool = True
     unknown_count: int = 0
     total_packages: int = 0
+    # Licenses present but not in the SPDX catalog: as unevaluable as a missing one.
+    unrecognized_count: int = 0
+    # "compliant" | "non_compliant" | "undetermined". Unknown licenses cannot be
+    # checked against policy, so they make the verdict undetermined — never
+    # compliant — and ``compliant`` is True only for a fully evaluated clean set.
+    status: str = "compliant"
+
+    @property
+    def coverage(self) -> LicenseCoveragePayload:
+        not_evaluated = self.unknown_count + self.unrecognized_count
+        evaluated = self.total_packages - not_evaluated
+        percent = round(100.0 * evaluated / self.total_packages, 1) if self.total_packages else 100.0
+        return {"evaluated": evaluated, "unknown": not_evaluated, "total": self.total_packages, "percent": percent}
 
 
 # ---------------------------------------------------------------------------
 # SPDX expression parsing
 # ---------------------------------------------------------------------------
-
-_RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
 def _parse_expression_keys(expression: str) -> list[str]:
@@ -295,13 +307,13 @@ def categorize_license(spdx_id: str) -> tuple[str, str]:
     # Determine if OR or AND dominates
     if " OR " in normalized and " AND " not in normalized:
         # Pure OR: pick most permissive
-        return min(categories, key=lambda c: _RISK_ORDER.get(c[1], 99))
+        return min(categories, key=lambda c: severity_rank(c[1]))
     elif " AND " in normalized and " OR " not in normalized:
         # Pure AND: pick most restrictive
-        return max(categories, key=lambda c: _RISK_ORDER.get(c[1], 99))
+        return max(categories, key=lambda c: severity_rank(c[1]))
     else:
         # Mixed: let the parser handle it, take most restrictive (conservative)
-        return max(categories, key=lambda c: _RISK_ORDER.get(c[1], 99))
+        return max(categories, key=lambda c: severity_rank(c[1]))
 
 
 def _matches_pattern(license_id: str, patterns: list[str]) -> bool:
@@ -428,6 +440,7 @@ def evaluate_license_policy(
                         )
                     )
                 elif category == "unknown":
+                    report.unrecognized_count += 1
                     report.findings.append(
                         LicenseFinding(
                             package_name=pkg.name,
@@ -442,6 +455,14 @@ def evaluate_license_policy(
                         )
                     )
 
+    if not report.compliant:
+        report.status = "non_compliant"
+    elif report.unknown_count or report.unrecognized_count:
+        report.status = "undetermined"
+        report.compliant = False
+    else:
+        report.status = "compliant"
+
     # Build summary
     cat_counts: dict[str, int] = {}
     risk_counts: dict[str, int] = {}
@@ -454,6 +475,8 @@ def evaluate_license_policy(
         "findings_count": len(report.findings),
         "unknown_count": report.unknown_count,
         "compliant": report.compliant,
+        "status": report.status,
+        "coverage": report.coverage,
         "by_category": cat_counts,
         "by_risk": risk_counts,
     }
@@ -461,10 +484,12 @@ def evaluate_license_policy(
     return report
 
 
-def to_serializable(report: LicenseReport) -> dict:
+def to_serializable(report: LicenseReport) -> LicenseReportPayload:
     """Convert LicenseReport to a JSON-serializable dict."""
     return {
         "compliant": report.compliant,
+        "status": report.status,
+        "coverage": report.coverage,
         "total_packages": report.total_packages,
         "unknown_count": report.unknown_count,
         "summary": report.summary,
@@ -490,6 +515,15 @@ def to_serializable(report: LicenseReport) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def license_status_label(report: LicenseReport) -> str:
+    """Rich-markup verdict; an undetermined verdict never reads as compliant."""
+    if report.status == "non_compliant":
+        return "[red]NON-COMPLIANT[/red]"
+    if report.status == "undetermined":
+        return "[yellow]UNDETERMINED[/yellow] (unknown licenses; run with --enrich to resolve registry license metadata)"
+    return "[green]COMPLIANT[/green]"
+
+
 def print_license_report(report: LicenseReport, console: Console) -> None:
     """Print license compliance report using Rich console."""
     from rich.table import Table
@@ -498,9 +532,12 @@ def print_license_report(report: LicenseReport, console: Console) -> None:
         console.print("\n  [green]\u2713[/green] License compliance: no findings\n")
         return
 
-    status = "[green]COMPLIANT[/green]" if report.compliant else "[red]NON-COMPLIANT[/red]"
-    console.print(f"\n  License Compliance: {status}")
-    console.print(f"  {report.total_packages} packages evaluated, {len(report.findings)} finding(s), {report.unknown_count} unknown\n")
+    console.print(f"\n  License Compliance: {license_status_label(report)}")
+    coverage = report.coverage
+    console.print(
+        f"  {report.total_packages} packages, {len(report.findings)} finding(s); "
+        f"{coverage['unknown']} of {coverage['total']} without an evaluable license ({coverage['percent']}% coverage)\n"
+    )
 
     table = Table(show_header=True, header_style="bold", pad_edge=False, box=None)
     table.add_column("Package", style="cyan", no_wrap=True)

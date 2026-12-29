@@ -1,17 +1,17 @@
 {
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "maintainers": [
-    "msaad00"
+    "wagdy-svg"
   ],
   "name": "agent-bom",
   "title": "agent-bom",
-  "description": "Open security scanner and self-hosted control plane for AI, MCP, and cloud infrastructure. Discovers agents, MCP servers, models, and runtime traffic; scans for vulnerable packages, prompt-injection, license violations, and risky tool capabilities; and maps blast radius across a security graph. Exposes 84 read-first MCP tools for headless security agents.",
+  "description": "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach. Discovers agents, MCP servers, models, and runtime traffic; scans for vulnerable packages, prompt-injection, license violations, and risky tool capabilities; and maps blast radius across a security graph. Starts with 8 focused MCP tools for scanning, exposure analysis, and remediation. Select task profiles or the explicit full compatibility catalog for specialized work.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/msaad00/agent-bom"
+    "url": "https://github.com/koda-ai-studio/agent-bom"
   },
-  "homepage": "https://github.com/msaad00/agent-bom",
+  "homepage": "https://github.com/koda-ai-studio/agent-bom",
   "transport": "stdio",
   "command": "agent-bom",
   "args": [

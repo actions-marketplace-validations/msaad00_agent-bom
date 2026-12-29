@@ -14,9 +14,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-
-def _github_artifact_path(uri: str) -> str:
-    return "Dockerfile" if uri.startswith("docker://") else uri
+# Findings with no repository file; agent_bom.output.sarif_common.VIRTUAL_ARTIFACT_PREFIX.
+_VIRTUAL_PREFIX = "agent-bom-findings/"
 
 
 def _normalize_artifact_location(physical: dict[str, Any], result: dict[str, Any]) -> None:
@@ -24,13 +23,19 @@ def _normalize_artifact_location(physical: dict[str, Any], result: dict[str, Any
     if not isinstance(artifact, dict):
         return
     uri = artifact.get("uri")
-    if not isinstance(uri, str) or not uri.startswith("docker://"):
+    if not isinstance(uri, str) or not uri.startswith(("docker://", _VIRTUAL_PREFIX)):
         return
     properties = result.setdefault("properties", {})
     if isinstance(properties, dict):
-        properties.setdefault("agent-bom:container_uri", uri)
-    artifact["uri"] = _github_artifact_path(uri)
+        image = uri if uri.startswith("docker://") else properties.get("scanned_artifact")
+        if image:
+            properties.setdefault("agent-bom:container_uri", image)
+    artifact["uri"] = "Dockerfile"
     artifact["uriBaseId"] = "%SRCROOT%"
+
+
+def _dockerfile_location() -> dict[str, Any]:
+    return {"artifactLocation": {"uri": "Dockerfile", "uriBaseId": "%SRCROOT%"}}
 
 
 def normalize_document(document: dict[str, Any]) -> dict[str, Any]:
@@ -41,11 +46,18 @@ def normalize_document(document: dict[str, Any]) -> dict[str, Any]:
         for result in run.get("results", []):
             if not isinstance(result, dict):
                 continue
-            for location in result.get("locations", []):
+            # GitHub rejects the whole upload ("expected a physical location")
+            # when any result lacks one, so a logical-only or locationless
+            # result is anchored to the checked-in image source.
+            locations = result.get("locations")
+            if not isinstance(locations, list) or not locations:
+                result["locations"] = locations = [{}]
+            for location in locations:
                 if not isinstance(location, dict):
                     continue
                 physical = location.get("physicalLocation")
                 if not isinstance(physical, dict):
+                    location["physicalLocation"] = _dockerfile_location()
                     continue
                 _normalize_artifact_location(physical, result)
             # SARIF 2.1 permits logical-only related locations, but GitHub's
@@ -56,7 +68,7 @@ def normalize_document(document: dict[str, Any]) -> dict[str, Any]:
                     continue
                 physical = related.get("physicalLocation")
                 if not isinstance(physical, dict):
-                    related["physicalLocation"] = {"artifactLocation": {"uri": "Dockerfile", "uriBaseId": "%SRCROOT%"}}
+                    related["physicalLocation"] = _dockerfile_location()
                     continue
                 _normalize_artifact_location(physical, result)
     return document

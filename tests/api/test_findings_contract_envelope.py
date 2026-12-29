@@ -48,17 +48,23 @@ def _client(tenant: str = "tenant-alpha", role: str = "admin") -> TestClient:
 
 def _assert_canonical_envelope(body: dict) -> None:
     # ``total_approximate``, the default-read-window echo ``window`` (#4009) and
-    # ``scope_completeness`` (only under a scope filter) are optional extras;
-    # every other key is fixed.
+    # ``scope_completeness`` (only under a scope filter), and the projection
+    # ``include`` echo (only on the scan findings list) and ``graph_freshness``
+    # (only while a current graph builds) are optional extras; every other key is fixed.
     keys = set(body) - {
+        "graph_freshness",
         "total_approximate",
         "window",
         "facets",
         "facets_approximate",
         "facet_metadata",
         "scope_completeness",
+        "include",
     }
     assert keys == set(FINDING_LIST_ENVELOPE_KEYS), sorted(keys ^ set(FINDING_LIST_ENVELOPE_KEYS))
+    if "include" in body:
+        assert isinstance(body["include"], list)
+        assert set(body["include"]) <= {"controls"}
     assert isinstance(body["findings"], list)
     assert body["count"] == len(body["findings"])
     assert body["has_more"] == bool(body["next_cursor"])
@@ -143,6 +149,7 @@ def test_governance_findings_returns_canonical_envelope(monkeypatch):
         warnings = ["snowflake sample"]
 
     monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "acct-test")
+    monkeypatch.setenv("AGENT_BOM_SNOWFLAKE_GOVERNANCE", "1")
     import agent_bom.cloud as cloud_mod
 
     monkeypatch.setattr(cloud_mod, "discover_governance", lambda **_: _Report())

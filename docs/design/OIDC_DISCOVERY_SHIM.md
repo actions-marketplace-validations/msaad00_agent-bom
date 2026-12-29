@@ -10,13 +10,14 @@ agent-bom already ships:
 
 - **Control-plane OIDC login** — JWT verification for the API and dashboard
   (`AGENT_BOM_OIDC_ISSUER`, tenant-bound providers).
-- **Gateway OAuth AS** — broker-native OAuth 2.1 for MCP clients that front
-  agent-bom-issued tokens (`AGENT_BOM_GATEWAY_ENABLE_OAUTH_AS`).
+- **Gateway authentication** — configured bearer/API-key credentials and
+  external OIDC/JWKS identity verification. Embedded OAuth token issuance is
+  unavailable until trusted client authorization is implemented.
 
-The **OIDC discovery shim** is a third, narrowly scoped interop path: a
+The **OIDC discovery shim** is a narrowly scoped interop path: a
 read-only metadata surface that tells MCP clients where the **buyer's existing
 IdP** lives. It does not mint tokens, register clients dynamically against
-legacy IdPs, or replace `oauth_as`.
+legacy IdPs, or grant access to gateway tools.
 
 ## When to use it
 
@@ -24,7 +25,7 @@ legacy IdPs, or replace `oauth_as`.
 |---|---|---|
 | MCP client needs `/.well-known/openid-configuration` at your gateway hostname | Yes | — |
 | IdP publishes discovery but on a different issuer host | Yes (shim issuer = gateway) | Re-point MCP client if possible |
-| You want agent-bom to issue MCP access tokens | No | Gateway OAuth AS |
+| You need MCP access tokens | No | Provision credentials through your trusted identity system |
 | Browser dashboard login via reverse-proxy OIDC | No | `AGENT_BOM_OIDC_ISSUER` + `/login` |
 
 ## Architecture
@@ -81,7 +82,7 @@ curl -fsS "https://mcp-auth.acme.internal/.well-known/openid-configuration" | jq
 Use the packaged example:
 
 ```bash
-helm upgrade --install agent-bom deploy/helm/agent-bom \
+helm upgrade --install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version 0.116.0 \
   -f deploy/helm/agent-bom/examples/eks-mcp-pilot-values.yaml \
   -f deploy/helm/agent-bom/examples/gateway-upstreams.example.yaml \
   -f deploy/helm/agent-bom/examples/oidc-discovery-shim-values.yaml
@@ -114,12 +115,12 @@ The shim document must include at minimum:
 - **Read-only metadata** — no secrets, no token minting, no outbound IdP calls.
 - **Fail closed on bad config** — invalid JSON or missing required keys prevent
   gateway startup when the env var is set.
-- **Not a broker** — for agent-bom-native OAuth, use the gateway AS documented
-  in [`MULTI_MCP_GATEWAY.md`](MULTI_MCP_GATEWAY.md).
+- **Not a broker** — embedded gateway token issuance is unavailable. The shim
+  only publishes metadata for an independently configured trusted IdP.
 
 ## Related
 
-- Parent epic: [#3175](https://github.com/msaad00/agent-bom/issues/3175)
-- Tail issue: [#3609](https://github.com/msaad00/agent-bom/issues/3609)
-- Enterprise deployment: [`ENTERPRISE_DEPLOYMENT.md`](../ENTERPRISE_DEPLOYMENT.md#mcp-oidc-discovery-shim)
+- Parent epic: [#3175](https://github.com/koda-ai-studio/agent-bom/issues/3175)
+- Tail issue: [#3609](https://github.com/koda-ai-studio/agent-bom/issues/3609)
+- Enterprise deployment: [`DEPLOY_PLATFORM.md`](../AUTH_SSO.md#mcp-oidc-discovery-shim)
 - Gateway OAuth AS: `src/agent_bom/api/oauth_as.py`

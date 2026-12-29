@@ -84,6 +84,20 @@ newer SDK-only build between control-plane releases.
 {{- printf "%s:%s" $repo $tag -}}
 {{- end }}
 
+{{/*
+NVD_API_KEY from an existing Secret; renders nothing unless `nvdApiKey.existingSecret.name` is set.
+*/}}
+{{- define "agent-bom.nvdApiKeyEnv" -}}
+{{- $ref := (.Values.nvdApiKey | default dict).existingSecret | default dict -}}
+{{- if $ref.name }}
+- name: NVD_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $ref.name | quote }}
+      key: {{ $ref.key | default "NVD_API_KEY" | quote }}
+{{- end }}
+{{- end }}
+
 {{- define "agent-bom.collectorImagePullPolicy" -}}
 {{- $c := .Values.collectorImage | default dict -}}
 {{- $c.pullPolicy | default .Values.image.pullPolicy -}}
@@ -175,3 +189,41 @@ topologySpreadConstraints:
   {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+Configured replica capacity for shared-state guards and disruption budgets.
+Include initial replicas and every enabled scaler path, even when its minimum
+is one. This is not the observed pod count or a rolling-update connection budget.
+*/}}
+{{- define "agent-bom.controlPlaneReplicaCapacity" -}}
+{{- $capacity := max 1 (int .replicas) -}}
+{{- if .autoscaling.enabled -}}
+{{- $capacity = max $capacity (int .autoscaling.minReplicas) (int .autoscaling.maxReplicas) -}}
+{{- $keda := .autoscaling.keda | default dict -}}
+{{- if $keda.enabled -}}
+{{- $fallback := $keda.fallback | default dict -}}
+{{- $capacity = max $capacity (int ($fallback.replicas | default .autoscaling.minReplicas)) -}}
+{{- end -}}
+{{- end -}}
+{{- $capacity -}}
+{{- end -}}
+
+{{/*
+Generated Secrets the teardown hook deletes by name, as a JSON array.
+*/}}
+{{- define "agent-bom.teardownTargetSecrets" -}}
+{{- $defaults := .Values.controlPlane.externalSecrets -}}
+{{- $secrets := list -}}
+{{- if $defaults.enabled -}}
+{{- $secrets = $defaults.secrets -}}
+{{- if not $secrets -}}
+{{- $secrets = list (dict "target" $defaults.target) -}}
+{{- end -}}
+{{- end -}}
+{{- $names := list -}}
+{{- range $secret := $secrets -}}
+{{- $target := default (dict) (get $secret "target") -}}
+{{- $names = append $names (default $defaults.target.name (get $target "name")) -}}
+{{- end -}}
+{{- concat $names (.Values.teardownHooks.extraTargetSecrets | default list) | toJson -}}
+{{- end -}}

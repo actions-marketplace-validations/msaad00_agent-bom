@@ -8,6 +8,50 @@ from click.testing import CliRunner
 from agent_bom.cli import main
 
 
+def test_serve_persist_rehydrates_completed_scan_history_after_restart(monkeypatch, tmp_path):
+    """The durable first-run flag must select a restart-safe scan job store."""
+    import uvicorn
+
+    from agent_bom.api.models import JobStatus, ScanJob, ScanRequest
+    from agent_bom.api.server import set_job_store
+    from agent_bom.api.store import InMemoryJobStore, SQLiteJobStore
+    from agent_bom.api.stores import _get_store
+
+    database = tmp_path / "control-plane.db"
+    args = ["serve", "--no-ui", "--persist", str(database)]
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setenv("AGENT_BOM_DB", str(database))
+
+    try:
+        first = CliRunner().invoke(main, args)
+        assert first.exit_code == 0, first.output
+        first_store = _get_store()
+        assert isinstance(first_store, SQLiteJobStore)
+        first_store.put(
+            ScanJob(
+                job_id="first-run-scan",
+                tenant_id="default",
+                status=JobStatus.DONE,
+                created_at="2026-08-30T19:59:59+00:00",
+                completed_at="2026-08-30T20:00:00+00:00",
+                request=ScanRequest(offline=True),
+                result={"findings": [{"id": "finding-1", "severity": "high"}]},
+            )
+        )
+
+        restarted = CliRunner().invoke(main, args)
+        assert restarted.exit_code == 0, restarted.output
+        restarted_store = _get_store()
+        persisted = restarted_store.get("first-run-scan", tenant_id="default")
+
+        assert isinstance(restarted_store, SQLiteJobStore)
+        assert persisted is not None
+        assert persisted.status is JobStatus.DONE
+        assert persisted.result == {"findings": [{"id": "finding-1", "severity": "high"}]}
+    finally:
+        set_job_store(InMemoryJobStore())
+
+
 def test_serve_requires_uvicorn(monkeypatch):
     """serve exits with error when uvicorn is not installed."""
     runner = CliRunner()
@@ -32,19 +76,20 @@ def test_no_streamlit_import():
     assert not serve_app.exists(), "serve_app.py should be deleted"
 
 
-def test_pyproject_streamlit_in_dashboard_only():
-    """pyproject.toml should only have streamlit in [dashboard] extras, not [ui]."""
+def test_pyproject_ships_no_legacy_streamlit_dashboard_extra():
+    """The legacy Streamlit dashboard is retired; no extra may pull in its stack."""
+    import tomllib
     from pathlib import Path
 
-    toml_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
-    # [ui] extra should not contain streamlit
-    import re
-
-    ui_match = re.search(r"ui = \[([^\]]*)\]", toml_text, re.DOTALL)
-    if ui_match:
-        assert "streamlit" not in ui_match.group(1).lower()
-    # Dashboard extra should have streamlit
-    assert 'dashboard = ["streamlit' in toml_text
+    root = Path(__file__).resolve().parent.parent
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text())
+    extras = pyproject["project"]["optional-dependencies"]
+    assert "dashboard" not in extras
+    for name, deps in extras.items():
+        for dep in deps:
+            assert not dep.lower().startswith(("streamlit", "plotly", "pandas")), (name, dep)
+            assert dep != "agent-bom[dashboard]", name
+    assert not (root / "dashboard").exists()
 
 
 def test_serve_help_mentions_built_dashboard():

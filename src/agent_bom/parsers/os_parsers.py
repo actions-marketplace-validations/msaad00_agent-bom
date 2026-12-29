@@ -50,7 +50,7 @@ def _resolve_debian_source_package(package_name: str) -> Optional[str]:
             if source_package:
                 return source_package
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        pass  # tool missing or too slow: treated as not detected
 
     try:
         result = subprocess.run(
@@ -66,7 +66,7 @@ def _resolve_debian_source_package(package_name: str) -> Optional[str]:
                     if source_package:
                         return source_package
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        pass  # tool missing or too slow: treated as not detected
 
     return None
 
@@ -113,7 +113,7 @@ def parse_dpkg_packages(root: Path = Path("/")) -> list[Package]:
             if packages:
                 return packages
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        pass  # tool missing or too slow: treated as not detected
 
     # Method 2: read status file / status.d directory directly
     status_paths = [
@@ -121,12 +121,15 @@ def parse_dpkg_packages(root: Path = Path("/")) -> list[Package]:
         root / "var/lib/dpkg/status.d",
     ]
     for status_path in status_paths:
-        if status_path.is_file():
-            _parse_dpkg_status_file(status_path, packages)
-            break
-        elif status_path.is_dir():
-            for f in sorted(status_path.iterdir()):
-                _parse_dpkg_status_file(f, packages)
+        try:
+            if status_path.is_file():
+                _parse_dpkg_status_file(status_path, packages)
+                break
+            elif status_path.is_dir():
+                for f in sorted(status_path.iterdir()):
+                    _parse_dpkg_status_file(f, packages)
+        except OSError:
+            _logger.warning("dpkg status database could not be read; OS package inventory is incomplete")
 
     return packages
 
@@ -144,7 +147,7 @@ def _parse_dpkg_status_file(path: Path, packages: list[Package]) -> None:
             objects to (mutated in-place).
     """
     try:
-        content = path.read_text(errors="ignore")
+        content = path.read_text(errors="ignore", encoding="utf-8")
     except OSError:
         _logger.debug("Cannot read dpkg status: %s", path)
         return
@@ -338,13 +341,13 @@ def parse_apk_packages(root: Path = Path("/")) -> list[Package]:
             if packages:
                 return packages
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        pass  # tool missing or too slow: treated as not detected
 
     # Method 2: read /lib/apk/db/installed directly
     installed_db = root / "lib/apk/db/installed"
     if installed_db.is_file():
         try:
-            content = installed_db.read_text(errors="ignore")
+            content = installed_db.read_text(errors="ignore", encoding="utf-8")
             pkg_name = pkg_version = ""
             source_package = None
             for line in content.splitlines():
@@ -400,7 +403,7 @@ def detect_os_type(root: Path = Path("/")) -> str | None:
     if not os_release.is_file():
         return None
     try:
-        content = os_release.read_text(errors="ignore")
+        content = os_release.read_text(errors="ignore", encoding="utf-8")
         for line in content.splitlines():
             if line.startswith("ID="):
                 os_id = line.split("=", 1)[1].strip().strip('"').lower()
@@ -428,7 +431,7 @@ def detect_os_type(root: Path = Path("/")) -> str | None:
                 if os_id in ("alpine", "wolfi", "chainguard"):
                     return "apk"
     except OSError:
-        pass
+        pass  # unreadable path: skip it and keep the default
     return None
 
 

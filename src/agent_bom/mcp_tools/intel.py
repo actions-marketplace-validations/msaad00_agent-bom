@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent_bom import __version__
+from agent_bom.db.operator_advisories import local_advisory, match_local
 from agent_bom.http_client import create_client, request_with_retry
 from agent_bom.intel_lookup import build_daily_brief, list_intel_sources, lookup_advisory, match_packages
 from agent_bom.mcp_errors import (
@@ -19,6 +20,10 @@ from agent_bom.mcp_errors import (
     CODE_VALIDATION_MISSING_REQUIRED,
     mcp_error_json,
 )
+from agent_bom.mcp_tenant import resolve_mcp_tool_tenant_id
+from agent_bom.mcp_tools.public_tier import current_caller_is_public
+from agent_bom.mcp_tools.rest_parity import api_reads
+from agent_bom.scanners.operator_advisory import OPERATOR_ADVISORY_PROVENANCE
 from agent_bom.security import sanitize_error
 
 logger = logging.getLogger(__name__)
@@ -85,6 +90,41 @@ def _youcom_result_summary(result: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _operator_advisory_view(advisory_id: str) -> dict[str, Any] | None:
+    """Operator-declared record plus its matches.
+
+    With a configured control-plane store this is the tenant's REST-declared
+    advisory and the REST match read; the CLI-local advisory file and the most
+    recent saved scan serve the standalone CLI.
+    """
+    reads = api_reads()
+    if reads is not None and reads.operator_advisory_store_configured():
+        return reads.tenant_operator_advisory(resolve_mcp_tool_tenant_id(), advisory_id)
+    declared = local_advisory(advisory_id)
+    if declared is None:
+        return None
+    return {
+        "provenance": OPERATOR_ADVISORY_PROVENANCE,
+        "source": "local_file",
+        "advisory": declared.model_dump(mode="json"),
+        "matches": match_local([declared]).to_dict(),
+    }
+
+
+def _with_operator_context(advisory: str, result: Any) -> Any:
+    # Opt-in operator advisory source plugins augment the local record with
+    # provenance-tagged metadata (off by default; see plugin_activation).
+    from agent_bom.plugin_activation import advisory_source_lookup
+
+    operator_sources = advisory_source_lookup(advisory)
+    if operator_sources and isinstance(result, dict):
+        result = {**result, "operator_advisory_sources": operator_sources}
+    operator_view = _operator_advisory_view(advisory)
+    if operator_view and isinstance(result, dict):
+        result = {**result, "operator_advisory": operator_view}
+    return result
+
+
 async def intel_lookup_impl(*, advisory_id: str, _truncate_response=lambda value: value) -> str:
     """Look up one CVE/GHSA/OSV advisory from local intel."""
 
@@ -93,13 +133,10 @@ async def intel_lookup_impl(*, advisory_id: str, _truncate_response=lambda value
         if not advisory:
             return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, "advisory_id is required", details={"argument": "advisory_id"})
         result = lookup_advisory(advisory)
-        # Opt-in operator advisory source plugins augment the local record with
-        # provenance-tagged metadata (off by default; see plugin_activation).
-        from agent_bom.plugin_activation import advisory_source_lookup
-
-        operator_sources = advisory_source_lookup(advisory)
-        if operator_sources and isinstance(result, dict):
-            result = {**result, "operator_advisory_sources": operator_sources}
+        # Anonymous public-tier callers read only the bundled intel database,
+        # never operator-declared advisories, plugin sources or saved scans.
+        if not current_caller_is_public():
+            result = _with_operator_context(advisory, result)
         return _truncate_response(json.dumps(result, indent=2, default=str))
     except ValueError as exc:
         return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, sanitize_error(exc), details={"argument": "advisory_id"})

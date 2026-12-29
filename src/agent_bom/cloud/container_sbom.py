@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from agent_bom import http_client
+from agent_bom.core.image_ref import parse_image_ref
 
 if TYPE_CHECKING:
     import httpx
@@ -71,9 +72,11 @@ class ContainerImageSbom:
     sbom_attested: bool
     provenance_attested: bool
     findings: list[ContainerImageFinding] = field(default_factory=list)
+    config_assessed: bool = False
 
     def to_dict(self) -> dict:
         return {
+            "config_assessed": self.config_assessed,
             "image_ref": self.image_ref,
             "registry": self.registry,
             "org": self.org,
@@ -92,52 +95,21 @@ class ContainerImageSbom:
 
 
 def _parse_image_ref(image_ref: str) -> tuple[str, str, str, str]:
-    """Parse image_ref into (registry, org, repo, tag).
+    """Parse image_ref into (registry, org, repo, reference).
 
-    Examples::
+    ``reference`` is what the registry is asked for: the pinned digest, else
+    the tag, else ``latest``. Examples::
 
         "pytorch/pytorch:2.1.0"           → ("docker.io", "pytorch", "pytorch", "2.1.0")
         "ubuntu:22.04"                     → ("docker.io", "library", "ubuntu", "22.04")
-        "nvcr.io/nvidia/cuda:12.3"        → ("nvcr.io", "nvidia", "cuda", "12.3")
-        "ghcr.io/huggingface/tgi:latest"  → ("ghcr.io", "huggingface", "tgi", "latest")
-        "host:5000/img:tag"                → ("host:5000", "library", "img", "tag")
+        "ghcr.io/org/app:1.2@sha256:…"    → ("ghcr.io", "org", "app", "sha256:…")
         "localhost:5000/myimg"             → ("localhost:5000", "library", "myimg", "latest")
     """
-    tag = "latest"
-    last_part = image_ref.rsplit("/", 1)[-1]
-    if ":" in last_part:
-        image_ref, tag = image_ref.rsplit(":", 1)
-
-    parts = image_ref.split("/")
-
-    def _looks_like_registry(s: str) -> bool:
-        # Docker / OCI convention: a registry hostname is the first slash-segment
-        # and is distinguished from a Docker Hub org by containing a `.` (FQDN) or
-        # a `:` (port) — the conservative rule the docker CLI itself uses.
-        return "." in s or ":" in s
-
-    if len(parts) >= 3 and _looks_like_registry(parts[0]):
-        # Custom registry, full path: nvcr.io/nvidia/cuda, ghcr.io/huggingface/tgi
-        registry = parts[0]
-        org = parts[1]
-        repo = "/".join(parts[2:])
-    elif len(parts) == 2 and _looks_like_registry(parts[0]):
-        # Custom registry, no org: host:5000/img, localhost:5000/myimg, registry.io/img
-        registry = parts[0]
-        org = "library"
-        repo = parts[1]
-    elif len(parts) == 2:
-        # Docker Hub user image: pytorch/pytorch
-        registry = "docker.io"
-        org = parts[0]
-        repo = parts[1]
-    else:
-        # Docker Hub official image: ubuntu
-        registry = "docker.io"
-        org = "library"
-        repo = parts[0]
-
-    return registry, org, repo, tag
+    parsed = parse_image_ref(image_ref)
+    org, _, repo = parsed.path.partition("/")
+    if not repo:
+        org, repo = "library", org
+    return parsed.registry, org, repo, parsed.version
 
 
 def _registry_get(url: str, *, headers: dict | None = None, params: dict | None = None) -> httpx.Response | None:
@@ -231,14 +203,14 @@ def scan_container_image(image_ref: str) -> ContainerImageSbom:
     registry, org, repo, tag = _parse_image_ref(image_ref)
 
     findings: list[ContainerImageFinding] = []
-    digest = None
+    digest = parse_image_ref(image_ref).digest or None
     size_bytes = None
     created_at = None
     os_info = None
     arch_info = None
     sbom_attested = False
     provenance_attested = False
-    registry_queried = False
+    config_assessed = False
 
     # ── Unpinned tag ──────────────────────────────────────────────────────────
     if tag.lower() in _MUTABLE_TAGS:
@@ -256,14 +228,14 @@ def scan_container_image(image_ref: str) -> ContainerImageSbom:
         if token:
             manifest_data = _fetch_manifest(org, repo, tag, token)
             if manifest_data:
-                registry_queried = True
                 manifest = manifest_data["manifest"]
                 digest = manifest_data.get("digest")
 
                 config_digest = (manifest.get("config") or {}).get("digest")
                 if config_digest:
                     config = _fetch_config(org, repo, config_digest, token)
-                    if config:
+                    if isinstance(config, dict) and isinstance(config.get("config"), dict):
+                        config_assessed = True
                         os_info = config.get("os")
                         arch_info = config.get("architecture")
                         created_at = config.get("created")
@@ -297,7 +269,7 @@ def scan_container_image(image_ref: str) -> ContainerImageSbom:
         )
 
     # ── SBOM / provenance attestation (only when we got registry data) ────────
-    if registry_queried:
+    if config_assessed:
         if not sbom_attested:
             findings.append(
                 ContainerImageFinding(
@@ -315,8 +287,6 @@ def scan_container_image(image_ref: str) -> ContainerImageSbom:
                 )
             )
 
-    logger.debug("container_sbom: %s — %d finding(s)", image_ref, len(findings))
-
     return ContainerImageSbom(
         image_ref=image_ref,
         registry=registry,
@@ -331,4 +301,5 @@ def scan_container_image(image_ref: str) -> ContainerImageSbom:
         sbom_attested=sbom_attested,
         provenance_attested=provenance_attested,
         findings=findings,
+        config_assessed=config_assessed,
     )

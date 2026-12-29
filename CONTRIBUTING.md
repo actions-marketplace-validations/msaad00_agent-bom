@@ -5,9 +5,13 @@ agent-bom runs against real AI agent deployments, so every contribution directly
 Not contributing code, just need help? [SUPPORT.md](SUPPORT.md) has the routing
 and what response to expect.
 
+Start with the [current capabilities, coverage, and contributor roadmap](docs/ROADMAP.md)
+for implemented paths, known limits, and bounded tasks with acceptance criteria.
+
 The best ways to help:
 
-- Try the demo and open issues for confusing output, missing context, or weak remediation.
+- Try the [first-run guide](docs/FIRST_RUN.md) and [share feedback](https://github.com/koda-ai-studio/agent-bom/issues/new?template=feedback.yml) on confusing output, missing context, or the decision the evidence helped you make.
+- Report incorrect correlations, unsupported reachability, or inaccurate findings with a [small sanitized reproduction](docs/INACCURATE_FINDING_REPORT.md).
 - Request integrations for MCP clients, coding agents, CI systems, cloud providers, and security workflows you actually use.
 - Pick a `good first issue` or `help wanted` task and comment before starting.
 - Improve docs, screenshots, diagrams, and first-run examples when something is unclear.
@@ -15,32 +19,90 @@ The best ways to help:
 
 ## Table of contents
 
-- [Quick start (5 minutes)](#quick-start)
+- [Your first PR in 30 minutes](#your-first-pr-in-30-minutes)
 - [What to work on](#what-to-work-on)
 - [Development workflow](#development-workflow)
 - [Tests](#tests)
 - [Code style](#code-style)
 - [Dependency updates](#dependency-updates)
 - [Submitting a PR](#submitting-a-pr)
+- [What to expect from maintainers](#what-to-expect-from-maintainers)
+- [Becoming a reviewer or maintainer](#becoming-a-reviewer-or-maintainer)
 - [Architecture overview](#architecture-overview)
 - [Security reports](#security-reports)
 
 ---
 
-## Quick start
+## Your first PR in 30 minutes
+
+You do not need to understand the whole codebase to land a useful change. This
+path keeps the loop small.
+
+**1. Set up (about 5 minutes).** Fastest: open a
+[Codespace](https://codespaces.new/koda-ai-studio/agent-bom). The
+[dev container](.devcontainer/devcontainer.json) installs uv, the dev extras and
+the pre-commit hooks, so you can skip to step 2. Locally you need Python 3.11+
+and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/msaad00/agent-bom.git
+git clone https://github.com/koda-ai-studio/agent-bom.git
 cd agent-bom
-uv sync --extra dev-all
-uv run pre-commit install                          # wires ruff + ruff-format hooks
-uv run pytest tests/ -x -q                         # must be green before you start
+uv sync --extra dev                  # core workflow; use --extra dev-all for the full suite
+uv tool install pre-commit && pre-commit install   # ruff + ruff-format on every commit
+uv run agent-bom scan --demo --offline
 ```
 
-That's it. `agent-bom agents` now runs from your local checkout.
-Use `uv sync --extra dev` for a lighter core workflow (docs, skills, small
-fixes); `dev-all` is the supported full-suite contributor setup before larger
-code PRs.
+**Using a coding agent?** Point it at `.agents/AGENTS.md` and the repo skills
+in `.agents/skills/` (`develop` and `secure-change`); Codex and Claude Code load
+them automatically. You are responsible for every line it writes: tests first,
+no new network egress, no weakened checks.
+
+**2. Find where your change goes (about 5 minutes).** Open
+[`docs/CODE_MAP.md`](docs/CODE_MAP.md). It maps "I want to add X" to the
+subpackage that owns it. New Python files go in a subpackage, not directly
+under `src/agent_bom/`.
+
+**3. Run a narrow test, not the whole suite (about 5 minutes).** List the tests
+related to the files you changed, then run only those:
+
+```bash
+python scripts/pytest_ci_plan.py targeted src/agent_bom/parsers/python_parsers.py
+uv run pytest tests/test_manifest_parser_coverage.py -q   # one file from that list
+```
+
+**4. Run the checks that catch most review comments (about 5 minutes).**
+
+```bash
+uv run ruff check src tests && uv run ruff format --check src tests
+python scripts/check_package_layout.py   # no new top-level modules
+python scripts/check_architecture.py     # layer rules and size/complexity ratchet
+make preflight                           # only if you touched api/ routes or models
+```
+
+**5. Open the PR (about 10 minutes).** If users will notice the change, add a
+changelog fragment, `changelog.d/<your-branch>.md`, with a `### Fixed`,
+`### Added` or `### Changed` heading and one bullet per change (see
+[`changelog.d/README.md`](changelog.d/README.md)). Do not edit `CHANGELOG.md`
+or regenerate `docs/PRODUCT_METRICS.*`; both are assembled at release time, so
+PRs no longer conflict on them. Use a conventional title
+(`fix(parsers): ...`), fill in the template, list the commands you ran, and both
+sign off and cryptographically sign your commit (`git commit -s -S`). They are
+different things, and `main` requires both; see
+[Signing your commits](#signing-your-commits). Draft PRs are welcome if you want
+early feedback on direction.
+
+**How CI gates work.** A change classifier runs first. Docs-only PRs skip the
+Python test shards, while code PRs run lint, mypy, the architecture and
+package-layout checks, sharded pytest and the Docker build. A red check names
+the script or test that failed, and you can run the same script locally. If a
+check says "The operation was canceled", a newer push superseded it. Re-run it
+instead of debugging.
+
+**Where to ask.** Ask placement or design questions in your issue or draft PR,
+open-ended ones in
+[the feedback form](https://github.com/koda-ai-studio/agent-bom/issues/new?template=feedback.yml), and
+quick PR questions in `#contributors` on
+[Discord](https://discord.gg/3YmYPqKZh5).
 
 ---
 
@@ -48,13 +110,44 @@ code PRs.
 
 ### Easiest — good first issues
 
-Browse [`good first issue`](https://github.com/msaad00/agent-bom/issues?q=is%3Aopen+label%3A%22good+first+issue%22) on GitHub. No architecture knowledge required.
+Browse [`good first issue`](https://github.com/koda-ai-studio/agent-bom/issues?q=is%3Aopen+label%3A%22good+first+issue%22) on GitHub. No architecture knowledge required.
 
 **That queue is often empty.** Labelled starter issues get opened in batches and
 picked up quickly, so an empty result is normal and does not mean the project is
 closed to contributions. When it is empty, take one of the standing tasks below,
 or open an issue proposing what you want to do — describing it first is welcome
 and saves you writing the wrong thing.
+
+### Contribute investigation evidence
+
+Start with one report you can reproduce, using public or synthetic inputs. A
+useful contribution can be a first-run correction, a supported importer fixture,
+or an incorrect graph join that is reproducible in a small test. Check current
+main and existing issues before starting; a missing feature is not automatically
+a bug.
+
+For graph reports, retain directed source/target identities, their scope and
+source references, and the selected snapshot. Record evidence type, freshness
+and missing collection. Keep configured access, observed execution and inferred
+relationships distinct. Same display names do not establish identity; an absent
+edge in partial evidence does not establish safety or a completed fix.
+
+A confirmed accuracy bug should first become a failing regression test. Include
+both the supported relationship and a nearby negative case (for example, the
+same name in another account). See the [accuracy-report example](docs/INACCURATE_FINDING_REPORT.md)
+and [code map](docs/CODE_MAP.md) for the owning package. Raw customer exports,
+secrets and private source code are not required for a public contribution.
+
+### Good first contribution areas
+
+| Area | Where | Shape of a good first PR |
+|---|---|---|
+| Scanner importers | `src/agent_bom/parsers/external_scanners.py` | Map one more field or format from another tool's JSON/SARIF, with a fixture-based test |
+| IaC rules | `src/agent_bom/iac/` | One new Dockerfile, Kubernetes, Terraform or CloudFormation rule, with a passing and a failing fixture |
+| CSPM checks | `src/agent_bom/cloud/aws_cis/`, `azure_cis/`, `gcp_cis/` | One benchmark control, tested against mocked API responses |
+| MCP registry entries | `src/agent_bom/mcp_registry.json` | One server entry (see below) |
+| Docs fixes | `docs/`, `site-docs/` | Fix a stale command, path or link you tripped over |
+| UI | `ui/` | A small, screenshot-verified fix in light and dark themes |
 
 Typical good-first tasks:
 - **Add an MCP client** — add an `AgentType` member in [`src/agent_bom/models.py`](src/agent_bom/models.py), its per-platform config paths to `CONFIG_LOCATIONS` in [`src/agent_bom/discovery/__init__.py`](src/agent_bom/discovery/__init__.py), and a display label to `_DISPLAY_NAMES` in [`src/agent_bom/discovery/coverage.py`](src/agent_bom/discovery/coverage.py). A `CONFIG_LOCATIONS` entry maps the agent type to `{"Darwin": [...], "Linux": [...], "Windows": [...]}`; clients whose config is not JSON are dispatched by an explicit branch in `discover_global_configs`, not by a field on the entry.
@@ -64,7 +157,7 @@ Typical good-first tasks:
 
 ### Medium — help wanted
 
-Browse [`help wanted`](https://github.com/msaad00/agent-bom/issues?q=is%3Aopen+label%3A%22help+wanted%22).
+Browse [`help wanted`](https://github.com/koda-ai-studio/agent-bom/issues?q=is%3Aopen+label%3A%22help+wanted%22).
 
 Typical help-wanted tasks:
 - **A package ecosystem we do not parse yet** — check [`src/agent_bom/parsers/`](src/agent_bom/parsers/) first. Python, npm, Ruby, .NET, Swift, Go, Rust, PHP and others already ship; propose the gap you actually hit.
@@ -77,11 +170,11 @@ tree. This list is periodically overtaken by shipped work.
 
 ### Critical — P0 issues
 
-See [open issues labeled P0](https://github.com/msaad00/agent-bom/issues?q=is%3Aopen+label%3AP0) for the most impactful work. These close core coverage gaps (OS-level scanning, container image analysis, CWE enrichment, IaC misconfiguration, compliance frameworks). Comment on the issue before starting — these require coordination.
+See [open issues labeled P0](https://github.com/koda-ai-studio/agent-bom/issues?q=is%3Aopen+label%3AP0) for the most impactful work. These close core coverage gaps (OS-level scanning, container image analysis, CWE enrichment, IaC misconfiguration, compliance frameworks). Comment on the issue before starting — these require coordination.
 
 ### Priority — P1 features
 
-See [open issues labeled P1](https://github.com/msaad00/agent-bom/issues?q=is%3Aopen+label%3AP1) for high-impact work that's well-scoped and ready to pick up.
+See [open issues labeled P1](https://github.com/koda-ai-studio/agent-bom/issues?q=is%3Aopen+label%3AP1) for high-impact work that's well-scoped and ready to pick up.
 
 ---
 
@@ -110,8 +203,10 @@ Branch naming: `feat/`, `fix/`, `docs/`, `chore/` prefixes. Always branch from a
 
 ### Important PR update rule
 
-Do **not** use GitHub's **Update branch** button on active PRs unless the PR is
-actually non-mergeable and you cannot refresh it locally.
+Avoid GitHub's **Update branch** button. Its merge commit can show a verified
+signature while missing the matching DCO trailer required on every PR commit.
+Ask the author to refresh the branch locally before approval. A new push may
+dismiss an existing approval.
 
 If GitHub only says **"This branch is out-of-date with the base branch"**, that
 does **not** automatically mean there is a conflict. In this repo, that banner
@@ -140,7 +235,9 @@ Manual equivalent:
 ```bash
 git fetch origin
 git checkout your-branch
-git rebase origin/main
+git rebase --gpg-sign origin/main
+git log --format='%h %G? %s%n%(trailers:key=Signed-off-by)' origin/main..HEAD
+# Verify each signature and matching sign-off before publishing.
 git push --force-with-lease origin your-branch
 ```
 
@@ -159,7 +256,7 @@ uv run pytest tests/test_core.py -v
 - Every bug fix needs a **regression test** that fails without the fix and passes with it. This is enforced during code review — PRs that fix bugs without a regression test will be asked to add one. Over 90% of historical `fix:` commits include regression tests.
 - Network tests (hitting real APIs) are marked `@pytest.mark.network` and skipped in CI. Use mocks for unit tests.
 - The test suite must stay green. Pre-existing failures are bugs, not technical debt.
-- **Coverage floor:** CI enforces a minimum statement coverage threshold (currently 73%, target 80% per [#529](https://github.com/msaad00/agent-bom/issues/529)). PRs that drop coverage below the floor will fail CI.
+- **Coverage floor:** CI enforces a minimum statement coverage threshold (currently 73%, target 80% per [#529](https://github.com/koda-ai-studio/agent-bom/issues/529)). PRs that drop coverage below the floor will fail CI.
 
 **Test layout:**
 
@@ -214,14 +311,15 @@ This keeps update history readable for operators and makes package maintenance l
 2. **All tests pass:** `uv run pytest tests/ -x -q`
 3. **Lint clean:** `uv run ruff check src tests && uv run ruff format --check src tests`
 4. **PR description:** one-sentence summary, what changed, how to test it. If the PR resolves a GitHub issue, include `Closes #<issue-number>` in the PR body — GitHub will auto-close the issue when the PR merges.
-5. **One review required** — a maintainer will review within a few days.
+5. **One review required** — see [what to expect](#what-to-expect-from-maintainers).
 
 By submitting a pull request, you certify that your contribution is made under the terms of the Apache-2.0 license and that you have the right to submit it under those terms (Developer Certificate of Origin).
 
 CI checks that run on every PR:
-- `pytest` (all tests)
+- `pytest` (sharded; docs-only PRs skip it)
 - `ruff check` + `ruff format --check`
 - `mypy` type check
+- Architecture and package-layout checks (`scripts/check_architecture.py`, `scripts/check_package_layout.py`)
 - Version alignment (all version strings must match)
 - Docker build
 
@@ -238,11 +336,39 @@ Validation: CI + targeted local tests
 
 ---
 
+## What to expect from maintainers
+
+The project is maintained by a small team, so these are goals rather than an
+SLA (see [SUPPORT.md](SUPPORT.md)):
+
+- **First response on a PR or a "can I take this?" comment:** we aim for
+  within a few days. Around releases it can take longer.
+- **Review:** concrete and actionable. If a change belongs in a different
+  package or needs a smaller scope, we say so early rather than after several
+  rounds.
+- **Stalled PRs:** if you go quiet for a few weeks, a maintainer may finish
+  the PR, keeping your commits and credit, or close it with a note. You can
+  always reopen it.
+- **Scope we usually decline:** new top-level modules, new deployment targets
+  without an owner, and large refactors without a prior issue. Opening an issue
+  first saves you time.
+
+## Becoming a reviewer or maintainer
+
+We want more people with review and merge rights. [GOVERNANCE.md](GOVERNANCE.md)
+lists the roles (triager, reviewer, maintainer), what each one takes and how to
+ask; [MAINTAINERS.md](MAINTAINERS.md) lists the current ones and their areas.
+
+---
+
 ## Architecture overview
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for system diagrams and the full module map.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for system diagrams and [docs/CODE_MAP.md](docs/CODE_MAP.md) for where new code goes.
 
-**5 products, 1 package:** `agent-bom` (BOM + scanning), `agent-shield` (runtime protection), `agent-cloud` (cloud posture), `agent-iac` (IaC security), `agent-claw` (fleet governance). All share the same core engine.
+**One product, shared evidence:** scanning, the self-hosted control plane, and
+runtime enforcement share inventory, findings, graph and audit contracts.
+The `agent-bom`, `agent-shield`, `agent-cloud`, `agent-iac` and `agent-claw`
+commands are focused entry points into the same package.
 
 Pipeline at a glance: **discover** MCP configs → **parse** packages → **scan** via OSV/NVD/GHSA → **enrich** (EPSS + KEV) → **blast radius** → **compliance tag** → **output**.
 
@@ -256,7 +382,7 @@ Only document and claim features that are actually implemented and tested. Do no
 
 ## Version bump
 
-Use `scripts/bump-version.py`. It updates the release-managed version surfaces in one go. See `docs/PUBLISHING.md` for the full release checklist.
+Use `scripts/bump-version.py`. It updates the release-managed version surfaces in one go. See `docs/RELEASE_VERIFICATION.md` for the full release checklist.
 
 ---
 
@@ -264,8 +390,53 @@ Use `scripts/bump-version.py`. It updates the release-managed version surfaces i
 
 All contributions must include a `Signed-off-by` line (`git commit -s`). By signing, you certify you have the right to submit the work under the Apache 2.0 license per [DCO v1.1](https://developercertificate.org/).
 
+### Signing your commits
+
+`git commit -s` adds the `Signed-off-by` line above. It is a statement, not a signature. Separately, `main` only accepts commits GitHub shows as **Verified**, and a squash merge cannot get around that, because GitHub checks the commits in the pull request.
+
+Before requesting review, check **Commit signatures and DCO** on the latest push.
+For fork PRs, GitHub may ask a maintainer to approve the workflow run first.
+It checks every PR commit, including merges, for a GitHub-verified signature and
+a final `Signed-off-by: Name <email>` trailer matching the author or committer.
+Open the run details for affected commit IDs. Incomplete results fail the check.
+Split PRs over 250 commits so the full list can be verified.
+
+The merge queue reports the same **Commit signatures and DCO** status on
+each merge group. It rechecks the original commits of every PR included up
+to that queue entry. GitHub generates the squash commit, so contributors
+do not need to sign that commit. If the group changes during the check,
+retry the current group. Missing queue membership cannot pass.
+
+Use `git commit -s -S` to supply both. Sign with the SSH key you already use for GitHub:
+
+```bash
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+```
+
+Then add that key on [GitHub](https://github.com/settings/keys) as a **Signing Key**. GPG and S/MIME also work; see [GitHub's guide](https://docs.github.com/en/authentication/managing-commit-signature-verification).
+
+If the check reports a mismatched sign-off, confirm `git config user.name` and
+`git config user.email` identify you and that GitHub recognizes your email.
+On a clean PR branch with one commit, run `git commit --amend -s -S` and
+remove any stale trailer of your own in the editor. Preserve other contributors'
+trailers. Only sign off contributions you can certify under the DCO.
+
+To repair several commits of your own, fetch the project's main branch and
+replay them with both flags. This rewrites your PR branch and drops merge
+commits. Coordinate first if others are working on the branch.
+
+```bash
+git fetch https://github.com/koda-ai-studio/agent-bom.git main
+git rebase --force-rebase --no-rebase-merges --exec 'git commit --amend --no-edit -s -S' FETCH_HEAD
+```
+
+Review the result, rerun your tests, then use `git push --force-with-lease`
+on your PR branch. If the lease fails or you need help, ask on the PR.
+
 ---
 
 ## Security reports
 
-Please **do not open a public issue** for security vulnerabilities. Use [GitHub Security Advisories](https://github.com/msaad00/agent-bom/security/advisories) or email andwgdysaad@gmail.com. We aim to respond within 48 hours.
+Please **do not open a public issue** for security vulnerabilities. Use [GitHub Security Advisories](https://github.com/koda-ai-studio/agent-bom/security/advisories) or email andwgdysaad@gmail.com. We aim to respond within 48 hours.

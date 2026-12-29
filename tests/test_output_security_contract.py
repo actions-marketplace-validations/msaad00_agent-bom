@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime
 
 from agent_bom.finding import Asset, Finding, FindingSource, FindingType
@@ -358,3 +359,40 @@ def test_linked_machine_exports_redact_sensitive_inventory_without_collapsing_id
     rule_ids = [rule["id"] for rule in sarif_linked["rules"]]
     assert len(set(rule_ids)) == 2
     assert [result["ruleId"] for result in sarif_linked["results"]] == rule_ids
+
+
+def test_linked_document_trusted_ids_skip_resanitizing_but_never_leak():
+    """Exporter-minted identifiers (fixed namespace + counter, no input data)
+    may bypass per-ID re-sanitization; anything outside that exact pattern —
+    including a secret embedded in a would-be ID — is still redacted."""
+
+    from agent_bom.output.finding_views import sanitize_output_text
+    from agent_bom.output.interop_security import sanitize_linked_document
+
+    namespace = "https://agent-bom.dev/spdx/00000000-0000-5000-8000-000000000000"
+    minted = f"{namespace}/SPDXRef-Annotation-7"
+    secret = "ghp_" + "c" * 36
+    smuggled = f"{namespace}/SPDXRef-{secret}"
+    trusted = re.compile(re.escape(namespace) + r"/SPDXRef-[A-Za-z]+(?:-[A-Za-z]+)*-\d+")
+    doc = {"@graph": [{"spdxId": minted, "subject": minted}, {"spdxId": smuggled, "name": secret}]}
+
+    linked = sanitize_linked_document(doc, trusted_ids=trusted)
+    assert linked["@graph"][0] == {"spdxId": minted, "subject": minted}
+    assert sanitize_output_text(minted) == minted, "trust must not change output, only skip work"
+    assert secret not in json.dumps(linked)
+    assert linked == sanitize_linked_document(doc)
+
+
+def test_html_graph_extensions_load_after_their_browser_dependencies():
+    """Optional graph extensions must not throw during report startup."""
+    rendered = to_html(_report([_finding()]))
+    sources = re.findall(r'<script[^>]+src="([^"]+)"', rendered)
+    dependencies = {
+        "cytoscape-dagre": ("cytoscape", "dagre"),
+        "cytoscape-popper": ("cytoscape", "@popperjs/core"),
+    }
+    for index, source in enumerate(sources):
+        for extension, required in dependencies.items():
+            if f"/{extension}@" in source:
+                for dependency in required:
+                    assert any(f"/{dependency}@" in prior for prior in sources[:index]), f"{extension} needs {dependency} loaded first"

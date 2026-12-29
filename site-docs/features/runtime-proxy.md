@@ -75,6 +75,51 @@ Important containment limits:
 - `--url` SSE/HTTP proxy mode and the shared gateway govern remote MCP traffic
   but do not containerize the upstream server.
 
+## Inline response DLP
+
+Save this policy as `policy.json`, then connect a remote MCP server:
+
+```json
+{
+  "inline_scanning": {
+    "enabled": true,
+    "mode": "enforce",
+    "scanners": ["injection", "pii", "secrets", "payload_vuln"],
+    "pii_action": "redact"
+  }
+}
+```
+
+```bash
+agent-bom proxy --url https://mcp.example.com/mcp --policy policy.json --log audit.jsonl
+```
+
+`--url` speaks MCP Streamable HTTP to that one endpoint and keeps the session id
+the server issues. Add `--compat-endpoints` for servers that still expose
+`/tools/list`, `/tools/call` and `/message`.
+
+The same `inline_scanning` policy applies to stdio and the SSE/HTTP proxy.
+Before returning JSON-RPC results, errors or notifications, enforcement replaces blocked content with
+an error (`-32600`) and preserves the request ID. PII redaction preserves the
+JSON result shape; if redaction fails or leaves detectable PII, the proxy blocks
+the result. Use `pii_action: "block"` to reject detected PII immediately.
+Resource and discovery responses pass through the same response checks. Enforce
+mode drops malformed or non-JSON-RPC upstream stdout after scanning it for audit
+alerts; audit mode retains those bytes. The gateway uses the same response
+scanner with its separately configured DLP settings.
+
+On POSIX, SIGTERM stops relay tasks and reaps the upstream child before flushing
+audit delivery. A child that ignores termination is killed after the cleanup
+timeout. SIGKILL cannot run application cleanup.
+
+The artifact is the client's redacted result or protocol error, plus sanitized
+scanner alerts in `audit.jsonl`. Verify this with controlled sample content
+before connecting a production client. `mode: "audit"` reports detections and
+forwards the original result; disabled inline scanning also forwards it.
+These are result-content checks, not a guarantee that every possible secret
+format or image is detected. The gateway's `dlp_*` settings are configured
+separately; this policy belongs to `agent-bom proxy`.
+
 ## Audit JSONL example
 
 The proxy writes one sanitized JSON object per line. Durable records keep the
@@ -88,7 +133,7 @@ storing raw tool arguments or response bodies.
 At shutdown, the proxy appends a `proxy_summary` record with call counts,
 blocked counts, latency, replay rejections, relay errors, and audit delivery
 backlog fields. The complete field guide lives in
-[`docs/RUNTIME_PROXY_AUDIT_JSONL.md`](https://github.com/msaad00/agent-bom/blob/main/docs/RUNTIME_PROXY_AUDIT_JSONL.md).
+[`docs/RUNTIME_PROXY_AUDIT_JSONL.md`](https://github.com/koda-ai-studio/agent-bom/blob/main/docs/RUNTIME_PROXY_AUDIT_JSONL.md).
 
 ## Claude Desktop integration
 

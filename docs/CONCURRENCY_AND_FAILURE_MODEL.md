@@ -24,8 +24,8 @@ live contracts and the gaps that have been closed.
 - **Warn-and-continue** — most optional scanners, image/connector discovery soft
   catches, skill package verify (network miss → treat as exists to avoid false
   flags), batch skill scan / rescan sibling failures.
-- **Skip-when-unavailable** — planned drivers and optional tooling (Semgrep
-  missing, etc.).
+- **Skip-when-unavailable** — planned drivers and optional tooling (an optional
+  SAST producer missing, etc.).
 
 ## Cancel
 
@@ -59,6 +59,27 @@ deployments should enable the distributed scan queue (claim / lease) and scale
 on the active-scan metric (KEDA / Helm). Do not assume `adaptive_backpressure`
 alone coordinates across pods.
 
+When distributed scans are enabled and the job store supports dispatch, a new
+replica leaves shared pending/running jobs unchanged. The current worker owns
+its live lease; an expired lease allows another worker to claim the same job
+and rerun collection. This restarts the scan, not a saved connector page cursor.
+Terminal jobs (`done`, `failed`, `cancelled`) are never restarted by the claimed
+runner, including when a dispatch row survived result publication. Local
+in-process deployments still mark abandoned active jobs failed after restart.
+
+Each dispatch claim carries a unique ownership token, including when the same
+worker reclaims a job. Heartbeats and queue completion match that exact token;
+an expired worker cannot extend or remove its successor's lease. Missing tokens
+fail closed before execution. The token is internal and never appears in job
+API responses or saved scan payloads. These checks protect dispatch ownership;
+scan result publication is not fenced by this token.
+
+When upgrading from workers without ownership checks, drain and stop all old
+workers before starting the upgraded pool. Mixed versions do not provide this
+guarantee because an old worker can still mutate queue rows by job ID alone.
+The existing queue schema is retained; rollback also requires draining workers
+and restores the older unfenced behavior.
+
 ## Connections scheduler (CAS + drain concurrency)
 
 Cloud Connections cadence is a separate loop from `/v1/schedules`:
@@ -77,7 +98,12 @@ Cloud Connections cadence is a separate loop from `/v1/schedules`:
   event queues (`consume_aws_events` / Azure / GCP) in parallel before due
   claims. Scheduler path passes AWS `wait_seconds=0` so empty SQS long-polls
   do not stall the tick. Events stamp `last_event_at` only; full-scan cadence
-  remains on `last_scan_at`.
+  remains on `last_scan_at`. Drain summaries distinguish `processed` from
+  confirmed queue deletion (`deleted`) or acknowledgment (`acked`). Receive,
+  dispatch, and acknowledgment failures increment `errors` and return
+  `status=partial`; a failed acknowledgment can cause redelivery even after
+  processing succeeds. Successful acknowledgment does not promise exactly-once
+  delivery. Other messages in the batch continue after an individual failure.
 - **Nested org ThreadPool** — when a connection uses
   `inventory_scope=organization`, the brokered scan itself fans member
   accounts/subscriptions/projects through a provider `ThreadPoolExecutor`

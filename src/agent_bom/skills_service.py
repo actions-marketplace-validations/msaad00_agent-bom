@@ -13,26 +13,20 @@ from typing import Iterable
 
 from agent_bom.integrity import verify_instruction_file
 from agent_bom.parsers.skill_audit import SkillAuditResult, audit_skill_result
-from agent_bom.parsers.skills import (
-    SKILL_DISCOVERY_SKIP_DIRS,
-    SkillScanResult,
-    looks_like_instruction_surface,
-    parse_skill_file,
-)
+from agent_bom.parsers.skills import SkillScanResult, parse_skill_file
 from agent_bom.parsers.trust_assessment import ProvenanceVerdict, ReviewVerdict, TrustAssessmentResult, Verdict, assess_trust
 from agent_bom.security import sanitize_command_args, sanitize_error
-from agent_bom.skill_bundles import SkillBundle, build_skill_bundle
+from agent_bom.skill_bundles import SkillBundle, build_skill_bundle, discover_explicit_skill_files
 from agent_bom.skill_intel import ThreatIntelResult, ThreatIntelStatus, lookup_bundle_threat_intel
 from agent_bom.skills_catalog import catalog_scan_timestamp, load_skills_catalog, save_skills_catalog
-from agent_bom.traversal import iter_discovery_files
 
 logger = logging.getLogger(__name__)
 
 _SKILLS_SCAN_CONCURRENCY = max(1, int(os.environ.get("AGENT_BOM_SKILLS_SCAN_CONCURRENCY", "8")))
 _SKILLS_SCAN_SCHEMA_VERSION = "1"
-_SKILLS_SCAN_SCHEMA_ID = "https://agent-bom.github.io/schemas/skills-scan/v1"
+_SKILLS_SCAN_SCHEMA_ID = "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-scan.schema.json"
 _SKILLS_RESCAN_SCHEMA_VERSION = "1"
-_SKILLS_RESCAN_SCHEMA_ID = "https://agent-bom.github.io/schemas/skills-rescan/v1"
+_SKILLS_RESCAN_SCHEMA_ID = "https://raw.githubusercontent.com/koda-ai-studio/agent-bom/main/config/schemas/skills-rescan.schema.json"
 
 
 def _generated_at() -> str:
@@ -52,21 +46,16 @@ class SkillFileReport:
     bundle: SkillBundle
     threat_intel: ThreatIntelResult | None = None
     status: str = ThreatIntelStatus.CLEAN.value
+    scan_failed: bool = False
 
     def to_dict(self) -> dict:
         """Serialize the file report to JSON-compatible data."""
         return {
             "path": str(self.path),
             "status": self.status,
+            **({"scan_failed": True} if self.scan_failed else {}),
             "bundle": self.bundle.to_dict(),
-            "packages": [
-                {
-                    "name": pkg.name,
-                    "version": pkg.version,
-                    "ecosystem": pkg.ecosystem,
-                }
-                for pkg in self.scan.packages
-            ],
+            "packages": [{"name": pkg.name, "version": pkg.version, "ecosystem": pkg.ecosystem} for pkg in self.scan.packages],
             "servers": [
                 {
                     "name": server.name,
@@ -77,6 +66,7 @@ class SkillFileReport:
                 for server in self.scan.servers
             ],
             "credential_env_vars": list(self.scan.credential_env_vars),
+            "manifest_references": list(self.scan.manifest_references),
             "audit": {
                 "passed": self.audit.passed,
                 "packages_checked": self.audit.packages_checked,
@@ -148,6 +138,7 @@ class SkillsScanReport:
                 "suspicious_files": suspicious,
                 "malicious_files": malicious,
                 "blocked_files": sum(1 for report in self.files if report.trust.review_verdict.value == "blocked"),
+                "failed_files": sum(1 for report in self.files if report.scan_failed),
                 "high_risk_files": sum(1 for report in self.files if report.trust.review_verdict.value == "high_risk"),
                 "clean_files": status_counts.get("clean", 0),
                 "suspicious_status_files": status_counts.get("suspicious", 0),
@@ -190,30 +181,6 @@ class SkillsRescanReport:
         }
 
 
-def _discover_explicit_skill_files(directory: Path) -> list[Path]:
-    """Discover skill-like files inside a directory explicitly requested by the user.
-
-    Test material is skipped relative to ``directory``: walking a project root
-    does not pull in its ``tests`` tree, while pointing the scan *at* a fixture
-    tree (``skills scan tests/fixtures/skills/…``) still resolves its files.
-    """
-    found: list[Path] = []
-    seen: set[Path] = set()
-    allow_docs_skills = "docs" in directory.parts and "skills" in directory.parts
-    for path in iter_discovery_files(directory, extra_skip_dirs=SKILL_DISCOVERY_SKIP_DIRS):
-        if not looks_like_instruction_surface(
-            path,
-            allow_docs_skills=allow_docs_skills,
-            scan_root=directory,
-        ):
-            continue
-        resolved = path.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            found.append(resolved)
-    return sorted(found)
-
-
 def resolve_skill_targets(paths: Iterable[str | Path] | None = None, *, cwd: Path | None = None) -> list[Path]:
     """Resolve files/directories to concrete skill/instruction files."""
     base_dir = cwd or Path.cwd()
@@ -232,7 +199,7 @@ def resolve_skill_targets(paths: Iterable[str | Path] | None = None, *, cwd: Pat
 
         discovered: list[Path]
         if candidate.is_dir():
-            discovered = _discover_explicit_skill_files(candidate)
+            discovered = discover_explicit_skill_files(candidate)
         elif candidate.is_file():
             discovered = [candidate]
         else:
@@ -276,8 +243,12 @@ def _review_to_status(report: SkillFileReport) -> ThreatIntelStatus:
     verdict = report.trust.review_verdict.value
     if verdict == "trusted":
         return ThreatIntelStatus.CLEAN
-    if verdict in {"blocked", "high_risk"}:
+    # Malicious needs a malicious indicator (a blocked finding or malicious content);
+    # high risk alone is a handling call such as shell access.
+    if verdict == "blocked" or report.trust.content_verdict == Verdict.MALICIOUS:
         return ThreatIntelStatus.MALICIOUS
+    if verdict == "high_risk":
+        return ThreatIntelStatus.SUSPICIOUS
     if report.trust.content_verdict == Verdict.BENIGN:
         return ThreatIntelStatus.PENDING
     return ThreatIntelStatus.SUSPICIOUS
@@ -370,7 +341,7 @@ def _persist_catalog(reports: list[SkillFileReport], catalog_path: str | Path | 
     return str(save_skills_catalog(catalog, catalog_path))
 
 
-def _record_skills_scan_audit(action: str, *, resource: str, summary: dict[str, object], catalog_path: str | None) -> None:
+def _record_skills_scan_audit(action: str, *, resource: str, summary: dict[str, object], catalog_path: str | None, tenant_id: str) -> None:
     """Append summary-only skill scan evidence to the signed audit chain."""
     count_key = "catalog_entries" if action == "skills.rescan_completed" else "files_scanned"
     safe_details: dict[str, object] = {
@@ -388,7 +359,7 @@ def _record_skills_scan_audit(action: str, *, resource: str, summary: dict[str, 
             action,
             actor="skills_service",
             resource=resource,
-            tenant_id="default",
+            tenant_id=tenant_id,
             **safe_details,
         )
     except Exception:  # noqa: BLE001
@@ -416,6 +387,7 @@ def _failed_skill_file_report(path: Path, exc: BaseException) -> SkillFileReport
         audit=SkillAuditResult(passed=False),
         trust=TrustAssessmentResult(
             source_file=str(path),
+            verdict=Verdict.SUSPICIOUS,
             review_verdict=ReviewVerdict.REVIEW,
             provenance_verdict=ProvenanceVerdict.UNVERIFIED,
             recommendations=[f"Skill scan failed: {safe}"],
@@ -430,6 +402,7 @@ def _failed_skill_file_report(path: Path, exc: BaseException) -> SkillFileReport
             referenced_file_count=0,
         ),
         status=ThreatIntelStatus.UNAVAILABLE.value,
+        scan_failed=True,
     )
 
 
@@ -439,12 +412,10 @@ async def _scan_skill_targets_async(
     cwd: Path | None = None,
     intel_source: str | None = None,
     catalog_path: str | Path | None = None,
+    tenant_id: str = "default",
 ) -> SkillsScanReport:
     """Async implementation for scanning skill targets with bounded concurrency."""
     targets = resolve_skill_targets(paths, cwd=cwd)
-    if not targets:
-        return SkillsScanReport(files=[], catalog_path=None)
-
     sem = asyncio.Semaphore(_SKILLS_SCAN_CONCURRENCY)
 
     async def _scan_one(path: Path) -> SkillFileReport:
@@ -466,7 +437,9 @@ async def _scan_skill_targets_async(
     report = SkillsScanReport(files=reports, catalog_path=_persist_catalog(reports, catalog_path))
     summary = report.to_dict()["summary"]
     assert isinstance(summary, dict)
-    _record_skills_scan_audit("skills.scan_completed", resource="skills/scan", summary=summary, catalog_path=report.catalog_path)
+    _record_skills_scan_audit(
+        "skills.scan_completed", resource="skills/scan", summary=summary, catalog_path=report.catalog_path, tenant_id=tenant_id
+    )
     return report
 
 
@@ -476,14 +449,16 @@ def scan_skill_targets(
     cwd: Path | None = None,
     intel_source: str | None = None,
     catalog_path: str | Path | None = None,
+    tenant_id: str = "default",
 ) -> SkillsScanReport:
-    """Scan one or more skill targets and return aggregate results."""
+    """Scan targets; hosted callers supply the authenticated tenant for audit."""
     return _run_async_sync(
         _scan_skill_targets_async(
             paths,
             cwd=cwd,
             intel_source=intel_source,
             catalog_path=catalog_path,
+            tenant_id=tenant_id,
         )
     )
 
@@ -492,6 +467,7 @@ async def _rescan_skill_catalog_async(
     *,
     catalog_path: str | Path | None = None,
     intel_source: str | None = None,
+    tenant_id: str = "default",
 ) -> SkillsRescanReport:
     """Async implementation for rescanning cataloged skill bundles."""
     catalog = load_skills_catalog(catalog_path)
@@ -603,7 +579,9 @@ async def _rescan_skill_catalog_async(
     report = SkillsRescanReport(catalog_path=persisted, entries=serialized)
     summary = report.to_dict()["summary"]
     assert isinstance(summary, dict)
-    _record_skills_scan_audit("skills.rescan_completed", resource="skills/rescan", summary=summary, catalog_path=report.catalog_path)
+    _record_skills_scan_audit(
+        "skills.rescan_completed", resource="skills/rescan", summary=summary, catalog_path=report.catalog_path, tenant_id=tenant_id
+    )
     return report
 
 
@@ -611,9 +589,10 @@ def rescan_skill_catalog(
     *,
     catalog_path: str | Path | None = None,
     intel_source: str | None = None,
+    tenant_id: str = "default",
 ) -> SkillsRescanReport:
     """Re-scan skill bundles tracked in the local catalog."""
-    return _run_async_sync(_rescan_skill_catalog_async(catalog_path=catalog_path, intel_source=intel_source))
+    return _run_async_sync(_rescan_skill_catalog_async(catalog_path=catalog_path, intel_source=intel_source, tenant_id=tenant_id))
 
 
 def verify_skill_targets(paths: Iterable[str | Path] | None = None, *, cwd: Path | None = None) -> list[dict[str, object]]:

@@ -5,8 +5,7 @@ covering the highest-impact, programmatically verifiable controls across the AI
 system stack: model security, inference exposure, vector store auth, agent tool
 scope, and supply chain provenance.
 
-Each check runs against the local system or discovered endpoints and returns a
-CISCheckResult-compatible result with pass/fail/error status and evidence.
+Checks return CISCheckResult-compatible status and evidence from local or discovered endpoints.
 
 Check categories:
 - AI-4 Model Deployment Security   (KC1: AI Models)
@@ -26,9 +25,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_bom.cloud.aws_cis_benchmark import CheckStatus, CISCheckResult
+from agent_bom.domain.report_payloads import BenchmarkPayload
 from agent_bom.security import sanitize_text
 
 logger = logging.getLogger(__name__)
+__all__ = ["AISVS_CHECK_IDS"]  # fmt: skip
 
 # Default Ollama API port
 _OLLAMA_PORT = 11434
@@ -63,7 +64,7 @@ class AIVSReport:
     def pass_rate(self) -> float:
         return round(100 * self.passed / self.total, 1) if self.total else 0.0
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> BenchmarkPayload:
         from agent_bom.maestro import tag_aisvs_check
 
         return {
@@ -186,7 +187,7 @@ def _check_ai_4_2(model_ids: list[str] | None = None) -> CISCheckResult:
 
             manifest_root = _MANIFEST_DIR
         except ImportError:
-            pass
+            pass  # optional dependency absent: keep the default
 
         if manifest_root and manifest_root.exists():
             for tag_path in manifest_root.rglob("*"):
@@ -218,11 +219,7 @@ def _check_ai_4_2(model_ids: list[str] | None = None) -> CISCheckResult:
 
 
 def _check_ai_4_3() -> CISCheckResult:
-    """AI-4.3 — Ollama inference API not exposed beyond localhost.
-
-    Checks whether the Ollama API (port 11434) is accessible on non-loopback
-    interfaces, which would expose unauthenticated model inference to the network.
-    """
+    """Probe the default Ollama port on loopback and one local network interface."""
     result = CISCheckResult(
         check_id="AI-4.3",
         title="Local inference API (Ollama) not network-exposed without auth",
@@ -242,7 +239,7 @@ def _check_ai_4_3() -> CISCheckResult:
         # Get the machine's primary non-loopback IP
         local_ip = _local_ip()
         if not local_ip:
-            result.status = CheckStatus.PASS
+            result.status = CheckStatus.NO_DATA
             result.evidence = "Ollama is running. Could not determine network IP to check exposure."
             return result
 
@@ -281,12 +278,7 @@ _ML_TOOLS: list[tuple[str, int, str]] = [
 
 
 def _check_ai_5_2() -> CISCheckResult:
-    """AI-5.2 — No ML development tools exposed on network interfaces.
-
-    Checks whether common ML tooling (Jupyter, MLflow, Ray, Gradio, etc.) is
-    accessible on non-loopback interfaces, which exposes model training data,
-    experiments, and inference to the network.
-    """
+    """Probe default local ML tool ports on loopback and one network interface."""
     result = CISCheckResult(
         check_id="AI-5.2",
         title="ML development tools not network-exposed (Jupyter, MLflow, Ray, Gradio)",
@@ -312,7 +304,10 @@ def _check_ai_5_2() -> CISCheckResult:
             result.evidence = "No ML development tools detected running on this host."
             return result
 
-        if exposed:
+        if not local_ip:
+            result.status = CheckStatus.NO_DATA
+            result.evidence = f"Detected {checked} local ML tool port(s). Could not determine network IP to check exposure."
+        elif exposed:
             result.status = CheckStatus.FAIL
             result.evidence = f"{len(exposed)} ML tool(s) exposed on {local_ip}: " + "; ".join(exposed)
         else:
@@ -515,7 +510,7 @@ def _check_ai_7_2() -> CISCheckResult:
             try:
                 import json
 
-                manifest = json.loads(tag_path.read_text())
+                manifest = json.loads(tag_path.read_text(encoding="utf-8"))
                 digest = manifest.get("config", {}).get("digest", "")
                 if not digest:
                     unverifiable.append(f"{tag_path.parent.name}:{tag_path.name}")

@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
+from typing import Any
 
 from agent_bom.discovery_envelope import RedactionStatus, ScanMode, attach_envelope_to_agents
-from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, TransportType
+from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, ServerSurface, TransportType
 from agent_bom.security import sanitize_text
 
 from .base import CloudDiscoveryError
+from .mlflow_artifacts import attempt, collect_run_packages
 from .normalization import build_cloud_origin, build_package_purl
 
 logger = logging.getLogger(__name__)
@@ -50,21 +53,12 @@ def discover(
         warnings.append("MLFLOW_TRACKING_URI not set. Provide --mlflow-tracking-uri or set the MLFLOW_TRACKING_URI env var.")
         return agents, warnings
 
-    # ── Registered Models ─────────────────────────────────────────────────
-    try:
-        model_agents, model_warns = _discover_registered_models(resolved_uri)
-        agents.extend(model_agents)
-        warnings.extend(model_warns)
-    except Exception as exc:
-        warnings.append(f"MLflow model discovery error: {exc}")
-
-    # ── Experiments ───────────────────────────────────────────────────────
-    try:
-        exp_agents, exp_warns = _discover_experiments(resolved_uri)
-        agents.extend(exp_agents)
-        warnings.extend(exp_warns)
-    except Exception as exc:
-        warnings.append(f"MLflow experiment discovery error: {exc}")
+    for resource, discover_stage in (("models", _discover_registered_models), ("experiments", _discover_experiments)):
+        result = attempt(lambda: discover_stage(resolved_uri), warnings, resource)
+        if result is not None:
+            stage_agents, stage_warnings = result
+            agents.extend(stage_agents)
+            warnings.extend(stage_warnings)
 
     # Per-run discovery envelope (#2083 PR B).
     scope: list[str] = []
@@ -86,221 +80,189 @@ def discover(
     return agents, warnings
 
 
-def _discover_registered_models(
-    tracking_uri: str,
-) -> tuple[list[Agent], list[str]]:
-    """Discover registered models from MLflow model registry."""
+def _collect_pages(search: Callable[..., Any], warnings: list[str], resource: str) -> list[Any]:
+    """Retain completed pages and make bounded or failed collection explicit."""
+    records: list[Any] = []
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+
+    def read_page() -> tuple[list[Any], str | None]:
+        kwargs: dict[str, Any] = {"max_results": 100}
+        if page_token:
+            kwargs["page_token"] = page_token
+        page = search(**kwargs)
+        token = getattr(page, "token", None)
+        return list(page), token if isinstance(token, str) and token else None
+
+    for _ in range(100):
+        result = attempt(read_page, warnings, resource)
+        if result is None:
+            return records
+        page_records, page_token = result
+        records.extend(page_records)
+        if not page_token:
+            return records
+        if page_token in seen_tokens:
+            warnings.append(f"mlflow:{resource}:unavailable: Provider returned a repeated page token. Assessment incomplete.")
+            return records
+        seen_tokens.add(page_token)
+    warnings.append(f"mlflow:{resource}:unavailable: Collection reached the page limit. Assessment incomplete.")
+    return records
+
+
+def _discover_registered_models(tracking_uri: str) -> tuple[list[Agent], list[str]]:
+    """Discover models, retaining independent records after read failures."""
     from mlflow import MlflowClient
 
     agents: list[Agent] = []
     warnings: list[str] = []
-
-    try:
-        client = MlflowClient(tracking_uri=tracking_uri)
-        # Paginate through all registered models
-        page_token: str | None = None
-        all_models = []
-        for _page in range(100):  # safety guard: 10,000 models max
-            kwargs_m: dict = {"max_results": 100}
-            if page_token:
-                kwargs_m["page_token"] = page_token
-            result_page = client.search_registered_models(**kwargs_m)
-            all_models.extend(result_page)
-            # MLflow PagedList has .token (str) — must verify it's a real str, not a mock
-            raw_token = getattr(result_page, "token", None)
-            page_token = raw_token if isinstance(raw_token, str) and raw_token else None
-            if not page_token:
-                break
-        models = all_models
-
-        for model in models:
-            model_name = getattr(model, "name", "unknown")
-            latest_versions = getattr(model, "latest_versions", []) or []
-            description = getattr(model, "description", "") or ""
-
-            # Get packages from the latest version's run
-            packages: list[Package] = []
-            model_version = "latest"
-            model_stage = ""
-
-            for mv in latest_versions:
-                version = getattr(mv, "version", "")
-                stage = getattr(mv, "current_stage", "")
-                run_id = getattr(mv, "run_id", None)
-                source = getattr(mv, "source", "")
-
-                if version:
-                    model_version = str(version)
-                if stage:
-                    model_stage = stage
-
-                # Extract pip requirements from model artifacts
-                if run_id:
-                    try:
-                        run_packages = _extract_run_packages(client, run_id)
-                        packages.extend(run_packages)
-                    except (OSError, ValueError, KeyError) as exc:
-                        logger.debug("Failed to extract packages from MLflow run %s: %s", run_id, sanitize_text(exc))
-
-                # Extract flavor from source path
-                flavor_packages = _extract_flavor_packages(source)
-                existing = {p.name for p in packages}
-                packages.extend(p for p in flavor_packages if p.name not in existing)
-
-            server = MCPServer(
-                name=f"mlflow-model:{model_name}",
-                transport=TransportType.UNKNOWN,
-                packages=packages,
-            )
-
-            if description:
-                server.tools.append(
-                    MCPTool(
-                        name="inference",
-                        description=description[:200],
-                    )
-                )
-
-            agent = Agent(
-                name=f"mlflow-model:{model_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"mlflow://{tracking_uri}/models/{model_name}",
-                source="mlflow-model",
-                version=f"v{model_version}" + (f" ({model_stage})" if model_stage else ""),
-                mcp_servers=[server],
-                metadata={
-                    "cloud_origin": build_cloud_origin(
-                        provider="mlflow",
-                        service="model-registry",
-                        resource_type="model",
-                        resource_id=model_name,
-                        resource_name=model_name,
-                        raw_identity={"tracking_uri": tracking_uri, "name": model_name},
-                    )
-                },
-            )
+    client = attempt(lambda: MlflowClient(tracking_uri=tracking_uri), warnings, "models")
+    if client is None:
+        return agents, warnings
+    for model in _collect_pages(client.search_registered_models, warnings, "models"):
+        agent = attempt(lambda: _model_to_agent(client, model, tracking_uri, warnings), warnings, "models")
+        if agent is not None:
             agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"Could not list MLflow models: {exc}")
-
     return agents, warnings
 
 
-def _discover_experiments(
-    tracking_uri: str,
-) -> tuple[list[Agent], list[str]]:
-    """Discover MLflow experiments with recent runs."""
-    from mlflow import MlflowClient
+def _model_to_agent(client: Any, model: Any, tracking_uri: str, warnings: list[str]) -> Agent | None:
+    """Convert one model without discarding other provider records."""
+    model_name = getattr(model, "name", "unknown")
+    latest_versions = getattr(model, "latest_versions", []) or []
+    description = getattr(model, "description", "") or ""
 
-    agents: list[Agent] = []
-    warnings: list[str] = []
-
-    try:
-        client = MlflowClient(tracking_uri=tracking_uri)
-        # Paginate through all experiments
-        exp_page_token: str | None = None
-        all_experiments = []
-        for _exp_pg in range(100):  # safety guard: 10,000 experiments max
-            kwargs_e: dict = {"max_results": 100}
-            if exp_page_token:
-                kwargs_e["page_token"] = exp_page_token
-            exp_page = client.search_experiments(**kwargs_e)
-            all_experiments.extend(exp_page)
-            raw_exp_token = getattr(exp_page, "token", None)
-            exp_page_token = raw_exp_token if isinstance(raw_exp_token, str) and raw_exp_token else None
-            if not exp_page_token:
-                break
-        experiments = all_experiments
-
-        for exp in experiments:
-            exp_id = getattr(exp, "experiment_id", "0")
-            exp_name = getattr(exp, "name", "Default")
-
-            # Skip the default experiment
-            if exp_name == "Default" and exp_id == "0":
-                continue
-
-            # Get most recent run for package metadata
-            packages: list[Package] = []
-            try:
-                runs = client.search_runs(
-                    experiment_ids=[exp_id],
-                    max_results=1,
-                    order_by=["start_time DESC"],
-                )
-                if runs:
-                    run = runs[0]
-                    run_id = getattr(run.info, "run_id", None)
-                    if run_id:
-                        packages = _extract_run_packages(client, run_id)
-            except (OSError, ValueError, KeyError) as exc:
-                logger.debug("Failed to extract packages from MLflow experiment %s: %s", exp_id, sanitize_text(exc))
-
-            server = MCPServer(
-                name=f"mlflow-exp:{exp_name}",
-                transport=TransportType.UNKNOWN,
-                packages=packages,
-            )
-
-            agent = Agent(
-                name=f"mlflow-exp:{exp_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"mlflow://{tracking_uri}/experiments/{exp_id}",
-                source="mlflow-experiment",
-                version=exp_id,
-                mcp_servers=[server],
-                metadata={
-                    "cloud_origin": build_cloud_origin(
-                        provider="mlflow",
-                        service="tracking",
-                        resource_type="experiment",
-                        resource_id=exp_id,
-                        resource_name=exp_name,
-                        raw_identity={"tracking_uri": tracking_uri, "experiment_id": exp_id, "name": exp_name},
-                    )
-                },
-            )
-            agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"Could not list MLflow experiments: {exc}")
-
-    return agents, warnings
-
-
-def _extract_run_packages(client, run_id: str) -> list[Package]:
-    """Extract pip requirements from an MLflow run's artifacts."""
+    # Get packages from the latest version's run
     packages: list[Package] = []
+    model_version = "latest"
+    model_stage = ""
 
-    try:
-        artifacts = client.list_artifacts(run_id)
-        # Look for model artifact directories
-        for artifact in artifacts:
-            path = getattr(artifact, "path", "")
-            if path in ("model", "models"):
-                # Try to read requirements.txt or conda.yaml
-                try:
-                    req_path = f"{path}/requirements.txt"
-                    req_data = client.download_artifacts(run_id, req_path)
-                    if req_data:
-                        packages.extend(_parse_requirements_txt(str(req_data)))
-                except (OSError, ValueError) as exc:
-                    # requirements.txt may not exist for this artifact
-                    logger.debug("Could not read requirements.txt for run %s: %s", run_id, sanitize_text(exc))
+    for mv in latest_versions:
+        version = getattr(mv, "version", "")
+        stage = getattr(mv, "current_stage", "")
+        run_id = getattr(mv, "run_id", None)
+        source = getattr(mv, "source", "")
 
-                try:
-                    conda_path = f"{path}/conda.yaml"
-                    conda_data = client.download_artifacts(run_id, conda_path)
-                    if conda_data:
-                        packages.extend(_parse_conda_yaml(str(conda_data)))
-                except (OSError, ValueError) as exc:
-                    # conda.yaml may not exist for this artifact
-                    logger.debug("Could not read conda.yaml for run %s: %s", run_id, sanitize_text(exc))
-    except (OSError, ValueError, KeyError) as exc:
-        logger.debug("Could not list artifacts for run %s: %s", run_id, sanitize_text(exc))
+        if version:
+            model_version = str(version)
+        if stage:
+            model_stage = stage
 
-    return packages
+        # Extract pip requirements from model artifacts
+        if run_id:
+            packages.extend(_extract_run_packages(client, run_id, warnings))
+
+        # Extract flavor from source path
+        flavor_packages = _extract_flavor_packages(source)
+        existing = {p.name for p in packages}
+        packages.extend(p for p in flavor_packages if p.name not in existing)
+
+    server = MCPServer(
+        name=f"mlflow-model:{model_name}",
+        transport=TransportType.UNKNOWN,
+        packages=packages,
+        surface=ServerSurface.AI_INVENTORY,
+    )
+
+    if description:
+        server.tools.append(
+            MCPTool(
+                name="inference",
+                description=description[:200],
+            )
+        )
+
+    agent = Agent(
+        name=f"mlflow-model:{model_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"mlflow://{tracking_uri}/models/{model_name}",
+        source="mlflow-model",
+        version=f"v{model_version}" + (f" ({model_stage})" if model_stage else ""),
+        mcp_servers=[server],
+        metadata={
+            "cloud_origin": build_cloud_origin(
+                provider="mlflow",
+                service="model-registry",
+                resource_type="model",
+                resource_id=model_name,
+                resource_name=model_name,
+                raw_identity={"tracking_uri": tracking_uri, "name": model_name},
+            )
+        },
+    )
+    return agent
+
+
+def _discover_experiments(tracking_uri: str) -> tuple[list[Agent], list[str]]:
+    """Discover experiments, retaining independent records after read failures."""
+    from mlflow import MlflowClient
+
+    agents: list[Agent] = []
+    warnings: list[str] = []
+    client = attempt(lambda: MlflowClient(tracking_uri=tracking_uri), warnings, "experiments")
+    if client is None:
+        return agents, warnings
+    for exp in _collect_pages(client.search_experiments, warnings, "experiments"):
+        agent = attempt(lambda: _experiment_to_agent(client, exp, tracking_uri, warnings), warnings, "experiments")
+        if agent is not None:
+            agents.append(agent)
+    return agents, warnings
+
+
+def _experiment_to_agent(client: Any, exp: Any, tracking_uri: str, warnings: list[str]) -> Agent | None:
+    """Convert one experiment without discarding other provider records."""
+    exp_id = getattr(exp, "experiment_id", "0")
+    exp_name = getattr(exp, "name", "Default")
+    if not isinstance(exp_id, str) or not exp_id:
+        raise ValueError("Invalid experiment identifier")
+
+    # Skip the default experiment
+    if exp_name == "Default" and exp_id == "0":
+        return None
+
+    # Get most recent run for package metadata
+    packages: list[Package] = []
+    runs = attempt(
+        lambda: client.search_runs(experiment_ids=[exp_id], max_results=1, order_by=["start_time DESC"]),
+        warnings,
+        "runs",
+    )
+    if runs:
+        run_id = attempt(lambda: runs[0].info.run_id, warnings, "runs")
+        if run_id:
+            packages = _extract_run_packages(client, run_id, warnings)
+
+    server = MCPServer(
+        name=f"mlflow-exp:{exp_name}",
+        transport=TransportType.UNKNOWN,
+        packages=packages,
+        surface=ServerSurface.AI_INVENTORY,
+    )
+
+    agent = Agent(
+        name=f"mlflow-exp:{exp_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=f"mlflow://{tracking_uri}/experiments/{exp_id}",
+        source="mlflow-experiment",
+        version=exp_id,
+        mcp_servers=[server],
+        metadata={
+            "cloud_origin": build_cloud_origin(
+                provider="mlflow",
+                service="tracking",
+                resource_type="experiment",
+                resource_id=exp_id,
+                resource_name=exp_name,
+                raw_identity={"tracking_uri": tracking_uri, "experiment_id": exp_id, "name": exp_name},
+            )
+        },
+    )
+    return agent
+
+
+def _extract_run_packages(client, run_id: str, warnings: list[str]) -> list[Package]:
+    """Extract manifest contents from scanner-owned temporary downloads."""
+    return collect_run_packages(client, run_id, warnings, {"requirements.txt": _parse_requirements_txt, "conda.yaml": _parse_conda_yaml})
 
 
 def _extract_flavor_packages(source: str) -> list[Package]:

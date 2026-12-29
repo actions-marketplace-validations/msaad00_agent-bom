@@ -56,13 +56,13 @@ class TestAgentBom:
         assert "OpenSSF Scorecard" in r.output
         assert "--page" in r.output
 
-    def test_report_dashboard_help_points_to_serve_for_next_ui(self):
+    def test_report_help_points_to_serve_for_next_ui(self):
         from agent_bom.cli import main
 
         r = CliRunner().invoke(main, ["report", "--help"])
         assert r.exit_code == 0
         assert "agent-bom serve" in r.output
-        assert "legacy Streamlit compatibility" in r.output
+        assert "Streamlit" not in r.output
 
     def test_scan_backward_compat(self):
         from agent_bom.cli import main
@@ -117,12 +117,14 @@ class TestAgentBom:
 
         r = CliRunner().invoke(main, ["mcp", "server", "--help"])
         assert r.exit_code == 0
-        assert "Workflow prompts first" in r.output
+        assert "Default: 8" in r.output
         assert "quick-audit" in r.output
-        assert "gateway-fleet-live-demo" in r.output
-        assert "full tool catalog" in r.output
-        assert "Exposes 84 security tools via MCP protocol" in r.output
-        assert "organized behind 8 workflow" in r.output
+        assert "pre-install-check" in r.output
+        assert "remediation-plan" in r.output
+        assert "profiles://catalog" in r.output
+        assert "--profile full" in r.output
+        assert "[default: scan]" in r.output
+        assert "Exposes 86 security tools via MCP protocol" not in r.output
 
     def test_secrets_help_has_common_output_flags(self):
         from agent_bom.cli import main
@@ -216,6 +218,8 @@ class TestAgentCloud:
 
     def test_cloud_provider_wrappers_do_not_block_on_db_refresh(self, monkeypatch):
         from agent_bom.cli.cloud import cloud
+
+        monkeypatch.setattr("agent_bom.cli._cloud_sdk.providers_missing_sdk", lambda providers: [])
 
         seen = []
 

@@ -61,7 +61,7 @@ def test_findings_reuse_the_inventory_asset_id_and_never_a_stub(estate, findings
         identifier = finding.asset.identifier
         assert identifier in by_id, f"{finding.id} targets a stub asset {identifier!r}"
         asset = by_id[identifier]
-        # The canonical id must be a pure function of (asset_type, asset_id),
+        # The canonical id must be a pure function of inventory identity and scope,
         # and the estate must use ONE asset_type per inventoried row — that is
         # what makes every finding on one asset join to one node. The expected
         # asset_type comes from ``estate_asset_type``, the single place every
@@ -76,6 +76,9 @@ def test_findings_reuse_the_inventory_asset_id_and_never_a_stub(estate, findings
                     name=asset.asset_id,
                     asset_type=estate_asset_type(asset),
                     identifier=asset.asset_id,
+                    provider=asset.provider,
+                    account_ref=asset.account_scope,
+                    region=asset.region or None,
                 ),
                 severity="medium",
                 title="probe",
@@ -103,11 +106,11 @@ def test_demo_findings_are_routed_to_explicit_triage_teams(estate, findings):
     synthetic workflow policy instead of copying one identity into the other.
     """
     expected_owners = {
-        "cloud-security@example.invalid",
-        "vulnerability-management@example.invalid",
-        "application-security@example.invalid",
-        "data-security@example.invalid",
-        "ai-security@example.invalid",
+        "Cloud Security team",
+        "Vulnerability Management team",
+        "Application Security team",
+        "Data Security team",
+        "AI Security team",
     }
     current_snapshot = next(snapshot for snapshot in estate.snapshots if snapshot.stage.value == "current")
 
@@ -366,8 +369,12 @@ def test_every_demo_check_still_exists_in_the_shipped_benchmark_scanner():
     import agent_bom.cloud as cloud_pkg
     from agent_bom.demo_estate.enterprise_findings import _CATALOG
 
+    cloud_root = Path(cloud_pkg.__file__).parent
     sources = {
-        provider: (Path(cloud_pkg.__file__).parent / f"{provider}_cis_benchmark.py").read_text(encoding="utf-8")
+        provider: "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in [cloud_root / f"{provider}_cis_benchmark.py", *sorted((cloud_root / f"{provider}_cis").glob("*.py"))]
+        )
         for provider in {check.provider for check in _CATALOG}
     }
     drifted = [

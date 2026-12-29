@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from agent_bom.api.audit_log import log_action
 from agent_bom.api.dataset_version_store import get_dataset_version_store
 from agent_bom.api.evaluation_store import EvaluationRunRecord, get_evaluation_run_store
+from agent_bom.api.read_models import documented
+from agent_bom.api.read_models.governance_a import EvaluationRunResponse, EvaluationRunsResponse
 from agent_bom.api.tenancy import require_body_tenant_match, require_request_tenant_id
 from agent_bom.security import sanitize_error
 
@@ -123,7 +125,7 @@ def _validate_dataset_link(tenant_id: str, body: EvaluationRunCreate) -> None:
 
 
 @router.post("/evaluations", tags=["evaluations"], status_code=201)
-async def register_evaluation_run(request: Request, body: EvaluationRunCreate) -> dict[str, Any]:
+def register_evaluation_run(request: Request, body: EvaluationRunCreate) -> dict[str, Any]:
     """Register an evaluation run linked to dataset versions, traces, models, and prompt hashes."""
     tenant_id = _tenant_id(request)
     _validate_dataset_link(tenant_id, body)
@@ -159,8 +161,8 @@ async def register_evaluation_run(request: Request, body: EvaluationRunCreate) -
     return {"schema_version": "evals.runs.v1", "evaluation": record.to_dict(), "warnings": warnings}
 
 
-@router.get("/evaluations", tags=["evaluations"])
-async def list_evaluation_runs(
+@router.get("/evaluations", **documented(EvaluationRunsResponse), tags=["evaluations"])
+def list_evaluation_runs(
     request: Request,
     dataset_id: Annotated[str | None, Query(max_length=128)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
@@ -187,8 +189,8 @@ async def list_evaluation_runs(
     }
 
 
-@router.get("/evaluations/{evaluation_id}", tags=["evaluations"])
-async def get_evaluation_run(
+@router.get("/evaluations/{evaluation_id}", **documented(EvaluationRunResponse), tags=["evaluations"])
+def get_evaluation_run(
     request: Request,
     evaluation_id: Annotated[str, Path(min_length=1, max_length=128)],
 ) -> dict[str, Any]:

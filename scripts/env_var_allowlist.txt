@@ -13,9 +13,15 @@
 # `# reason` comments are stripped by the loader.
 
 AGENT_BOM_AI_MODEL_ADVISORY_FEED
+# Per-scan cap on npm/PyPI metadata lookups for auto-discovered packages (default 200); read at call time so operator changes apply without restart.
+AGENT_BOM_AUTODISCOVER_MAX_CANDIDATES
+# Comma list of flag-gated experimental features; read at call time by agent_bom.core.experimental (docs/EXPERIMENTAL.md).
+AGENT_BOM_EXPERIMENTAL
 # CLI machine-readable envelope toggle; read by the entrypoint before config is loaded.
 AGENT_BOM_AGENT_MODE
 # Literal Snowflake object names emitted by the onboarding SQL template; not process environment variables.
+AGENT_BOM_NVD_TIME_BUDGET_SECONDS  # read per db update run (tests and operators change it between runs), not at import
+AGENT_BOM_PYPI_RESOLUTION_BUDGET_SECONDS
 AGENT_BOM_READONLY
 AGENT_BOM_SVC
 AGENT_BOM_WH
@@ -23,10 +29,23 @@ AGENT_BOM_ALERT_WEBHOOK
 AGENT_BOM_ALLOW_PRIVATE_EGRESS_URLS
 AGENT_BOM_ANALYTICS_BACKEND
 AGENT_BOM_API_HOST
+# Rechecked at API admission and worker execution so queued host discovery honors revocation.
+AGENT_BOM_API_HOST_DISCOVERY_TENANT
+# Opt-ins (default OFF, read live) for API surfaces that use the server's own credentials; admins only. Read in cloud/ambient_credentials.py.
+AGENT_BOM_API_K8S_SCANS
+AGENT_BOM_API_K8S_CONTEXTS
+AGENT_BOM_API_CONNECTOR_SCANS
+AGENT_BOM_API_MODEL_HUB_CREDENTIALS
+AGENT_BOM_AMBIENT_CREDENTIALS_TENANT
+# Suppression approval policy, re-read on every create/approve so operator changes apply without restart.
+AGENT_BOM_EXCEPTION_ALLOW_SELF_APPROVAL
+AGENT_BOM_EXCEPTION_MAX_EXPIRY_DAYS
 AGENT_BOM_API_KEY
 AGENT_BOM_API_KEYS
 AGENT_BOM_API_KEY_DEFAULT_OVERLAP_SECONDS
 AGENT_BOM_API_KEY_DEFAULT_TTL_SECONDS
+# SQLite lock wait for API stores, read per connection so tests and operators can bound it without a restart.
+AGENT_BOM_API_SQLITE_BUSY_TIMEOUT_MS
 AGENT_BOM_API_KEY_ID
 AGENT_BOM_API_KEY_MAX_OVERLAP_SECONDS
 AGENT_BOM_API_KEY_MAX_TTL_SECONDS
@@ -113,6 +132,8 @@ AGENT_BOM_ICEBERG_CREDENTIAL
 AGENT_BOM_ICEBERG_TOKEN
 # TTL (hours) for pruning stale SQLite idempotency keys on write; read at call time in api/idempotency_store.py.
 AGENT_BOM_IDEMPOTENCY_TTL_HOURS
+# Short lease (seconds, 1-300; default 30) for reclaiming only explicit uncommitted scan/push reservations after an owner crash.
+AGENT_BOM_IDEMPOTENCY_RESERVATION_LEASE_SECONDS
 # base64 Fernet key for at-rest encryption of cloud-connection secrets (ExternalId); secret, env/KMS-only, never in config.py or ENV_VARS.md. With provider=aws-kms it holds the base64 KMS-wrapped data key instead. Accepts a comma-separated list of keys for MultiFernet rotation (first key = primary/encrypt, any key decrypts).
 AGENT_BOM_CONNECTIONS_KEY
 # Selects how the connection encryption key is resolved: env (default) | aws-secrets | aws-kms | vault; read at key-load time in api/connection_crypto.py.
@@ -130,6 +151,10 @@ AGENT_BOM_VAULT_TOKEN
 AGENT_BOM_CONNECTIONS_SCHEDULER
 # opt-in flag (default OFF) enabling the scheduled findings-export loop (#4040); read live in api/export_scheduler.py
 AGENT_BOM_EXPORT_SCHEDULER
+# Read live by api/advisory_rematch.py so the lifespan gate reflects the current env; default off.
+AGENT_BOM_ADVISORY_REMATCH
+# Re-match cadence in seconds (default 86400, floor 300); read when the loop starts.
+AGENT_BOM_ADVISORY_REMATCH_INTERVAL_SECONDS
 # CLI profile config path override; read at command invocation time.
 AGENT_BOM_CONFIG
 # Optional cosign signer-boundary overrides for internal non-release signing;
@@ -151,6 +176,12 @@ AGENT_BOM_MCP_TENANT_ID
 # Ed25519 signing key for MCP scan attestations; secret, resolved file-first
 # via resolve_secret (accepts the _FILE variant), never stored.
 AGENT_BOM_MCP_SCAN_ED25519_PRIVATE_KEY_PEM
+# Optional ML-DSA-65 companion signing keys (hybrid post-quantum signatures);
+# secrets, resolved file-first via resolve_secret, never stored or logged.
+AGENT_BOM_COMPLIANCE_MLDSA65_PRIVATE_KEY_PEM
+AGENT_BOM_MCP_SCAN_MLDSA65_PRIVATE_KEY_PEM
+# Verifier policy requiring the ML-DSA-65 signature too; read at call time via core.settings.env_bool.
+AGENT_BOM_REQUIRE_HYBRID_SIGNATURES
 AGENT_BOM_CONTROL_PLANE_TOKEN
 # Hard maximum credential age (days) for expiry/rotation governance; read in api/credential_expiry.py (#2923).
 AGENT_BOM_CRED_MAX_AGE_DAYS
@@ -162,6 +193,8 @@ AGENT_BOM_CRED_ROTATION_DAYS
 AGENT_BOM_NO_AUTO_DEV_KEY
 # Opt-out flag for the local/no-auth auto-seeded connection encryption key; when set, `agent-bom serve|api` does not write ~/.agent-bom/connections.key and connection creation stays 503 until a key is provided. Read in cli/_server.py.
 AGENT_BOM_NO_AUTO_CONNECTIONS_KEY
+# Refuse stored secrets that are not yet bound to their tenant and record (legacy Fernet, unbound v2); read per call in api/stored_secrets/binding.py. Set after `agent-bom db reencrypt-secrets` reports nothing pending.
+AGENT_BOM_STORED_SECRETS_REQUIRE_BOUND
 # Opt-in flag for the storage-backed graph-build workspace (producer streaming); read in api/pipeline.py, path default in graph/build_workspace.py.
 AGENT_BOM_GRAPH_BUILD_WORKSPACE
 # Opt-in / auto flag (#4055/#4075): build the correlated graph into a per-build store-backed container on a throwaway private SQLite workspace so the producer's peak RSS drops; unset auto-enables above AGENT_BOM_GRAPH_STORE_BACKED_MIN_ENTITIES; explicit 0/false/off forces the in-RAM producer. API persist path always opens backend="sqlite" (shared Postgres producer wiring is not the default). Read in api/pipeline.py. Not declared in config.py — allowlisted intentionally.
@@ -174,15 +207,17 @@ AGENT_BOM_NHI_DORMANT_DAYS
 AGENT_BOM_NHI_DEPROVISION_DAYS
 # Token age (days, default 90) beyond which an agent identity is flagged rotation_due (advisory, no silent rotation); read in api/agent_identity_store.py.
 AGENT_BOM_TOKEN_ROTATION_DAYS
-AGENT_BOM_CORS_ALL
 AGENT_BOM_DASHBOARD_CSP_HASH_MANIFEST
 AGENT_BOM_DB
 AGENT_BOM_DELIVERY_DB  # optional SQLite path for the outbound delivery foundation (audit log + idempotency ledger + circuit-breaker state); falls back to AGENT_BOM_DB then ~/.agent-bom/db/delivery.db; read in delivery.py
 AGENT_BOM_DB_PATH
+AGENT_BOM_DB_OSV_SCOPE
 AGENT_BOM_DB_SOURCES
 AGENT_BOM_DEFAULT_ROLE
 # Operator override: force demo-estate scan reseed even when a usable curated job exists.
 AGENT_BOM_DEMO_ESTATE_FORCE
+# Demo estate data dir; resolved per call by state_home so demo data never lands in the product state dir.
+AGENT_BOM_DEMO_STATE_DIR
 AGENT_BOM_DELEGATION_SIGNING_KEY  # secret: signs scoped agent-to-agent delegation tokens (HMAC); resolved via secret_source in delegation_token.py
 AGENT_BOM_TENANT_BINDING_KEY  # secret: signs tenant-binding claims (HMAC); resolved via secret_source in tenant_binding.py and never stored in config
 AGENT_BOM_DISABLE_DOCS
@@ -238,6 +273,16 @@ AGENT_BOM_GATEWAY_DLP_PII_ACTION
 AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_ENFORCEMENT
 # scan-report JSON supplying agent->privileged-node graph reachability facts
 AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_REPORT
+# authenticated completed-correlation runtime-facts URL; read in cli/_gateway.py
+AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_BUNDLE_URL
+# tenant binding required by the signed runtime-facts verifier; read in cli/_gateway.py
+AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_BUNDLE_TENANT
+# mounted HMAC verification-key file for runtime-facts bundles; read in cli/_gateway.py
+AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_BUNDLE_SIGNING_KEY_FILE
+# signed runtime-facts polling interval in seconds; read in cli/_gateway.py
+AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_BUNDLE_POLL_SECONDS
+# missing-evidence posture (allow by default, deny by explicit opt-in); read in cli/_gateway.py
+AGENT_BOM_GATEWAY_GRAPH_REACHABILITY_FAILURE_MODE
 # shared fallback policy path for standalone gateway and control-plane firewall decision route
 AGENT_BOM_GATEWAY_FIREWALL_POLICY
 AGENT_BOM_GATEWAY_FIREWALL_POLICY_RELOAD_SECONDS
@@ -257,10 +302,8 @@ AGENT_BOM_GCP_IMPERSONATE_SA
 AGENT_BOM_GCP_INVENTORY
 # Defensive cap (default 200) on the number of projects walked in the GCP org/folder tree multi-project fan-out.
 AGENT_BOM_GCP_MAX_PROJECTS
-# JSON array provisioning CWPP runtime-evidence ingest sources (source_id/tenant/provider/account/secret_hash); read once to build the process-global source registry. Fail-closed: empty/malformed registers no source.
+# JSON array provisioning CWPP runtime-evidence ingest sources (source_id/tenant_id/provider/account_id/kind); read once to build the process-global source registry. Fail-closed: empty/malformed registers no source.
 AGENT_BOM_RUNTIME_EVIDENCE_SOURCES
-# CLI/MCP convenience secret for one ingest call (never logged); prefer hashed secrets in AGENT_BOM_RUNTIME_EVIDENCE_SOURCES for durable sources.
-AGENT_BOM_RUNTIME_EVIDENCE_SOURCE_SECRET
 AGENT_BOM_GRAPH_DB
 AGENT_BOM_GRAPH_DELTA_SLACK_WEBHOOK
 AGENT_BOM_GRAPH_DELTA_WEBHOOK
@@ -275,16 +318,23 @@ AGENT_BOM_GRAPH_DELTA_WEBHOOK_ALLOW_PRIVATE_NETWORKS
 AGENT_BOM_GRAPH_RETENTION_OVERRIDES
 # Local CLI scan-history retained report cap; read by history.py so workstations/CI caches do not grow unbounded.
 AGENT_BOM_HISTORY_MAX_REPORTS
+# Console-only next-step tips opt-out; read by cli/scan_hints.py, documented in docs/FIRST_RUN.md.
+AGENT_BOM_NO_HINTS
+# Opt-out for the per-target last-scan summary behind the console delta header; read by storage/last_scan_summary.py.
+AGENT_BOM_NO_SCAN_MEMORY
 # Cap for local analytics mirrors and runtime observation tables on write.
 AGENT_BOM_GRAPH_WRITE_BATCH_SIZE
 AGENT_BOM_HSTS_MAX_AGE_SECONDS
 AGENT_BOM_HSTS_PRELOAD
 # TTL in seconds for the scan-job status-count cache; the dashboard polls that unbounded GROUP BY continuously. 0 disables caching (default 5).
+AGENT_BOM_JOB_RESULT_CODEC  # read per write by api.job_payload_codec; documented in docs/STORAGE_BACKENDS.md
 AGENT_BOM_JOB_STATUS_COUNT_CACHE_TTL_SECONDS
 AGENT_BOM_LOG
 AGENT_BOM_LOG_FILE
 AGENT_BOM_LOG_JSON
 AGENT_BOM_LOG_LEVEL
+# Cap for one registry image config blob read into memory (default 16 MiB); read per scan in parsers/oci_io.py, documented in docs/IMAGE_SECURITY.md.
+AGENT_BOM_MAX_IMAGE_CONFIG_BYTES
 AGENT_BOM_MAX_MANIFEST_BYTES
 AGENT_BOM_MCP_BEARER_TOKEN
 # Time-bound MCP read token expiry; deploy/runtime secret lifecycle, read at server startup.
@@ -295,6 +345,15 @@ AGENT_BOM_MCP_OPERATOR_TOKEN
 # Time-bound MCP operator token expiry; deploy/runtime secret lifecycle, read at server startup.
 AGENT_BOM_MCP_OPERATOR_TOKEN_EXPIRES_AT
 # Opt-in remote clone bind escape hatch for MCP repo scans; default stays loopback/SSRF-safe.
+AGENT_BOM_MCP_ALLOW_HOST_LOCAL_TOOLS  # read per MCP call in mcp_tools/host_local.py; documented in docs/MCP_SERVER.md
+AGENT_BOM_MCP_PUBLIC_READONLY  # opt-in anonymous lookup tier read at MCP server start (mcp_tools/public_tier.py); docs/MCP_SERVER.md
+AGENT_BOM_MCP_PUBLIC_TRUSTED_PROXY_HOPS  # public-tier client address behind a proxy (mcp_tools/public_tier.py)
+AGENT_BOM_MCP_PUBLIC_TRUSTED_PROXY_CIDRS  # proxy networks allowed to supply X-Forwarded-For to the public tier (mcp_tools/public_tier.py)
+AGENT_BOM_MCP_PUBLIC_CALLER_CONCURRENCY  # concurrent anonymous tool calls per client network (mcp_tools/public_tier.py)
+AGENT_BOM_MCP_PUBLIC_CALLER_RATE_LIMIT  # per-client anonymous budget per MCP window (mcp_tools/public_tier.py)
+AGENT_BOM_MCP_PUBLIC_TOTAL_RATE_LIMIT  # aggregate anonymous budget per MCP window (mcp_tools/public_tier.py)
+AGENT_BOM_OPENAI_APPS_CHALLENGE  # plugin-directory domain-verification token served at /.well-known/openai-apps-challenge, read per request (mcp_tools/openai_challenge.py)
+AGENT_BOM_MCP_LIVE_INTROSPECTION  # read per tool_risk_assessment call in mcp_tools/audit.py; the plugins set it to 0; documented in docs/MCP_SERVER.md
 AGENT_BOM_MCP_REMOTE_BIND
 AGENT_BOM_MCP_SANDBOX
 AGENT_BOM_MCP_SANDBOX_CPUS
@@ -325,14 +384,30 @@ AGENT_BOM_ATLAS_CATALOG_MODE
 AGENT_BOM_ATLAS_CATALOG_PATH
 AGENT_BOM_MITRE_CATALOG_MODE
 AGENT_BOM_MITRE_CATALOG_PATH
+# Native image-parser safety bounds and per-image time budget; read per scan in
+# parsers/oci_io.py and documented in site-docs/features/scanning.md.
 AGENT_BOM_OCI_MAX_DECOMPRESSION_RATIO
 AGENT_BOM_OCI_MAX_JAR_UNCOMPRESSED_BYTES
+AGENT_BOM_OCI_MAX_LAYER_COMPRESSED_BYTES
+AGENT_BOM_OCI_MAX_LAYER_MEMBERS
 AGENT_BOM_OCI_MAX_LAYER_UNCOMPRESSED_BYTES
+AGENT_BOM_OCI_MAX_METADATA_MEMBER_BYTES
+AGENT_BOM_OCI_SCAN_TIMEOUT_SECONDS
+AGENT_BOM_IMAGE_PULL_MODE  # default image fetch strategy (auto|registry|daemon); read per scan_image call so API/MCP workers honour it
+AGENT_BOM_IMAGE_COSIGN_KEY  # cosign public key path for image signature verification; read per image evidence collector
+AGENT_BOM_IMAGE_SIGNER_IDENTITY  # exact keyless signer identity; read per image collector so server policy is not request-controlled
+AGENT_BOM_IMAGE_SIGNER_ISSUER  # exact keyless certificate OIDC issuer; paired with the identity per image collector
+AGENT_BOM_IMAGE_SECRET_MAX_FILE_BYTES  # per-file cap for the image layer secret scan; read per layer like the AGENT_BOM_OCI_* bounds
+AGENT_BOM_IMAGE_SECRET_MAX_FILES  # per-image file cap for the image layer secret scan; read per layer like the AGENT_BOM_OCI_* bounds
 AGENT_BOM_OFFLINE
 # TTL (seconds) for the per-tenant /v1/overview payload cache; read at call time so tests can vary it. 0 disables.
 AGENT_BOM_OVERVIEW_CACHE_TTL_SECONDS
 # How long a concurrent /v1/overview reader waits on the in-flight fold before recomputing itself; read at call time.
 AGENT_BOM_OVERVIEW_SINGLEFLIGHT_TIMEOUT_SECONDS
+# Background warm-up of the four exec reads after a demo seed or results push; read at call time. 0 disables.
+AGENT_BOM_EXEC_PREWARM
+# TTL (seconds) for the per-process exec read response cache (posture, compliance, fix-first view); read at call time. 0 disables.
+AGENT_BOM_READ_CACHE_TTL_SECONDS
 # Rows one scope-filtered /v1/findings page walk may examine before it stops and reports a partial page; read at call time.
 AGENT_BOM_SCOPE_FILTER_SCAN_BUDGET
 # Wall-clock ceiling (seconds) for one scope-filtered /v1/findings page walk; read at call time.
@@ -340,11 +415,15 @@ AGENT_BOM_SCOPE_FILTER_DEADLINE_SECONDS
 # TTL (seconds) for the hub-derived severity cache; read at call time so tests and operators can disable it with 0.
 AGENT_BOM_HUB_OVERVIEW_CACHE_TTL_SECONDS
 AGENT_BOM_SKIP_UPDATE_CHECK
+# CI opt-in read by the CLI entry point before config loads: exit 1 when the running version has a published advisory or was yanked.
+AGENT_BOM_FAIL_ON_VULNERABLE_SELF
 AGENT_BOM_OIDC_ALLOWED_JWKS_URIS
 AGENT_BOM_OIDC_ALLOW_DEFAULT_TENANT
 AGENT_BOM_OIDC_AUDIENCE
 AGENT_BOM_OIDC_CLIENT_ID
 AGENT_BOM_OIDC_CLIENT_SECRET
+# File-first OIDC client secret path resolved dynamically by secret_source.py.
+AGENT_BOM_OIDC_CLIENT_SECRET_FILE
 AGENT_BOM_OIDC_ISSUER
 AGENT_BOM_OIDC_JWKS_URI
 AGENT_BOM_OIDC_LOGIN_STATE_TTL_SECONDS
@@ -357,7 +436,7 @@ AGENT_BOM_OIDC_SCOPES
 AGENT_BOM_OIDC_TENANT_CLAIM
 AGENT_BOM_OIDC_TENANT_PROVIDERS_JSON
 AGENT_BOM_OKTA_DISCOVERY  # opt-in flag (default OFF) gating read-only Okta non-human-identity discovery; read in identity/okta_nhi.py
-AGENT_BOM_OKTA_TOKEN  # SSWS/bearer token for read-only Okta NHI discovery (tokens-only, no passwords); never stored, read in identity/okta_nhi.py
+AGENT_BOM_OKTA_TOKEN  # SSWS token for read-only Okta NHI discovery (tokens-only, no passwords); never stored, read in identity/okta_nhi.py
 AGENT_BOM_OKTA_ORG_URL  # Okta org base URL for read-only NHI discovery; read in identity/okta_nhi.py
 # Local metadata-only entitlement file for self-hosted packaging.
 AGENT_BOM_ENTITLEMENT_FILE
@@ -409,8 +488,11 @@ AGENT_BOM_PUSH_TAGS
 AGENT_BOM_PUSH_URL
 AGENT_BOM_RATE_LIMIT_KEY
 AGENT_BOM_REGISTRY_AIRGAPPED
+AGENT_BOM_REGISTRY_ALLOWLIST  # comma-separated registry hosts server-side image scans (API, MCP) may contact; read in oci_registry/policy.py
 # tier-B replay-log TTL in days — issue #2261 (default 7)
 AGENT_BOM_REPLAY_TTL_DAYS
+AGENT_BOM_REPORT_FORMAT  # click envvar for scan --report-format (v2 | legacy JSON report schema)
+AGENT_BOM_PRETTY_JSON  # set by scan --pretty-json; indents JSON report files (compact by default)
 # optional comma-separated host allowlist for --repo / repo_url clone targets; empty = any host.
 AGENT_BOM_REPO_SCAN_ALLOWED_HOSTS
 # reference-only private-repo token name for --repo / repo_url clones; never logged or emitted.
@@ -424,6 +506,8 @@ AGENT_BOM_REQUIRE_BROWSER_SESSION_SIGNING_KEY
 AGENT_BOM_REQUIRE_SCIM
 AGENT_BOM_REQUIRE_SHARED_RATE_LIMIT
 AGENT_BOM_REQUIRE_SHARED_SCIM_STORE
+# Strict startup opt-in: refuse experimental storage backends; read at control-plane startup in storage/tiers.py.
+AGENT_BOM_REQUIRE_SUPPORTED_STORAGE
 AGENT_BOM_RESPONSE_SIGN_KEY
 # release-only stdio MCP fixture exits after tools/list for Docker proxy smoke
 AGENT_BOM_RUNTIME_SMOKE_ONESHOT
@@ -458,6 +542,7 @@ AGENT_BOM_SERVICENOW_TOKEN
 AGENT_BOM_SESSION_COOKIE_MAX_AGE_SECONDS
 AGENT_BOM_SESSION_COOKIE_SECURE
 AGENT_BOM_SHUTDOWN_DRAIN_SECONDS
+AGENT_BOM_GRACEFUL_SHUTDOWN_SECONDS  # read when the API server starts (core/graceful_shutdown.py); the Helm chart sets it from controlPlane.api.shutdown
 AGENT_BOM_SIDECAR_PROXY_IMAGE
 AGENT_BOM_SIDECAR_TOKEN_SECRET_KEY
 AGENT_BOM_SIDECAR_TOKEN_SECRET_NAME
@@ -473,6 +558,7 @@ AGENT_BOM_SIEM_URL
 AGENT_BOM_SKILLS_CI
 AGENT_BOM_SKILLS_FAIL_ON_VERDICT
 AGENT_BOM_SKILLS_SCAN_CONCURRENCY
+AGENT_BOM_SNOWFLAKE_GOVERNANCE  # opt-in flag (default OFF, read live) allowing admins to read governance and Cortex telemetry from the API process's own Snowflake account; read in cloud/ambient_credentials.py
 AGENT_BOM_SNOWFLAKE_INVENTORY  # opt-in flag (default OFF) gating read-only estate-wide Snowflake inventory enrichment; read in cloud/snowflake.py
 AGENT_BOM_SNOWFLAKE_MAX_ROLES  # max roles enumerated by live SHOW-based identity discovery before the scan warns + caps (default 2000); read in cloud/snowflake.py
 AGENT_BOM_SNOWFLAKE_ORG  # opt-in flag (default OFF) gating read-only Snowflake organization→accounts roll-up discovery (requires ORGADMIN; no-ops gracefully without it); read in cloud/snowflake.py
@@ -504,6 +590,7 @@ AGENT_BOM_VULN_DB_OFFLINE  # airgap toggle that forces existing-cache-only fresh
 AGENT_BOM_VULN_DB_BUNDLE_DIR  # optional override for the air-gap KEV/EPSS sidecar feed directory; defaults to the parent of AGENT_BOM_DB_PATH; read in enrichment.py
 AGENT_BOM_DB_STALE_DAYS  # per-invocation vulnerability DB age gate threshold; re-read in vuln_freshness.py so CLI/tests can change policy without restarting
 AGENT_BOM_REQUIRE_FRESH_DB  # per-invocation opt-in for the stale vulnerability DB policy gate; mirrors --require-fresh-db
+AGENT_BOM_ALLOW_STALE_DB  # per-invocation air-gap opt-out from failing closed on outdated local vuln data; mirrors --allow-stale-db; read in vuln_freshness.py
 AGENT_BOM_IN_CONTAINER  # runtime install-method detection override used only to print the correct container upgrade command
 AGENT_BOM_DOCKER_IMAGE  # runtime container image override used only to print the matching docker pull command
 
@@ -559,3 +646,82 @@ AGENT_BOM_HOSTED_INVITE_BASE_URL
 
 # Opt-in managed-trial invitation endpoints; disabled unless explicitly enabled.
 AGENT_BOM_MANAGED_TRIAL_INVITATIONS
+
+# Operator-owned workload binding file is reloaded per broker use so revocation
+# and rotation take effect without a restart; never selected through the API.
+AGENT_BOM_CONNECTION_WORKLOAD_BINDINGS_FILE
+
+# Ephemeral deployment probe credential passed through process environment.
+AGENT_BOM_DEPLOYMENT_BEARER_TOKEN
+
+AGENT_BOM_GATEWAY_TRUSTED_CONTEXT_PROXY_CIDRS  # opt-in transport peers authorized to assert gateway conditional-access headers
+AGENT_BOM_POSTURE_PRECOMPUTE  # kill switch for posture precompute on evidence writes; read per call so tests and operators can toggle it live
+AGENT_BOM_POSTGRES_JOB_PAYLOAD_CACHE_MB  # per-process byte budget (MiB) for reusing unchanged Postgres job payload text; 0 disables
+AGENT_BOM_HEAVY_READ_CONCURRENCY  # aggregate dashboard reads computed at once (api/heavy_read_gate.py); read per loop so tests and operators can tune it
+
+# Operator-selected credentials re-read for each introspection; never selected by scanned config.
+AGENT_BOM_MCP_SCAN_AUTH_FILE
+
+# Operator-managed trace connection configuration (secret_source also supports _FILE).
+AGENT_BOM_TRACE_CONNECTIONS
+
+# Graph relationship-contract mode (warn|enforce|strict), re-read on each violation so tests can pin strict.
+AGENT_BOM_GRAPH_CONTRACT
+
+AGENT_BOM_OKTA_CLIENT_ID  # OAuth service-app client ID for DPoP discovery
+AGENT_BOM_OKTA_KEY_ID  # Public signing key ID for Okta private_key_jwt
+AGENT_BOM_OKTA_PRIVATE_KEY_FILE  # Owner-only local RSA PEM path; key stays local
+AGENT_BOM_GRAPH_ROLLUP_PREWARM  # Opt out of background roll-up warm-up after snapshot commits; read at warm time
+AGENT_BOM_FINDING_WALK_CACHE  # Opt out of reusing a findings cursor walk's scan rows across its pages; read per request
+AGENT_BOM_FINDING_REACHABILITY_PREWARM  # Opt out of building the findings reachability index after snapshot commits; read at warm time
+AGENT_BOM_ROUTE_WARMUP  # Opt out of compiling the API route table on a boot thread; read once at startup
+AGENT_BOM_CURRENT_GRAPH_BUILD_WAIT_MS  # How long a current-estate read waits for an in-flight rebuild before serving the previous generation; read per request
+AGENT_BOM_CURRENT_GRAPH_PREWARM  # Opt out of preparing recent tenants' current graphs on a start-up thread; read once at startup
+AGENT_BOM_CURRENT_GRAPH_PREWARM_TENANT_SECONDS  # How long the start-up warm-up waits on one tenant's build before moving on; read once at startup
+AGENT_BOM_CURRENT_GRAPH_PREWARM_READY_SECONDS  # How long /readyz waits on the start-up warm-up before reporting ready anyway; read per probe
+AGENT_BOM_PG_GRAPH_BULK_WRITE  # Set to 0 to write PostgreSQL graph snapshots one row at a time instead of COPY plus one upsert per table (fallback for one release); read per save
+AGENT_BOM_PG_COPY_THROTTLE  # Opt in to the PostgreSQL projection copy yielding to in-flight graph and findings reads (off by default); read per copy
+# click envvars for the injection-protection mode flags (alert|enforce) on proxy and gateway serve.
+AGENT_BOM_GATEWAY_INJECTION_MODE
+AGENT_BOM_PROXY_INJECTION_MODE
+
+# Gateway CLI upstream tuning is resolved per invocation by Click before runtime validation.
+AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_CONNECTIONS
+AGENT_BOM_GATEWAY_UPSTREAM_HTTP_MAX_KEEPALIVE_CONNECTIONS
+AGENT_BOM_GATEWAY_UPSTREAM_HTTP_TIMEOUT_SECONDS
+AGENT_BOM_GATEWAY_UPSTREAM_FAILURE_THRESHOLD
+AGENT_BOM_GATEWAY_UPSTREAM_CIRCUIT_COOLDOWN_SECONDS
+# Gateway composition selects local or shared delivery per invocation before constructing its sink.
+AGENT_BOM_GATEWAY_AUDIT_BACKEND
+# Push ingest: the API reads the mode per request and the replica role at startup (documented in site-docs/deployment/performance-and-sizing.md); the CLI reads its accepted-push wait budget per push.
+AGENT_BOM_PUSH_INGEST_MODE
+AGENT_BOM_PUSH_INGEST_WRITER_WAIT_SECONDS
+AGENT_BOM_PUSH_INGEST_CONCURRENCY
+AGENT_BOM_PUSH_INGEST_ISOLATION
+AGENT_BOM_PUSH_INGEST_CHILD_TIMEOUT_SECONDS
+AGENT_BOM_PUSH_INGEST_CHILD_MEMORY_MB
+AGENT_BOM_PUSH_INGEST_CHILD_RECYCLE_JOBS
+AGENT_BOM_PUSH_INGEST_CHILD_READY_SECONDS
+# Set by push ingest children so sibling processes share one graph writer (documented in site-docs/deployment/performance-and-sizing.md).
+AGENT_BOM_GRAPH_WRITER_PROCESS_LOCK
+AGENT_BOM_API_ROLE
+AGENT_BOM_PUSH_WAIT_SECONDS
+
+# MCP external OAuth: deploy-only issuer introspection and mounted credential sources; docs/MCP_OAUTH.md.
+AGENT_BOM_MCP_OAUTH_INTROSPECTION_URL
+AGENT_BOM_MCP_OAUTH_INTROSPECTION_CLIENT_ID
+AGENT_BOM_MCP_OAUTH_INTROSPECTION_CLIENT_SECRET
+# AI governance: read per decision so an operator change applies without an import-time snapshot.
+AGENT_BOM_AI_ALLOW_REMOTE
+AGENT_BOM_AI_CONTROL_PLANE_ENABLED
+AGENT_BOM_AI_CONTROL_PLANE_TENANTS
+AGENT_BOM_AI_CONTROL_PLANE_MODEL
+AGENT_BOM_AI_EXPLAIN_PER_MINUTE
+AGENT_BOM_AI_EXPLAIN_PER_DAY
+AGENT_BOM_AI_MAX_CONCURRENT_CALLS
+AGENT_BOM_AI_CAPACITY_WAIT_SECONDS
+AGENT_BOM_AI_RUN_DEADLINE_SECONDS
+AGENT_BOM_AI_NUM_CTX
+AGENT_BOM_AI_LOCAL_AUDIT
+# Prefix for operator-named serving bearer-token variables (AGENT_BOM_SERVING_TOKEN_<NAME>, or <that>_FILE); names are chosen per endpoint via --serving-token-env, so there is no fixed variable to declare in config.py.
+AGENT_BOM_SERVING_TOKEN_

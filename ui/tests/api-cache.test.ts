@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { _cacheSizeForTests, cachedGet, clearCache, invalidate } from "../lib/api-cache";
+import { _cacheBytesForTests, _cacheSizeForTests, cachedGet, clearCache, invalidate } from "../lib/api-cache";
 
 afterEach(() => {
   clearCache();
@@ -96,5 +96,70 @@ describe("invalidate", () => {
 
   it("returns 0 when no entries match", () => {
     expect(invalidate("GET /v1/nothing-here")).toBe(0);
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe("bounded response retention", () => {
+  it("evicts old responses while keeping recently visited snapshots", async () => {
+    for (let i = 0; i < 64; i++) await cachedGet(`graph:${i}`, async () => i);
+    await cachedGet("graph:0", async () => -1);
+    await cachedGet("graph:64", async () => 64);
+    expect(_cacheSizeForTests().entries).toBe(64);
+    expect(await cachedGet("graph:0", async () => -1)).toBe(0);
+    expect(await cachedGet("graph:1", async () => 101)).toBe(101);
+  });
+
+  it("removes expired responses when a different snapshot is requested", async () => {
+    await cachedGet("old", async () => "old", { ttlMs: 1 });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await cachedGet("new", async () => "new");
+    expect(_cacheSizeForTests().entries).toBe(1);
+  });
+
+  for (const [name, reset] of [["invalidate", () => invalidate("graph:")], ["clear", clearCache]] as const) {
+    it(`does not resurrect stale responses after ${name}`, async () => {
+      const oldResult = deferred<string>();
+      const newResult = deferred<string>();
+      const old = cachedGet("graph:scan", () => oldResult.promise);
+      reset();
+      const fresh = cachedGet("graph:scan", () => newResult.promise);
+      oldResult.resolve("stale");
+      expect(await old).toBe("stale");
+      expect(_cacheSizeForTests()).toEqual({ entries: 0, inflight: 1 });
+      const duplicate = cachedGet("graph:scan", async () => "wrong");
+      newResult.resolve("fresh");
+      expect(await fresh).toBe("fresh");
+      expect(await duplicate).toBe("fresh");
+      expect(await cachedGet("graph:scan", async () => "wrong")).toBe("fresh");
+    });
+  }
+});
+
+
+describe("estimated byte retention", () => {
+  it("delivers oversized responses without retaining them", async () => {
+    const value = "x".repeat(2 * 1024 * 1024);
+    expect(await cachedGet("large", async () => value)).toBe(value);
+    expect(_cacheBytesForTests()).toBe(0);
+    expect(_cacheSizeForTests().entries).toBe(0);
+  });
+  it("evicts by bytes and releases accounting on invalidation", async () => {
+    for (let i = 0; i < 12; i++) await cachedGet(`graph:${i}`, async () => "x".repeat(512 * 1024));
+    expect(_cacheBytesForTests()).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(_cacheSizeForTests().entries).toBeLessThan(12);
+    invalidate("graph:");
+    expect(_cacheBytesForTests()).toBe(0);
+  });
+  it("handles cyclic values without recursive overflow", async () => {
+    const value: Record<string, unknown> = {};
+    value.self = value;
+    expect(await cachedGet("cycle", async () => value)).toBe(value);
+    expect(_cacheBytesForTests()).toBeGreaterThan(0);
   });
 });

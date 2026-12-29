@@ -12,6 +12,25 @@ graph taxonomy. Use this when you need to know:
 If you change a dataclass field, **update this doc in the same PR**. It
 is wired into the docs site so drift produces a visible regression.
 
+## Serialized extension contracts
+
+`domain/report_payloads.py` defines the producer-facing wire shapes for five
+benchmark reports (AWS, Azure, GCP, Snowflake and AISVS), vulnerability-data
+freshness, runtime correlation, license reports and VEX. `AIBOMReport` references
+these contracts directly. Nested check evidence, counters, nullability and
+provider attribution are checked by static typing and strict producer/export
+contract tests. Provider-specific remediation and metadata remain extensible.
+
+These are dictionary contracts, not runtime coercion or persistence migrations.
+Existing report keys and export behavior are preserved, including the CIS
+export boundary that removes executable remediation from unavailable/error
+evidence. Other provider-specific report extensions remain generic mappings.
+
+The scan status, driver catalog, license and VEX GET endpoints document named
+200 response models in OpenAPI. License and VEX schemas reuse the report payload
+contracts. Read contracts are enforced by live-body tests; they do not add
+runtime response validation. The generated UI types consume the same OpenAPI.
+
 <!-- DATA_MODEL_ATLAS:START -->
 
 ## Generated Data Model Index
@@ -22,16 +41,16 @@ is wired into the docs site so drift produces a visible regression.
 
 | Class | Field count | Fields |
 |---|---:|---|
-| `Vulnerability` | 34 | `id: str`, `summary: str`, `severity: Severity`, `severity_source: Optional[str]`, `confidence: float | None`, `cvss_score: Optional[float]`, `fixed_version: Optional[str]`, `references: list[str]`, `epss_score: Optional[float]`, `epss_percentile: Optional[float]`, `is_kev: bool`, `kev_date_added: Optional[str]`, `kev_due_date: Optional[str]`, `published_at: Optional[str]`, `modified_at: Optional[str]`, `nvd_published: Optional[str]`, `nvd_modified: Optional[str]`, `nvd_status: Optional[str]`, `cwe_ids: list[str]`, `aliases: list[str]`, `exploitability: Optional[str]`, `vex_status: Optional[str]`, `vex_justification: Optional[str]`, `compliance_tags: dict[str, list[str]]`, `advisory_sources: list[str]`, `match_confidence_tier: Optional[str]`, `cvss_vector: Optional[str]`, `attack_vector: Optional[str]`, `attack_complexity: Optional[str]`, `privileges_required: Optional[str]`, `user_interaction: Optional[str]`, `network_exploitable: bool`, `affected_symbols: list[str]`, `affected_symbols_by_path: dict[str, list[str]]` |
-| `PackageOccurrence` | 6 | `layer_index: int`, `layer_id: str`, `package_path: Optional[str]`, `layer_path: Optional[str]`, `created_by: Optional[str]`, `dockerfile_instruction: Optional[str]` |
-| `Package` | 52 | `name: str`, `version: str`, `ecosystem: str`, `purl: Optional[str]`, `source_package: Optional[str]`, `distro_name: Optional[str]`, `distro_version: Optional[str]`, `vulnerabilities: list[Vulnerability]`, `is_direct: bool`, `parent_package: Optional[str]`, `dependency_depth: int`, `dependency_scope: str`, `reachability_evidence: str`, `resolved_from_registry: bool`, `registry_version: Optional[str]`, `version_source: str`, `declared_version: Optional[str]`, `resolved_version: Optional[str]`, `version_confidence: Optional[str]`, `version_resolved_at: Optional[str]`, `version_evidence: list[dict[str, Any]]`, `version_conflicts: list[dict[str, Any]]`, `floating_reference: bool`, `floating_reference_reason: Optional[str]`, `is_malicious: bool`, `malicious_reason: Optional[str]`, `license: Optional[str]`, `license_expression: Optional[str]`, `deps_dev_resolved: bool`, `supplier: Optional[str]`, `author: Optional[str]`, `description: Optional[str]`, `homepage: Optional[str]`, `repository_url: Optional[str]`, `download_url: Optional[str]`, `copyright_text: Optional[str]`, `scorecard_score: Optional[float]`, `scorecard_checks: dict[str, int]`, `scorecard_repo: Optional[str]`, `scorecard_lookup_state: Optional[str]`, `scorecard_lookup_reason: Optional[str]`, `checksums: dict[str, str]`, `integrity_verified: Optional[bool]`, `provenance_attested: Optional[bool]`, `provenance_source: Optional[str]`, `provenance_status: Optional[str]`, `auto_risk_level: Optional[str]`, `auto_risk_justification: Optional[str]`, `maintainer_count: Optional[int]`, `source_repo: Optional[str]`, `occurrences: list[PackageOccurrence]`, `discovery_provenance: Optional[dict[str, Any]]` |
-| `MCPTool` | 9 | `name: str`, `description: str`, `discovery_source: Optional[str]`, `discovery_confidence: Optional[str]`, `input_schema: Optional[dict[str, Any]]`, `declared_capabilities: list[str]`, `schema_findings: list[str]`, `schema_rule_findings: list[dict[str, Any]]`, `server_canonical_id: Optional[str]` |
+| `Vulnerability` | 42 | `id: str`, `summary: str`, `severity: Severity`, `severity_source: Optional[str]`, `severity_note: Optional[str]`, `confidence: float | None`, `cvss_score: Optional[float]`, `fixed_version: Optional[str]`, `fix_is_prerelease: bool`, `references: list[str]`, `epss_score: Optional[float]`, `epss_percentile: Optional[float]`, `is_kev: bool`, `kev_status: Optional[str]`, `kev_date_added: Optional[str]`, `kev_due_date: Optional[str]`, `published_at: Optional[str]`, `modified_at: Optional[str]`, `nvd_published: Optional[str]`, `nvd_modified: Optional[str]`, `nvd_status: Optional[str]`, `cwe_ids: list[str]`, `upstream_ids: list[str]`, `epss_cve_id: Optional[str]`, `kev_cve_id: Optional[str]`, `aliases: list[str]`, `exploitability: Optional[str]`, `vex_status: Optional[str]`, `vex_justification: Optional[str]`, `compliance_tags: dict[str, list[str]]`, `advisory_sources: list[str]`, `match_confidence_tier: Optional[str]`, `cvss_vector: Optional[str]`, `attack_vector: Optional[str]`, `attack_complexity: Optional[str]`, `privileges_required: Optional[str]`, `user_interaction: Optional[str]`, `network_exploitable: bool`, `affected_symbols: list[str]`, `affected_symbols_by_path: dict[str, list[str]]`, `vex_source: Optional[str]`, `vex_statement_id: Optional[str]` |
+| `PackageOccurrence` | 8 | `layer_index: int`, `layer_id: str`, `package_path: Optional[str]`, `layer_path: Optional[str]`, `created_by: Optional[str]`, `dockerfile_instruction: Optional[str]`, `layer_origin: Optional[str]`, `base_image: Optional[str]` |
+| `Package` | 55 | `name: str`, `version: str`, `ecosystem: str`, `purl: Optional[str]`, `source_package: Optional[str]`, `distro_name: Optional[str]`, `distro_version: Optional[str]`, `vulnerabilities: list[Vulnerability]`, `is_direct: bool | None`, `parent_package: Optional[str]`, `dependency_depth: int`, `dependency_scope: str`, `reachability_evidence: str`, `resolved_from_registry: bool`, `registry_version: Optional[str]`, `version_source: str`, `declared_version: Optional[str]`, `resolved_version: Optional[str]`, `version_confidence: Optional[str]`, `version_resolved_at: Optional[str]`, `version_evidence: list[dict[str, Any]]`, `version_conflicts: list[dict[str, Any]]`, `floating_reference: bool`, `floating_reference_reason: Optional[str]`, `is_malicious: bool`, `malicious_reason: Optional[str]`, `license: Optional[str]`, `license_expression: Optional[str]`, `deps_dev_resolved: bool`, `registry_not_found: bool`, `supplier: Optional[str]`, `author: Optional[str]`, `description: Optional[str]`, `homepage: Optional[str]`, `repository_url: Optional[str]`, `download_url: Optional[str]`, `copyright_text: Optional[str]`, `scorecard_score: Optional[float]`, `scorecard_checks: dict[str, int]`, `scorecard_repo: Optional[str]`, `scorecard_lookup_state: Optional[str]`, `scorecard_lookup_reason: Optional[str]`, `checksums: dict[str, str]`, `integrity_verified: Optional[bool]`, `provenance_attested: Optional[bool]`, `provenance_source: Optional[str]`, `provenance_status: Optional[str]`, `auto_risk_level: Optional[str]`, `auto_risk_justification: Optional[str]`, `maintainer_count: Optional[int]`, `source_repo: Optional[str]`, `occurrences: list[PackageOccurrence]`, `discovery_provenance: Optional[dict[str, Any]]`, `cpe: Optional[str]`, `possibly_affected: list[dict[str, Any]]` |
+| `MCPTool` | 12 | `name: str`, `description: str`, `discovery_source: Optional[str]`, `discovery_confidence: Optional[str]`, `input_schema: dict[str, Any] | bool | None`, `output_schema: dict[str, Any] | bool | None`, `annotations: dict[str, Any]`, `ui_metadata: dict[str, Any]`, `declared_capabilities: list[str]`, `schema_findings: list[str]`, `schema_rule_findings: list[dict[str, Any]]`, `server_canonical_id: Optional[str]` |
 | `MCPResource` | 6 | `uri: str`, `name: str`, `description: str`, `mime_type: Optional[str]`, `content_findings: list[str]`, `server_canonical_id: Optional[str]` |
 | `PermissionProfile` | 8 | `runs_as_root: bool`, `container_privileged: bool`, `tool_permissions: dict[str, str]`, `capabilities: list[str]`, `network_access: bool`, `filesystem_write: bool`, `shell_access: bool`, `security_opt: list[str]` |
-| `MCPServer` | 23 | `name: str`, `command: str`, `args: list[str]`, `env: dict[str, str]`, `transport: TransportType`, `url: Optional[str]`, `tools: list[MCPTool]`, `resources: list[MCPResource]`, `prompts: list[MCPPrompt]`, `packages: list[Package]`, `config_path: Optional[str]`, `working_dir: Optional[str]`, `mcp_version: Optional[str]`, `registry_verified: bool`, `registry_id: Optional[str]`, `permission_profile: Optional[PermissionProfile]`, `security_blocked: bool`, `security_warnings: list[str]`, `security_intelligence: list[dict[str, object]]`, `surface: ServerSurface`, `discovery_sources: list[str]`, `discovery_provenance: Optional[dict[str, Any]]`, `identity_bindings: list[CredentialIdentityBinding]` |
-| `Agent` | 16 | `name: str`, `agent_type: AgentType`, `config_path: str`, `mcp_servers: list[MCPServer]`, `version: Optional[str]`, `source: Optional[str]`, `status: AgentStatus`, `discovered_at: str`, `last_seen: Optional[str]`, `parent_agent: Optional[str]`, `metadata: dict[str, object]`, `automation_settings: list[Any]`, `discovery_provenance: Optional[dict[str, Any]]`, `discovery_envelope: Optional[dict[str, Any]]`, `source_id: Optional[str]`, `device_fingerprint: Optional[str]` |
-| `BlastRadius` | 49 | `vulnerability: Vulnerability`, `package: Package`, `affected_servers: list[MCPServer]`, `affected_agents: list[Agent]`, `exposed_credentials: list[str]`, `exposed_tools: list[MCPTool]`, `phantom_tools: list[MCPTool]`, `risk_score: float`, `ai_risk_context: Optional[str]`, `owasp_tags: list[str]`, `atlas_tags: list[str]`, `attack_tags: list[str]`, `nist_ai_rmf_tags: list[str]`, `owasp_mcp_tags: list[str]`, `owasp_agentic_tags: list[str]`, `eu_ai_act_tags: list[str]`, `nist_csf_tags: list[str]`, `iso_27001_tags: list[str]`, `soc2_tags: list[str]`, `cis_tags: list[str]`, `cmmc_tags: list[str]`, `nist_800_53_tags: list[str]`, `fedramp_tags: list[str]`, `pci_dss_tags: list[str]`, `ai_summary: Optional[str]`, `suppressed: bool`, `suppression_id: Optional[str]`, `suppression_state: Optional[str]`, `suppression_reason: Optional[str]`, `unsuppressed_risk_score: Optional[float]`, `impact_category: str`, `all_server_credentials: list[str]`, `all_server_tools: list[MCPTool]`, `attack_vector_summary: Optional[str]`, `hop_depth: int`, `delegation_chain: list[str]`, `transitive_agents: list[dict[str, Any]]`, `transitive_credentials: list[str]`, `transitive_risk_score: float`, `graph_reachable: Optional[bool]`, `graph_min_hop_distance: Optional[int]`, `graph_reachable_from_agents: list[str]`, `symbol_reachability: Optional[str]`, `reachable_affected_symbols: list[str]`, `symbol_reachability_reason: Optional[str]`, `runtime_dependency_chain: list[str]`, `dependency_reachable: Optional[bool]`, `dependency_min_hop_distance: Optional[int]`, `dependency_reachable_from_agents: list[str]` |
-| `AIBOMReport` | 71 | `agents: list[Agent]`, `blast_radii: list[BlastRadius]`, `generated_at: datetime`, `scan_id: str`, `tool_version: str`, `executive_summary: Optional[str]`, `ai_threat_chains: list[str]`, `mcp_config_analysis: Optional[dict[str, Any]]`, `ai_enrichment_metadata: Optional[dict[str, Any]]`, `ai_finding_assessments: list[AIFindingAssessment]`, `skill_audit_data: Optional[dict[str, Any]]`, `trust_assessment_data: Optional[dict[str, Any]]`, `prompt_scan_data: Optional[dict[str, Any]]`, `model_files: list[dict[str, Any]]`, `model_manifests: list[dict[str, Any]]`, `model_provenance: list[dict[str, Any]]`, `model_hash_verification_data: Optional[dict[str, Any]]`, `model_supply_chain_data: Optional[dict[str, Any]]`, `enforcement_data: Optional[dict[str, Any]]`, `context_graph_data: Optional[dict[str, Any]]`, `license_report: Optional[dict[str, Any]]`, `vex_data: Optional[dict[str, Any]]`, `toxic_combinations: Optional[list[Any]]`, `prioritized_findings: Optional[list[Any]]`, `sast_data: Optional[dict[str, Any]]`, `aws_organization_data: Optional[dict[str, Any]]`, `cis_benchmark_data: Optional[dict[str, Any]]`, `snowflake_cis_benchmark_data: Optional[dict[str, Any]]`, `snowflake_object_graph_data: Optional[dict[str, Any]]`, `snowflake_login_anomalies_data: Optional[dict[str, Any]]`, `snowflake_exfil_graph_data: Optional[dict[str, Any]]`, `snowflake_auth_posture_data: Optional[dict[str, Any]]`, `snowflake_services_data: Optional[dict[str, Any]]`, `snowflake_pipeline_data: Optional[dict[str, Any]]`, `snowflake_integrations_data: Optional[dict[str, Any]]`, `snowflake_external_data_data: Optional[dict[str, Any]]`, `snowflake_governance_data: Optional[dict[str, Any]]`, `snowflake_activity_data: Optional[dict[str, Any]]`, `azure_cis_benchmark_data: Optional[dict[str, Any]]`, `gcp_cis_benchmark_data: Optional[dict[str, Any]]`, `databricks_security_data: Optional[dict[str, Any]]`, `aisvs_benchmark_data: Optional[dict[str, Any]]`, `vector_db_scan_data: Optional[list[Any]]`, `gpu_infra_data: Optional[dict[str, Any]]`, `iac_findings_data: Optional[dict[str, Any]]`, `toxic_combination_findings_data: Optional[list[Any]]`, `nhi_governance_findings: list['Finding']`, `ciem_over_privilege_findings_data: Optional[list[Any]]`, `cloud_inventory_data: Optional[Union[dict[str, Any], list[Any]]]`, `identity_discovery_data: Optional[dict[str, Any]]`, `cloud_audit_trail_data: Optional[Union[dict[str, Any], list[Any]]]`, `runtime_correlation: Optional[dict[str, Any]]`, `delta_data: Optional[dict[str, Any]]`, `scan_performance_data: Optional[dict[str, Any]]`, `vuln_data_freshness: Optional[dict[str, Any]]`, `training_pipelines: Optional[dict[str, Any]]`, `dataset_cards: Optional[dict[str, Any]]`, `serving_configs: Optional[list[Any]]`, `browser_extensions: Optional[dict[str, Any]]`, `endpoint_inventory_data: Optional[dict[str, Any]]`, `ai_inventory_data: Optional[dict[str, Any]]`, `project_inventory_data: Optional[dict[str, Any]]`, `repo_trust_data: Optional[dict[str, Any]]`, `codeowners: Union[list[dict[str, Any]], dict[str, str]]`, `introspection_data: Optional[dict[str, Any]]`, `health_check_data: Optional[dict[str, Any]]`, `runtime_session_graph: Optional[dict[str, Any]]`, `findings: list['Finding']`, `scan_sources: list[str]`, `scan_run: ScanRun`, `coverage_warnings: list[dict[str, Any]]` |
+| `MCPServer` | 27 | `name: str`, `command: str`, `args: list[str]`, `env: dict[str, str]`, `transport: TransportType`, `url: Optional[str]`, `tools: list[MCPTool]`, `resources: list[MCPResource]`, `prompts: list[MCPPrompt]`, `packages: list[Package]`, `config_path: Optional[str]`, `connection_metadata: dict[str, Any]`, `working_dir: Optional[str]`, `mcp_version: Optional[str]`, `registry_verified: bool`, `registry_id: Optional[str]`, `permission_profile: Optional[PermissionProfile]`, `security_blocked: bool`, `security_warnings: list[str]`, `security_intelligence: list[dict[str, object]]`, `surface: ServerSurface`, `discovery_sources: list[str]`, `discovery_provenance: Optional[dict[str, Any]]`, `identity_bindings: list[CredentialIdentityBinding]`, `imported_canonical_id: Optional[str]`, `plaintext_env_secrets: dict[str, str]`, `package_binding_of: Optional[str]` |
+| `Agent` | 17 | `name: str`, `agent_type: AgentType`, `config_path: str`, `mcp_servers: list[MCPServer]`, `version: Optional[str]`, `source: Optional[str]`, `status: AgentStatus`, `discovered_at: str`, `last_seen: Optional[str]`, `parent_agent: Optional[str]`, `metadata: dict[str, object]`, `automation_settings: list[Any]`, `discovery_provenance: Optional[dict[str, Any]]`, `discovery_envelope: Optional[dict[str, Any]]`, `source_id: Optional[str]`, `device_fingerprint: Optional[str]`, `identity_config_path: Optional[str]` |
+| `BlastRadius` | 51 | `vulnerability: Vulnerability`, `package: Package`, `affected_servers: list[MCPServer]`, `affected_agents: list[Agent]`, `exposed_credentials: list[str]`, `exposed_tools: list[MCPTool]`, `phantom_tools: list[MCPTool]`, `risk_score: Optional[float]`, `ai_risk_context: Optional[str]`, `owasp_tags: list[str]`, `atlas_tags: list[str]`, `atlas_mapping_evidence: dict[str, dict[str, Any]]`, `attack_tags: list[str]`, `nist_ai_rmf_tags: list[str]`, `owasp_mcp_tags: list[str]`, `owasp_agentic_tags: list[str]`, `eu_ai_act_tags: list[str]`, `nist_csf_tags: list[str]`, `iso_27001_tags: list[str]`, `soc2_tags: list[str]`, `cis_tags: list[str]`, `cmmc_tags: list[str]`, `nist_800_53_tags: list[str]`, `fedramp_tags: list[str]`, `pci_dss_tags: list[str]`, `ai_summary: Optional[str]`, `suppressed: bool`, `suppression_id: Optional[str]`, `suppression_state: Optional[str]`, `suppression_reason: Optional[str]`, `unsuppressed_risk_score: Optional[float]`, `impact_category: str`, `all_server_credentials: list[str]`, `all_server_tools: list[MCPTool]`, `attack_vector_summary: Optional[str]`, `hop_depth: int`, `delegation_chain: list[str]`, `transitive_agents: list[dict[str, Any]]`, `transitive_credentials: list[str]`, `transitive_risk_score: float`, `graph_reachable: Optional[bool]`, `graph_min_hop_distance: Optional[int]`, `graph_reachable_from_agents: list[str]`, `symbol_reachability: Optional[str]`, `reachable_affected_symbols: list[str]`, `symbol_reachability_reason: Optional[str]`, `runtime_dependency_chain: list[str]`, `dependency_reachable: Optional[bool]`, `dependency_min_hop_distance: Optional[int]`, `dependency_reachable_from_agents: list[str]`, `symbol_reachability_tainted_argument: Optional[bool]` |
+| `AIBOMReport` | 75 | `agents: list[Agent]`, `blast_radii: list[BlastRadius]`, `generated_at: datetime`, `scan_id: str`, `tool_version: str`, `executive_summary: Optional[str]`, `ai_threat_chains: list[str]`, `mcp_config_analysis: Optional[dict[str, Any]]`, `ai_enrichment_metadata: Optional[dict[str, Any]]`, `ai_finding_assessments: list[AIFindingAssessment]`, `skill_audit_data: Optional[dict[str, Any]]`, `trust_assessment_data: Optional[dict[str, Any]]`, `prompt_scan_data: Optional[dict[str, Any]]`, `delta_pruned_finding_ids: set[str]`, `model_files: list[dict[str, Any]]`, `model_manifests: list[dict[str, Any]]`, `model_provenance: list[dict[str, Any]]`, `model_hash_verification_data: Optional[dict[str, Any]]`, `model_supply_chain_data: Optional[dict[str, Any]]`, `enforcement_data: Optional[dict[str, Any]]`, `context_graph_data: Optional[dict[str, Any]]`, `license_report: Optional[LicenseReportPayload]`, `vex_data: Optional[VexReportPayload]`, `toxic_combinations: Optional[list[Any]]`, `prioritized_findings: Optional[list[Any]]`, `sast_data: Optional[dict[str, Any]]`, `aws_organization_data: Optional[dict[str, Any]]`, `side_scan_results_data: Optional[list[dict[str, Any]]]`, `cis_benchmark_data: Optional[BenchmarkPayload]`, `snowflake_cis_benchmark_data: Optional[BenchmarkPayload]`, `snowflake_object_graph_data: Optional[dict[str, Any]]`, `snowflake_login_anomalies_data: Optional[dict[str, Any]]`, `snowflake_exfil_graph_data: Optional[dict[str, Any]]`, `snowflake_auth_posture_data: Optional[dict[str, Any]]`, `snowflake_services_data: Optional[dict[str, Any]]`, `snowflake_pipeline_data: Optional[dict[str, Any]]`, `snowflake_integrations_data: Optional[dict[str, Any]]`, `snowflake_external_data_data: Optional[dict[str, Any]]`, `snowflake_governance_data: Optional[dict[str, Any]]`, `snowflake_activity_data: Optional[dict[str, Any]]`, `azure_cis_benchmark_data: Optional[BenchmarkPayload]`, `gcp_cis_benchmark_data: Optional[BenchmarkPayload]`, `databricks_security_data: Optional[dict[str, Any]]`, `aisvs_benchmark_data: Optional[BenchmarkPayload]`, `vector_db_scan_data: Optional[list[Any]]`, `gpu_infra_data: Optional[dict[str, Any]]`, `iac_findings_data: Optional[dict[str, Any]]`, `kubernetes_inventory_data: Optional[dict[str, Any]]`, `toxic_combination_findings_data: Optional[list[Any]]`, `nhi_governance_findings: list['Finding']`, `ciem_over_privilege_findings_data: Optional[list[Any]]`, `cloud_inventory_data: Optional[Union[dict[str, Any], list[Any]]]`, `identity_discovery_data: Optional[dict[str, Any]]`, `cloud_audit_trail_data: Optional[Union[dict[str, Any], list[Any]]]`, `runtime_correlation: Optional[RuntimeCorrelationPayload]`, `delta_data: Optional[dict[str, Any]]`, `since_last_scan: Optional[dict[str, Any]]`, `scan_performance_data: Optional[dict[str, Any]]`, `vuln_data_freshness: Optional[VulnerabilityFreshnessPayload]`, `training_pipelines: Optional[dict[str, Any]]`, `dataset_cards: Optional[dict[str, Any]]`, `serving_configs: Optional[list[Any]]`, `browser_extensions: Optional[dict[str, Any]]`, `endpoint_inventory_data: Optional[dict[str, Any]]`, `ai_inventory_data: Optional[dict[str, Any]]`, `project_inventory_data: Optional[dict[str, Any]]`, `repo_trust_data: Optional[dict[str, Any]]`, `codeowners: Union[list[dict[str, Any]], dict[str, str]]`, `introspection_data: Optional[dict[str, Any]]`, `health_check_data: Optional[dict[str, Any]]`, `runtime_session_graph: Optional[dict[str, Any]]`, `findings: list['Finding']`, `scan_sources: list[str]`, `scan_run: ScanRun`, `coverage_warnings: list[dict[str, Any]]` |
 
 ### Canonical Enums
 
@@ -40,10 +59,10 @@ is wired into the docs site so drift produces a visible regression.
 | `Severity` | 6 | `critical`, `high`, `medium`, `low`, `none`, `unknown` |
 | `AgentType` | 30 | `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `cline`, `vscode-copilot`, `cortex-code`, `codex-cli`, `gemini-cli`, `goose`, `snowflake-cli`, `continue`, `zed`, `openclaw`, `roo-code`, `amazon-q`, `docker-mcp`, `jetbrains-ai`, `junie`, `copilot-cli`, `tabnine`, `sourcegraph-cody`, `aider`, `replit-agent`, `void`, `aide`, `trae`, `pieces`, `mcp-cli`, `custom` |
 | `TransportType` | 4 | `stdio`, `sse`, `streamable-http`, `unknown` |
-| `ServerSurface` | 10 | `mcp-server`, `container-image`, `oci-tarball`, `filesystem`, `sbom`, `external-scan`, `os-packages`, `sast`, `ai-inventory`, `other` |
+| `ServerSurface` | 13 | `mcp-server`, `container-image`, `oci-tarball`, `filesystem`, `sbom`, `external-scan`, `os-packages`, `sast`, `ai-inventory`, `data-connection`, `notebook`, `ci-workflow`, `other` |
 | `AgentStatus` | 2 | `configured`, `installed-not-configured` |
-| `EntityType` | 42 | `agent`, `server`, `package`, `tool`, `tool_call`, `model`, `dataset`, `framework`, `container`, `cloud_resource`, `resource`, `source_file`, `code_module`, `config_file`, `external_import`, `ci_job`, `directory`, `vulnerability`, `misconfiguration`, `credential`, `credential_ref`, `org`, `account`, `user`, `group`, `role`, `policy`, `service_account`, `service_principal`, `federated_identity`, `managed_identity`, `access_grant`, `access_policy`, `blueprint`, `drift_incident`, `data_store`, `api_gateway`, `application`, `provider`, `environment`, `fleet`, `cluster` |
-| `RelationshipType` | 49 | `hosts`, `uses`, `uses_framework`, `depends_on`, `provides_tool`, `exposes_cred`, `reaches_tool`, `serves_model`, `contains`, `imports`, `defines`, `runs`, `configures`, `observes`, `affects`, `vulnerable_to`, `exploitable_via`, `remediates`, `triggers`, `shares_server`, `shares_cred`, `lateral_path`, `manages`, `owns`, `part_of`, `member_of`, `assumes`, `trusts`, `attached`, `inherits`, `can_access`, `cross_account_trust`, `authenticates_as`, `scoped_to`, `governs`, `exhibits_drift`, `exposed_to`, `stores`, `has_permission`, `protects`, `acted_as`, `invoked`, `called`, `used_credential`, `accessed`, `delegated_to`, `correlates_with`, `possibly_correlates_with`, `belongs_to` |
+| `EntityType` | 43 | `agent`, `server`, `package`, `tool`, `tool_call`, `model`, `dataset`, `framework`, `eval_suite`, `container`, `cloud_resource`, `resource`, `source_file`, `code_module`, `config_file`, `external_import`, `ci_job`, `directory`, `vulnerability`, `misconfiguration`, `credential`, `credential_ref`, `org`, `account`, `user`, `group`, `role`, `policy`, `service_account`, `service_principal`, `federated_identity`, `managed_identity`, `access_grant`, `access_policy`, `blueprint`, `drift_incident`, `data_store`, `api_gateway`, `application`, `provider`, `environment`, `fleet`, `cluster` |
+| `RelationshipType` | 55 | `platform_for`, `hosts`, `hosted_on`, `uses`, `uses_framework`, `depends_on`, `provides_tool`, `exposes_cred`, `reaches_tool`, `serves_model`, `contains`, `imports`, `defines`, `runs`, `configures`, `observes`, `affects`, `vulnerable_to`, `exploitable_via`, `remediates`, `triggers`, `shares_server`, `shares_cred`, `lateral_path`, `manages`, `owns`, `part_of`, `member_of`, `assumes`, `trusts`, `attached`, `inherits`, `can_access`, `cross_account_trust`, `authenticates_as`, `role_binding`, `scoped_to`, `governs`, `exhibits_drift`, `evaluates`, `exposed_to`, `stores`, `has_permission`, `protects`, `acted_as`, `invoked`, `called`, `used_credential`, `accessed`, `delegated_to`, `trace_step`, `recorded_activity`, `correlates_with`, `possibly_correlates_with`, `belongs_to` |
 
 ### Live Schema Cross-Checks
 
@@ -53,8 +72,8 @@ is wired into the docs site so drift produces a visible regression.
 | `config/schemas/inventory.schema.json` | `Agent.agent_type` enum values | 30 |
 | `config/schemas/inventory.schema.json` | `Package.ecosystem` enum values | 9 |
 | `config/schemas/inventory.schema.json` | `MCPServer.transport` enum values | 3 |
-| `docs/openapi/v1.json` | paths | 336 |
-| `docs/openapi/v1.json` | component schemas | 156 |
+| `docs/openapi/v1.json` | paths | 396 |
+| `docs/openapi/v1.json` | component schemas | 787 |
 
 <!-- DATA_MODEL_ATLAS:END -->
 
@@ -186,14 +205,42 @@ set**, so `domain=aspm` returns SAST + secrets + repo dependencies + IaC and
 `domain=vuln` returns every CVE. `GET /v1/overview` returns a `coverage` array
 of the five overlapping lanes.
 
+### Count units and scopes
+
+Every surface reads one source per metric. When two numbers for the same thing
+differ, it is because they differ in unit or scope, and the surface names it.
+
+| Metric | Unit | Source | Read by |
+|---|---|---|---|
+| Critical / high / medium / low | **issues** — open issue groups in the default read window | `issues` on `GET /v1/posture/counts` (`issue_severity_counts`) | overview tiles, nav badges, findings page (every sort), graph roll-up summary, `/v1/posture` summary |
+| An issue's severity | worst open occurrence in the group | `finding_grouping._group_occurrence_rows` | same as above; independent of list sort |
+| KEV | **issues** (`issues.kev`); occurrences stay in `finding_counts.kev` | same grouping pass | overview KEV chip (issues, occurrences in its title), exec score and summary |
+| Severity occurrences | **occurrences** — finding rows | `finding_counts` on `/v1/overview` | labelled "occurrences" wherever shown, e.g. "1,957 issues · 2,725 occurrences" |
+| Graph roll-up occurrences | **occurrences** — each recorded finding id on a finding node, plus each package holder the graph models without one | `finding_occurrence_count` on `/v1/graph/rollup` (summary and every scope aggregate) | graph estate line beside the issue count; the estate summary equals `finding_counts.total` |
+| Graph severity | **graph finding nodes** (`severity_basis: "graph_nodes"`) — one node per advisory or benchmark check, so neither the issue nor the occurrence count | `risk_summary` on `/v1/graph/snapshots`, `stats.severity_counts` on `/v1/graph` | snapshot history only; never shown as issues |
+| Security areas | **occurrences**, overlapping lenses | `coverage` on `/v1/overview` | overview "Findings by security area" |
+| Open CVE findings | **occurrences** carrying a CVE id | `domains.vuln` on `/v1/overview` | overview Vuln / SCA; equals `dimensions_basis.vulnerability_findings` on `/v1/posture` when every vulnerability carries a CVE (the posture dimension also counts GHSA-only advisories) |
+| Remediation | **packages** with a fixable CVE, default read window | `GET /v1/findings/remediation` (`window` in the body) | remediation page |
+| Frameworks covered | **control frameworks** (scored pass/fail) + **risk mappings** (applicability), enabled for the scan context | `ui/lib/framework-coverage.ts` over `/v1/compliance` | overview and compliance |
+| NIST SP 800-53 | the framework list row (`summary.nist_800_53_*`) leads; the full-catalog check scoring is a labelled second basis | `/v1/compliance`, `/v1/compliance/nist-800-53` | compliance list and NIST panel |
+| Agents | **this host** (`/v1/agents`, `scope`) vs **estate** (`agents.total` on `/v1/posture/counts`) | — | agents page shows both, each named |
+| Agents page tiles | **every agent in scope**, not the visible page: `count` and `summary` on `/v1/agents`; `total` is the rows matching the search and filters, `facets` the per-chip counts | `agents_listing.population_summary` | agents page KPI strip, filter chips, pager |
+| Credentials | **unique credential names** | posture `credential_hygiene`; `summary.unique_credentials` on `/v1/agents` | posture, agents page |
+
+`tests/test_demo_estate_one_count_source.py` asserts these on the demo estate,
+and `ui/e2e/count-consistency-live.spec.ts` reads them off the pages.
+
 ---
 
 ## 3. Graph taxonomy (`src/agent_bom/graph/types.py`)
 
 The unified graph projects the canonical model into a node/edge form
-used for blast-radius traversal, dashboards, and OCSF export.
+used for blast-radius traversal, dashboards, and OCSF export. The
+[security graph data model](graph/DATA_MODEL.md) is generated from the code
+and lists every allowed relationship pair, the analyses that walk each edge,
+evidence tiers and emitting modules.
 
-### Entity types (42)
+### Entity types (43)
 
 `AGENT`, `SERVER`, `PACKAGE`, `TOOL`, `TOOL_CALL`, `MODEL`, `DATASET`,
 `FRAMEWORK`, `CONTAINER`, `CLOUD_RESOURCE`, `RESOURCE`, `SOURCE_FILE`, `CODE_MODULE`,
@@ -202,7 +249,7 @@ used for blast-radius traversal, dashboards, and OCSF export.
 `USER`, `GROUP`, `ROLE`, `POLICY`, `SERVICE_ACCOUNT`, `SERVICE_PRINCIPAL`,
 `FEDERATED_IDENTITY`, `MANAGED_IDENTITY`, `ACCESS_GRANT`, `ACCESS_POLICY`,
 `DRIFT_INCIDENT`, `DATA_STORE`, `API_GATEWAY`, `APPLICATION`, `PROVIDER`,
-`ENVIRONMENT`, `FLEET`, `CLUSTER`, `BLUEPRINT`.
+`ENVIRONMENT`, `FLEET`, `CLUSTER`, `BLUEPRINT`, `EVAL_SUITE`.
 
 `FRAMEWORK` is a first-class AI-stack BOM entity for orchestration and
 observability libraries (LangChain, LangGraph, CrewAI, Langfuse-class imports).
@@ -210,6 +257,10 @@ Agents link via `USES_FRAMEWORK`; framework nodes `DEPENDS_ON` their packages;
 model string refs become `MODEL` nodes via `SERVES_MODEL` when evidence exists.
 This is inventory metadata projected as nodes — not a claim that every framework
 has full topology depth.
+
+`EVAL_SUITE` is an eval harness suite read from project files (promptfoo,
+deepeval, ragas, Inspect, OpenAI evals, LangSmith); `EVALUATES` links it to the
+agents and models its files target. See [AI eval coverage](AI_EVAL_COVERAGE.md).
 
 `DIRECTORY` is the repository folder/file-structure backbone — materialised by
 the repo-structure overlay from the project inventory, each directory and its
@@ -273,18 +324,20 @@ The effective-permissions overlay inherits a principal's access through the
 access is recorded on `HAS_PERMISSION` as `access="group"` and is not, by itself,
 a privilege escalation (only assume/trust chains are).
 
-### Relationship types (49)
+### Relationship types (55)
 
 | Group | Relationships | Direction |
 |---|---|---|
-| Composition | `HOSTS`, `USES`, `USES_FRAMEWORK`, `DEPENDS_ON`, `PROVIDES_TOOL`, `EXPOSES_CRED`, `REACHES_TOOL`, `SERVES_MODEL`, `CONTAINS`, `OBSERVES` | source → target |
+| Composition | `PLATFORM_FOR`, `HOSTS`, `HOSTED_ON`, `USES`, `USES_FRAMEWORK`, `DEPENDS_ON`, `PROVIDES_TOOL`, `EXPOSES_CRED`, `REACHES_TOOL`, `SERVES_MODEL`, `CONTAINS`, `OBSERVES` | source → target |
 | Code topology | `IMPORTS`, `DEFINES`, `RUNS`, `CONFIGURES` | source → target |
 | Risk | `AFFECTS`, `VULNERABLE_TO`, `EXPLOITABLE_VIA`, `REMEDIATES`, `TRIGGERS` | mostly bidirectional |
 | Lateral movement | `SHARES_SERVER`, `SHARES_CRED`, `LATERAL_PATH` | symmetric |
 | Ownership and identity | `MANAGES`, `OWNS`, `PART_OF`, `MEMBER_OF`, `ASSUMES`, `TRUSTS`, `ATTACHED`, `INHERITS`, `CAN_ACCESS`, `CROSS_ACCOUNT_TRUST` | hierarchical / access path |
-| Agent-identity governance | `AUTHENTICATES_AS`, `SCOPED_TO`, `GOVERNS`, `EXHIBITS_DRIFT` | agent → identity → grant → tool; agent ↔ drift |
+| Cloud role assignments | `ROLE_BINDING` | principal → recorded scope. Excluded from reachability. |
+| Agent-identity governance | `AUTHENTICATES_AS`, `SCOPED_TO`, `GOVERNS`, `EXHIBITS_DRIFT`, `EVALUATES` | agent → identity → grant → tool; agent ↔ drift |
 | Cloud-CNAPP | `EXPOSED_TO`, `STORES`, `HAS_PERMISSION`, `PROTECTS` | internet exposure; data-at-rest; effective permission; WAF/gateway fronts a resource |
-| Runtime | `ACTED_AS`, `INVOKED`, `CALLED`, `USED_CREDENTIAL`, `ACCESSED`, `DELEGATED_TO` | source → target, time-stamped |
+| Runtime | `ACTED_AS`, `INVOKED`, `CALLED`, `USED_CREDENTIAL`, `ACCESSED`, `DELEGATED_TO`, `TRACE_STEP` | source → target, time-stamped |
+| Recorded runtime metadata | `RECORDED_ACTIVITY` | source → target; execution and permissions unconfirmed; excluded from attack-path traversal |
 | Cross-environment correlation | `CORRELATES_WITH`, `POSSIBLY_CORRELATES_WITH` | local ↔ cloud agent correlation |
 | ASPM | `BELONGS_TO` | finding / component → application |
 
@@ -294,28 +347,35 @@ that tool. Because package-to-function call stacks are not always observable,
 the edge evidence records `mapping_method` and `confidence`; conservative
 server-scope mappings must not be presented as exact function-level proof.
 
-### Canonical class → graph node mapping
+### Node identity
 
-| Canonical class | EntityType | Node id pattern |
-|---|---|---|
-| `Agent` | `AGENT` | `agent:{name}` |
-| `MCPServer` | `SERVER` | `server:{name}` |
-| `Package` | `PACKAGE` | `pkg:{ecosystem}/{name}@{version}` |
-| `MCPTool` | `TOOL` | `tool:{server_name}/{tool_name}` |
-| `Vulnerability` | `VULNERABILITY` | `vuln:{id}` |
-| Credentials (env keys) | `CREDENTIAL` | `cred:{server_name}/{key}` |
-| Cloud findings | `CLOUD_RESOURCE` / `MISCONFIGURATION` | `cloud:{provider}/{resource_id}` |
-| Container layers | `CONTAINER` | `container:{image_ref}` |
+Node ids are minted by shared helpers, never spelled by hand in a producer:
+`agent_graph_id` / `mcp_server_graph_id` in `src/agent_bom/canonical_ids.py`
+(remote MCP servers are one node per tenant, launched servers one node per
+host, name-only servers stay under their agent) and the cloud resource keys in
+`src/agent_bom/core/cloud_identity.py`. After projection,
+`src/agent_bom/graph/asset_canonicalize.py` merges every observation that
+shares a strong provider-native key (ARN, ARM id, self link, Kubernetes uid,
+image digest, principal id) onto one node and records the source ids it
+replaced in `attributes.identity.aliases`. The generated
+[security graph data model](graph/DATA_MODEL.md) lists every entity type and
+relationship the code emits.
 
-The mapping lives in `src/agent_bom/graph/builder.py`. If a new
-entity type is added to the enum, the builder must learn to emit it
-or the dashboard will silently miss it.
+`src/agent_bom/context_graph.py` is the separate lateral-movement view behind
+the `context_graph` MCP tool. Its `NodeKind` / `EdgeKind` enums are a subset of
+the unified taxonomy, mapped by `src/agent_bom/graph/compat.py` when serialized.
 
-`src/agent_bom/context_graph.py` still exposes `NodeKind` and `EdgeKind` for
-backward-compatible reachability scoring and the legacy `context_graph` MCP
-tool. Those enums are a strict subset of the canonical taxonomy above and are
-bridged through `src/agent_bom/graph/compat.py` before data reaches the richer
-API/UI graph. They must not be documented as the complete graph schema.
+### Path stores and path ids
+
+`graph_attack_paths` is the authoritative path store: the complete ranked path
+set materialized once per snapshot (`src/agent_bom/graph/snapshot_paths.py`),
+keyed by `path_identity` — a hash of the ordered hop ids and edge
+relationships, with `:<n>` for repeated routes. Reads use it only when the
+snapshot's `analysis_status["paths"]` records the current derivation version.
+The older `attack_paths` table keeps the analysis-time list saved with each
+snapshot (same `path_key`) for consumers that predate materialization. The
+API's exposure-card `id` (`<source>::<target>::<hops>`) is a readable display
+key for one card, not a storage key.
 
 ---
 
@@ -364,7 +424,7 @@ single-node `agent-bom serve` deployment.
 ### Postgres — `src/agent_bom/api/postgres_store.py`
 
 Primary transactional control plane. Per-tenant filters on every
-list/put plus session-scoped `app.current_tenant` for RLS.
+list/put plus session-scoped `app.tenant_id` for RLS.
 
 | Table | Source dataclass | Notes |
 |---|---|---|
@@ -428,8 +488,12 @@ tables; list/current read paths hydrate before API responses.
 | `AGENT_BOM_HUB_REFERENCE_NORMALIZE=1` (default) | Extract shared blobs on ingest |
 | `AGENT_BOM_HUB_REFERENCE_NORMALIZE=0` | Rollback: stop new extractions; reads still hydrate existing refs |
 
-Legacy inline payloads continue to work without migration. SQLite and
-Postgres profiles create reference tables on store init.
+Legacy inline payloads continue to work without migration, and a finding that
+names a CVE hydrates from that CVE's record even with no stored `intel_ref`. When
+a record states a KEV verdict it overrides any copy on the finding. Every CVE a
+batch names gets a record, empty if the batch carries no intel fields. SQLite and
+Postgres profiles create reference tables on store init. KEV sync rules live in
+[STORAGE_BACKENDS.md](STORAGE_BACKENDS.md#kev-follows-the-cisa-catalog).
 
 ### Snowflake — `src/agent_bom/api/snowflake_store.py`
 
@@ -480,8 +544,8 @@ completed scan jobs, fleet inventory, and gateway policy/audit stores.
 
 | Field | Meaning | Source |
 |---|---|---|
-| `deployment_mode` | `local`, `fleet`, `cluster`, or `hybrid` | derived from the booleans below |
-| `has_local_scan` | direct/local scan evidence exists | `scan_sources` + MCP/agent context |
+| `deployment_mode` | `local`, `fleet`, `cluster`, `hybrid`, `ci`, `ingest`, or `unknown` | observed collection sources; descriptive only |
+| `has_local_scan` | local discovery evidence exists | explicit `agent_discovery` or `filesystem` source receipts; agent/MCP associations alone are insufficient |
 | `has_fleet_ingest` | governed fleet inventory exists | fleet store |
 | `has_cluster_scan` | cluster/GPU/K8s evidence exists | `scan_sources` + fleet agent environment |
 | `has_ci_cd_scan` | CI/CD workflow scanning exists | `scan_sources` (`github_actions`) |
@@ -523,6 +587,11 @@ tenant boundary, persistence behavior, and redaction behavior here.
 | `findings.triage.vex.v1` | `GET /v1/findings/triage/vex` | auditors, CI release evidence, downstream VEX consumers | signed OpenVEX document for eligible `not_affected` decisions with justification, tenant id, statement count, signature metadata | Derived from tenant-scoped triage rows only. Export payloads are canonicalized and signed; only `not_affected` decisions with explicit OpenVEX justification are emitted. |
 
 ### `agent-bom.manifest/v1`
+
+Manifest agent-to-server relationships prefer explicit server membership. A
+legacy observation's agent name creates a relationship only when it identifies
+one agent in the tenant. Repeated names across environments remain unlinked
+until identity evidence disambiguates them; input order never selects an owner.
 
 The Agent BOM manifest answers "what AI agents, MCP servers, tools, credential
 references, owners, and runtime observations are present?" in one portable
@@ -613,17 +682,21 @@ source records from experimental seed matches.
 
 ### `inventory_snapshot.packages`
 
-JSON reports now expose flattened packages in both the top-level `packages`
-array and `inventory_snapshot.packages`. The invariant is:
-
-```text
-top-level packages == ai_bom_entities.packages == inventory_snapshot.packages
-```
+The report 1.0 shape (what readers see after `expand_report`, and what
+`scan -f json` writes by default in 0.115.x) retains both the top-level `packages` array
+and `ai_bom_entities.packages` for compatibility with existing consumers.
+`inventory_snapshot.packages` retains its separate replay schema.
 
 Nested `agents[].mcp_servers[].packages` remains present so consumers can
 reconstruct where a package was found. The flattened
 `inventory_snapshot.packages` list exists so importers can validate and replay
 inventory without walking every nested agent/server relationship.
+
+The 2.0 report (`--report-format v2`; the default from 0.116.0) omits the two lists that are exact copies (root `packages` and
+`inventory_snapshot.packages`) and references package entity rows, assets,
+findings, compliance controls and provenance by ID instead of repeating them;
+see [contracts/v2](../contracts/v2/README.md). `--inventory report.json`
+expands the snapshot before validating it.
 
 ### Graph/cache hot-path indexes
 
@@ -653,7 +726,7 @@ represent, but the canonical report keeps everything.
 |---|---|---|---|
 | JSON | `json_fmt.py` | Full report, lossless | nothing |
 | SARIF 2.1 | `sarif.py` | Findings, locations, fix recommendations | runtime trace, fleet membership |
-| CycloneDX 1.7 (+ ML BOM) | `cyclonedx_fmt.py` | Components, vulnerabilities, services, ML-BOM `model` blocks | dashboard-only attributes |
+| CycloneDX 1.6 CLI / 1.7 library (+ ML BOM) | `cyclonedx_fmt.py` | Components, vulnerabilities, services, ML-BOM `model` blocks | dashboard-only attributes |
 | SPDX 3.0 | `spdx_fmt.py` | Packages, relationships, licenses, vulnerability assessments | runtime + agent context |
 | HTML | `html.py` | Interactive dashboard view | suitable for emailed PDF |
 | Graph JSON | `graph_export.py` | `UnifiedGraph` nodes/edges/paths | textual narratives |
@@ -704,7 +777,7 @@ field empty for scan type X is intentional, not a bug.
 
 | Scan type | `agents` | `blast_radius` | `mcp_servers` | `iac_findings` | `cloud_findings` | `secret_findings` |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `agents` (default) | ✅ | ✅ | ✅ | — | — | optional `--secrets` |
+| `agents` (default) | ✅ | ✅ | ✅ | — | — | ✅ (bounded by `--quick`; `--full-analysis` reads every file) |
 | `image` | synthetic single agent | ✅ | n/a | — | — | optional |
 | `iac` | — | — | — | ✅ | optional `--k8s-live` | — |
 | `cloud aws/gcp/azure/snowflake` | — | — | — | — | ✅ | — |
@@ -766,9 +839,16 @@ time. Source IDs remain as provenance in `source_ids`.
 | Graph node | node `stable_id`/`canonical_id` when supplied, otherwise entity type + graph node ID |
 | Graph edge | relationship + source graph ID + target graph ID |
 
-Graph node IDs such as `agent:claude-desktop` and `pkg:npm:express@4.18.0` stay
-readable and stable for API/UI consumers; `canonical_id` is an additional join
-key for scan history, deduplication, and saved investigations.
+Graph node IDs such as `agent:cfg-<hash>:claude-desktop` and
+`pkg:npm:express@4.18.0` stay readable and stable for API/UI consumers; an agent
+id carries its endpoint or config scope so same-named agents never merge (a
+host-scoped project agent carries both, since one host holds many projects), and a
+configured MCP server id carries its declaring agent. `canonical_id` is an
+additional join key for scan history, deduplication, and saved investigations.
+The demo-estate showcase derives its agent, server, tool, credential and provider
+ids with the same functions, so its snapshot, its graph export and
+`agent-bom scan --demo` name each node identically; the short ids it used before
+(`agent:cursor`, `cred:aws-secret`) resolve as node aliases.
 
 ---
 

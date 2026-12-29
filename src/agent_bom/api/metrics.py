@@ -67,13 +67,18 @@ class _Gauge:
 
 
 _auth_failures = _LabelledCounter()  # labelled by reason (missing_key, invalid_key, ...)
+_auth_receipts_dropped = _LabelledCounter()  # labelled by reason (queue_full, source_queue_full, write_failed)
 _rate_limit_hits = _LabelledCounter()  # labelled by bucket name (global, tenant, ...)
+_report_exports = _LabelledCounter()  # bounded labels; no job or tenant identifiers
 _compliance_exports = _LabelledCounter()  # labelled by algorithm (Ed25519, HMAC-SHA256)
 _compliance_export_bytes = _LabelledCounter()  # labelled by framework key
 _scan_completions = _LabelledCounter()  # labelled by status (done, failed, cancelled)
 _gateway_relays = _LabelledCounter()  # labelled by "<upstream>|<outcome>"
 _authorization_evidence = _LabelledCounter()  # labelled by "<provider>|<status>"
 _authorization_evidence_gaps = _LabelledCounter()  # labelled by "<provider>|<reason>"
+_auto_correlations = _LabelledCounter()  # labelled by "<outcome>|<bounded-reason>"
+_ai_calls = _LabelledCounter()  # labelled by "<task>|<provider>|<outcome>"
+_ai_call_latency_ms = _LabelledCounter()  # summed whole milliseconds, labelled by "<task>|<provider>"
 _scan_jobs_active = _Gauge()  # in-flight scans (queued + running)
 
 _AUTHORIZATION_PROVIDERS = frozenset({"azure", "gcp"})
@@ -94,11 +99,43 @@ _AUTHORIZATION_REASON_CODES = frozenset(
         "unsupported",
     }
 )
+_AUTO_CORRELATION_OUTCOMES = frozenset({"scheduled", "complete", "deferred", "skipped", "failed"})
+_AUTO_CORRELATION_REASONS = frozenset(
+    {
+        "batch_incomplete",
+        "batch_membership_mismatch",
+        "completed",
+        "correlation_budget_exceeded",
+        "correlation_execution_failed",
+        "correlation_failed",
+        "correlation_identity_conflict",
+        "durable_job_store_required",
+        "empty_input_snapshot",
+        "graph_backend_unsupported",
+        "input_snapshot_changed",
+        "input_snapshot_in_future",
+        "input_snapshot_unavailable",
+        "idempotency_conflict",
+        "nested_correlation_unsupported",
+        "queue_capacity_exceeded",
+        "reconciliation_failed",
+        "scheduled",
+        "snapshot_count_out_of_bounds",
+        "snapshot_set_incomplete",
+        "stale_input",
+        "tenant_active_quota",
+    }
+)
 
 
 def record_auth_failure(reason: str) -> None:
     """Record an authentication failure (missing_key, invalid_key, expired_token, ...)."""
     _auth_failures.inc(reason)
+
+
+def record_auth_receipt_dropped(reason: str) -> None:
+    """Record a failed-authentication receipt that could not be written."""
+    _auth_receipts_dropped.inc(reason)
 
 
 def record_rate_limit_hit(bucket: str) -> None:
@@ -170,9 +207,75 @@ def record_authorization_evidence(*, provider: str, status: str, reason_codes: t
         _authorization_evidence_gaps.inc(f"{safe_provider}|{safe_reason}")
 
 
+def record_auto_correlation(*, outcome: str, reason: str) -> None:
+    """Record one automatic correlation decision using bounded labels."""
+
+    safe_outcome = outcome if outcome in _AUTO_CORRELATION_OUTCOMES else "failed"
+    safe_reason = reason if reason in _AUTO_CORRELATION_REASONS else "unknown"
+    _auto_correlations.inc(f"{safe_outcome}|{safe_reason}")
+
+
+_AI_TASKS = frozenset({"triage", "narrative", "summary", "tagging", "detection", "config_analysis", "graph_explain", "unspecified"})
+_AI_PROVIDERS = frozenset({"ollama", "huggingface", "litellm"})
+_AI_OUTCOMES = frozenset({"ok", "empty", "failed", "blocked", "over_budget", "over_capacity", "cache_hit"})
+
+
+def record_ai_call(*, task: str, provider: str, outcome: str, latency_ms: float) -> None:
+    safe_task = task if task in _AI_TASKS else "unspecified"
+    safe_provider = provider if provider in _AI_PROVIDERS else "other"
+    safe_outcome = outcome if outcome in _AI_OUTCOMES else "failed"
+    _ai_calls.inc(f"{safe_task}|{safe_provider}|{safe_outcome}")
+    _ai_call_latency_ms.inc(f"{safe_task}|{safe_provider}", amount=max(int(latency_ms), 0))
+
+
+def record_report_export(outcome: str) -> None:
+    if outcome in {"claimed", "lease_lost", "completed", "failed"}:
+        _report_exports.inc(outcome)
+
+
+def _ai_metric_lines() -> list[str]:
+    lines: list[str] = []
+    ai_calls = _ai_calls.snapshot()
+    lines.append("# HELP agent_bom_ai_calls_total AI provider calls by task, provider and outcome")
+    lines.append("# TYPE agent_bom_ai_calls_total counter")
+    if not ai_calls:
+        lines.append('agent_bom_ai_calls_total{task="none",provider="none",outcome="none"} 0')
+    for label, count in sorted(ai_calls.items()):
+        task, provider, outcome = label.split("|", 2)
+        lines.append(f'agent_bom_ai_calls_total{{task="{task}",provider="{provider}",outcome="{outcome}"}} {count}')
+
+    ai_latency = _ai_call_latency_ms.snapshot()
+    lines.append("# HELP agent_bom_ai_call_latency_milliseconds_total Total time spent in AI provider calls")
+    lines.append("# TYPE agent_bom_ai_call_latency_milliseconds_total counter")
+    if not ai_latency:
+        lines.append('agent_bom_ai_call_latency_milliseconds_total{task="none",provider="none"} 0')
+    for label, count in sorted(ai_latency.items()):
+        task, _, provider = label.partition("|")
+        lines.append(f'agent_bom_ai_call_latency_milliseconds_total{{task="{task}",provider="{provider}"}} {count}')
+    return lines
+
+
+def _auth_receipt_metric_lines() -> list[str]:
+    dropped = _auth_receipts_dropped.snapshot()
+    lines = [
+        "# HELP agent_bom_auth_receipts_dropped_total Failed-authentication audit receipts not written, by reason",
+        "# TYPE agent_bom_auth_receipts_dropped_total counter",
+    ]
+    if not dropped:
+        lines.append('agent_bom_auth_receipts_dropped_total{reason="none"} 0')
+    for reason, count in sorted(dropped.items()):
+        lines.append(f'agent_bom_auth_receipts_dropped_total{{reason="{reason}"}} {count}')
+    return lines
+
+
 def render_prometheus_lines() -> list[str]:
     """Return Prometheus text-format lines for all in-process counters."""
     lines: list[str] = []
+
+    lines.append("# HELP agent_bom_report_exports_total Report worker claim and terminal events")
+    lines.append("# TYPE agent_bom_report_exports_total counter")
+    for outcome in ("claimed", "lease_lost", "completed", "failed"):
+        lines.append(f'agent_bom_report_exports_total{{outcome="{outcome}"}} {_report_exports.snapshot().get(outcome, 0)}')
 
     auth = _auth_failures.snapshot()
     lines.append("# HELP agent_bom_auth_failures_total API authentication failures by reason")
@@ -246,20 +349,34 @@ def render_prometheus_lines() -> list[str]:
         provider, _, reason = label.partition("|")
         lines.append(f'agent_bom_authorization_evidence_gaps_total{{provider="{provider}",reason="{reason}"}} {count}')
 
-    return lines
+    correlations = _auto_correlations.snapshot()
+    lines.append("# HELP agent_bom_auto_correlations_total Automatic exact-batch graph correlation decisions")
+    lines.append("# TYPE agent_bom_auto_correlations_total counter")
+    if not correlations:
+        lines.append('agent_bom_auto_correlations_total{outcome="none",reason="none"} 0')
+    for label, count in sorted(correlations.items()):
+        outcome, _, reason = label.partition("|")
+        lines.append(f'agent_bom_auto_correlations_total{{outcome="{outcome}",reason="{reason}"}} {count}')
+
+    return [*lines, *_auth_receipt_metric_lines(), *_ai_metric_lines()]
 
 
 def reset_for_tests() -> None:
     """Reset all counters — test-only entry point."""
     for counter in (
         _auth_failures,
+        _auth_receipts_dropped,
         _rate_limit_hits,
+        _report_exports,
         _compliance_exports,
         _compliance_export_bytes,
         _scan_completions,
         _gateway_relays,
         _authorization_evidence,
         _authorization_evidence_gaps,
+        _auto_correlations,
+        _ai_calls,
+        _ai_call_latency_ms,
     ):
         with counter._lock:  # noqa: SLF001
             counter._values.clear()  # noqa: SLF001

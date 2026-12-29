@@ -61,6 +61,14 @@ describe('GraphFindingsFallback', () => {
 })
 
 describe('Graph loading states', () => {
+  it('offers an actual retry action after an unavailable graph response', () => {
+    const retry = vi.fn()
+    render(<GraphEmptyState title="Graph temporarily unavailable" detail="Try again shortly."
+      suggestions={[]} actions={[{ label: "Retry graph", onClick: retry }]} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry graph' }))
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
+
   it('renders first command guidance in graph empty states', () => {
     render(
       <GraphEmptyState
@@ -88,4 +96,13 @@ describe('Graph loading states', () => {
 
     expect(screen.getByTestId('graph-refresh-overlay')).toHaveTextContent('Refreshing graph window')
   })
+})
+
+it('offers scan and import steps for unloaded inventory instead of filter advice', () => {
+  render(<GraphEmptyState inventoryEmpty title="No nodes match the current graph scope"
+    detail="No results for these filters." suggestions={["Lower severity."]} />)
+  expect(screen.getByText('No graph inventory loaded')).toBeInTheDocument()
+  expect(screen.getByRole('link', {name: 'Start a scan'})).toHaveAttribute('href', '/scan')
+  expect(screen.getByRole('link', {name: 'Import a report from Overview'})).toHaveAttribute('href', '/')
+  expect(screen.queryByText('Lower severity.')).not.toBeInTheDocument()
 })

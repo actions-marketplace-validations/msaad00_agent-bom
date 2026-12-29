@@ -121,13 +121,13 @@ def test_non_runtime_inventory_surfaces_do_not_fabricate_agent_server_hops() -> 
     assert finding.asset.asset_type == "package"
     assert finding.asset.name == "chromadb"
     assert path["source"] == "pkg:pypi:chromadb@1.1.1"
-    assert path["hops"] == ["pkg:pypi:chromadb@1.1.1", "finding:CVE-2026-45829"]
+    assert path["hops"] == ["pkg:pypi:chromadb@1.1.1", "vuln:CVE-2026-45829"]
     assert path["relationships"] == [
         {
-            "id": "pkg:pypi:chromadb@1.1.1->vulnerable_to->finding:CVE-2026-45829",
+            "id": "pkg:pypi:chromadb@1.1.1->vulnerable_to->vuln:CVE-2026-45829",
             "type": "vulnerable_to",
             "source": "pkg:pypi:chromadb@1.1.1",
-            "target": "finding:CVE-2026-45829",
+            "target": "vuln:CVE-2026-45829",
         }
     ]
     assert path["affectedAgents"] == ["ai-inventory", "project:crewai"]
@@ -151,14 +151,16 @@ def test_exposure_path_chooses_one_observed_agent_mcp_server_pair() -> None:
 
     path = exposure_path_for_finding(blast_radius_to_finding(br), rank=1)
 
-    assert path["source"] == "agent:primary-agent"
+    from agent_bom.canonical_ids import agent_graph_id_for, mcp_server_graph_id_for
+
+    assert path["source"] == agent_graph_id_for(primary_agent)
     assert path["hops"] == [
-        "agent:primary-agent",
-        "server:primary-mcp",
+        agent_graph_id_for(primary_agent),
+        mcp_server_graph_id_for(primary_server, primary_agent),
         "pkg:npm:lodash@4.17.20",
-        "finding:CVE-2024-0001",
+        "vuln:CVE-2024-0001",
     ]
-    assert "server:secondary-mcp" not in path["nodeIds"]
+    assert not [node for node in path["nodeIds"] if "secondary" in node]
 
 
 def test_json_and_sarif_exposure_paths_use_finding_native_projection() -> None:
@@ -221,3 +223,21 @@ def test_html_vuln_and_blast_tables_render_from_finding_stream() -> None:
     assert 'id="blast"' in html
     assert "9.4" in html
     assert "badge-ai" in html
+
+
+def test_legacy_finding_without_graph_links_uses_builder_server_id() -> None:
+    server = _server("legacy-mcp")
+    br = BlastRadius(
+        package=_pkg(),
+        vulnerability=_vuln(),
+        affected_agents=[_agent("legacy-agent", [server])],
+        affected_servers=[server],
+        exposed_credentials=[],
+        exposed_tools=[],
+    )
+    finding = blast_radius_to_finding(br)
+    finding.evidence.pop("agent_server_links", None)
+
+    path = exposure_path_for_finding(finding, rank=1)
+
+    assert path["hops"][:2] == ["agent:legacy-agent", "server:legacy-agent:legacy-mcp"]

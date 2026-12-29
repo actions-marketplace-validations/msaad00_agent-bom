@@ -3,6 +3,7 @@
  * nodes/edges for the /context page.
  */
 
+import { FLOW_NODE_TYPES } from "@/lib/graph-entity-mapping";
 import { type Node, type Edge, MarkerType } from "@xyflow/react";
 import type {
   LineageNodeData,
@@ -111,47 +112,6 @@ const KIND_TO_NODE_TYPE: Record<string, LineageNodeType> = {
   service_account: "serviceAccount",
 };
 
-const NODE_TYPE_TO_RENDERER: Record<LineageNodeType, string> = {
-  provider: "providerNode",
-  agent: "agentNode",
-  server: "serverNode",
-  package: "packageNode",
-  vulnerability: "vulnNode",
-  misconfiguration: "misconfigNode",
-  credential: "credentialNode",
-  tool: "toolNode",
-  model: "modelNode",
-  framework: "frameworkNode",
-  dataset: "datasetNode",
-  container: "containerNode",
-  cloudResource: "cloudResourceNode",
-  org: "providerNode",
-  account: "providerNode",
-  user: "userNode",
-  group: "groupNode",
-  role: "credentialNode",
-  policy: "credentialNode",
-  serviceAccount: "serviceAccountNode",
-  servicePrincipal: "serviceAccountNode",
-  federatedIdentity: "serviceAccountNode",
-  environment: "environmentNode",
-  fleet: "fleetNode",
-  cluster: "clusterNode",
-  sharedServer: "sharedServerNode",
-  managedIdentity: "managedIdentityNode",
-  accessGrant: "accessGrantNode",
-  accessPolicy: "accessPolicyNode",
-  driftIncident: "driftIncidentNode",
-  dataStore: "dataStoreNode",
-  directory: "containerNode",
-  sourceFile: "packageNode",
-  configFile: "packageNode",
-  codeModule: "packageNode",
-  ciJob: "toolNode",
-  apiGateway: "cloudResourceNode",
-  toolCall: "toolNode",
-  blueprint: "accessPolicyNode",
-};
 
 // ─── Edge colors ─────────────────────────────────────────────────────────────
 
@@ -181,6 +141,24 @@ export function displayContextDescription(raw: string | undefined): string | und
   return text || undefined;
 }
 
+/** Context is a scan projection; these labels do not assert runtime activity. */
+export function contextRelationshipLabel(relationship: string): string {
+  const labels: Record<string, string> = {
+    uses: "Configured server",
+    provides: "Advertises tool",
+    provides_tool: "Advertises tool",
+    exposes: "Credential reference",
+    exposes_cred: "Credential reference",
+    vulnerable_to: "Package vulnerability",
+  };
+  return labels[relationship] ?? relationshipEdgeLabelText(relationship);
+}
+
+/** Stable evidence identity; risk re-ranking must not change the selected path. */
+export function lateralPathKey(path: LateralPath): string {
+  return JSON.stringify([path.source, path.target, path.hops, path.edges, [...path.vuln_ids].sort()]);
+}
+
 export function topLateralPathForAgent(
   paths: LateralPath[],
   selectedAgent: string | undefined,
@@ -201,11 +179,13 @@ export function topLateralPathForAgent(
 export function buildContextFlowGraph(
   data: ContextGraphData,
   selectedAgent?: string,
-  options?: { topPathOnly?: boolean },
+  options?: { topPathOnly?: boolean; selectedPathKey?: string | undefined },
 ): { nodes: Node[]; edges: Edge[]; focusedPath: LateralPath | null } {
   const focusedPath =
     options?.topPathOnly && selectedAgent
-      ? topLateralPathForAgent(data.lateral_paths, selectedAgent)
+      ? data.lateral_paths.find((path) =>
+          path.source === `agent:${selectedAgent}` && lateralPathKey(path) === options.selectedPathKey,
+        ) ?? topLateralPathForAgent(data.lateral_paths, selectedAgent)
       : null;
 
   // Collect IDs on the selected agent's lateral paths
@@ -250,6 +230,19 @@ export function buildContextFlowGraph(
     }
   }
 
+  // A CVE may occur in several packages. Preserve all edge-local associations,
+  // rather than treating the first node metadata record as the only package.
+  const packagesByVulnerability = new Map<string, Set<string>>();
+  for (const edge of data.edges) {
+    if ((edge.relationship ?? edge.kind) !== "vulnerable_to") continue;
+    const recorded = Array.isArray(edge.metadata.packages) ? edge.metadata.packages : [edge.metadata.package];
+    const packages = packagesByVulnerability.get(edge.target) ?? new Set<string>();
+    for (const pkg of recorded) {
+      if (typeof pkg === "string" && pkg.trim()) packages.add(pkg.trim());
+    }
+    packagesByVulnerability.set(edge.target, packages);
+  }
+
   const nodes: Node[] = data.nodes
     .filter((node) => visibleIds.has(node.id))
     .map((n) => {
@@ -264,6 +257,14 @@ export function buildContextFlowGraph(
         : false;
       const highlighted = selectedAgent ? pathNodeIds.has(n.id) : false;
 
+      const packages = [...(packagesByVulnerability.get(n.id) ?? [])].sort();
+      if (!packages.length) {
+        const recorded = Array.isArray(n.metadata.affected_packages) ? n.metadata.affected_packages : [n.metadata.package];
+        for (const pkg of recorded) {
+          if (typeof pkg === "string" && pkg.trim() && !packages.includes(pkg.trim())) packages.push(pkg.trim());
+        }
+        packages.sort();
+      }
       const nodeData: LineageNodeData = {
         nodeType,
         label: n.label,
@@ -274,14 +275,18 @@ export function buildContextFlowGraph(
         epssScore: (n.metadata?.epss_score as number) ?? undefined,
         isKev: n.metadata?.is_kev === true,
         effectiveReach: readReachBreakdown(n.metadata?.effective_reach),
-        description: displayContextDescription(n.metadata?.description as string | undefined),
+        description: n.kind === "vulnerability"
+          ? (packages.length ? `Affected package: ${packages.join(", ")}` : "Affected package not recorded")
+          : displayContextDescription(n.metadata?.description as string | undefined),
+        runtimeEvidenceTier: "static_scan",
+        attributes: { affected_packages: packages, evidence_basis: "scan relationships" },
         serverName: (n.metadata?.agent as string) ?? undefined,
         serverCount: (n.metadata?.server_count as number) ?? undefined,
       };
 
       return {
         id: n.id,
-        type: NODE_TYPE_TO_RENDERER[nodeType] ?? "serverNode",
+        type: FLOW_NODE_TYPES[nodeType] ?? "serverNode",
         data: nodeData,
         position: { x: 0, y: 0 },
       };
@@ -306,17 +311,17 @@ export function buildContextFlowGraph(
         id: `ctx-edge-${i}`,
         source: e.source,
         target: e.target,
-        type: "smoothstep",
+        type: "contextEvidence",
         data: {
           relationship,
-          relationshipLabel: relationshipEdgeLabelText(relationship, e.metadata),
-          evidenceMode: isOnPath
-            ? "selected_path"
-            : relationship.includes("runtime")
-              ? "runtime"
-              : "static",
+          relationshipLabel: contextRelationshipLabel(relationship),
+          package: Array.isArray(e.metadata.packages)
+            ? e.metadata.packages.filter((pkg): pkg is string => typeof pkg === "string").join(", ")
+            : typeof e.metadata.package === "string" ? e.metadata.package : undefined,
+          evidenceMode: "static",
+          selectedPath: isOnPath,
         },
-        animated: isOnPath,
+        animated: false,
         style: {
           stroke: strokeColor,
           strokeWidth: isOnPath
@@ -332,7 +337,8 @@ export function buildContextFlowGraph(
           width: 12,
           height: 12,
         },
-        label: relationshipEdgeLabelText(relationship, e.metadata),
+        label: contextRelationshipLabel(relationship),
+        ariaLabel: `${contextRelationshipLabel(relationship)}: ${e.source} to ${e.target}. Recorded scan relationship; execution not established.` ,
         ...relationshipEdgeLabelPresentation(),
       };
     });

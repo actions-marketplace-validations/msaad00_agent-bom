@@ -1,8 +1,8 @@
 apiVersion: v2
 name: agent-bom
-description: Open security scanner and graph for AI supply chain and infrastructure — discover agents and MCP, map blast radius, and inspect runtime.
-version: 0.102.0
-appVersion: "0.102.0"
+description: "AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach. Self-hosted control plane, API and runtime gateway for Kubernetes."
+version: 0.116.0
+appVersion: "0.116.0"
 type: application
 keywords:
   - security
@@ -11,8 +11,8 @@ keywords:
   - ai-agents
   - vulnerability
   - supply-chain
-home: https://github.com/msaad00/agent-bom
+home: https://github.com/koda-ai-studio/agent-bom
 sources:
-  - https://github.com/msaad00/agent-bom
+  - https://github.com/koda-ai-studio/agent-bom
 maintainers:
   - name: msaad00

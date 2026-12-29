@@ -72,6 +72,8 @@ describe("DeployGatePanel", () => {
     const verdict = await screen.findByTestId("deploy-gate-verdict");
     expect(verdict).toHaveAttribute("data-decision", "allow");
     expect(verdict).toHaveTextContent("GO");
+    expect(verdict).not.toHaveTextContent("safe to ship");
+    expect(verdict).toHaveTextContent("Missing evidence remains unassessed");
   });
 
   it("renders REVIEW for a warn decision", async () => {
@@ -115,6 +117,21 @@ describe("DeployGatePanel", () => {
     expect(verdict).toHaveAttribute("data-decision", "insufficient-evidence");
     expect(verdict).toHaveTextContent("INSUFFICIENT EVIDENCE");
     expect(verdict).not.toHaveTextContent("safe to ship");
+  });
+
+  it("renders NOT FOUND when no path names the candidate exactly", async () => {
+    const response = { ...decisionResponse("not_found", 0), maxRisk: null, matchedPathCount: 0, matchedPaths: [] };
+    apiMock.graphShouldIDeploy.mockResolvedValue(response);
+    render(<DeployGatePanel scanId="scan-1" />);
+
+    fireEvent.change(screen.getByLabelText("Deploy candidate"), { target: { value: "pill" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run gate" }));
+
+    const verdict = await screen.findByTestId("deploy-gate-verdict");
+    expect(verdict).toHaveAttribute("data-decision", "not_found");
+    expect(verdict).toHaveTextContent("NOT FOUND");
+    expect(verdict).toHaveTextContent("—");
+    expect(verdict).not.toHaveTextContent("GO");
   });
 
   it("does not call the endpoint with an empty candidate", () => {

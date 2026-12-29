@@ -39,6 +39,16 @@ def _agent_with_package() -> Agent:
     )
 
 
+def _scan_server_image(image_ref: str, *, server_context: bool):
+    assert server_context is True
+    return [Package(name="openssl", version="3.0.16", ecosystem="deb")], "native"
+
+
+def _fail_server_image(image_ref: str, *, server_context: bool):
+    assert server_context is True
+    raise RuntimeError("registry token=secret")
+
+
 def test_api_pipeline_image_scan_uses_container_surface(monkeypatch):
     store = _DummyStore()
     job = ScanJob(
@@ -52,7 +62,7 @@ def test_api_pipeline_image_scan_uses_container_surface(monkeypatch):
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         "agent_bom.image.scan_image",
-        lambda image_ref: ([Package(name="openssl", version="3.0.16", ecosystem="deb")], "native"),
+        _scan_server_image,
     )
     monkeypatch.setattr("agent_bom.scanners.scan_agents_sync", lambda agents, enable_enrichment=False, **kwargs: [])
 
@@ -76,11 +86,12 @@ def test_api_pipeline_requested_image_failure_has_failed_scan_outcome(monkeypatc
 
     monkeypatch.setattr("agent_bom.api.pipeline._get_store", lambda: store)
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
-    monkeypatch.setattr("agent_bom.image.scan_image", lambda _image: (_ for _ in ()).throw(RuntimeError("registry token=secret")))
+    monkeypatch.setattr("agent_bom.image.scan_image", _fail_server_image)
 
     _run_scan_sync(job)
 
-    assert job.status == JobStatus.DONE
+    assert job.status == JobStatus.FAILED
+    assert job.error and "secret" not in job.error
     assert job.result is not None
     assert job.result["scan_run"]["outcome"] == "failed"
     assert job.result["scan_run"]["issues"][0]["code"] == "collector_failed"
@@ -91,6 +102,8 @@ def test_api_pipeline_ai_enrichment_inherits_env_and_serializes_typed_provenance
     from agent_bom import config
     from agent_bom.ai_enrich import AI_PROVIDER_DESCRIPTORS, AIProviderResolution
 
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
     store = _DummyStore()
     job = ScanJob(
         job_id="ai-api-123",
@@ -122,14 +135,12 @@ def test_api_pipeline_ai_enrichment_inherits_env_and_serializes_typed_provenance
 
     async def fake_provider(prompt, model, max_tokens=500, **kwargs):
         provider_prompts.append(prompt)
-        if "Classify and triage" in prompt:
-            findings = json.loads(prompt.split("\nFindings:\n", maxsplit=1)[1])
-            finding_id = findings[0]["finding_id"]
+        if prompt.startswith("Triage these"):
             return json.dumps(
                 {
                     "assessments": [
                         {
-                            "finding_id": finding_id,
+                            "ref": "F1",
                             "classification": "needs_review",
                             "confidence": "high",
                             "false_positive_likelihood": "low",
@@ -144,11 +155,13 @@ def test_api_pipeline_ai_enrichment_inherits_env_and_serializes_typed_provenance
         return "Fake provider narrative."
 
     monkeypatch.setattr(config, "AI_DETERMINISTIC", True)
+    monkeypatch.setenv("AGENT_BOM_AI_CONTROL_PLANE_ENABLED", "1")
     monkeypatch.setattr("agent_bom.api.pipeline._get_store", lambda: store)
     monkeypatch.setattr("agent_bom.api.pipeline._sync_scan_agents_to_fleet", lambda _agents, tenant_id="default": None)
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [agent])
     monkeypatch.setattr("agent_bom.scanners.scan_agents_sync", lambda *args, **kwargs: [blast_radius])
     monkeypatch.setattr("agent_bom.ai_enrich._resolve_ai_provider", lambda model="ollama/fake": resolution)
+    monkeypatch.setattr("agent_bom.ai_components.provider_discovery._resolve_ai_provider", lambda model="ollama/fake": resolution)
     monkeypatch.setattr("agent_bom.ai_enrich._call_llm", fake_provider)
 
     _run_scan_sync(job)
@@ -156,7 +169,7 @@ def test_api_pipeline_ai_enrichment_inherits_env_and_serializes_typed_provenance
     assert job.status == JobStatus.DONE
     assert job.result is not None
     assert job.result["ai_enrichment_metadata"]["deterministic"] is True
-    assert any("Classify and triage" in prompt for prompt in provider_prompts), job.result
+    assert any(prompt.startswith("Triage these") for prompt in provider_prompts), job.result
     assessment = job.result["ai_finding_assessments"][0]
     assert assessment["schema_version"] == "ai.finding-assessment.v1"
     assert assessment["provenance"]["provider"] == "ollama"
@@ -223,6 +236,8 @@ def test_api_pipeline_persistence_failure_is_surfaced_not_silent_success(monkeyp
 def test_api_pipeline_no_scan_skips_vulnerability_scan_and_result_side_effects(monkeypatch):
     from agent_bom.scanners import record_coverage_warning
 
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
     store = _DummyStore()
     job = ScanJob(
         job_id="no-scan-123",
@@ -264,6 +279,8 @@ def test_api_pipeline_no_scan_skips_vulnerability_scan_and_result_side_effects(m
 
 
 def test_api_pipeline_offline_scan_never_retries_online(monkeypatch):
+    monkeypatch.setenv("AGENT_BOM_API_LOCAL_PATH_SCANS", "enabled")
+    monkeypatch.setenv("AGENT_BOM_API_HOST_DISCOVERY_TENANT", "default")
     store = _DummyStore()
     job = ScanJob(
         job_id="offline-123",
@@ -346,7 +363,7 @@ def test_api_pipeline_persists_clickhouse_analytics(monkeypatch):
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         "agent_bom.image.scan_image",
-        lambda image_ref: ([Package(name="openssl", version="3.0.16", ecosystem="deb")], "native"),
+        _scan_server_image,
     )
 
     def _fake_scan(agents, enable_enrichment=False, **kwargs):
@@ -435,7 +452,7 @@ def test_api_pipeline_persists_unified_graph_snapshot(monkeypatch):
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         "agent_bom.image.scan_image",
-        lambda image_ref: ([Package(name="openssl", version="3.0.16", ecosystem="deb")], "native"),
+        _scan_server_image,
     )
     monkeypatch.setattr("agent_bom.scanners.scan_agents_sync", lambda agents, enable_enrichment=False, **kwargs: [])
 
@@ -460,7 +477,7 @@ def test_api_pipeline_reports_enrichment_as_part_of_scanning(monkeypatch):
     monkeypatch.setattr("agent_bom.discovery.discover_all", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         "agent_bom.image.scan_image",
-        lambda image_ref: ([Package(name="openssl", version="3.0.16", ecosystem="deb")], "native"),
+        _scan_server_image,
     )
 
     def _fake_scan(agents, enable_enrichment=False, **kwargs):

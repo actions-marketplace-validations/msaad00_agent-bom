@@ -10,117 +10,25 @@ import json
 import logging
 import re
 import subprocess
-from collections import Counter, defaultdict, deque
 from pathlib import Path
+
+from packaging.utils import canonicalize_name
 
 from agent_bom.coverage import record_manifest_parse_warning
 from agent_bom.models import Package
-from agent_bom.package_utils import normalize_package_name
 from agent_bom.parsers.file_limits import read_json_limited, read_text_limited
-from agent_bom.version_utils import strip_pip_extras
+from agent_bom.parsers.python_ladder import complete_unlocked_python
+from agent_bom.parsers.python_requirements import (
+    bare_name_package,
+    clean_requirement_line,
+    requirement_line_package,
+    requirements_file_packages,
+)
+from agent_bom.parsers.python_setup import setup_declared_packages
+from agent_bom.parsers.uv_lock import parse_uv_lock as parse_uv_lock
+from agent_bom.parsers.uv_workspace import uv_lock_owner
 
 logger = logging.getLogger(__name__)
-
-# PEP 508 direct-URL git reference (``flask @ git+https://…/flask.git@<sha>``)
-# and the legacy ``git+https://…#egg=name`` form.
-_GIT_DIRECT_URL_RE = re.compile(r"^(?P<name>[a-zA-Z0-9_.-]+)\s*@\s*(?P<url>\S+)$")
-_GIT_EGG_RE = re.compile(r"[#&]egg=(?P<name>[a-zA-Z0-9_.-]+)")
-
-_GIT_REF_FLOATING_REASON = (
-    "declared as a git URL/SHA reference — a pinned git ref is not a released "
-    "version, so any reported version is resolved from the installed host "
-    "package, not the pinned ref"
-)
-
-
-#: Operators that pin an exact installed version. Everything else (``>=``,
-#: ``<``, ``~=``, ``!=`` or a ``==x.*`` wildcard) is a range/constraint and does
-#: not identify the installed version.
-_EXACT_OPERATORS = {"==", "==="}
-
-
-def _looks_like_git_requirement(url: str) -> bool:
-    lowered = url.lower()
-    return lowered.startswith(("git+", "git@", "git://")) or "git+" in lowered
-
-
-def _with_manifest_location(package: Package, path: Path, line: int) -> Package:
-    """Attach the declaration location used by machine-readable outputs."""
-    package.version_evidence.append(
-        {
-            "type": "manifest",
-            "source_file": str(path),
-            "line": line,
-        }
-    )
-    return package
-
-
-def _requirement_package(name: str, operator: str, version: str, *, is_direct: bool) -> Package:
-    """Build a Package for a ``name<op>version`` declaration line.
-
-    An exact ``==`` pin is reported as the installed version. A range/inequality
-    (``>=``/``<``/``~=``/``!=`` or a ``==x.*`` wildcard) does NOT identify an
-    installed version — the named bound is a constraint the resolved version may
-    even exclude (``<2.3`` excludes 2.3). Emitting ``pkg@<bound>`` as an exact pin
-    is a fabricated fact, so a range is recorded as a floating declaration
-    reference with lowered confidence instead. Packages come from a declaration
-    manifest (no runtime/import proof), so reachability is ``declaration_only``.
-    """
-    if operator in _EXACT_OPERATORS and "*" not in version:
-        return Package(
-            name=name,
-            version=version,
-            ecosystem="pypi",
-            purl=f"pkg:pypi/{name}@{version}",
-            is_direct=is_direct,
-            reachability_evidence="declaration_only",
-        )
-    return Package(
-        name=name,
-        version="unknown",
-        ecosystem="pypi",
-        is_direct=is_direct,
-        declared_version=f"{operator}{version}",
-        floating_reference=True,
-        floating_reference_reason=(
-            f"declared as a version constraint ({operator}{version}), not an exact "
-            "pin — the installed version is unknown and may differ from the bound"
-        ),
-        version_confidence="low",
-        reachability_evidence="declaration_only",
-    )
-
-
-def _git_reference_package(line: str, *, is_direct: bool = True) -> Package | None:
-    """Return a Package for a git-URL requirement line, or None if not one.
-
-    A git reference resolves (at scan time) to whatever the host environment has
-    installed, which is *not* an exact match to the pinned ref. Mark it
-    ``floating_reference`` with lowered confidence so downstream matching does not
-    treat the host-env coincidence as an exact pin.
-    """
-    direct = _GIT_DIRECT_URL_RE.match(line)
-    if direct and _looks_like_git_requirement(direct.group("url")):
-        name, url = direct.group("name"), direct.group("url")
-    elif _looks_like_git_requirement(line):
-        egg = _GIT_EGG_RE.search(line)
-        if not egg:
-            return None
-        name, url = egg.group("name"), line.split()[0]
-    else:
-        return None
-    return Package(
-        name=name,
-        version="unknown",
-        ecosystem="pypi",
-        is_direct=is_direct,
-        declared_version=url,
-        floating_reference=True,
-        floating_reference_reason=_GIT_REF_FLOATING_REASON,
-        version_confidence="low",
-        reachability_evidence="declaration_only",
-    )
 
 
 def parse_poetry_lock(directory: Path) -> list[Package]:
@@ -167,109 +75,6 @@ def parse_poetry_lock(directory: Path) -> list[Package]:
             ecosystem="pypi",
             path=str(lock_file),
             detail=f"poetry.lock failed to parse ({exc}); Python dependencies were not scanned",
-        )
-
-    return packages
-
-
-def parse_uv_lock(directory: Path) -> list[Package]:
-    """Parse packages from uv.lock (TOML format, uv package manager).
-
-    uv.lock uses a ``[[package]]`` array similar to poetry.lock. Direct
-    dependencies come from ``pyproject.toml``; resolved ``dependencies``
-    entries preserve the runtime parent graph so downstream reachability can
-    follow a proven lockfile edge without treating every declaration as live.
-    """
-    lock_file = directory / "uv.lock"
-    if not lock_file.exists():
-        return []
-
-    packages: list[Package] = []
-    try:
-        try:
-            import tomllib
-        except ImportError:
-            try:
-                import tomli as tomllib  # type: ignore[no-redef,no-reattr,import-not-found]
-            except ImportError:
-                import toml as tomllib  # type: ignore[no-redef,no-reattr,import-not-found,import-untyped]
-
-        data = tomllib.loads(read_text_limited(lock_file))
-        # Collect direct dep names from pyproject.toml if available
-        direct_names: set[str] = set()
-        pyproject = directory / "pyproject.toml"
-        if pyproject.exists():
-            try:
-                proj = tomllib.loads(read_text_limited(pyproject))
-                for dep_str in proj.get("project", {}).get("dependencies", []):
-                    m = re.match(r"^([a-zA-Z0-9_.-]+)", dep_str)
-                    if m:
-                        direct_names.add(normalize_package_name(m.group(1), "pypi"))
-            except (OSError, tomllib.TOMLDecodeError, KeyError) as exc:
-                logger.debug("Could not parse pyproject.toml for direct deps: %s", exc)
-
-        package_rows = [pkg for pkg in data.get("package", []) if isinstance(pkg, dict)]
-        names = [normalize_package_name(str(pkg.get("name", "")), "pypi") for pkg in package_rows]
-        name_counts = Counter(names)
-        unique_names = {name for name, count in name_counts.items() if name and count == 1}
-        children: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for pkg in package_rows:
-            parent = normalize_package_name(str(pkg.get("name", "")), "pypi")
-            if parent not in unique_names:
-                continue
-            for dependency in pkg.get("dependencies", []):
-                if isinstance(dependency, str):
-                    child = normalize_package_name(dependency, "pypi")
-                    scope = "runtime"
-                elif isinstance(dependency, dict):
-                    child = normalize_package_name(str(dependency.get("name", "")), "pypi")
-                    scope = "conditional" if dependency.get("marker") else "runtime"
-                else:
-                    continue
-                if child in unique_names:
-                    children[parent].append((child, scope))
-
-        # Select one deterministic shortest runtime introducing path for the
-        # Package model's single parent field. Ambiguous versions are omitted
-        # above rather than guessed.
-        parent_by_name: dict[str, str] = {}
-        depth_by_name: dict[str, int] = {name: 0 for name in direct_names if name in unique_names}
-        queue = deque(sorted(depth_by_name))
-        while queue:
-            parent = queue.popleft()
-            for child, scope in sorted(children.get(parent, [])):
-                if scope != "runtime" or child in depth_by_name:
-                    continue
-                parent_by_name[child] = parent
-                depth_by_name[child] = depth_by_name[parent] + 1
-                queue.append(child)
-
-        for pkg in package_rows:
-            name = pkg.get("name", "")
-            version = pkg.get("version", "unknown")
-            if not name:
-                continue
-            normalized_name = normalize_package_name(str(name), "pypi")
-            is_direct = normalized_name in direct_names if direct_names else False
-            packages.append(
-                Package(
-                    name=name,
-                    version=version,
-                    ecosystem="pypi",
-                    purl=f"pkg:pypi/{name}@{version}",
-                    is_direct=is_direct,
-                    parent_package=parent_by_name.get(normalized_name),
-                    dependency_depth=depth_by_name.get(normalized_name, 0 if is_direct else 0),
-                    dependency_scope="runtime" if is_direct or normalized_name in parent_by_name else "unknown",
-                    reachability_evidence="lockfile",
-                )
-            )
-    except Exception as exc:
-        logger.debug("Failed to parse uv.lock at %s: %s", lock_file, exc)
-        record_manifest_parse_warning(
-            ecosystem="pypi",
-            path=str(lock_file),
-            detail=f"uv.lock failed to parse ({exc}); Python dependencies were not scanned",
         )
 
     return packages
@@ -340,6 +145,34 @@ def parse_conda_environment(directory: Path) -> list[Package]:
     return packages
 
 
+def _with_independent_requirements(directory: Path, locked: list[Package]) -> list[Package]:
+    """Retain independent requirements pins, including conflicting versions.
+
+    Ranges already covered by a lock do not trigger registry guesses. Missing
+    declarations remain unknown and are reported as a coverage gap.
+    """
+    manifest = directory / "requirements.txt"
+    if not manifest.is_file():
+        return locked
+    names = {canonicalize_name(p.name) for p in locked}
+    seen = {(canonicalize_name(p.name), p.version) for p in locked}
+    for package in requirements_file_packages(manifest):
+        name = canonicalize_name(package.name)
+        if _unpinned(package):
+            if name in names:
+                continue
+            record_manifest_parse_warning(
+                ecosystem="pypi",
+                path=str(manifest),
+                detail="requirements.txt declares dependencies absent from the lockfile; installed versions are unknown",
+            )
+        key = (name, package.version)
+        if key not in seen:
+            locked.append(package)
+            seen.add(key)
+    return locked
+
+
 def parse_pip_packages(directory: Path) -> list[Package]:
     """Parse packages from requirements.txt, Pipfile.lock, pyproject.toml,
     poetry.lock, or uv.lock.
@@ -354,77 +187,21 @@ def parse_pip_packages(directory: Path) -> list[Package]:
     # Poetry (most accurate — full resolved lock)
     poetry_pkgs = parse_poetry_lock(directory)
     if poetry_pkgs:
-        return poetry_pkgs
+        return _with_independent_requirements(directory, poetry_pkgs)
 
-    # uv lock
-    uv_pkgs = parse_uv_lock(directory)
-    if uv_pkgs:
-        return uv_pkgs
+    if uv_lock_owner(directory) is not None:
+        # An existing or required lock is authoritative even when empty or
+        # damaged. Declaration fallback would invent versions from the registry.
+        return _with_independent_requirements(directory, parse_uv_lock(directory))
 
     packages = []
+    unlocked_source: Path | None = None
 
-    # Try requirements.txt
     req_file = directory / "requirements.txt"
     if req_file.exists():
-        malformed_requirements = False
-        try:
-            for line_number, raw_line in enumerate(read_text_limited(req_file).splitlines(), start=1):
-                line = raw_line.strip()
-                if not line or line.startswith("#") or line.startswith("-"):
-                    continue
-                line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
-                # Git URL/SHA reference (``flask @ git+…@<sha>``): version can't be
-                # pinned from the ref, so flag it floating rather than dropping it.
-                git_pkg = _git_reference_package(line, is_direct=True)
-                if git_pkg is not None:
-                    packages.append(_with_manifest_location(git_pkg, req_file, line_number))
-                    continue
-                # Parse name==version, name>=version, etc.
-                match = re.match(r"^([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)\s*([=<>!~]+)\s*([a-zA-Z0-9_.*+-]+)", line)
-                if match:
-                    raw_name, operator, version = match.groups()
-                    name, _ = strip_pip_extras(raw_name)
-                    packages.append(
-                        _with_manifest_location(
-                            _requirement_package(name, operator, version, is_direct=True),
-                            req_file,
-                            line_number,
-                        )
-                    )
-                else:
-                    # Just a name, no version
-                    name_match = re.fullmatch(r"([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)(?:\s*;.*)?", line)
-                    if name_match:
-                        name, _ = strip_pip_extras(name_match.group(1))
-                        packages.append(
-                            _with_manifest_location(
-                                Package(
-                                    name=name,
-                                    version="unknown",
-                                    ecosystem="pypi",
-                                    is_direct=True,
-                                    reachability_evidence="declaration_only",
-                                ),
-                                req_file,
-                                line_number,
-                            )
-                        )
-                    else:
-                        malformed_requirements = True
-        except (OSError, UnicodeDecodeError) as exc:
-            logger.debug("Failed to read requirements.txt in %s: %s", directory, exc)
-            record_manifest_parse_warning(
-                ecosystem="pypi",
-                path=str(req_file),
-                detail="requirements.txt could not be read; Python dependencies were not scanned",
-            )
-        else:
-            if malformed_requirements:
-                record_manifest_parse_warning(
-                    ecosystem="pypi",
-                    path=str(req_file),
-                    detail="requirements.txt contains malformed or truncated entries; Python dependency coverage is partial",
-                )
+        packages.extend(requirements_file_packages(req_file))
+        if any(_unpinned(pkg) for pkg in packages):
+            unlocked_source = req_file
 
     # Try Pipfile.lock
     pipfile_lock = directory / "Pipfile.lock"
@@ -471,24 +248,12 @@ def parse_pip_packages(directory: Path) -> list[Package]:
                     spec = str(raw_spec or "*")
                     deps.append(f"{raw_name}{spec}")
             for dep in deps:
-                match = re.match(r"^([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)\s*([=<>!~]+)\s*([a-zA-Z0-9_.*+-]+)", dep)
-                if match:
-                    raw_name, operator, version = match.groups()
-                    name, _ = strip_pip_extras(raw_name)
-                    packages.append(_requirement_package(name, operator, version, is_direct=True))
-                else:
-                    bare = re.match(r"^([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)", dep)
-                    if bare:
-                        name, _ = strip_pip_extras(bare.group(1))
-                        packages.append(
-                            Package(
-                                name=name,
-                                version="unknown",
-                                ecosystem="pypi",
-                                is_direct=True,
-                                reachability_evidence="declaration_only",
-                            )
-                        )
+                parsed = requirement_line_package(str(dep), is_direct=True)
+                if parsed is None:
+                    parsed = bare_name_package(str(dep), is_direct=True)
+                if isinstance(parsed, Package):
+                    packages.append(parsed)
+            unlocked_source = pyproject if packages else None
         except Exception as e:
             logger.debug(f"Failed to parse pyproject.toml at {pyproject}: {e}")
             record_manifest_parse_warning(
@@ -497,7 +262,16 @@ def parse_pip_packages(directory: Path) -> list[Package]:
                 detail=f"pyproject.toml failed to parse ({e}); Python dependencies were not scanned",
             )
 
+    if not packages:
+        packages.extend(setup_declared_packages(directory))
+        unlocked_source = next((directory / name for name in ("setup.cfg", "setup.py") if (directory / name).is_file()), None)
+    if packages and unlocked_source is not None:
+        packages = complete_unlocked_python(directory, unlocked_source, packages)
     return packages
+
+
+def _unpinned(package: Package) -> bool:
+    return package.version in ("", "unknown", "latest") or package.floating_reference
 
 
 def _parse_requirements_lines(lines: list[str], is_direct: bool = True) -> list[Package]:
@@ -513,24 +287,11 @@ def _parse_requirements_lines(lines: list[str], is_direct: bool = True) -> list[
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("-"):
             continue
-        m = re.match(r"^([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)\s*([=<>!~]+)\s*([a-zA-Z0-9_.*+-]+)", line)
-        if m:
-            raw_name, operator, req_version = m.groups()
-            req_name, _ = strip_pip_extras(raw_name)
-            packages.append(_requirement_package(req_name, operator, req_version, is_direct=is_direct))
-        else:
-            bare = re.match(r"^([a-zA-Z0-9_.-]+(?:\[[^\]]+\])?)", line)
-            if bare:
-                req_name, _ = strip_pip_extras(bare.group(1))
-                packages.append(
-                    Package(
-                        name=req_name,
-                        version="unknown",
-                        ecosystem="pypi",
-                        is_direct=is_direct,
-                        reachability_evidence="declaration_only",
-                    )
-                )
+        parsed = requirement_line_package(clean_requirement_line(line), is_direct=is_direct)
+        if parsed is None:
+            parsed = bare_name_package(line, is_direct=is_direct)
+        if isinstance(parsed, Package):
+            packages.append(parsed)
     return packages
 
 

@@ -8,6 +8,7 @@ from agent_bom.api import stores as api_stores
 from agent_bom.api.fleet_store import FleetAgent, FleetLifecycleState, InMemoryFleetStore
 from agent_bom.api.mcp_observation_store import InMemoryMCPObservationStore, MCPObservation
 from agent_bom.api.server import app
+from agent_bom.canonical_ids import canonical_id, mcp_server_graph_id_for
 from agent_bom.cli import main
 from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, TransportType
 
@@ -38,12 +39,14 @@ def test_local_agent_manifest_redacts_credential_values() -> None:
     assert payload["summary"]["agents"] == 1
     assert payload["summary"]["mcp_servers"] == 1
     assert payload["summary"]["tools"] == 1
-    assert payload["graph"]["stats"]["nodes"] == 4
-    assert payload["graph"]["stats"]["edges"] == 3
+    # API_KEY (env) and the --token flag value (embedded) are two credential slots.
+    assert payload["graph"]["stats"]["nodes"] == 5
+    assert payload["graph"]["stats"]["edges"] == 4
     assert payload["visibility"]["unowned_agents"] == 1
     assert payload["blueprint_drift"]["status"] == "aligned"
-    assert payload["mcp_servers"][0]["credential_refs"] == [{"name": "API_KEY", "kind": "env"}]
+    assert payload["mcp_servers"][0]["credential_refs"] == [{"name": "API_KEY", "kind": "env"}, {"name": "--token", "kind": "embedded"}]
     assert "sk-secret-value" not in rendered
+    assert "sk-hidden" not in rendered
     assert "SAFE_FLAG" not in rendered
 
 
@@ -81,6 +84,7 @@ def test_agent_bom_manifest_api_is_tenant_scoped_and_redacted() -> None:
             server_stable_id="srv-1",
             server_name="filesystem",
             agent_name="prod-agent",
+            agent_id="agent-1",
             transport="stdio",
             command="npx",
             args=["-y", "server", "--token", "sk-hidden"],
@@ -169,10 +173,10 @@ def test_local_manifest_dedups_and_unions_duplicate_rows() -> None:
         args=["@modelcontextprotocol/server-filesystem", "/workspace"],
         config_path="/cfg/a.json",
         tools=[MCPTool(name="read_file", description="Read")],
-        env={"A_TOKEN": "sk-a"},
+        env={"A_TOKEN": "sk-a", "B_TOKEN": "sk-b"},
         discovery_sources=["config:/cfg/a.json"],
     )
-    # Same identity (same command+args) so it mints the SAME server id, but carries
+    # Same launch including environment, with complementary observed tools, carries
     # complementary detail discovered from another source.
     duplicate = MCPServer(
         name="filesystem",
@@ -180,7 +184,7 @@ def test_local_manifest_dedups_and_unions_duplicate_rows() -> None:
         args=["@modelcontextprotocol/server-filesystem", "/workspace"],
         config_path="/cfg/b.json",
         tools=[MCPTool(name="write_file", description="Write")],
-        env={"B_TOKEN": "sk-b"},
+        env={"A_TOKEN": "sk-a", "B_TOKEN": "sk-b"},
         discovery_sources=["process:pid:42"],
     )
     assert shared.stable_id == duplicate.stable_id
@@ -208,5 +212,33 @@ def test_local_manifest_dedups_and_unions_duplicate_rows() -> None:
     assert set(server_row["discovery"]["sources"]) == {"config:/cfg/a.json", "process:pid:42"}
 
     # The single deduped server id is the one referenced by the agent.
-    assert server_row["id"] == shared.stable_id
-    assert shared.stable_id in payload["agents"][0]["mcp_server_ids"]
+    assert server_row["id"] == canonical_id("mcp_server_occurrence", mcp_server_graph_id_for(shared, agent))
+    assert server_row["id"] in payload["agents"][0]["mcp_server_ids"]
+
+
+def _observation(observation_id: str, *, transport: str, updated_at: str) -> MCPObservation:
+    return MCPObservation(
+        tenant_id="default",
+        observation_id=observation_id,
+        server_stable_id="srv-fs",
+        server_name="filesystem",
+        transport=transport,
+        updated_at=updated_at,
+    )
+
+
+def test_manifest_never_reports_a_blank_transport() -> None:
+    """An endpoint sync that omits the transport is ``unknown``, not an empty cell."""
+    manifest = build_control_plane_agent_manifest(
+        [], [_observation("obs-1", transport="", updated_at="2026-10-01T00:00:00Z")], tenant_id="default"
+    )
+    assert [server["transport"] for server in manifest["mcp_servers"]] == ["unknown"]
+
+
+def test_manifest_keeps_a_known_transport_over_a_later_sync_without_one() -> None:
+    observations = [
+        _observation("obs-old", transport="stdio", updated_at="2026-10-01T00:00:00Z"),
+        _observation("obs-new", transport="", updated_at="2026-10-02T00:00:00Z"),
+    ]
+    manifest = build_control_plane_agent_manifest([], observations, tenant_id="default")
+    assert [server["transport"] for server in manifest["mcp_servers"]] == ["stdio"]

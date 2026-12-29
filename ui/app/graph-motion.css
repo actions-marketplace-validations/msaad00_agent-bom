@@ -1,0 +1,45 @@
+/* The one-time entry-to-target trace on a selected attack path. It draws each hop
+   once and fades; it never loops. Reduced motion renders no trace at all. */
+@keyframes attack-path-trace {
+  0% { stroke-dashoffset: 1; opacity: 0.9; }
+  75% { stroke-dashoffset: 0; opacity: 0.9; }
+  100% { stroke-dashoffset: 0; opacity: 0; }
+}
+.attack-path-trace {
+  fill: none;
+  pointer-events: none;
+  stroke: var(--graph-edge-exposure);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: attack-path-trace linear 1 both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .attack-path-trace { display: none; }
+}
+
+/* Lineage canvas focus mode: hovering or pinning a node dims the nodes it does
+   not touch and outlines the focused glyph. */
+.node-critical-pulse .graph-entity-glyph,
+.node-critical-pulse > div:not([data-graph-entity]) {
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.28);
+}
+.lineage-node-dim {
+  opacity: 0.15;
+  transition: opacity 0.2s ease;
+}
+.lineage-node-focus {
+  z-index: 5;
+}
+.lineage-node-focus .graph-entity-glyph,
+.lineage-node-focus > div:not([data-graph-entity]) {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.cluster-pill-pulse {
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.32);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cluster-pill-pulse { box-shadow: 0 0 8px rgba(56, 189, 248, 0.45); }
+}

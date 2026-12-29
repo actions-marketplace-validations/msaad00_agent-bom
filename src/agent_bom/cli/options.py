@@ -6,6 +6,9 @@ groups live in smaller helper modules by concern.
 
 from __future__ import annotations
 
+from agent_bom.cli.options_analysis import analysis_scope_options
+from agent_bom.cli.options_image import image_supply_chain_option_group
+from agent_bom.cli.options_serving import serving_options
 from agent_bom.cli.options_sources import (
     enrichment_options,
     input_options,
@@ -36,6 +39,7 @@ from agent_bom.cli.options_surfaces import (
 _ALL_GROUPS = [
     input_options,
     output_options,
+    analysis_scope_options,
     scan_control_options,
     enrichment_options,
     vex_options,
@@ -43,8 +47,10 @@ _ALL_GROUPS = [
     discovery_options,
     runtime_options,
     kubernetes_options,
+    image_supply_chain_option_group,
     cloud_options,
     ml_platform_options,
+    serving_options,
     iac_sast_options,
     compliance_options,
     ai_remediation_options,

@@ -5,101 +5,225 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
+import uuid
+from collections.abc import Awaitable
 from typing import Any
 
-from agent_bom.graph.completeness import graph_completeness
-from agent_bom.graph.severity import severity_rank
-from agent_bom.mcp_errors import CODE_INTERNAL_UNEXPECTED, CODE_VALIDATION_INVALID_ARGUMENT, mcp_error_json
+from agent_bom.api import audit_log, graph_scan_ids
+from agent_bom.config import MCP_MAX_RESPONSE_CHARS
+from agent_bom.graph.edge_lookup import _EdgeLookup
+from agent_bom.graph.exposure import _exposure_path_for_attack_path, _exposure_ref_for_node, _exposure_relationships_for_path
+from agent_bom.mcp_errors import (
+    CODE_INTERNAL_UNEXPECTED,
+    CODE_NOT_FOUND_RESOURCE,
+    CODE_UPSTREAM_UNAVAILABLE,
+    CODE_VALIDATION_INVALID_ARGUMENT,
+    CODE_VALIDATION_MISSING_REQUIRED,
+    mcp_error_json,
+)
 from agent_bom.mcp_tenant import resolve_mcp_tool_tenant_id
+from agent_bom.mcp_tools import deploy_gate as _deploy_gate
+from agent_bom.mcp_tools import exposure_queue as _exposure_queue
+from agent_bom.mcp_tools.estate_refusal import retryable_estate_refusal
+from agent_bom.mcp_tools.result_store import ResultStore
+from agent_bom.mcp_tools.scan_response import PAGE_MAX_CHARS, SCAN_RESULTS, path_summary_page, section_page
+from agent_bom.mcp_tools.session_result import (
+    SESSION_SOURCE,
+    SessionResultError,
+    load_session_report_async,
+    session_deploy_decision,
+)
+from agent_bom.mcp_tools.storage import default_graph_store
+
+__all__ = [
+    "_node_ref",
+    "_relationship_refs",
+    "deploy_decision_for_tenant",
+    "deploy_decision_impl",
+    "exposure_paths_for_tenant",
+    "exposure_paths_impl",
+    "graph_correlate_impl",
+    "graph_correlation_status_impl",
+    "guarded_graph_read",
+    "logger",
+]
 
 logger = logging.getLogger(__name__)
 
-
-def _node_role(node: Any) -> str:
-    entity_type = getattr(node, "entity_type", "")
-    value = entity_type.value if hasattr(entity_type, "value") else str(entity_type)
-    return value or "unknown"
-
-
-def _node_ref(node_id: str, nodes_by_id: dict[str, Any]) -> dict[str, Any]:
-    node = nodes_by_id.get(node_id)
-    if node is None:
-        return {"id": node_id, "label": node_id, "role": "unknown"}
-    return {
-        "id": node.id,
-        "label": node.label,
-        "role": _node_role(node),
-        "severity": getattr(node, "severity", ""),
-        "riskScore": float(getattr(node, "risk_score", 0.0) or 0.0),
-    }
+_STORAGE_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (OSError, sqlite3.OperationalError)
+try:
+    from psycopg import OperationalError as _PostgresOperationalError
+except ImportError:
+    pass  # Postgres is an optional deployment extra.
+else:
+    _STORAGE_UNAVAILABLE_ERRORS += (_PostgresOperationalError,)
 
 
-def _relationship_refs(path: Any, edges: list[Any]) -> list[dict[str, Any]]:
-    edge_ids = set(getattr(path, "edges", []) or [])
-    hop_pairs = set(zip(getattr(path, "hops", [])[:-1], getattr(path, "hops", [])[1:]))
-    refs: list[dict[str, Any]] = []
-    for edge in edges:
-        edge_id = str(getattr(edge, "id", ""))
-        source = str(getattr(edge, "source", ""))
-        target = str(getattr(edge, "target", ""))
-        if edge_id not in edge_ids and (source, target) not in hop_pairs:
-            continue
-        relationship = getattr(edge, "relationship", "")
-        relationship_value = relationship.value if hasattr(relationship, "value") else str(relationship)
-        refs.append(
-            {
-                "id": edge_id,
-                "source": source,
-                "target": target,
-                "relationship": relationship_value,
-                "confidence": float(getattr(edge, "confidence", 1.0) or 0.0),
-            }
+def _graph_read_error(exc: Exception) -> str:
+    refusal = retryable_estate_refusal(exc)
+    if refusal is not None:
+        return refusal
+    if isinstance(exc, _STORAGE_UNAVAILABLE_ERRORS):
+        return mcp_error_json(CODE_UPSTREAM_UNAVAILABLE, "Graph storage is temporarily unavailable; retry the request.")
+    logger.error("MCP graph tool error; internal details withheld")
+    return mcp_error_json(CODE_INTERNAL_UNEXPECTED, "An internal error has occurred.")
+
+
+async def guarded_graph_read(call: Awaitable[str]) -> str:
+    """The graph tools' one error boundary: storage outages retry, anything else is withheld."""
+    try:
+        return await call
+    except Exception as exc:
+        return _graph_read_error(exc)
+
+
+async def graph_correlate_impl(
+    *,
+    name: str,
+    scan_ids: list[str],
+    max_age_hours: int,
+    idempotency_key: str,
+    reason: str,
+    allow_stale: bool = False,
+    tenant_id: str = "default",
+    _service=None,
+    _truncate_response=None,
+    _authenticated_actor: str = "",
+    **_audit: str,
+) -> str:
+    """Create a tenant-scoped immutable graph correlation."""
+    from agent_bom.graph.correlation_service import CorrelationRequest, CorrelationServiceError, get_graph_correlation_service
+
+    if not name.strip():
+        return mcp_error_json(CODE_VALIDATION_MISSING_REQUIRED, "name is required", details={"argument": "name"})
+    if not idempotency_key.strip():
+        return mcp_error_json(
+            CODE_VALIDATION_MISSING_REQUIRED,
+            "idempotency_key is required",
+            details={"argument": "idempotency_key"},
         )
-    return refs
+    if len(reason.strip()) < 8:
+        return mcp_error_json(
+            CODE_VALIDATION_INVALID_ARGUMENT,
+            "reason must be at least 8 characters",
+            details={"argument": "reason"},
+        )
+    if not 2 <= len(scan_ids) <= 32 or len(set(scan_ids)) != len(scan_ids) or any(not item.strip() for item in scan_ids):
+        return mcp_error_json(
+            CODE_VALIDATION_INVALID_ARGUMENT,
+            "scan_ids must contain between 2 and 32 distinct non-empty snapshot ids",
+            details={"argument": "scan_ids"},
+        )
+    if not 1 <= max_age_hours <= 8760:
+        return mcp_error_json(
+            CODE_VALIDATION_INVALID_ARGUMENT,
+            "max_age_hours must be between 1 and 8760",
+            details={"argument": "max_age_hours", "value": max_age_hours},
+        )
+    tenant_id = resolve_mcp_tool_tenant_id(tenant_id)
+    try:
+        if _service is None:
+            _get_graph_store = default_graph_store
+
+            _service = await get_graph_correlation_service(_get_graph_store(), tenant_id)
+        run = await _service.submit(
+            CorrelationRequest(
+                correlation_id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                name=name.strip(),
+                scan_ids=tuple(scan_ids),
+                max_age_hours=max_age_hours,
+                allow_stale=allow_stale,
+            )
+        )
+        audit_log.log_action(
+            "graph.correlation.create",
+            actor=(_authenticated_actor or "mcp-operator").strip(),
+            resource=f"graph/correlation/{run.correlation_id}",
+            tenant_id=tenant_id,
+            source_count=len(run.input_manifest),
+            max_age_hours=run.max_age_hours,
+            allow_stale=run.allow_stale,
+            reason_provided=True,
+        )
+        encoded = json.dumps(run.to_dict(), separators=(",", ":"), default=str)
+        return _truncate_response(encoded) if _truncate_response is not None else encoded
+    except CorrelationServiceError as exc:
+        code = CODE_NOT_FOUND_RESOURCE if exc.code == "input_snapshot_not_found" else CODE_VALIDATION_INVALID_ARGUMENT
+        return mcp_error_json(code, exc.code)
+    except ValueError:
+        return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, "idempotency_key_conflict")
+    except Exception:
+        logger.error("MCP graph correlation creation failed; internal details withheld")
+        return mcp_error_json(CODE_INTERNAL_UNEXPECTED, "An internal error has occurred.")
 
 
-def _severity_for_path(path: Any, nodes_by_id: dict[str, Any]) -> str:
-    severity = ""
-    for hop in getattr(path, "hops", []) or []:
-        node = nodes_by_id.get(hop)
-        candidate = str(getattr(node, "severity", "") or "").lower() if node is not None else ""
-        if severity_rank(candidate) > severity_rank(severity):
-            severity = candidate
-    if severity:
-        return severity
-    risk = float(getattr(path, "composite_risk", 0.0) or 0.0)
-    if risk >= 90 or risk >= 9:
-        return "critical"
-    if risk >= 70 or risk >= 7:
-        return "high"
-    if risk >= 40 or risk >= 4:
-        return "medium"
-    return "none"
+async def graph_correlation_status_impl(
+    correlation_id: str,
+    *,
+    tenant_id: str = "default",
+    _get_graph_store=None,
+    _truncate_response=None,
+) -> str:
+    """Read one tenant-scoped graph correlation run."""
+
+    if not correlation_id.strip():
+        return mcp_error_json(
+            CODE_VALIDATION_MISSING_REQUIRED,
+            "correlation_id is required",
+            details={"argument": "correlation_id"},
+        )
+    tenant_id = resolve_mcp_tool_tenant_id(tenant_id)
+    try:
+        if _get_graph_store is None:
+            _get_graph_store = default_graph_store
+        run = await asyncio.to_thread(
+            _get_graph_store().get_correlation_run,
+            tenant_id=tenant_id,
+            correlation_id=correlation_id,
+        )
+        if run is None:
+            return mcp_error_json(CODE_NOT_FOUND_RESOURCE, "correlation_not_found")
+        audit_log.log_action(
+            "graph.correlation.read",
+            actor="mcp-reader",
+            resource=f"graph/correlation/{correlation_id}",
+            tenant_id=tenant_id,
+            status=run.status.value,
+        )
+        encoded = json.dumps(run.to_dict(), separators=(",", ":"), default=str)
+        return _truncate_response(encoded) if _truncate_response is not None else encoded
+    except Exception:
+        logger.error("MCP graph correlation status failed; internal details withheld")
+        return mcp_error_json(CODE_INTERNAL_UNEXPECTED, "An internal error has occurred.")
 
 
-def _exposure_path_payload(path: Any, *, nodes_by_id: dict[str, Any], edges: list[Any], rank: int, scan_id: str) -> dict[str, Any]:
-    hops = [_node_ref(hop, nodes_by_id) for hop in getattr(path, "hops", []) or []]
-    source = _node_ref(str(getattr(path, "source", "") or ""), nodes_by_id) if getattr(path, "source", "") else (hops[0] if hops else {})
-    target = _node_ref(str(getattr(path, "target", "") or ""), nodes_by_id) if getattr(path, "target", "") else (hops[-1] if hops else {})
-    relationships = _relationship_refs(path, edges)
-    return {
-        "id": f"{source.get('id', '')}::{target.get('id', '')}::{'->'.join(getattr(path, 'hops', []) or [])}",
-        "rank": rank,
-        "label": getattr(path, "summary", "") or "Exposure path",
-        "summary": getattr(path, "summary", ""),
-        "riskScore": float(getattr(path, "composite_risk", 0.0) or 0.0),
-        "severity": _severity_for_path(path, nodes_by_id),
-        "source": source,
-        "target": target,
-        "hops": hops,
-        "relationships": relationships,
-        "nodeIds": list(getattr(path, "hops", []) or []),
-        "edgeIds": [relationship["id"] for relationship in relationships if relationship.get("id")],
-        "findings": list(getattr(path, "vuln_ids", []) or []),
-        "reachableTools": list(getattr(path, "tool_exposure", []) or []),
-        "exposedCredentials": list(getattr(path, "credential_exposure", []) or []),
-        "provenance": {"source": "mcp_exposure_paths", "scanId": scan_id},
-    }
+# Retain private compatibility helpers while keeping the projection canonical.
+_node_ref = _exposure_ref_for_node
+_relationship_refs = _exposure_relationships_for_path
+
+
+def _exposure_path_payload(
+    path: Any,
+    *,
+    nodes_by_id: dict[str, Any],
+    edges: list[Any],
+    rank: int,
+    scan_id: str,
+    edge_lookup: _EdgeLookup | None = None,
+) -> dict[str, Any]:
+    payload = _exposure_path_for_attack_path(
+        path,
+        nodes_by_id=nodes_by_id,
+        edges=edges,
+        rank=rank,
+        scan_id=scan_id,
+        edge_lookup=edge_lookup,
+    )
+    payload["provenance"] = {"source": "mcp_exposure_paths", "scanId": scan_id}
+    return payload
 
 
 def _candidate_matches_path(candidate: str, path: dict[str, Any]) -> bool:
@@ -118,186 +242,254 @@ def _candidate_matches_path(candidate: str, path: dict[str, Any]) -> bool:
     for endpoint in ("source", "target"):
         value = path.get(endpoint)
         if isinstance(value, dict):
-            haystack.extend(str(value.get(key, "")) for key in ("id", "label", "role"))
+            haystack.extend(str(value.get(key, "")) for key in ("id", "label", "role", "entityType"))
     for hop in path.get("hops", []):
         if isinstance(hop, dict):
-            haystack.extend(str(hop.get(key, "")) for key in ("id", "label", "role"))
+            haystack.extend(str(hop.get(key, "")) for key in ("id", "label", "role", "entityType"))
     return any(needle in value.lower() for value in haystack)
 
 
-def _decision_for_risk(risk: float, *, warn_risk: float, block_risk: float) -> str:
-    if risk >= block_risk:
-        return "block"
-    if risk >= warn_risk:
-        return "warn"
-    return "allow"
+async def _resolve_exposure_snapshot(tenant_id: str, scan_id: str | None) -> tuple[str | None, str | None]:
+    if not scan_id:
+        return scan_id, None
+    try:
+        return await asyncio.to_thread(graph_scan_ids.resolve_graph_scan_id, tenant_id, scan_id), None
+    except _STORAGE_UNAVAILABLE_ERRORS as exc:
+        return None, _graph_read_error(exc)
 
 
-def _empty_exposure_paths_message(*, total: int, min_risk: float) -> str | None:
-    if total == 0:
-        return (
-            "0 paths means no agent-to-vulnerability ExposurePath currently reaches a credential exposure or reachable tool in this scan."
+_SESSION_PATH_FILTERS = (
+    "min_risk",
+    "min_severity",
+    "kev",
+    "has_credential",
+    "source_type",
+    "target_id",
+    "finding_id",
+    "credential_id",
+    "node_id",
+    "cursor",
+)
+
+
+def _session_exposure_paths(session: tuple[str, dict[str, Any]], *, limit: int, view: str, truncate) -> str:
+    """Bound default replies and keep the full evidence addressable via scan."""
+    found_id, report = session
+    if "exposure_paths" not in report:
+        return mcp_error_json(CODE_NOT_FOUND_RESOURCE, "This result has no exposure path evidence.")
+    if view == "summary":
+        page = path_summary_page(report, limit)
+    else:
+        page = section_page(
+            report,
+            result_id=found_id,
+            section="exposure_paths",
+            offset=0,
+            limit=limit,
+            max_chars=min(PAGE_MAX_CHARS, MCP_MAX_RESPONSE_CHARS),
         )
-    if min_risk > 0:
-        return f"0 paths matched min_risk={min_risk}; lower min_risk to inspect lower-risk ExposurePaths."
-    return "0 paths matched the current filters."
+    payload = {
+        "schema_version": "v1",
+        "tool": "exposure_paths",
+        "evidence_scope": SESSION_SOURCE,
+        "result_id": found_id,
+        "scan_id": report.get("scan_id"),
+        "view": view,
+        **page,
+        "provenance": {"source": "mcp_exposure_paths", "basis": SESSION_SOURCE},
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), default=str)
+    return truncate(encoded) if truncate is not None else encoded
 
 
 async def exposure_paths_impl(
     *,
     tenant_id: str = "default",
-    scan_id: str | None = None,
-    limit: int = 5,
-    min_risk: float = 0.0,
+    view: str = "summary",
+    result_id: str | None = None,
     _get_graph_store=None,
     _truncate_response=None,
+    _result_owner: str = "local",
+    _result_store: ResultStore | None = None,
+    **query: Any,
 ) -> str:
-    """Return ranked ExposurePath JSON for headless agent consumers."""
-    if limit < 1 or limit > 100:
-        return mcp_error_json(
-            CODE_VALIDATION_INVALID_ARGUMENT,
-            "limit must be between 1 and 100",
-            details={"argument": "limit", "value": limit},
-        )
-    if min_risk < 0 or min_risk > 100:
-        return mcp_error_json(
-            CODE_VALIDATION_INVALID_ARGUMENT,
-            "min_risk must be between 0 and 100",
-            details={"argument": "min_risk", "value": min_risk},
-        )
-    tenant_id = resolve_mcp_tool_tenant_id(tenant_id)
+    """MCP entrypoint: resolve the tool tenant, default to the compact summary view.
 
+    With ``result_id`` the paths come from that session scan result instead of
+    the persisted estate graph.
+    """
+    tenant = resolve_mcp_tool_tenant_id(tenant_id)
+    used = sorted(key for key in _SESSION_PATH_FILTERS if query.get(key) not in (None, "") and (key != "min_risk" or query[key] != 0))
+    scan_id = (query.get("scan_id") or "").strip()
+    wanted = (result_id or "").strip()
+    session = None
     try:
-        if _get_graph_store is None:
-            from agent_bom.api.stores import _get_graph_store as _default_get_graph_store
+        if wanted or (not used and not scan_id):
+            session = await load_session_report_async(owner=_result_owner, result_id=wanted, store=_result_store)
+        elif scan_id and not used and not scan_id.startswith("current-estate:"):
+            store = _result_store if _result_store is not None else SCAN_RESULTS
+            found = await asyncio.to_thread(store.for_scan, _result_owner, scan_id)
+            if found:
+                session = (found[0], found[1]["report"])
+    except SessionResultError as exc:
+        return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, exc, details={"argument": "result_id"})
+    except _STORAGE_UNAVAILABLE_ERRORS as exc:
+        return _graph_read_error(exc)
+    if session is not None:
+        if scan_id and scan_id != session[1].get("scan_id"):
+            return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, "scan_id does not match the selected result_id.")
+        if used:
+            return mcp_error_json(
+                CODE_VALIDATION_INVALID_ARGUMENT,
+                "Filters apply only to the persisted estate graph.",
+                details={"argument": "result_id", "unsupported_with_result_id": used},
+            )
+        limit = int(query.get("limit", 5))
+        invalid = _exposure_queue.validate_request(limit, 100, _exposure_queue.PathQuery(), view)
+        if invalid:
+            return invalid
+        return _session_exposure_paths(session, limit=limit, view=view, truncate=_truncate_response)
+    return await exposure_paths_for_tenant(
+        tenant_id=tenant,
+        view=view,
+        _get_graph_store=_get_graph_store,
+        _truncate_response=_truncate_response,
+        **query,
+    )
 
-            _get_graph_store = _default_get_graph_store
 
-        store = _get_graph_store()
-        effective_scan_id, created_at, paths, total = await asyncio.to_thread(
-            store.attack_paths,
+async def exposure_paths_for_tenant(*, tenant_id: str, _get_graph_store=None, _truncate_response=None, **query: Any) -> str:
+    """Return ranked ExposurePath JSON for an already-authenticated tenant.
+
+    Callers must pass a tenant established by their own authentication (the
+    REST request principal); MCP tools go through ``exposure_paths_impl``.
+    """
+    return await guarded_graph_read(
+        _exposure_queue.exposure_paths_for_tenant(
             tenant_id=tenant_id,
-            scan_id=scan_id or "",
-            offset=0,
-            limit=min(max(limit * 3, limit), 1000),
+            _get_graph_store=_get_graph_store or default_graph_store,
+            _resolve_scan=_resolve_exposure_snapshot,
+            _truncate_response=_truncate_response,
+            **query,
         )
-        ranked_paths = [path for path in paths if float(getattr(path, "composite_risk", 0.0) or 0.0) >= min_risk][:limit]
-        hop_ids = {hop for path in ranked_paths for hop in (getattr(path, "hops", []) or [])}
-        nodes = await asyncio.to_thread(store.nodes_by_ids, tenant_id=tenant_id, scan_id=effective_scan_id, node_ids=hop_ids)
-        edges = await asyncio.to_thread(store.edges_for_node_ids, tenant_id=tenant_id, scan_id=effective_scan_id, node_ids=hop_ids)
-        stats = await asyncio.to_thread(store.snapshot_stats, tenant_id=tenant_id, scan_id=effective_scan_id)
-        nodes_by_id = {node.id: node for node in nodes}
-        payload = {
-            "schema_version": "v1",
-            "tool": "exposure_paths",
-            "tenant_id": tenant_id,
-            "scan_id": effective_scan_id,
-            "created_at": created_at,
-            "count": len(ranked_paths),
-            "total": total,
-            "filters": {"limit": limit, "min_risk": min_risk},
-            "paths": [
-                _exposure_path_payload(path, nodes_by_id=nodes_by_id, edges=edges, rank=index + 1, scan_id=effective_scan_id)
-                for index, path in enumerate(ranked_paths)
-            ],
-            "nodes": [node.to_dict() for node in nodes],
-            "edges": [edge.to_dict() for edge in edges],
-            "stats": stats,
-            "completeness": graph_completeness(
-                returned=len(ranked_paths),
-                total=total,
-                truncated=len(ranked_paths) < total,
-                reason="path_limit_or_filter" if len(ranked_paths) < total else "",
-            ),
-        }
-        if not ranked_paths:
-            payload["message"] = _empty_exposure_paths_message(total=total, min_risk=min_risk)
-        encoded = json.dumps(payload, indent=2, default=str)
-        return _truncate_response(encoded) if _truncate_response is not None else encoded
-    except Exception:
-        logger.exception("MCP graph tool error")
-        return mcp_error_json(CODE_INTERNAL_UNEXPECTED, "An internal error has occurred.")
+    )
 
 
 async def deploy_decision_impl(
     *,
     candidate: str,
     tenant_id: str = "default",
-    scan_id: str | None = None,
-    limit: int = 5,
-    warn_risk: float = 40.0,
-    block_risk: float = 80.0,
+    result_id: str | None = None,
     _get_graph_store=None,
     _truncate_response=None,
+    _result_owner: str = "local",
+    _result_store: ResultStore | None = None,
+    **options: Any,
 ) -> str:
-    """Return an allow/warn/block deployment decision from ExposurePath risk."""
-    candidate_value = candidate.strip()
-    if not candidate_value:
-        return mcp_error_json(
-            CODE_VALIDATION_INVALID_ARGUMENT,
-            "candidate must not be empty",
-            details={"argument": "candidate"},
-        )
-    if limit < 1 or limit > 25:
-        return mcp_error_json(
-            CODE_VALIDATION_INVALID_ARGUMENT,
-            "limit must be between 1 and 25",
-            details={"argument": "limit", "value": limit},
-        )
-    if warn_risk < 0 or warn_risk > 100 or block_risk < 0 or block_risk > 100 or warn_risk > block_risk:
-        return mcp_error_json(
-            CODE_VALIDATION_INVALID_ARGUMENT,
-            "warn_risk and block_risk must be ordered thresholds between 0 and 100",
-            details={"warn_risk": warn_risk, "block_risk": block_risk},
-        )
-    tenant_id = resolve_mcp_tool_tenant_id(tenant_id)
+    """Gate the candidate against the session's scan result first, then the persisted estate.
 
-    response = await exposure_paths_impl(
-        tenant_id=tenant_id,
-        scan_id=scan_id,
-        limit=100,
-        min_risk=0.0,
+    An explicit ``result_id`` is authoritative. Otherwise the caller's newest scan
+    result is searched; when it names the candidate the verdict comes from it,
+    and when it does not the persisted graph decides and the answer says that
+    the session result was searched too.
+    """
+    tenant = resolve_mcp_tool_tenant_id(tenant_id)
+    session_id: str | None = None
+    if not options.get("scan_id"):
+        try:
+            session = await load_session_report_async(owner=_result_owner, result_id=result_id, store=_result_store)
+        except SessionResultError as exc:
+            return mcp_error_json(CODE_VALIDATION_INVALID_ARGUMENT, exc, details={"argument": "result_id"})
+        if session is not None:
+            session_id, report = session
+            verdict = session_deploy_decision(
+                report,
+                session_id,
+                candidate=candidate,
+                tenant_id=tenant,
+                limit=int(options.get("limit") or 5),
+                warn_risk=float(options.get("warn_risk", 40.0)),
+                block_risk=float(options.get("block_risk", 80.0)),
+                view=str(options.get("view") or "summary"),
+            )
+            if verdict is None and result_id:
+                verdict = _session_not_found(report, session_id, candidate=candidate, tenant_id=tenant, options=options)
+            if verdict is not None:
+                encoded = json.dumps(verdict, separators=(",", ":"), default=str)
+                return _truncate_response(encoded) if _truncate_response is not None else encoded
+    answer = await deploy_decision_for_tenant(
+        candidate=candidate,
+        tenant_id=tenant,
         _get_graph_store=_get_graph_store,
-        _truncate_response=lambda value: value,
+        _truncate_response=None,
+        **options,
     )
-    payload = json.loads(response)
-    if "error" in payload:
-        return json.dumps(payload, indent=2)
+    if session_id:
+        answer = _note_session_searched(answer, session_id)
+    return _truncate_response(answer) if _truncate_response is not None else answer
 
-    matched_paths = [path for path in payload.get("paths", []) if _candidate_matches_path(candidate_value, path)]
-    matched_paths = matched_paths[:limit]
-    max_risk = max((float(path.get("riskScore", 0.0) or 0.0) for path in matched_paths), default=None)
-    decision = _decision_for_risk(max_risk, warn_risk=warn_risk, block_risk=block_risk) if max_risk is not None else "warn"
-    reasons: list[str] = []
-    if matched_paths:
-        top = matched_paths[0]
-        reasons.append(f"Top matched exposure path risk is {top.get('riskScore', 0)} for {top.get('label') or top.get('id')}.")
-        findings = sorted({str(finding) for path in matched_paths for finding in path.get("findings", []) if finding})
-        if findings:
-            reasons.append(f"Matched findings: {', '.join(findings[:5])}.")
-    else:
-        reasons.append("No matching exposure path evidence was found for the candidate; this is not an approval to deploy.")
 
-    encoded = json.dumps(
-        {
-            "schema_version": "v1",
-            "tool": "should_i_deploy",
-            "tenant_id": tenant_id,
-            "scan_id": payload.get("scan_id", scan_id or ""),
-            "candidate": {"value": candidate_value},
-            "decision": decision,
-            "maxRisk": max_risk,
-            "evidenceStatus": "evaluated" if matched_paths else "not_evaluated",
-            "thresholds": {"warnRisk": warn_risk, "blockRisk": block_risk},
-            "reasons": reasons,
-            "matchedPathCount": len(matched_paths),
-            "matchedPaths": matched_paths,
-            "provenance": {
-                "source": "mcp_should_i_deploy",
-                "basis": "exposure_paths" if matched_paths else "no_matching_exposure_path_evidence",
-            },
-        },
-        indent=2,
-        default=str,
+def _session_not_found(
+    report: dict[str, Any], result_id: str, *, candidate: str, tenant_id: str, options: dict[str, Any]
+) -> dict[str, Any]:
+    """``not_found`` against the named scan result: the candidate was searched, not approved."""
+    paths = report.get("exposure_paths")
+    count = len(paths.get("paths") or []) if isinstance(paths, dict) else len(paths or []) if isinstance(paths, list) else 0
+    return {
+        "schema_version": "v1",
+        "tool": "should_i_deploy",
+        "tenant_id": tenant_id,
+        "scan_id": report.get("scan_id"),
+        "result_id": result_id,
+        "evidence_scope": SESSION_SOURCE,
+        "candidate": {"value": candidate.strip()},
+        "decision": "not_found",
+        "maxRisk": None,
+        "evidenceStatus": "not_evaluated",
+        "thresholds": {"warnRisk": float(options.get("warn_risk", 40.0)), "blockRisk": float(options.get("block_risk", 80.0))},
+        "reasons": [
+            f"No exposure path or finding in scan result {result_id} names the candidate exactly "
+            "(package name, name@version, CVE, server or agent name); it was not evaluated and this is not an approval to deploy."
+        ],
+        "searchedPaths": count,
+        "matchingTotal": 0,
+        "total": count,
+        "searchComplete": True,
+        "matchedPathCount": 0,
+        "returnedPathCount": 0,
+        "view": str(options.get("view") or "summary"),
+        "matchedPaths": [],
+        "provenance": {"source": "mcp_should_i_deploy", "basis": "no_matching_exposure_path_evidence", "pathSource": SESSION_SOURCE},
+    }
+
+
+def _note_session_searched(answer: str, result_id: str) -> str:
+    """Record on a persisted-graph verdict that the session scan result was searched first."""
+    try:
+        payload = json.loads(answer)
+    except ValueError:
+        return answer
+    if not isinstance(payload, dict) or "decision" not in payload:
+        return answer
+    payload["sessionResultSearched"] = result_id
+    if payload.get("decision") == "not_found":
+        reasons = payload.get("reasons")
+        if isinstance(reasons, list):
+            reasons.append(f"The session scan result {result_id} does not name the candidate either.")
+    return json.dumps(payload, separators=(",", ":"), default=str)
+
+
+async def deploy_decision_for_tenant(
+    *, candidate: str, tenant_id: str, _get_graph_store=None, _truncate_response=None, **options: Any
+) -> str:
+    """Deploy gate over every stored path of the tenant's pinned snapshot."""
+    return await guarded_graph_read(
+        _deploy_gate.deploy_decision_for_tenant(
+            candidate=candidate,
+            tenant_id=tenant_id,
+            _get_graph_store=_get_graph_store or default_graph_store,
+            _resolve_scan=_resolve_exposure_snapshot,
+            _truncate_response=_truncate_response,
+            **options,
+        )
     )
-    return _truncate_response(encoded) if _truncate_response is not None else encoded

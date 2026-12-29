@@ -1,64 +1,60 @@
 "use client";
+import { FindingStatusSelect, parseFindingStatus, type FindingStatusFilter } from "@/components/finding-lifecycle";
+import { FindingContextFilter, CONTEXT_LABELS } from "@/components/finding-context-panel";
+import { DOMAIN_FILTERS,FindingsAdvancedFilters,WINDOW_OPTIONS,type ReachabilityFilter,type TriageFilter } from "@/components/findings/advanced-filters";
 
-import { Suspense, useCallback, useEffect, useState, useMemo, useRef } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import {
-  api,
-  Vulnerability,
-  UnifiedFinding,
-  type FindingTriageDecision,
-  type FindingTriageItem,
-  type FindingTriageJustification,
-  type ReadWindow,
-} from "@/lib/api";
-import type { FindingFacets, ScopeCompleteness } from "@/lib/api-types";
 import { ApiOfflineState } from "@/components/api-offline-state";
 import { FindingDrawer } from "@/components/finding-drawer";
+import { FindingLaneTable,type LaneFinding } from "@/components/finding-lane-table";
+import { AIAdviceStatusLine } from "@/components/ai-advice-status";
+import { FindingLaneTabs } from "@/components/finding-lane-tabs";
 import { FindingsQueueTable } from "@/components/findings-queue";
+import { ComponentFindings } from "@/components/inventory/component-findings";
+import { PageLaneHeader } from "@/components/page-lane";
 import { PaginationBar } from "@/components/pagination-bar";
-import { PageEmptyState, PageLoadingState } from "@/components/states/page-state";
-import { ApiAuthError, ApiForbiddenError } from "@/lib/api-errors";
+import { PageEmptyState,PageLoadingState } from "@/components/states/page-state";
+import { useDeepLinkFinding } from "@/hooks/use-deep-link-finding";
+import {
+api,
+type FindingTriageDecision,
+type FindingTriageItem,
+type FindingTriageJustification,
+type ReadWindow,
+} from "@/lib/api";
+import { ApiAuthError,ApiForbiddenError } from "@/lib/api-errors";
+import { classifyApiOfflineKind,type ApiOfflineKind } from "@/lib/api-offline-kind";
+import { isTransientReadFailure } from "@/lib/api-transport";
+import type { FindingFacets,ScopeCompleteness } from "@/lib/api-types";
 import { FIRST_SCAN_ACTIONS } from "@/lib/empty-state-actions";
 import {
-  type EnrichedVuln,
-  type SeverityFilter,
-  type SortKey,
-  uniqueStrings,
-  severityFilterDefinitions,
-  serverFindingsSort,
-  formatFindingsTotal,
-  vulnRowKey,
+ISSUE_TYPE_FILTERS,
+type IssueTypeFilter,
+} from "@/lib/finding-issue-type";
+import { FINDING_LANES,initialFindingLane,type FindingLane } from "@/lib/finding-lanes";
+import { collectUnifiedFindings } from "@/lib/findings-adapter";
+import {
+formatFindingsTotal,
+serverFindingsSort,
+vulnRowKey,
+type EnrichedVuln,
+type SeverityFilter,
+type SortKey,
 } from "@/lib/findings-view";
 import {
-  ISSUE_TYPE_FILTERS,
-  type IssueTypeFilter,
-} from "@/lib/finding-issue-type";
-import {
-  findingsPageSubtitle,
-  findingsQueueDetail,
-  findingsQueueTitle,
-  findingsSearchPlaceholder,
-} from "@/lib/findings-lens";
-import { useFindingsLens } from "@/hooks/use-findings-lens";
-import { Bug, Loader2, ClipboardCheck, SlidersHorizontal, X } from "lucide-react";
-import { PageLaneHeader } from "@/components/page-lane";
-import {
-  buildComplianceMetrics,
-  buildEngineeringMetrics,
-  findingTriageKey,
+findingTriageKey,
 } from "@/lib/findings-workspace";
-
-type ReachabilityFilter = "" | "reachable" | "unreachable" | "unassessed";
-type TriageFilter = "" | FindingTriageDecision | "untriaged";
+import { Bug,ClipboardCheck,Loader2,SlidersHorizontal,X } from "lucide-react";
+import { usePathname,useRouter,useSearchParams } from "next/navigation";
+import { Suspense,useCallback,useEffect,useMemo,useRef,useState } from "react";
+import { DEFAULT_FINDINGS_WINDOW_DAYS } from "@/lib/findings-default-query";
+import { FindingsSignalFilterNotes, useFindingSignals } from "@/components/findings/findings-kev-filter";
+import { SeverityCountStrip } from "@/components/findings/severity-count-strip";
+import { FindingsGraphFreshnessNote } from "@/components/graph-projection-notice";
+import type { GraphFreshness } from "@/lib/api-contracts/findings";
 
 const REACHABILITY_FILTERS: ReachabilityFilter[] = ["", "reachable", "unreachable", "unassessed"];
 const TRIAGE_FILTERS: TriageFilter[] = ["", "not_affected", "affected", "under_investigation", "untriaged"];
 
-function _classifyApiErrorKind(err: unknown): "network" | "auth" | "forbidden" {
-  if (err instanceof ApiAuthError) return "auth";
-  if (err instanceof ApiForbiddenError) return "forbidden";
-  return "network";
-}
 
 function downloadJson(data: unknown, filename: string) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -74,176 +70,8 @@ function triageKey(vulnerabilityId: string, packageName: string) {
   return findingTriageKey(vulnerabilityId, packageName);
 }
 
-function recordString(record: Record<string, unknown>, key: string): string | undefined {
-  const value = record[key];
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function recordNumber(record: Record<string, unknown>, key: string): number | undefined {
-  const value = record[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function recordStrings(record: Record<string, unknown>, key: string): string[] {
-  const value = record[key];
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()));
-}
-
-function normalizedSeverity(value: string | undefined): Vulnerability["severity"] {
-  const normalized = (value ?? "").toLowerCase();
-  return normalized === "critical" || normalized === "high" || normalized === "medium" || normalized === "low" || normalized === "none"
-    ? normalized
-    : "none";
-}
-
-
-function collectUnifiedFindings(findings: UnifiedFinding[]): EnrichedVuln[] {
-  return findings.map((finding): EnrichedVuln => {
-    const raw = finding as UnifiedFinding & {
-      framework_tags?: string[];
-      phantom_tools?: string[];
-      runtime_evidence?: EnrichedVuln["runtime_evidence"];
-      workload_runtime_evidence?: EnrichedVuln["workload_runtime_evidence"];
-      effective_reach_band?: string;
-      effective_reach_score?: number;
-      attack_vector_summary?: string;
-    };
-    const assetName =
-      finding.asset?.name?.trim() ||
-      finding.package?.trim() ||
-      finding.package_name?.trim() ||
-      finding.asset?.identifier ||
-      finding.asset?.stable_id ||
-      "Unavailable";
-    const findingLabel = finding.cve_id || finding.title || finding.id;
-    const sourceLabel = uniqueStrings([finding.source, finding.finding_type, ...(finding.scan_sources ?? [])]);
-    const evidence = finding.evidence ?? {};
-    const references = uniqueStrings([
-      ...(finding.references ?? []),
-      ...recordStrings(evidence, "references"),
-    ]);
-    const advisorySources = uniqueStrings([
-      ...(finding.advisory_sources ?? []),
-      ...recordStrings(evidence, "advisory_sources"),
-    ]);
-    return {
-      id: findingLabel,
-      finding_id: finding.finding_id ?? finding.id,
-      finding_group_id: finding.finding_group_id,
-      finding_group_key: finding.finding_group_key,
-      node_id: finding.node_id ?? undefined,
-      finding_node_id: finding.finding_node_id ?? undefined,
-      entity_type: finding.entity_type ?? undefined,
-      asset_type: finding.asset?.asset_type ?? undefined,
-      severity: normalizedSeverity(finding.effective_severity ?? finding.severity),
-      summary: raw.attack_vector_summary ?? finding.title ?? finding.description,
-      description: finding.description ?? finding.title,
-      references,
-      advisory_sources: advisorySources,
-      aliases: uniqueStrings([
-        ...(finding.aliases ?? []),
-        ...(finding.advisory_aliases ?? []),
-        ...recordStrings(evidence, "advisory_aliases"),
-      ]),
-      cvss_score: finding.cvss_score ?? undefined,
-      cvss_vector: finding.cvss_vector ?? recordString(evidence, "cvss_vector"),
-      cvss_severity: finding.cvss_severity ?? undefined,
-      epss_score: finding.epss_score ?? undefined,
-      epss_percentile: finding.epss_percentile ?? recordNumber(evidence, "epss_percentile"),
-      is_kev: typeof finding.is_kev === "boolean" ? finding.is_kev : undefined,
-      cisa_kev: typeof finding.is_kev === "boolean" ? finding.is_kev : undefined,
-      kev_date_added: finding.kev_date_added ?? recordString(evidence, "kev_date_added"),
-      kev_due_date: finding.kev_due_date ?? recordString(evidence, "kev_due_date"),
-      fixed_version: finding.fixed_version ?? undefined,
-      current_version:
-        finding.package_version ??
-        recordString(evidence, "package_version"),
-      published_at: finding.published_at ?? recordString(evidence, "published_at"),
-      modified_at: finding.modified_at ?? recordString(evidence, "modified_at"),
-      severity_source: finding.severity_source ?? recordString(evidence, "severity_source"),
-      confidence: finding.confidence ?? recordNumber(evidence, "confidence"),
-      match_confidence_tier:
-        finding.match_confidence_tier ?? recordString(evidence, "match_confidence_tier"),
-      packages: [assetName],
-      agents: finding.affected_agents ?? [],
-      sources: sourceLabel.length > 0 ? sourceLabel : ["finding"],
-      affected_servers: finding.affected_servers ?? [],
-      exposed_credentials: finding.exposed_credentials ?? [],
-      reachable_tools: finding.exposed_tools ?? [],
-      phantom_tools: raw.phantom_tools ?? [],
-      framework_tags: raw.framework_tags ?? finding.compliance_tags ?? [],
-      controls: finding.controls ?? [],
-      attack_vector_summary: raw.attack_vector_summary ?? (finding.network_exploitable ? "Network exploitable" : undefined),
-      impact_category: finding.impact_category ?? finding.finding_type,
-      finding_type: finding.finding_type,
-      finding_class: finding.finding_class,
-      risk_score: finding.risk_score,
-      effective_reach_band: raw.effective_reach_band,
-      effective_reach_score: raw.effective_reach_score,
-      runtime_evidence: raw.runtime_evidence,
-      workload_runtime_evidence: raw.workload_runtime_evidence ?? finding.workload_runtime_evidence,
-      remediation_items: finding.remediation_guidance
-        ? [
-            {
-              package: assetName,
-              ecosystem: finding.asset?.asset_type ?? finding.finding_type ?? "finding",
-              current_version: "",
-              fixed_version: finding.fixed_version ?? null,
-              action: "review",
-              command: null,
-              verify_command: null,
-              references: [],
-              risk_narrative: finding.remediation_guidance,
-            },
-          ]
-        : [],
-      graph_reachable: finding.graph_reachable ?? null,
-      graph_min_hop_distance: finding.graph_min_hop_distance ?? null,
-      graph_reachable_from_agents: finding.graph_reachable_from_agents ?? [],
-      lifecycle_status: finding.status ?? undefined,
-      first_seen: finding.first_seen ?? undefined,
-      last_seen: finding.last_seen ?? undefined,
-      resolved_at: finding.resolved_at ?? undefined,
-      reopened_at: finding.reopened_at ?? undefined,
-      scan_count: finding.scan_count,
-      last_observed: finding.last_observed ?? finding.last_seen ?? undefined,
-      occurrence_count: finding.occurrence_count ?? finding.scan_count,
-      occurrences: finding.occurrences,
-      occurrences_truncated: finding.occurrences_truncated,
-      remediation_versions: finding.remediation_versions ?? undefined,
-      provenance: finding.provenance ?? undefined,
-      owner: finding.owner ?? undefined,
-      sla_due_at: finding.sla_due_at ?? undefined,
-      scan_id: finding.scan_id,
-    };
-  });
-}
-
-
 // Security-domain facets (issue #3946). Map 1:1 to the overview coverage lanes
 // so drilling from a coverage lane lands on the matching findings filter.
-const DOMAIN_FILTERS: { key: string; label: string }[] = [
-  { key: "all", label: "All domains" },
-  { key: "cspm", label: "CSPM" },
-  { key: "vuln", label: "Vuln mgmt" },
-  { key: "aspm", label: "ASPM" },
-  { key: "dspm", label: "DSPM" },
-  { key: "aispm", label: "AISPM" },
-];
-
-const PROVIDER_OPTIONS = ["aws", "azure", "gcp", "snowflake", "databricks"];
-
-// Default read-window (#4009): findings default to the last ~90 days so counts
-// are honestly scoped, with an explicit widen-to-all option.
-const DEFAULT_FINDINGS_WINDOW_DAYS = 90;
-const WINDOW_OPTIONS: { value: number; label: string }[] = [
-  { value: 30, label: "Last 30 days" },
-  { value: 90, label: "Last 90 days" },
-  { value: 365, label: "Last 12 months" },
-  { value: 0, label: "All time" },
-];
-
 export default function FindingsPageWrapper() {
   return (
     <Suspense fallback={
@@ -252,9 +80,15 @@ export default function FindingsPageWrapper() {
         detail="Preparing scan summaries and vulnerability evidence for the findings view."
       />
     }>
-      <FindingsPage />
+      <FindingsScope />
     </Suspense>
   );
+}
+
+function FindingsScope() {
+  const params = useSearchParams();
+  if (params.has("asset")) return <ComponentFindings assetId={params.get("asset") || ""} scanId={params.get("scan") || params.get("scan_id") || ""} />;
+  return <FindingsPage />;
 }
 
 function FindingsPage() {
@@ -269,7 +103,11 @@ function FindingsPage() {
   const paramPage = searchParams.get("page");
   const paramScan = searchParams.get("scan") ?? searchParams.get("scan_id");
   const paramIssueType = searchParams.get("issue");
-  const paramLens = searchParams.get("lens");
+  const paramLane = searchParams.get("lane");
+  const hasLegacyScope = ["finding", "cve", "agent", "framework", "domain", "scope", "q"].some((key) => searchParams.has(key));
+  const [lane, setLane] = useState<FindingLane>(() => initialFindingLane(paramLane, paramIssueType, hasLegacyScope));
+  const [laneCountsApproximate, setLaneCountsApproximate] = useState(false);
+  useEffect(() => { setLane(initialFindingLane(paramLane, paramIssueType, hasLegacyScope)); }, [paramLane, paramIssueType, hasLegacyScope]);
   const paramWindow = searchParams.get("window");
   const paramScope = searchParams.get("scope");
   // First-class scope + taxonomy facets (issue #3946), URL-synced.
@@ -281,19 +119,31 @@ function FindingsPage() {
   const paramSla = searchParams.get("sla");
   const paramReachability = searchParams.get("reachability");
   const paramTriage = searchParams.get("triage");
+  const paramStatus = parseFindingStatus(searchParams.get("status"));
+  const [statusFilter, setStatusFilter] = useState<FindingStatusFilter>(paramStatus);
+  useEffect(() => { setStatusFilter(paramStatus); }, [paramStatus]);
+  const signals = useFindingSignals(searchParams);
+  const paramContext = searchParams.get("path_context") ?? "";
+  const [pathContextFilter, setPathContextFilter] = useState(Object.hasOwn(CONTEXT_LABELS, paramContext) ? paramContext : "");
+  useEffect(() => { setPathContextFilter(Object.hasOwn(CONTEXT_LABELS, paramContext) ? paramContext : ""); }, [paramContext]);
   // Compliance drill-through (epic #4790): a framework section id + optional
   // control code linked from the Compliance view's per-control finding count.
   const paramFramework = searchParams.get("framework");
   const paramControl = searchParams.get("control");
-  const { lens, selectLens, lenses, label: lensLabel, hint: lensHint } = useFindingsLens(paramLens);
 
-  const [vulns, setVulns] = useState<EnrichedVuln[]>([]);
+
+  const [vulns, setVulns] = useState<LaneFinding[]>([]);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
   // Per #2199 splash-kind sweep: track auth/forbidden/network so the splash
   // matches the actual cause instead of always reading as a connect failure.
-  const [errorKind, setErrorKind] = useState<"network" | "auth" | "forbidden">("network");
+  const [errorKind, setErrorKind] = useState<ApiOfflineKind>("network");
+  // A first dropped read is an interruption, not an offline API: offer a
+  // retry in place. A second consecutive failure shows the full state.
+  const [softRetry, setSoftRetry] = useState(false);
+  const [readAttempt, setReadAttempt] = useState(0);
+  const consecutiveReadFailures = useRef(0);
   const [filter, setFilter] = useState<SeverityFilter>(
     paramSeverity && ["critical", "high", "medium", "low", "info", "unrated"].includes(paramSeverity)
       ? (paramSeverity as SeverityFilter)
@@ -326,7 +176,7 @@ function FindingsPage() {
   const [frameworkFilter, setFrameworkFilter] = useState<string>(paramFramework ?? "");
   // A control code is only meaningful alongside a framework; it is cleared with it.
   const [controlFilter, setControlFilter] = useState<string>(paramFramework ? (paramControl ?? "") : "");
-  const [sortKey, setSortKey] = useState<SortKey>("severity");
+  const [sortKey, setSortKey] = useState<SortKey>(paramLane === "all" ? "effective_reach" : "severity");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   // Default read-window (#4009): findings default to the last ~90 days so the
   // count is honestly "last 90d", not "all". ``0`` widens to all history.
@@ -338,12 +188,13 @@ function FindingsPage() {
   });
   const [appliedWindow, setAppliedWindow] = useState<ReadWindow | null>(null);
   const [search, setSearch] = useState(paramQuery ?? paramCve ?? paramAgent ?? "");
-  const [suppressed, setSuppressed] = useState<Set<string>>(new Set());
+  const [pendingExceptions, setPendingExceptions] = useState<Set<string>>(new Set());
   const [triageRows, setTriageRows] = useState<FindingTriageItem[]>([]);
   const [triageError, setTriageError] = useState("");
   const [triageBusyKey, setTriageBusyKey] = useState<string | null>(null);
   const [vexExporting, setVexExporting] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(paramFinding ?? paramCve ?? null);
+  const { deepLinkFinding, rememberLoaded } = useDeepLinkFinding(paramFinding);
   const [page, setPage] = useState(() => {
     const parsed = Number(paramPage ?? "1");
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1;
@@ -355,6 +206,7 @@ function FindingsPage() {
   const [findingFacets, setFindingFacets] = useState<FindingFacets | null>(null);
   const [findingFacetsApproximate, setFindingFacetsApproximate] = useState(false);
   const [scopeCompleteness, setScopeCompleteness] = useState<ScopeCompleteness | null>(null);
+  const [graphFreshness, setGraphFreshness] = useState<GraphFreshness | null>(null);
   const [hasMoreFindings, setHasMoreFindings] = useState(false);
   const [nextFindingsCursor, setNextFindingsCursor] = useState("");
   const [pageCursors, setPageCursors] = useState<string[]>([""]);
@@ -466,10 +318,11 @@ function FindingsPage() {
     // other posture deep links. Preserve it while synchronizing page-local
     // controls so navigation does not silently narrow or rewrite that scope.
     if (paramScope === "all") params.set("scope", "all");
+    params.set("lane", lane);
     if (selectedId) params.set("finding", selectedId);
     if (filter !== "all") params.set("severity", filter);
     if (issueTypeFilter !== "all") params.set("issue", issueTypeFilter);
-    if (lens !== "ops") params.set("lens", lens);
+    signals.write(params);
     if (search.trim()) params.set("q", search.trim());
     if (domainFilter !== "all") params.set("domain", domainFilter);
     if (providerFilter.trim()) params.set("provider", providerFilter.trim());
@@ -479,6 +332,8 @@ function FindingsPage() {
     if (slaFilter) params.set("sla", slaFilter);
     if (reachabilityFilter) params.set("reachability", reachabilityFilter);
     if (triageFilter) params.set("triage", triageFilter);
+    if (pathContextFilter) params.set("path_context", pathContextFilter);
+    if (statusFilter !== "open") params.set("status", statusFilter);
     if (frameworkFilter.trim()) params.set("framework", frameworkFilter.trim());
     // A control code without a framework is meaningless — only sync it alongside.
     if (frameworkFilter.trim() && controlFilter.trim()) params.set("control", controlFilter.trim());
@@ -489,8 +344,9 @@ function FindingsPage() {
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
   }, [
     filter,
+    lane,
     issueTypeFilter,
-    lens,
+    signals,
     search,
     domainFilter,
     providerFilter,
@@ -499,7 +355,7 @@ function FindingsPage() {
     ownerFilter,
     slaFilter,
     reachabilityFilter,
-    triageFilter,
+    pathContextFilter, triageFilter, statusFilter,
     frameworkFilter,
     controlFilter,
     windowDays,
@@ -511,16 +367,19 @@ function FindingsPage() {
     router,
   ]);
 
+  const [exceptionError, setExceptionError] = useState("");
+
   const handleMarkFP = useCallback(async (vulnId: string, packageName: string) => {
+    setExceptionError("");
     try {
       await api.createException({
-        vulnerability_id: vulnId,
+        vuln_id: vulnId,
         package_name: packageName,
         reason: "false_positive",
       });
-      setSuppressed((prev) => new Set(prev).add(vulnId));
+      setPendingExceptions((prev) => new Set(prev).add(`${vulnId}:${packageName}`));
     } catch {
-      // silently fail — button stays visible for retry
+      setExceptionError("Could not submit the exception request. The finding remains active; retry when the service is available.");
     }
   }, []);
 
@@ -585,6 +444,7 @@ function FindingsPage() {
   }, [triageRows]);
 
   const handleExportVex = useCallback(async () => {
+    if (pathContextFilter) { setTriageError("Clear the path context filter before exporting signed VEX; this export covers all contexts."); return; }
     setVexExporting(true);
     setTriageError("");
     try {
@@ -605,6 +465,8 @@ function FindingsPage() {
         ...(frameworkFilter.trim() ? { framework: frameworkFilter.trim() } : {}),
         ...(frameworkFilter.trim() && controlFilter.trim() ? { control: controlFilter.trim() } : {}),
         ...(issueTypeFilter !== "all" ? { findingClass: issueTypeFilter } : {}),
+        ...signals.query,
+        ...(lane !== "all" ? { lane } : {}),
         windowDays,
       });
       downloadJson(exported, `finding-triage-openvex-${new Date().toISOString().slice(0, 10)}.json`);
@@ -624,14 +486,16 @@ function FindingsPage() {
     environmentFilter,
     filter,
     frameworkFilter,
+    lane,
     issueTypeFilter,
+    signals,
     ownerFilter,
     paramScan,
     providerFilter,
     search,
     slaFilter,
     reachabilityFilter,
-    triageFilter,
+    pathContextFilter, triageFilter,
     windowDays,
   ]);
 
@@ -640,13 +504,16 @@ function FindingsPage() {
   }, [refreshTriage]);
 
   useEffect(() => {
+    let cancelled = false;
     async function loadFindings() {
       setDetailLoading(true);
       setError("");
       try {
         const currentCursor = pageCursors[page - 1] || undefined;
-        const findingQuery = search.trim() || paramFinding;
+        const findingQuery = search.trim() || deepLinkFinding;
         const response = await api.listFindings({
+          ...(pathContextFilter ? { pathContext: pathContextFilter } : {}),
+          ...(statusFilter !== "open" ? { status: statusFilter } : {}),
           ...(paramScan ? { scanId: paramScan } : {}),
           ...(findingQuery ? { query: findingQuery } : {}),
           ...(filter !== "all" ? { severity: filter === "unrated" ? "unknown" : filter } : {}),
@@ -661,6 +528,8 @@ function FindingsPage() {
           ...(frameworkFilter.trim() ? { framework: frameworkFilter.trim() } : {}),
           ...(frameworkFilter.trim() && controlFilter.trim() ? { control: controlFilter.trim() } : {}),
           ...(issueTypeFilter !== "all" ? { findingClass: issueTypeFilter } : {}),
+          ...signals.query,
+          ...(lane !== "all" ? { lane } : {}),
           sort: serverFindingsSort(sortKey),
           limit: PAGE_SIZE,
           ...(!currentCursor ? { offset: (page - 1) * PAGE_SIZE } : {}),
@@ -670,28 +539,36 @@ function FindingsPage() {
           includeFacets: true,
           windowDays,
         });
+        if (cancelled) return;
+        setLaneCountsApproximate(Boolean(response.lane_counts_approximate));
         setAppliedWindow(response.window ?? null);
-        setVulns(collectUnifiedFindings(response.findings));
+        setVulns(rememberLoaded(collectUnifiedFindings(response.findings)));
         setFindingsTotal(typeof response.total === "number" ? response.total : null);
         setFindingsTotalApproximate(Boolean(response.total_approximate));
         setFindingFacets(response.facets ?? null);
         setFindingFacetsApproximate(Boolean(response.facets_approximate));
         setScopeCompleteness(response.scope_completeness ?? null);
+        setGraphFreshness(response.graph_freshness ?? null);
         setHasMoreFindings(Boolean(response.has_more || response.next_cursor));
         setNextFindingsCursor(response.next_cursor ?? "");
+        consecutiveReadFailures.current = 0;
+        setSoftRetry(false);
       } catch (e: unknown) {
+        if (cancelled) return;
+        consecutiveReadFailures.current += 1;
+        setSoftRetry(isTransientReadFailure(e) && consecutiveReadFailures.current === 1);
         setError(e instanceof Error ? e.message : "Failed to load");
-        setErrorKind(_classifyApiErrorKind(e));
+        setErrorKind(classifyApiOfflineKind(e));
       } finally {
-        setLoading(false);
-        setDetailLoading(false);
+        if (!cancelled) { setLoading(false); setDetailLoading(false); }
       }
     }
 
     void loadFindings();
+    return () => { cancelled = true; };
   }, [
     paramScan,
-    paramFinding,
+    deepLinkFinding, rememberLoaded,
     search,
     page,
     filter,
@@ -702,13 +579,9 @@ function FindingsPage() {
     ownerFilter,
     slaFilter,
     reachabilityFilter,
-    triageFilter,
-    frameworkFilter,
-    controlFilter,
-    issueTypeFilter,
-    windowDays,
-    sortKey,
-    pageCursors,
+    pathContextFilter, triageFilter, statusFilter,
+    frameworkFilter, controlFilter, lane, issueTypeFilter,
+    signals, windowDays, sortKey, pageCursors, readAttempt,
   ]);
 
   function handleSort(field: SortKey) {
@@ -735,7 +608,9 @@ function FindingsPage() {
     setNextFindingsCursor("");
   }, [
     filter,
+    lane,
     issueTypeFilter,
+    signals,
     search,
     sortKey,
     sortDir,
@@ -747,7 +622,7 @@ function FindingsPage() {
     ownerFilter,
     slaFilter,
     reachabilityFilter,
-    triageFilter,
+    pathContextFilter, triageFilter,
     frameworkFilter,
     controlFilter,
     windowDays,
@@ -765,18 +640,11 @@ function FindingsPage() {
   );
   const vexEligibleCount = triageRows.filter((row) => row.vex_eligible).length;
 
-  const workspaceMetrics = useMemo(
-    () =>
-      lens === "trust"
-        ? buildComplianceMetrics(vulns, triageByKey, findingFacets, findingFacetsApproximate)
-        : buildEngineeringMetrics(vulns, triageByKey, findingFacets, findingFacetsApproximate),
-    [findingFacets, findingFacetsApproximate, lens, triageByKey, vulns],
-  );
 
+  const laneLabel = FINDING_LANES.find((item) => item.key === lane)!.label;
   const findingsTotalLabel = findingsTotal == null
     ? "Total unavailable"
     : formatFindingsTotal(findingsTotal, findingsTotalApproximate);
-  const findingsFilterTotalLabel = findingsTotal == null ? "unknown total" : findingsTotalLabel;
   const findingsWindowLabel = appliedWindow?.label ??
     WINDOW_OPTIONS.find((option) => option.value === windowDays)?.label ??
     "Last 90 days";
@@ -836,52 +704,33 @@ function FindingsPage() {
     setOwnerFilter("");
     setSlaFilter("");
     setReachabilityFilter("");
-    setTriageFilter("");
+    setTriageFilter(""); setPathContextFilter("");
     setFrameworkFilter("");
     setControlFilter("");
   };
 
-  const FILTERS = severityFilterDefinitions(findingFacets, findingsFilterTotalLabel);
+  const hasActiveFilters = Boolean(statusFilter !== "open" || search.trim() || filter !== "all" || issueTypeFilter !== "all" || signals.active || activeFilterCount || windowDays !== 90);
+  const clearFilters = () => {
+    clearAdvancedFilters();
+    setSearch("");
+    setFilter("all");
+    setStatusFilter("open");
+    setIssueTypeFilter("all");
+    setWindowDays(90);
+    signals.clear();
+  };
 
   return (
     <div className="space-y-6">
+      {exceptionError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{exceptionError}</p>}
+      <FindingsSignalFilterNotes signals={signals} />
       <PageLaneHeader
         lane="command"
         title="Findings"
-        subtitle={findingsPageSubtitle(
-          lens,
-          `${findingsTotalLabel}${findingsTotal == null ? "" : " issues"}`,
-          paramScan
-            ? `from scan ${paramScan.slice(0, 8)}.`
-            : `current state across completed scans · ${findingsWindowLabel}.`,
-        )}
-        scopeChip={
-          <span className="inline-flex items-center rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-200">
-            {paramScan ? `Scan ${paramScan.slice(0, 8)}` : `Current state · ${findingsWindowLabel}`}
-          </span>
-        }
+        scopeChip={false}
+        subtitle={`${laneLabel} · ${findingsTotalLabel}${findingsTotal == null ? "" : (lane === "cloud" ? (findingsTotal === 1 ? " control group" : " control groups") : (findingsTotal === 1 ? " finding" : " findings"))} · ${paramScan ? `Scan ${paramScan.slice(0, 8)} · ` : ""}${findingsWindowLabel}`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <div
-              className="flex rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-0.5"
-              role="group"
-              aria-label="Findings altitude"
-            >
-              {lenses.map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() => selectLens(value)}
-                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
-                    lens === value
-                      ? "bg-[color:var(--surface)] text-[color:var(--foreground)] shadow-sm"
-                      : "text-[color:var(--text-tertiary)] hover:text-[color:var(--text-secondary)]"
-                  }`}
-                >
-                  {lensLabel(value)}
-                </button>
-              ))}
-            </div>
             {vulns.length > 0 ? (
               <>
                 <button
@@ -902,7 +751,10 @@ function FindingsPage() {
           </div>
         }
       />
-      <p className="text-xs text-[color:var(--text-tertiary)]">{lensHint}</p>
+
+      <AIAdviceStatusLine />
+      <FindingsGraphFreshnessNote freshness={graphFreshness} />
+      <FindingLaneTabs lane={lane} counts={detailLoading || error ? undefined : findingFacets?.lane} approximate={laneCountsApproximate} onChange={(next) => { setSelectedId(null); setLane(next); setIssueTypeFilter("all"); setPage(1); setPageCursors([""]); setSortKey(next === "all" ? "effective_reach" : "severity"); }} />
 
       {triageError && (
         <div className="rounded-lg border border-amber-500/30 dark:border-amber-900/60 bg-amber-500/10 dark:bg-amber-950/20 px-3 py-2 text-sm text-amber-700 dark:text-amber-200">
@@ -910,6 +762,7 @@ function FindingsPage() {
         </div>
       )}
 
+      <div id="finding-lane-results" role="tabpanel" aria-labelledby={`finding-lane-${lane}`} className="space-y-4">
       {loading && (
         <PageLoadingState
           title="Loading findings"
@@ -923,7 +776,17 @@ function FindingsPage() {
           detail="Applying server-backed filters and loading the next evidence page."
         />
       )}
-      {!loading && error && (
+      {!loading && error && softRetry && (
+        <div role="status" data-testid="findings-read-retry"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-100">
+          <span>The findings read was interrupted before it finished. Nothing was concluded about your findings.</span>
+          <button type="button" onClick={() => setReadAttempt(value => value + 1)} disabled={detailLoading}
+            className="min-h-11 rounded-md border border-outline bg-surface px-3 text-sm font-medium text-foreground hover:bg-surface-elevated disabled:opacity-50">
+            {detailLoading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
+      {!loading && error && !softRetry && (
         <ApiOfflineState
           title={errorKind === "network" ? "Findings need the agent-bom API" : undefined}
           detail={error}
@@ -937,14 +800,14 @@ function FindingsPage() {
       {!loading && !error && scopeCompleteness?.status === "partial" && (
         <div
           data-testid="findings-scope-partial"
-          className="rounded-md border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2 text-xs text-[color:var(--text-secondary)]"
+          className="rounded-md border border-outline bg-surface-muted px-3 py-2 text-xs text-ink-secondary"
         >
           Partial results — filter matching stopped after {scopeCompleteness.scanned_rows.toLocaleString()} scanned rows
           to keep the read fast. Page through with Next for the rest, or narrow the filters.
         </div>
       )}
 
-      {!loading && !error && vulns.length === 0 && scopeCompleteness?.status !== "partial" && (
+      {!loading && !error && vulns.length === 0 && lane === "all" && !hasActiveFilters && scopeCompleteness?.status !== "partial" && (
         <PageEmptyState
           title="No findings found"
           detail="Run a scan or connect a cloud account to populate CVE, cloud posture, graph, and remediation evidence."
@@ -960,93 +823,21 @@ function FindingsPage() {
         />
       )}
 
-      {!error && vulns.length > 0 && (
+      {!loading && !error && (lane !== "all" || vulns.length > 0 || hasActiveFilters) && (
         <>
-          <section
-            aria-label={`${lensLabel(lens)} findings summary`}
-            data-testid="findings-workspace-summary"
-            className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
-          >
-            {workspaceMetrics.map((metric) => (
-              <div
-                key={metric.label}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
-                    {metric.label}
-                  </span>
-                  <span className="rounded-full border border-[var(--border-subtle)] px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-[var(--text-tertiary)]">
-                    {metric.scope === "query" ? "Whole query" : "Current page"}
-                  </span>
-                </div>
-                <p className={`mt-1 text-sm font-semibold ${metric.unavailable ? "text-[var(--text-tertiary)]" : "text-[var(--foreground)]"}`}>
-                  {metric.value}
-                </p>
-                <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">{metric.detail}</p>
-              </div>
-            ))}
-          </section>
-
-          {/* Controls — compact toolbar; advanced facets live behind a single
-              "Filters (n)" popover with removable active-filter chips. */}
           <div className="flex flex-col gap-3">
-            {/* One-line queue caption (verbose explainer moved to the title tooltip). */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-[var(--text-tertiary)]">
-                <span className="font-semibold text-[var(--text-secondary)]" title={findingsQueueDetail(lens)}>
-                  {findingsQueueTitle(lens)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{displayed.length} issues on this page</span>
-                <span aria-hidden="true">·</span>
-                <span>{PAGE_SIZE} per page</span>
-              </p>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-tertiary)]">
-                <span title="OpenVEX export is available after a finding is triaged as not_affected with justification">
-                  {vexEligibleCount} OpenVEX-ready
-                </span>
-                {lens === "trust" ? (
-                  <a
-                    href="/compliance"
-                    className="rounded-full border border-emerald-500/30 dark:border-emerald-900/50 bg-emerald-500/10 dark:bg-emerald-950/30 px-2 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 dark:hover:bg-emerald-950/50"
-                  >
-                    Trust center
-                  </a>
-                ) : (
-                  <a
-                    href="/remediation"
-                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] px-2 py-1 hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
-                  >
-                    Remediation
-                  </a>
-                )}
-              </div>
-            </div>
-
             {/* Primary toolbar: search + issue type + severity, with
                 advanced filters tucked into the "Filters (n)" popover. */}
-            <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--background)]/70 px-3 py-2.5">
+            <div aria-label="Findings controls" role="region" className="flex flex-col gap-2.5 rounded-xl border border-outline bg-background/70 px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
-                  placeholder={findingsSearchPlaceholder(lens)}
+                  placeholder="Search findings, assets, or controls…"
+                  aria-label="Search findings"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  className="min-w-[12rem] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--foreground)] placeholder-[var(--text-tertiary)] focus:border-[var(--border-strong)] focus:outline-none"
+                  className="min-w-[min(100%,12rem)] flex-1 rounded-lg border border-outline bg-surface px-3 py-1.5 text-sm text-foreground placeholder-[var(--text-tertiary)] focus:border-outline-strong focus:outline-none"
                 />
-                <button
-                  type="button"
-                  onClick={() => setFiltersOpen(true)}
-                  data-testid="findings-window-chip"
-                  title="Findings are scoped to this time window. Open Filters to widen."
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1 text-[11px] font-medium text-[color:var(--text-secondary)] transition-colors hover:border-[color:var(--border-strong)] hover:text-[color:var(--foreground)]"
-                >
-                  <span className="text-[color:var(--text-tertiary)]">Window</span>
-                  {appliedWindow?.label ??
-                    WINDOW_OPTIONS.find((o) => o.value === windowDays)?.label ??
-                    "Last 90 days"}
-                </button>
                 <div className="relative" ref={filtersRef}>
                   <button
                     type="button"
@@ -1056,198 +847,56 @@ function FindingsPage() {
                     data-testid="findings-filters-toggle"
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
                       activeFilterCount > 0
-                        ? "border-[color:var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--foreground)]"
-                        : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
+                        ? "border-outline-strong bg-surface-elevated text-foreground"
+                        : "border-outline text-ink-secondary hover:border-outline-strong hover:text-foreground"
                     }`}
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
                     Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
                   </button>
                   {filtersOpen && (
-                    <div
-                      role="dialog"
-                      aria-label="Advanced filters"
-                      data-testid="findings-filters-popover"
-                      className="absolute right-0 z-40 mt-2 flex w-[min(22rem,90vw)] flex-col gap-3 rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-3 shadow-xl"
-                    >
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Time window</span>
-                        <select
-                          value={windowDays}
-                          onChange={(e) => setWindowDays(Number(e.target.value))}
-                          data-testid="findings-window-select"
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--foreground)] focus:border-[var(--border-strong)] focus:outline-none"
-                        >
-                          {WINDOW_OPTIONS.map(({ value, label }) => (
-                            <option key={value} value={value}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Domain</span>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {DOMAIN_FILTERS.map(({ key, label }) => (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => setDomainFilter(key)}
-                              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                                domainFilter === key
-                                  ? "border-[color:var(--accent-mint)] bg-[color:var(--surface-muted)] text-[color:var(--foreground)]"
-                                  : "border-[color:var(--border-subtle)] text-[color:var(--text-secondary)] hover:border-[color:var(--border-strong)] hover:text-[color:var(--foreground)]"
-                              }`}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Cloud</span>
-                        <select
-                          value={providerFilter}
-                          onChange={(e) => setProviderFilter(e.target.value)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        >
-                          <option value="">Any provider</option>
-                          {PROVIDER_OPTIONS.map((p) => (
-                            <option key={p} value={p}>
-                              {p.toUpperCase()}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Account</span>
-                        <input
-                          type="text"
-                          placeholder="e.g. aws:123456789012"
-                          value={accountFilter}
-                          onChange={(e) => setAccountFilter(e.target.value)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] placeholder-[color:var(--text-tertiary)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Environment</span>
-                        <input
-                          type="text"
-                          placeholder="e.g. prod"
-                          value={environmentFilter}
-                          onChange={(e) => setEnvironmentFilter(e.target.value)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] placeholder-[color:var(--text-tertiary)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Owner</span>
-                        <input
-                          type="text"
-                          placeholder="e.g. payments-security"
-                          value={ownerFilter}
-                          onChange={(e) => setOwnerFilter(e.target.value)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] placeholder-[color:var(--text-tertiary)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">SLA</span>
-                        <select
-                          value={slaFilter}
-                          onChange={(e) => setSlaFilter(e.target.value as "" | "overdue" | "due" | "unassigned")}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        >
-                          <option value="">Any SLA</option>
-                          <option value="overdue">Overdue</option>
-                          <option value="due">Due later</option>
-                          <option value="unassigned">No SLA</option>
-                        </select>
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Reachability</span>
-                        <select
-                          value={reachabilityFilter}
-                          onChange={(e) => setReachabilityFilter(e.target.value as ReachabilityFilter)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        >
-                          <option value="">Any reachability</option>
-                          <option value="reachable">Reachable</option>
-                          <option value="unreachable">Unreachable</option>
-                          <option value="unassessed">Unassessed</option>
-                        </select>
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-[color:var(--text-tertiary)]">Triage</span>
-                        <select
-                          value={triageFilter}
-                          onChange={(e) => setTriageFilter(e.target.value as TriageFilter)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-3 py-1.5 text-sm text-[color:var(--foreground)] focus:border-[color:var(--border-strong)] focus:outline-none"
-                        >
-                          <option value="">Any triage state</option>
-                          <option value="not_affected">Not affected</option>
-                          <option value="affected">Affected</option>
-                          <option value="under_investigation">Under investigation</option>
-                          <option value="untriaged">Untriaged</option>
-                        </select>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 border-t border-[color:var(--border-subtle)] pt-2">
-                        <button
-                          type="button"
-                          onClick={clearAdvancedFilters}
-                          disabled={activeFilterCount === 0}
-                          className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-[color:var(--text-secondary)] transition-colors hover:text-[color:var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          Clear all
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setFiltersOpen(false)}
-                          className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[color:var(--foreground)] transition-colors hover:border-[color:var(--border-strong)]"
-                        >
-                          Done
-                        </button>
-                      </div>
-                    </div>
+                    <FindingsAdvancedFilters
+                      windowDays={windowDays}
+                      domainFilter={domainFilter}
+                      providerFilter={providerFilter}
+                      accountFilter={accountFilter}
+                      environmentFilter={environmentFilter}
+                      ownerFilter={ownerFilter}
+                      slaFilter={slaFilter}
+                      reachabilityFilter={reachabilityFilter}
+                      signals={signals}
+                      triageFilter={triageFilter}
+                      setWindowDays={setWindowDays}
+                      setDomainFilter={setDomainFilter}
+                      setProviderFilter={setProviderFilter}
+                      setAccountFilter={setAccountFilter}
+                      setEnvironmentFilter={setEnvironmentFilter}
+                      setOwnerFilter={setOwnerFilter}
+                      setSlaFilter={setSlaFilter}
+                      setReachabilityFilter={setReachabilityFilter}
+                      setTriageFilter={setTriageFilter}
+                      clearAdvancedFilters={clearAdvancedFilters}
+                      activeFilterCount={activeFilterCount}
+                      setFiltersOpen={setFiltersOpen}
+                    />
                   )}
                 </div>
+                <FindingStatusSelect value={statusFilter} onChange={setStatusFilter} />
+                <FindingContextFilter value={pathContextFilter} onChange={setPathContextFilter} />
+                <div id="findings-table-controls" />
               </div>
 
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="mr-1 text-[10px] font-medium uppercase tracking-[0.14em] text-[var(--text-tertiary)]">Issue type</span>
-                {ISSUE_TYPE_FILTERS.map(({ key, label, hint }) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setIssueTypeFilter(key)}
-                    title={hint}
-                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                      issueTypeFilter === key
-                        ? "border-cyan-700 bg-cyan-500/10 dark:bg-cyan-950/40 text-cyan-700 dark:text-cyan-200"
-                        : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="mr-1 text-[10px] font-medium uppercase tracking-[0.14em] text-[var(--text-tertiary)]">Severity</span>
-                  {FILTERS?.map(({ key, label, color }) => (
-                    <button
-                      key={key}
-                      onClick={() => setFilter(key)}
-                      className={`rounded-md border px-3 py-1 text-xs font-medium transition-colors ${
-                        filter === key
-                          ? `${color} border-[var(--border-strong)] bg-[var(--surface-elevated)]`
-                          : "text-[var(--text-tertiary)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <SeverityCountStrip
+                facets={findingFacets}
+                approximate={findingFacetsApproximate}
+                totalLabel={findingsTotal == null ? "—" : findingsTotalLabel}
+                severity={filter}
+                onSeverity={setFilter}
+                kevOnly={signals.kevOnly}
+                onKevOnly={signals.setKevOnly}
+                reachableOnly={reachabilityFilter === "reachable"}
+                onReachableOnly={(next) => setReachabilityFilter(next ? "reachable" : "")}
+              />
             </div>
 
             {/* Active advanced-filter chips — removable, keep state visible
@@ -1262,7 +911,7 @@ function FindingsPage() {
                     onClick={chip.onClear}
                     data-testid={`findings-chip-${chip.key}`}
                     aria-label={`Remove filter ${chip.label}`}
-                    className="inline-flex items-center gap-1 rounded-full border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1 text-xs font-medium text-[color:var(--text-secondary)] transition hover:border-[color:var(--border-strong)] hover:text-[color:var(--foreground)]"
+                    className="inline-flex items-center gap-1 rounded-full border border-outline bg-surface-muted px-2.5 py-1 text-xs font-medium text-ink-secondary transition hover:border-outline-strong hover:text-foreground"
                   >
                     {chip.label}
                     <X className="h-3 w-3" aria-hidden="true" />
@@ -1271,40 +920,45 @@ function FindingsPage() {
                 <button
                   type="button"
                   onClick={clearAdvancedFilters}
-                  className="rounded-full px-2 py-1 text-xs font-medium text-[color:var(--text-tertiary)] transition hover:text-[color:var(--foreground)]"
+                  className="rounded-full px-2 py-1 text-xs font-medium text-ink-tertiary transition hover:text-foreground"
                 >
                   Clear all
                 </button>
               </div>
             )}
 
+            {hasActiveFilters ? <button type="button" onClick={clearFilters} className="w-fit rounded border border-outline px-3 py-1.5 text-xs text-ink-secondary">Clear filters</button> : null}
+
             {detailLoading && vulns.length > 0 && (
-              <div className="flex items-center gap-2 text-xs text-[var(--text-tertiary)]">
+              <div className="flex items-center gap-2 text-xs text-ink-tertiary">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 Refreshing the server-backed queue…
               </div>
             )}
           </div>
 
-          <FindingsQueueTable
+          <div>
+          {lane === "all" || lane === "vulnerabilities" ? <FindingsQueueTable
+            columnProfile={lane === "vulnerabilities" ? "vulnerabilities" : "all"}
+            controlsContainerId="findings-table-controls"
             vulns={displayed}
             sortKey={sortKey}
             sortDir={sortDir}
             handleSort={handleSort}
-            suppressed={suppressed}
+            pendingExceptions={pendingExceptions}
             onMarkFP={handleMarkFP}
             selectedId={selectedId}
             onSelect={setSelectedId}
-            lens={lens}
             triageByKey={triageByKey}
-          />
+          /> : <FindingLaneTable lane={lane} findings={displayed} onSelect={setSelectedId} />}
+          </div>
 
           <PaginationBar
             page={page}
             totalPages={totalPages}
             totalItems={findingsTotal}
             hasMore={hasMoreFindings}
-            itemLabel={findingsTotalApproximate ? "issues (approx.)" : "issues"}
+            itemLabel={`${lane === "cloud" ? "control groups" : "issues"}${findingsTotalApproximate ? " (approx.)" : ""}`}
             onPrevious={() => setPage((p) => Math.max(1, p - 1))}
             onNext={() => {
               if (nextFindingsCursor) {
@@ -1325,11 +979,12 @@ function FindingsPage() {
               triageBusy={triageBusyKey === triageKey(selectedVuln.id, selectedVuln.packages[0] ?? "*")}
               onTriageDecision={handleTriageDecision}
               onClose={() => setSelectedId(null)}
-              lens={lens}
-            />
+              graphScanId={paramScan ?? undefined}
+              />
           )}
         </>
       )}
+      </div>
     </div>
   );
 }

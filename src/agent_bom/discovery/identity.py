@@ -2,37 +2,34 @@
 
 from __future__ import annotations
 
-from agent_bom.canonical_ids import mcp_server_identity_discriminator
-from agent_bom.models import Agent, MCPResource, MCPServer, MCPTool, Package
+from pathlib import Path
+
+from agent_bom.canonical_ids import agent_graph_id_for
+from agent_bom.constants import PROJECT_LOCAL_SOURCES
+from agent_bom.core.packages import normalize_package_ecosystem, normalize_package_name
+from agent_bom.models import Agent, AgentStatus, AgentType, MCPResource, MCPServer, MCPTool, Package, ServerSurface
 
 
 def server_identity_key(server: MCPServer) -> str:
-    """Return a stable identity key independent of discovery source.
-
-    Shares the non-registry url/command/name discriminator with
-    ``canonical_mcp_server_id`` so a server's dedup identity and its served
-    canonical id stay in lock-step.
-    """
-    if server.registry_id:
-        return f"registry:{server.registry_id.strip().lower()}"
-    return mcp_server_identity_discriminator(server.name, server.command, url=server.url, args=server.args)
+    """Use the served instance identity, including endpoint and argv boundaries."""
+    return server.canonical_id
 
 
 def deduplicate_discovered_agents(agents: list[Agent]) -> list[Agent]:
-    """Collapse duplicate MCP servers across config/process/container/k8s sources.
+    """Merge repeated declarations only within the same agent identity.
 
-    The first source wins for user-facing placement. Later sources enrich the
-    same server with additional tools, resources, packages, env keys, warnings,
-    and provenance labels instead of creating duplicate graph nodes.
+    Equal URLs may describe a shared remote endpoint, but must not discard
+    another agent's relationship to it. Equal launch recipes do not prove the
+    same process across configuration, container and runtime observations.
     """
-    seen: dict[str, MCPServer] = {}
+    seen: dict[tuple[str, str, str], MCPServer] = {}
     merged_agents: list[Agent] = []
 
     for agent in agents:
         deduped_servers: list[MCPServer] = []
         for server in agent.mcp_servers:
             _record_source(server, agent)
-            key = server_identity_key(server)
+            key = (agent.stable_id, agent_graph_id_for(agent), server_identity_key(server))
             existing = seen.get(key)
             if existing is None:
                 seen[key] = server
@@ -73,6 +70,7 @@ def _merge_server(target: MCPServer, incoming: MCPServer) -> None:
     target.resources = _merge_by_stable_id(target.resources, incoming.resources)
     target.packages = _merge_by_stable_id(target.packages, incoming.packages)
     target.env = {**incoming.env, **target.env}
+    target.plaintext_env_secrets = {**incoming.plaintext_env_secrets, **target.plaintext_env_secrets}
     target.security_blocked = target.security_blocked or incoming.security_blocked
     target.security_warnings = _merge_strings(target.security_warnings, incoming.security_warnings)
     existing_intel = {
@@ -114,3 +112,195 @@ def _merge_strings(existing: list[str], incoming: list[str]) -> list[str]:
             merged.append(item)
             seen.add(item)
     return merged
+
+
+PROJECT_ROOT_METADATA_KEY = "project_root"
+
+
+def project_root_for(agent: Agent) -> str | None:
+    """Resolved project directory an agent was discovered from, if it is project-local."""
+    if agent.source not in PROJECT_LOCAL_SOURCES:
+        return None
+    # A shared directory is weaker evidence than an explicit device/source
+    # identity. Keep these agents intact instead of replacing their identities
+    # with the synthetic project wrapper's path-derived identity.
+    if agent.source_id or agent.device_fingerprint:
+        return None
+    explicit = (agent.metadata or {}).get(PROJECT_ROOT_METADATA_KEY)
+    if isinstance(explicit, str) and explicit:
+        return str(Path(explicit).resolve())
+    if not agent.config_path:
+        return None
+    path = Path(agent.config_path)
+    definition_root = _definition_root(path, (agent.metadata or {}).get("definition_file"))
+    if definition_root is not None:
+        return definition_root
+    if not path.is_dir():
+        return None
+    return str(path.resolve())
+
+
+def _definition_root(config_path: Path, definition_file: object) -> str | None:
+    """Project root of a code-defined agent whose config path is its defining file.
+
+    The scanner records the file relative to the project root, so the root is
+    the config path with that relative suffix removed.
+    """
+    if not isinstance(definition_file, str) or not definition_file:
+        return None
+    relative = Path(definition_file).parts
+    if not relative or ".." in relative or len(config_path.parts) <= len(relative):
+        return None
+    if config_path.parts[-len(relative) :] != relative or not config_path.is_file():
+        return None
+    return str(Path(*config_path.parts[: -len(relative)]).resolve())
+
+
+def consolidate_project_agents(agents: list[Agent]) -> list[Agent]:
+    """Collapse every project-local discovery source for one root into one agent.
+
+    The canonical identity is ``project:<root name>`` rooted at the project
+    directory, matching the manifest-scan agent so its canonical id is stable.
+    Each contributing source stays visible as evidence on the merged agent
+    (``evidence_sources``), code-defined agent constructs are recorded as
+    ``code_agents``, and every server/package/tool is kept. Host-level agents
+    and single-source projects are returned unchanged.
+    """
+    groups: dict[str, list[int]] = {}
+    for index, agent in enumerate(agents):
+        root = project_root_for(agent)
+        if root is not None:
+            groups.setdefault(root, []).append(index)
+
+    merged_at: dict[int, Agent] = {}
+    absorbed: set[int] = set()
+    for root, indexes in groups.items():
+        if len(indexes) < 2:
+            continue
+        members = [agents[index] for index in indexes]
+        merged_at[indexes[0]] = _merge_project_members(root, members, Path(root).name or root)
+        absorbed.update(indexes[1:])
+
+    return [merged_at.get(index, agent) for index, agent in enumerate(agents) if index not in absorbed]
+
+
+def _code_agent_definitions(member: Agent, seen: list[dict[str, str]]) -> list[dict[str, str]]:
+    member_metadata = member.metadata or {}
+    prior = member_metadata.get("code_agent_definitions")
+    if isinstance(prior, list):
+        candidates = [item for item in prior if isinstance(item, dict)]
+    elif member.source == "python-agents" and member_metadata.get("definition_file"):
+        candidates = [
+            {
+                "name": member.name,
+                "file": str(member_metadata.get("definition_file") or ""),
+                "scope": str(member_metadata.get("definition_scope") or ""),
+            }
+        ]
+    else:
+        candidates = []
+    return [item for item in candidates if item not in seen]
+
+
+_UNPINNED_VERSIONS = frozenset({"", "latest", "unknown"})
+
+
+def _package_key(package: Package) -> tuple[str, str]:
+    ecosystem = normalize_package_ecosystem(package.ecosystem)
+    return ecosystem, normalize_package_name(package.name, ecosystem)
+
+
+def _is_unpinned(package: Package) -> bool:
+    return (package.version or "").strip().lower() in _UNPINNED_VERSIONS
+
+
+def declared_package_keys(servers: list[MCPServer]) -> set[tuple[str, str]]:
+    """Normalized (ecosystem, name) of every manifest-declared package outside the AI inventory.
+
+    A range (``anthropic>=0.30``) declares the package as surely as a pin; its
+    version is only unresolved.
+    """
+    return {_package_key(package) for server in servers if server.surface is not ServerSurface.AI_INVENTORY for package in server.packages}
+
+
+def without_declared_duplicates(packages: list[Package], declared: set[tuple[str, str]]) -> list[Package]:
+    """Drop unpinned SDK-import packages a manifest already declares.
+
+    An import only proves the SDK is used; the manifest owns the package, so an
+    unpinned ``latest`` copy beside it would be a phantom second package.
+    """
+    return [package for package in packages if not (_is_unpinned(package) and _package_key(package) in declared)]
+
+
+def _drop_declared_sdk_duplicates(servers: list[MCPServer]) -> None:
+    declared = declared_package_keys(servers)
+    if not declared:
+        return
+    for server in servers:
+        if server.surface is ServerSurface.AI_INVENTORY:
+            server.packages = without_declared_duplicates(server.packages, declared)
+
+
+def _merge_project_members(root: str, members: list[Agent], label: str) -> Agent:
+    name = f"project:{label}"
+    manifest = next((member for member in members if member.source == "project" and member.name == name), None)
+
+    servers: list[MCPServer] = []
+    by_key: dict[str, MCPServer] = {}
+    for member in members:
+        for server in member.mcp_servers:
+            key = server_identity_key(server)
+            existing = by_key.get(key)
+            if existing is None:
+                by_key[key] = server
+                servers.append(server)
+            else:
+                _merge_server(existing, server)
+
+    _drop_declared_sdk_duplicates(servers)
+
+    metadata: dict[str, object] = {}
+    evidence: set[str] = set()
+    code_agents: list[str] = []
+    definitions: list[dict[str, str]] = []
+    for member in members:
+        member_metadata = member.metadata or {}
+        for key, value in member_metadata.items():
+            metadata.setdefault(key, value)
+        prior_evidence = member_metadata.get("evidence_sources")
+        if isinstance(prior_evidence, list):
+            evidence.update(str(item) for item in prior_evidence)
+        elif member.source:
+            evidence.add(member.source)
+        prior_code = member_metadata.get("code_agents")
+        candidates = [str(item) for item in prior_code] if isinstance(prior_code, list) else []
+        if not candidates and member.source == "python-agents":
+            candidates = [member.name]
+        code_agents.extend(item for item in candidates if item not in code_agents)
+        definitions.extend(_code_agent_definitions(member, definitions))
+    metadata[PROJECT_ROOT_METADATA_KEY] = root
+    metadata["evidence_sources"] = sorted(evidence)
+    if code_agents:
+        metadata["code_agents"] = code_agents
+    if definitions:
+        # Names alone collide (two "assistant" agents in two files); the
+        # definition file and scope keep each code-level agent distinct.
+        metadata["code_agent_definitions"] = definitions
+
+    discovered = sorted(member.discovered_at for member in members if member.discovered_at)
+    last_seen = sorted(member.last_seen for member in members if member.last_seen)
+    configured = any(member.status == AgentStatus.CONFIGURED for member in members)
+    return Agent(
+        name=name,
+        agent_type=AgentType.CUSTOM,
+        config_path=manifest.config_path if manifest is not None else root,
+        mcp_servers=servers,
+        source="project",
+        status=AgentStatus.CONFIGURED if configured else members[0].status,
+        discovered_at=discovered[0] if discovered else "",
+        last_seen=last_seen[-1] if last_seen else None,
+        metadata=metadata,
+        automation_settings=[setting for member in members for setting in member.automation_settings],
+        discovery_provenance=next((member.discovery_provenance for member in members if member.discovery_provenance), None),
+        discovery_envelope=next((member.discovery_envelope for member in members if member.discovery_envelope), None),
+    )

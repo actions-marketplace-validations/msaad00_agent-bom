@@ -102,6 +102,20 @@ def test_provisioned_runway_reaches_at_least_twelve_months_past_today(monkeypatc
     assert OBSERVATION_PARTITION_RUNWAY_MONTHS >= 12
 
 
+def test_provisioned_window_covers_the_full_retention_horizon(monkeypatch) -> None:
+    """A deploy must provision every retained month so historical ingest stays DML-only."""
+    monkeypatch.setattr(partitions, "_ensure_observation_partition_rls", lambda *_a: None)
+    frozen_now = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    conn = _FakePartitionedConn()
+
+    provision_observation_partition_runway(conn, now=frozen_now)
+
+    months = conn.created_months()
+    oldest_retained = frozen_now.date() - timedelta(days=partitions.HUB_OBSERVATIONS_RETENTION_DAYS)
+    assert months[0] == (oldest_retained.year, oldest_retained.month)
+    assert (2026, 7) in months
+
+
 @pytest.mark.parametrize(
     "frozen_now",
     [
@@ -119,7 +133,8 @@ def test_runway_crosses_year_boundaries_without_a_gap(monkeypatch, frozen_now: d
     provision_observation_partition_runway(conn, now=frozen_now)
 
     months = conn.created_months()
-    assert months[0] == (frozen_now.year, frozen_now.month)
+    oldest_retained = frozen_now.date() - timedelta(days=partitions.HUB_OBSERVATIONS_RETENTION_DAYS)
+    assert months[0] == (oldest_retained.year, oldest_retained.month)
     indexes = [year * 12 + (month - 1) for year, month in months]
     assert indexes == list(range(indexes[0], indexes[0] + len(indexes))), "gap in the provisioned month sequence"
     assert _runway_end_of(months) - frozen_now.date() >= timedelta(days=365)
@@ -131,7 +146,9 @@ def test_runway_top_up_is_idempotent_and_only_fills_the_gap(monkeypatch) -> None
     frozen_now = datetime(2026, 7, 31, tzinfo=timezone.utc)
     conn = _FakePartitionedConn()
     first = provision_observation_partition_runway(conn, now=frozen_now)
-    assert first == OBSERVATION_PARTITION_RUNWAY_MONTHS + 1
+    oldest_retained = frozen_now.date() - timedelta(days=partitions.HUB_OBSERVATIONS_RETENTION_DAYS)
+    retained_months = (frozen_now.year * 12 + frozen_now.month) - (oldest_retained.year * 12 + oldest_retained.month)
+    assert first == retained_months + OBSERVATION_PARTITION_RUNWAY_MONTHS + 1
 
     conn.statements.clear()
     assert provision_observation_partition_runway(conn, now=frozen_now) == 0
@@ -152,7 +169,9 @@ def test_every_new_partition_child_gets_forced_tenant_rls(monkeypatch) -> None:
     provision_observation_partition_runway(conn, now=datetime(2026, 7, 31, tzinfo=timezone.utc))
 
     assert protected == [partition_table_name(y, m) for y, m in conn.created_months()]
-    assert len(protected) == OBSERVATION_PARTITION_RUNWAY_MONTHS + 1
+    oldest_retained = date(2026, 7, 31) - timedelta(days=partitions.HUB_OBSERVATIONS_RETENTION_DAYS)
+    retained_months = (2026 * 12 + 7) - (oldest_retained.year * 12 + oldest_retained.month)
+    assert len(protected) == retained_months + OBSERVATION_PARTITION_RUNWAY_MONTHS + 1
 
 
 def test_provisioning_is_a_noop_on_an_unpartitioned_table() -> None:
@@ -231,6 +250,8 @@ def test_retention_failure_is_logged_at_error_naming_the_runway_end(monkeypatch,
     class InsufficientPrivilegeError(Exception):
         """Stands in for psycopg's ``InsufficientPrivilege`` (SQLSTATE 42501)."""
 
+        sqlstate = "42501"
+
     existing = {partition_table_name(2026, m) for m in (6, 7, 8, 9)}
     maintenance = _FailingMaintenance(existing, InsufficientPrivilegeError("permission denied for schema public"))
     _install_maintenance(monkeypatch, maintenance, frozen_now=datetime(2026, 8, 1, tzinfo=timezone.utc))
@@ -243,8 +264,9 @@ def test_retention_failure_is_logged_at_error_naming_the_runway_end(monkeypatch,
     message = " ".join(r.getMessage() for r in errors)
     assert "2026-09-30" in message, f"runway end not named in operator alert: {message!r}"
     assert "hub_findings_current_observations" in message
-    # The alert must carry the original privilege error, not just a bare string.
-    assert any(r.exc_info and r.exc_info[0] is InsufficientPrivilegeError for r in errors)
+    # The expected DDL denial is one clear line naming the cause, not a traceback.
+    assert "denied the DDL that extends it" in message
+    assert not any(r.exc_info for r in caplog.records)
     # Nothing may be reported at DEBUG-only any more.
     assert not any(r.levelno == logging.DEBUG and "retention skipped" in r.getMessage() for r in caplog.records)
 
@@ -281,6 +303,8 @@ def test_denied_top_up_with_a_healthy_runway_warns_instead_of_paging(monkeypatch
     class InsufficientPrivilegeError(Exception):
         """Stands in for psycopg's ``InsufficientPrivilege`` (SQLSTATE 42501)."""
 
+        sqlstate = "42501"
+
     existing = {partition_table_name(2027, m) for m in range(1, 13)} | {partition_table_name(2026, m) for m in range(7, 13)}
     maintenance = _FailingMaintenance(existing, InsufficientPrivilegeError("permission denied for schema public"))
     _install_maintenance(monkeypatch, maintenance, frozen_now=datetime(2026, 8, 1, tzinfo=timezone.utc))
@@ -291,6 +315,7 @@ def test_denied_top_up_with_a_healthy_runway_warns_instead_of_paging(monkeypatch
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings, f"the denied top-up must stay visible, got {[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    assert not any(r.exc_info for r in warnings)
     # Still names the runway end, so the operator can see the cliff approaching.
     assert "2027-12-31" in " ".join(r.getMessage() for r in warnings)
 
@@ -319,3 +344,16 @@ def test_retention_stays_quiet_while_the_runway_is_healthy(monkeypatch, caplog) 
         run_hub_observations_retention(retention_days=365)
 
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_unexpected_top_up_failure_keeps_its_traceback(monkeypatch, caplog) -> None:
+    existing = {partition_table_name(2026, m) for m in (6, 7, 8, 9)}
+    maintenance = _FailingMaintenance(existing, RuntimeError("disk full"))
+    _install_maintenance(monkeypatch, maintenance, frozen_now=datetime(2026, 8, 1, tzinfo=timezone.utc))
+
+    with caplog.at_level(logging.DEBUG, logger=partitions.logger.name):
+        assert run_hub_observations_retention(retention_days=365) == 0
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(r.exc_info and r.exc_info[0] is RuntimeError for r in errors)
+    assert "top-up failed unexpectedly" in " ".join(r.getMessage() for r in errors)

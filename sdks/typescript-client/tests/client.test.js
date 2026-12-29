@@ -41,12 +41,35 @@ test("builds exposure path query params", async () => {
     },
   });
 
-  await client.exposurePaths({ tenantId: "tenant-b", limit: 5, minRisk: 70 });
+  await client.exposurePaths({ scanId: "scan-1", cursor: "opaque=", tenantId: "tenant-b", limit: 5, minRisk: 70 });
 
   assert.equal(
     seenUrl,
-    "https://agent-bom.example.com/v1/graph/exposure-paths?tenant_id=tenant-b&limit=5&min_risk=70",
+    "https://agent-bom.example.com/v1/graph/exposure-paths?scan_id=scan-1&cursor=opaque%3D&tenant_id=tenant-b&limit=5&min_risk=70",
   );
+});
+
+test("retains qualified action receipts from exposure responses", async () => {
+  const receipt = {
+    source_node_id: "identity:reader", target_node_id: "data:example", relationship: "can_access",
+    authority: { status: "partial", decisions: [{source: "authorization-evidence", provider: "gcp", decision: "allow",
+      action: "storage.objects.get", principal_id: "reader@example.test", resource: "projects/_/buckets/example",
+      binding_ids: ["grant:read"], observed_at: null}], derivation: null, reason_codes: ["authorization_receipt_limit"] },
+    runtime_outcome: "unknown",
+  };
+  const client = new AgentBomClient({baseUrl: "https://example.test", fetch: async () => jsonResponse({paths: [{hopEvidence: [receipt]}]})});
+  const result = await client.exposurePaths({scanId: "snapshot:recorded"});
+  assert.deepEqual(result.paths[0].hopEvidence[0], receipt);
+});
+
+test("retains native grants without inventing evaluator decisions", async () => {
+  const receipt = {runtime_outcome: "unknown", authority: {status: "recorded", decisions: [], derivation: null, reason_codes: [], native_grants: [
+    {source: "snowflake-objects", privilege: "SELECT", account: "account-a", role: "ANALYST", object_fqn: "DB.PUBLIC.ORDERS", object_type: "table"},
+    {source: "snowflake-objects", privilege: "INSERT", account: null, role: null, object_fqn: null, object_type: null},
+  ]}};
+  const client = new AgentBomClient({baseUrl: "https://example.test", fetch: async () => jsonResponse({paths: [{hopEvidence: [receipt]}]})});
+  const result = await client.exposurePaths({scanId: "snapshot:native"});
+  assert.deepEqual(result.paths[0].hopEvidence[0], receipt);
 });
 
 test("posts deploy decision payload without undefined fields", async () => {
@@ -407,4 +430,33 @@ test("throws typed errors for non-2xx responses", async () => {
     assert.match(error.body, /blocked/);
     return true;
   });
+});
+
+test("preserves finding reconfirmation receipts and original provenance", async () => {
+  const payload = { findings: [{ id: "old-finding", scan_id: "baseline", last_observed: "2026-08-01T00:00:00Z",
+    observation_status: "unreconfirmed", provenance: { source: "mcp-scan" },
+    reconfirmation: { scan_id: "candidate", reason_codes: ["scope_permission_denied"] },
+  }] };
+  const client = new AgentBomClient({ baseUrl: "https://example.test", fetch: async () => jsonResponse(payload) });
+  assert.deepEqual(await client.listFindings(), payload);
+});
+
+test("inventory filters preserve scope and all evidence qualifications", async () => {
+  const seen = [];
+  const payload = { scan_id: "snapshot/a", total_assets: 17, count_exact: true,
+    collection: { state: "partial", reason_codes: ["permission_denied"], future_field: null },
+    completeness: { returned: 17, total: null, truncated: true } };
+  const client = new AgentBomClient({baseUrl: "https://agent-bom.example.com", tenantId: "tenant-a",
+    fetch: async (url, init) => { seen.push({url: new URL(url), tenant: init.headers["x-agent-bom-tenant-id"]}); return jsonResponse(payload); }});
+  const filters = { scanId: "snapshot/a", type: "agent,server", search: "data + agent", environment: "prod",
+    provider: "gcp", source: "source/a", severity: "high", minSeverity: "medium" };
+  assert.deepEqual(await client.inventorySummary(filters), payload);
+  assert.deepEqual(await client.inventoryAssets({...filters, limit: 25, offset: 0, cursor: "cursor/+="}), payload);
+  const expected = {scan_id: "snapshot/a", type: "agent,server", search: "data + agent", environment: "prod",
+    provider: "gcp", source: "source/a", severity: "high", min_severity: "medium"};
+  assert.equal(seen[0].url.pathname, "/v1/inventory/summary");
+  assert.deepEqual(Object.fromEntries(seen[0].url.searchParams), expected);
+  assert.equal(seen[1].url.pathname, "/v1/inventory/assets");
+  assert.deepEqual(Object.fromEntries(seen[1].url.searchParams), {...expected, limit: "25", offset: "0", cursor: "cursor/+="});
+  assert.deepEqual(seen.map(x => x.tenant), ["tenant-a", "tenant-a"]);
 });

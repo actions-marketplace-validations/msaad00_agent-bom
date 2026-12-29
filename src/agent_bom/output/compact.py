@@ -1,9 +1,6 @@
 """Compact terminal output — the default mode for CLI commands.
 
-Split out of ``agent_bom.output.__init__`` as part of the monolith-split
-work tracked in issue #1522. Zero behavior change: every function is
-re-exported from ``agent_bom.output`` for backward compatibility and
-existing call sites work unchanged.
+Functions are re-exported from ``agent_bom.output`` for compatibility.
 
 The compact family keeps the default output to roughly one screen.
 Verbose renderers live next to their concerns in
@@ -19,8 +16,22 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 
+from agent_bom.core.verbose_hint import verbose_hint
 from agent_bom.models import AgentStatus, AIBOMReport, Severity
 from agent_bom.output.brand_tokens import lane_title
+from agent_bom.output.cis_posture import finding_free_posture
+from agent_bom.output.compact_rows import console_group_key as _console_group_key
+from agent_bom.output.compact_rows import package_display as _package_display
+from agent_bom.output.compact_rows import print_ranking_note as _print_ranking_note
+from agent_bom.output.compact_rows import scorecard_grade_line as _scorecard_grade_line
+from agent_bom.output.compact_rows import unique_package_cves as _unique_package_cves
+from agent_bom.output.compact_text import GRADE_ECHO as _GRADE_ECHO
+from agent_bom.output.compact_text import clip as _clip
+from agent_bom.output.compact_text import compact_detail as _compact_detail
+from agent_bom.output.dependency_hierarchy import dependency_count_label
+from agent_bom.output.inventory_label import inventory_counts, inventory_subjects
+from agent_bom.output.kernel_header_console import collapse_kernel_header_findings, print_findings_heading, print_kernel_groups_only
+from agent_bom.output.possibly_affected import print_possibly_affected
 
 # The cross-cutting helpers (`console`, `_sev_badge`, `build_remediation_plan`)
 # live in the package's __init__. Import lazily inside functions to avoid a
@@ -58,16 +69,10 @@ def _posture_grade_badge(grade: str) -> str:
     return f"[bold {style}] {grade} [/bold {style}]"
 
 
-def _compact_detail(text: str, limit: int = 88) -> str:
-    """Trim long explanatory detail so the default output stays one-screen friendly."""
-    clean = " ".join(text.split())
-    if len(clean) <= limit:
-        return clean
-    trimmed = clean[: limit - 1].rstrip()
-    # Never end on dangling connector punctuation ("… posture — …" cut right
-    # after the dash renders as a stray "—…" fragment when the line wraps).
-    trimmed = trimmed.rstrip("—·-,:;")
-    return trimmed.rstrip() + "…"
+def _posture_headline(summary: str) -> str:
+    # The badge already shows the grade and score, so drop the summary's "(F, 37.0%)"
+    # echo; drivers follow on the "Top driver" line. limit=45 fits an 80-col panel.
+    return _compact_detail(_GRADE_ECHO.sub("", summary).split(" — ")[0], limit=45)
 
 
 def _page_window(total: int, limit: int, page: int) -> tuple[int, int, int]:
@@ -179,10 +184,7 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
     coverage_incomplete = coverage.get("coverage_state") == "incomplete" or scan_run.outcome is not ScanOutcome.COMPLETE
     high_risk_policy_count = sev_counts.get("CRITICAL", 0) + sev_counts.get("HIGH", 0)
     scorecard_summary = scorecard.summary
-    if scan_run.outcome is ScanOutcome.FAILED:
-        posture = "[bold white on red] SCAN FAILED [/bold white on red]"
-        border_style = "red"
-    elif coverage_incomplete:
+    if coverage_incomplete:
         scorecard_summary = "scan coverage incomplete"
     if high_risk_policy_count and not active_findings:
         scorecard_summary = f"{high_risk_policy_count} high-risk policy/security finding(s) present"
@@ -210,12 +212,15 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
                 break
 
     badge_parts_present = False
-    if coverage_incomplete:
+    if scan_run.outcome is ScanOutcome.FAILED:
+        posture = "[bold white on red] SCAN FAILED [/bold white on red]"
+        border_style = "red"
+    elif coverage_incomplete:
         posture = "[bold black on yellow] PARTIAL COVERAGE [/bold black on yellow]"
         border_style = "yellow"
     elif report.total_vulnerabilities == 0 and not active_findings and not policy_findings:
-        posture = "[bold white on green] CLEAN [/bold white on green]"
-        border_style = "green"
+        border_style, label = finding_free_posture(report)
+        posture = f"[bold white on {border_style}] {label} [/bold white on {border_style}]"
     else:
         badge_parts = []
         sev_map = [
@@ -248,15 +253,13 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
 
     # Direct vs transitive package counts
     all_pkgs = [p for a in report.agents for s in a.mcp_servers for p in s.packages]
-    n_direct = sum(1 for p in all_pkgs if p.is_direct)
-    n_transitive = len(all_pkgs) - n_direct
-    pkg_detail = f" ({n_direct}D/{n_transitive}T)" if n_transitive else ""
+    pkg_detail = dependency_count_label(all_pkgs, compact=True)
 
     has_ai_inventory = bool(getattr(report, "ai_inventory_data", None) and (report.ai_inventory_data or {}).get("total_components", 0) > 0)
     has_more_context = bool(weak_dimensions or cred_names or elevated or has_ai_inventory or coverage_incomplete or scorecard.score < 90)
 
     inventory_line = (
-        f"  [bold]{report.total_agents}[/bold] agents [dim]·[/dim] "
+        f"  {inventory_subjects(report)} [dim]·[/dim] "
         f"[bold]{report.total_servers}[/bold] servers [dim]·[/dim] "
         f"[bold]{report.total_packages}[/bold][dim]{pkg_detail}[/dim] packages"
     )
@@ -272,13 +275,8 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
             f"  [bold]Security posture:[/bold]  {posture}{posture_scope}",
             inventory_line,
         ]
-        if scorecard.score < 100 or high_risk_policy_count:
-            grade_line = f"  [bold]Posture grade:[/bold]  {_posture_grade_badge(scorecard.grade)} {scorecard.score:.0f}/100"
-            if scorecard_summary:
-                # limit=45 keeps the grade line inside an 80-col panel (no
-                # wrapped "—…" fragment on the default terminal width).
-                grade_line += f"  [dim]{_compact_detail(scorecard_summary, limit=45)}[/dim]"
-            lines.append(grade_line)
+        if scorecard.score < 100 or high_risk_policy_count or scorecard.partial:
+            lines.append(_scorecard_grade_line(_posture_grade_badge, _posture_headline, scorecard, scorecard_summary))
             if weak_dimensions:
                 lines.append(f"  [dim]Top driver:[/dim] [yellow]{weak_dimensions[0].name}[/yellow]")
         if has_more_context:
@@ -292,7 +290,7 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
                 hint_bits.append(f"{elevated} elevated server(s)")
             hint_text = " · ".join(hint_bits) if hint_bits else "drivers and credentials"
             lines.append("")
-            lines.append(f"  [dim]→ Run with[/dim] [bold]--verbose[/bold] [dim]for[/dim] {hint_text}")
+            lines.append(f"  [dim]→ Run with[/dim] [bold]{verbose_hint()}[/bold] [dim]for[/dim] {hint_text}")
 
         console.print(
             Panel(
@@ -314,6 +312,7 @@ def print_compact_summary(report: AIBOMReport, *, verbose: bool = False) -> None
         f"Servers  [bold]{report.total_servers}[/bold]    "
         f"Packages  [bold]{report.total_packages}[/bold][dim]{pkg_detail}[/dim]    "
         f"Vulns  [bold]{report.total_vulnerabilities}[/bold]    "
+        f"Possibly affected  [bold]{report.total_possibly_affected}[/bold] (review required)    "
         f"Findings  [bold]{len(policy_findings)}[/bold]",
     ]
     if weak_dimensions:
@@ -365,17 +364,18 @@ def print_compact_agents(report: AIBOMReport) -> None:
         return
 
     console.print()
-    console.print(Rule(lane_title("discover", "Agents"), style="dim"))
+    agent_count, project_count = inventory_counts(report)
+    console.print(Rule(lane_title("discover", "Projects" if project_count and not agent_count else "Agents"), style="dim"))
     table = Table(box=None, padding=(0, 2), show_header=True, header_style="bold dim")
     table.add_column("Agent")
     table.add_column("Type", style="dim")
     table.add_column("Servers", justify="right")
     table.add_column("Pkgs", justify="right")
     table.add_column("Creds", justify="right")
-    table.add_column("Vulns", justify="right")
+    table.add_column("CVE hits", justify="right")
 
     for a in configured:
-        n_servers = len(a.mcp_servers)
+        n_servers = a.total_mcp_servers
         n_pkgs = sum(len(s.packages) for s in a.mcp_servers)
         n_creds = sum(len(s.credential_names) for s in a.mcp_servers)
         n_vulns = sum(s.total_vulnerabilities for s in a.mcp_servers)
@@ -402,14 +402,13 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
     """
     from rich.markup import escape
 
-    from agent_bom.output import _sev_badge, console
+    from agent_bom.output import _finding_sev_badge, console
     from agent_bom.output.finding_views import (
         active_cve_findings,
         cve_findings,
         exploit_likelihood_value,
         finding_severity,
         is_actionable_finding,
-        is_package_direct,
         package_name,
         package_version,
         sanitize_output_text,
@@ -418,8 +417,9 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
     def safe(value: object) -> str:
         return escape(sanitize_output_text(value))
 
-    active_findings = active_cve_findings(report)
+    active_findings, kernel_groups = collapse_kernel_header_findings(report, active_cve_findings(report))
     if not active_findings:
+        print_kernel_groups_only(kernel_groups)
         return
 
     priority = [finding for finding in active_findings if is_actionable_finding(finding)]
@@ -434,7 +434,6 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
     page, start, end = _page_window(total, limit, page)
     shown = display_list[start:end]
 
-    # Detect if we have blast radius context (agents/servers/credentials)
     has_blast_context = any(finding.affected_agents and (finding.affected_servers or finding.exposed_credentials) for finding in shown)
 
     console.print()
@@ -455,7 +454,8 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
         title = f"Findings ({shown_n} of {total_active} shown · {total_active - shown_n} hidden)"
     else:
         title = f"Findings ({shown_n})"
-    console.print(Rule(lane_title("analyze", title), style="dim"))
+    print_findings_heading(title, kernel_groups)
+    _print_ranking_note(report, console)
 
     # Context-aware table layout. The vulnerability ID column has no ratio so
     # it sizes to content and never truncates — the ID is the one cell that
@@ -490,9 +490,7 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
             epss_style = "red bold" if epss_pct >= 70 else "yellow" if epss_pct >= 30 else "dim"
             epss_display = f"[{epss_style}]{epss_pct}%[/{epss_style}]"
 
-        pkg_display = f"{safe(package_name(finding))}@{safe(package_version(finding))}" + (
-            "" if is_package_direct(finding) else " [dim]T[/dim]"
-        )
+        pkg_display = _package_display(finding, safe)
         vuln_id = safe(finding.cve_id or finding.id)
 
         if has_blast_context:
@@ -501,28 +499,28 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
             server_names = [safe(value) for value in finding.affected_servers]
             chain_parts: list[str] = []
             if agent_names:
-                name = agent_names[0][:16]
+                name = _clip(agent_names[0], 16)
                 chain_parts.append(f"[bold]{name}[/bold]")
                 if len(agent_names) > 1:
                     chain_parts[-1] += f"+{len(agent_names) - 1}"
             if server_names:
-                name = server_names[0][:16]
+                name = _clip(server_names[0], 16)
                 chain_parts.append(f"{name}")
             if cred_names:
-                name = cred_names[0][:20]
+                name = _clip(cred_names[0], 20)
                 chain_parts.append(f"[yellow]{name}[/yellow]")
                 if len(cred_names) > 1:
                     chain_parts[-1] += f"+{len(cred_names) - 1}"
             blast_display = " → ".join(chain_parts) if chain_parts else "[dim]—[/dim]"
             row = [
-                _sev_badge(finding_severity(finding)),
+                _finding_sev_badge(finding),
                 f"{vuln_id}{kev}",
                 pkg_display,
                 blast_display,
             ]
         else:
             row = [
-                _sev_badge(finding_severity(finding)),
+                _finding_sev_badge(finding),
                 f"{vuln_id}{kev}",
                 pkg_display,
             ]
@@ -540,9 +538,9 @@ def print_compact_blast_radius(report: AIBOMReport, limit: int = 10, fixable_onl
         if hidden_before > 0:
             parts.append(f"{hidden_before} earlier hidden")
         if overflow > 0:
-            parts.append(f"{overflow} more critical/high")
+            parts.append(f"{overflow} more")
         if rest_count > 0:
-            parts.append(f"{rest_count} medium/low hidden")
+            parts.append(f"{rest_count} lower-priority hidden")
         nav_hints = []
         if page < total_pages:
             nav_hints.append(f"--page {page + 1} next")
@@ -655,14 +653,13 @@ def print_compact_remediation(report: AIBOMReport, limit: int = 5, page: int = 1
             f"  [{style}]{row_number}.[/{style}] "
             f"[bold]{item['package']}[/bold] [dim]{item['current']}[/dim] → [green]{item['fix']}[/green]{kev}"
         )
-        console.print(f"     [bold]Priority:[/bold] {item['priority']} [dim]· clears {reach}[/dim]")
+        reason = f" ({item['priority_reason']})" if item.get("priority_reason") else ""
+        console.print(f"     [bold]Priority:[/bold] {item['priority']}{reason} [dim]· clears {reach}[/dim]")
         console.print(f"     [bold]Action:[/bold] [dim]{_compact_detail(item['action'], limit=96)}[/dim]")
         if item.get("command"):
             console.print(f"     [bold cyan]Install:[/bold cyan] [cyan]$ {item['command']}[/cyan]")
         if item.get("verify_command"):
-            console.print(
-                f"     [bold dim cyan]Verify:[/bold dim cyan] [dim cyan]$ {item['verify_command']}[/dim cyan] [dim](verify)[/dim]"
-            )
+            console.print(f"     [bold dim cyan]Verify:[/bold dim cyan] [dim cyan]$ {item['verify_command']}[/dim cyan]")
         if row_number < end:
             console.print()
 
@@ -688,11 +685,12 @@ def print_compact_graph_findings(report: AIBOMReport, limit: int = 10) -> None:
     """
     from rich.markup import escape
 
+    from agent_bom.core.severity import severity_worst_first_rank
     from agent_bom.finding import Finding
-    from agent_bom.graph.severity import severity_worst_first_rank
-    from agent_bom.output import _sev_badge, console
-    from agent_bom.output.finding_views import _MACHINE_EXPORT_TYPES, finding_severity
+    from agent_bom.output import _finding_sev_badge, console
+    from agent_bom.output.finding_views import _MACHINE_EXPORT_TYPES
 
+    print_possibly_affected(report, console)
     findings = [finding for finding in report.to_findings() if finding.finding_type not in _MACHINE_EXPORT_TYPES]
     if not findings:
         return
@@ -703,19 +701,12 @@ def print_compact_graph_findings(report: AIBOMReport, limit: int = 10) -> None:
     # compact operator view groups identical rule occurrences while the report,
     # SARIF, JSON, and graph retain every occurrence for drill-through.
     grouped: list[tuple[Finding, int, list[str]]] = []
-    grouped_index: dict[tuple[str, str, str, str], int] = {}
+    grouped_index: dict[tuple[str, ...], int] = {}
     for finding in findings:
-        evidence = finding.evidence or {}
-        is_iac = evidence.get("iac") is True
-        if not is_iac:
+        key = _console_group_key(finding)
+        if key is None:
             grouped.append((finding, 1, [finding.asset.name]))
             continue
-        key = (
-            finding.finding_type.value,
-            str(evidence.get("rule_id") or finding.title or ""),
-            str(finding.severity),
-            finding.description or "",
-        )
         existing = grouped_index.get(key)
         if existing is None:
             grouped_index[key] = len(grouped)
@@ -727,18 +718,17 @@ def print_compact_graph_findings(report: AIBOMReport, limit: int = 10) -> None:
         grouped[existing] = (representative, count + 1, assets)
 
     console.print()
-    title = f"Graph & Policy Findings ({len(findings)} occurrences"
-    if len(grouped) != len(findings):
-        title += f" · {len(grouped)} groups"
-    title += ")"
+    title = f"Graph & Policy Findings ({len(findings)} occurrences{f' · {len(grouped)} groups' if len(grouped) != len(findings) else ''})"
     console.print(Rule(lane_title("analyze", title), style="dim"))
     for finding, occurrence_count, assets in grouped[:limit]:
         category = finding.finding_type.value
         occurrences = f" [dim]× {occurrence_count} occurrences[/dim]" if occurrence_count > 1 else ""
-        console.print(
-            f"  {_sev_badge(finding_severity(finding))} [dim]{escape(category)}[/dim] "
-            f"[bold]{escape(finding.title or '')}[/bold]{occurrences}"
-        )
+        # The line below carries the route, so the title drops it and is cut to one row.
+        route = str((finding.evidence or {}).get("route") or "")
+        title = (finding.title or "").removesuffix(f": {route}") if route else finding.title or ""
+        title_room = max(24, console.width - len(category) - 14 - (len(occurrences) - 11 if occurrences else 0))
+        shown_title = _compact_detail(title, limit=title_room)
+        console.print(f"  {_finding_sev_badge(finding)} [dim]{escape(category)}[/dim] [bold]{escape(shown_title)}[/bold]{occurrences}")
         chain_parts: list[str] = []
         if occurrence_count > 1:
             shown_assets = ", ".join(assets[:3])
@@ -751,7 +741,8 @@ def print_compact_graph_findings(report: AIBOMReport, limit: int = 10) -> None:
             chain_parts.append(escape(", ".join(finding.affected_servers[:3])))
         if finding.exposed_credentials:
             chain_parts.append(f"[yellow]{escape(', '.join(finding.exposed_credentials[:3]))}[/yellow]")
-        evidence_line = " → ".join(chain_parts) or escape(_compact_detail(finding.description or "", limit=110))
+        detail = route or _compact_detail(finding.description or "", limit=max(40, console.width - 8))
+        evidence_line = " → ".join(chain_parts) or escape(detail)
         if evidence_line:
             console.print(f"      [dim]{evidence_line}[/dim]")
     if len(grouped) > limit:
@@ -835,7 +826,7 @@ def print_compact_cis_posture(report: AIBOMReport, limit: int = 5) -> None:
 
         # Sort by remediation priority (1 = fix first), then severity.
         def _sort_key(c: dict) -> tuple[int, int]:
-            from agent_bom.graph.severity import severity_worst_first_rank
+            from agent_bom.core.severity import severity_worst_first_rank
 
             rem = c.get("remediation") or {}
             priority = rem.get("priority", 3)
@@ -872,7 +863,7 @@ def print_compact_cis_posture(report: AIBOMReport, limit: int = 5) -> None:
                 console.print(f"       [dim]→ {_compact_detail(rem['fix_console'], limit=110)}[/dim]")
 
         if len(actionable) > limit:
-            console.print(f"    [dim]... {len(actionable) - limit} more (use --verbose for full plan)[/dim]")
+            console.print(f"    [dim]... {len(actionable) - limit} more (use {verbose_hint()} for full plan)[/dim]")
 
     console.print()
 
@@ -881,17 +872,18 @@ def print_compact_export_hint(report: AIBOMReport) -> None:
     """Single-line summary with key metrics."""
     from agent_bom.output import console
 
-    vuln_color = "red" if report.total_vulnerabilities > 0 else "green"
-    # Label this per-package CVE-instance total with an explicit scope so it
-    # never reads as the same number as the scan-lane finding count or the
-    # severity breakdown (they legitimately differ — see honest-counts). The
-    # same CVE counts once per package copy here, so "instance(s)" keeps it
-    # distinct from the deduped "package CVEs" finding total on the scan line.
+    instances = report.total_vulnerabilities
+    vuln_color = "red" if instances > 0 else "green"
+    # The same CVE counts once per package copy here; naming the unique count
+    # beside it reconciles this total with the deduplicated scan headline.
+    unique = _unique_package_cves(report)
+    noun = "instance" if instances == 1 else "instances"
+    unique_note = f" ({unique} unique)" if unique != instances else ""
     console.print(
-        f"\n  [bold]{report.total_agents} agents[/bold] · "
+        f"\n  {inventory_subjects(report)} · "
         f"[bold]{report.total_servers} servers[/bold] · "
         f"[bold]{report.total_packages} packages[/bold] · "
-        f"[bold {vuln_color}]{report.total_vulnerabilities} package CVE instance(s)[/bold {vuln_color}]"
+        f"[bold {vuln_color}]{instances} package CVE {noun}{unique_note}[/bold {vuln_color}]"
     )
 
 

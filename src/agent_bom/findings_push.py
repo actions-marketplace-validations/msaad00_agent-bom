@@ -8,6 +8,8 @@ from typing import Any
 
 from agent_bom.finding import FindingType
 from agent_bom.models import Package, Severity
+from agent_bom.output.report_packing import UNTRUSTED_MAX_EXPANDED_BYTES, load_report_document
+from agent_bom.parsers.importers import detect_importer
 
 
 def _severity_value(severity: Severity | str) -> str:
@@ -50,28 +52,48 @@ def packages_to_bulk_findings(
     return findings
 
 
+def parse_push_report(payload: dict[str, Any] | list[Any], *, source: str = "external_scan") -> tuple[list[Package], list[dict[str, Any]]]:
+    """Keep dependency inventory and typed file findings separate during push.
+
+    There is no native inventory in a push request against which to resolve a
+    name-only dependency. Preserve it as unresolved evidence, never fabricate
+    a package version or turn a source file into a package.
+    """
+    from agent_bom.parsers.external_import import build_external_agent, fold_external_packages
+    from agent_bom.parsers.external_scanners import ingest_external_report
+
+    imported = ingest_external_report(payload)
+    agent = build_external_agent(imported, "external-report")
+    typed_findings = list(imported.findings)
+    fold_external_packages([agent], findings=typed_findings)
+    packages = [pkg for server in agent.mcp_servers for pkg in server.packages]
+    rows = packages_to_bulk_findings(packages, source=source)
+    for finding in typed_findings:
+        row = finding.to_dict()
+        row.update(source=source, origin="bulk_ingest")
+        rows.append(row)
+    return packages, rows
+
+
 def load_push_findings(payload: object, *, source: str = "external_scan") -> list[dict[str, Any]]:
     """Normalize a JSON payload into bulk-ingest finding rows."""
-
-    if isinstance(payload, list):
+    payload = load_report_document(payload, max_expanded_bytes=UNTRUSTED_MAX_EXPANDED_BYTES)
+    if isinstance(payload, list) and detect_importer(payload) is None:
         rows = [row for row in payload if isinstance(row, dict)]
         if rows:
             return rows
         raise ValueError("findings JSON list is empty")
 
-    if not isinstance(payload, dict):
+    if not isinstance(payload, (dict, list)):
         raise ValueError("findings JSON must be an object or list")
 
-    embedded = payload.get("findings")
+    embedded = payload.get("findings") if isinstance(payload, dict) else None
     if isinstance(embedded, list):
         rows = [row for row in embedded if isinstance(row, dict)]
         if rows:
             return rows
 
-    from agent_bom.parsers.external_scanners import detect_and_parse
-
-    packages = detect_and_parse(payload)
-    findings = packages_to_bulk_findings(packages, source=source)
+    _, findings = parse_push_report(payload, source=source)
     if not findings:
         raise ValueError("scanner JSON parsed successfully but produced zero vulnerability findings")
     return findings

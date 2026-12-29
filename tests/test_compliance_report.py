@@ -195,6 +195,26 @@ def test_list_cis_checks_filters_scan_job_fallback():
     assert body["checks"][0]["remediation"]["priority"] == 1
 
 
+def test_list_cis_checks_logs_analytics_outage_before_scan_job_fallback(caplog):
+    store = InMemoryJobStore()
+    set_job_store(store)
+    store.put(_seed_job_with_cis())
+
+    class _BrokenAnalytics:
+        def query_cis_benchmark_checks(self, **_kwargs):
+            raise RuntimeError("clickhouse down password=hunter2")
+
+    set_analytics_store(_BrokenAnalytics())
+    with caplog.at_level("WARNING", logger="agent_bom.api.routes.compliance_routes.cis"):
+        body = asyncio.run(compliance_routes.list_cis_benchmark_checks(_request("tenant-alpha"), cloud="aws", status="fail"))
+
+    assert body["source"] == "scan_jobs"
+    assert body["checks"][0]["check_id"] == "1.5"
+    messages = [record.getMessage() for record in caplog.records if "Analytics CIS check list failed" in record.getMessage()]
+    assert len(messages) == 1
+    assert "hunter2" not in messages[0]
+
+
 def _seed_cis_scan(job_id: str, completed_at: str, status: str, tenant_id: str = "tenant-alpha") -> ScanJob:
     """A completed scan carrying a single AWS CIS check 1.5 with a given status/time."""
     job = ScanJob(
@@ -280,8 +300,8 @@ def test_list_cis_checks_prefers_columnar_store():
     }
 
 
-def _patched_get_compliance_returns(payload: dict):
-    return patch.object(compliance_routes, "get_compliance", return_value=payload)
+def _patched_compliance_builder_returns(payload: dict):
+    return patch.object(compliance_routes, "_build_compliance", return_value=payload)
 
 
 def _export_with_real_producer(framework: str = "owasp-llm", *, format: str = "json"):
@@ -295,7 +315,7 @@ def _export_with_real_producer(framework: str = "owasp-llm", *, format: str = "j
     jobs = _seed_jobs_with_findings()
     req = _request("tenant-alpha")
     with patch.object(compliance_routes, "_tenant_jobs", return_value=jobs):
-        return asyncio.run(compliance_routes.export_compliance_report(req, framework, format=format))
+        return compliance_routes.export_compliance_report(req, framework, format=format)
 
 
 # ─── Happy-path JSON ─────────────────────────────────────────────────────────
@@ -315,8 +335,8 @@ def test_report_json_signature_matches_canonical_body() -> None:
     req = _request("tenant-alpha")
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=jobs):
-        with _patched_get_compliance_returns(full_payload):
-            resp = asyncio.run(compliance_routes.export_compliance_report(req, "owasp-llm"))
+        with _patched_compliance_builder_returns(full_payload):
+            resp = compliance_routes.export_compliance_report(req, "owasp-llm")
 
     assert isinstance(resp, JSONResponse)
     body = json.loads(resp.body)
@@ -379,7 +399,7 @@ def test_real_compliance_export_wires_control_tags_and_non_empty_evidence() -> N
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=jobs):
         posture = asyncio.run(compliance_routes.get_compliance(req))
-        resp = asyncio.run(compliance_routes.export_compliance_report(req, "owasp-llm"))
+        resp = compliance_routes.export_compliance_report(req, "owasp-llm")
 
     controls = posture["owasp_llm_top10"]
     llm01 = next(c for c in controls if c["control_id"] == "LLM01")
@@ -434,6 +454,133 @@ def test_compliance_report_route_exports_real_evidence_end_to_end() -> None:
         set_audit_log(original_audit_log)
 
 
+def test_signed_report_excludes_findings_retired_by_current_empty_snapshot() -> None:
+    """The signed artifact must carry the same current evidence as its verdict."""
+    original_store = _get_store()
+    original_audit_log = get_audit_log()
+    _setup_audit_log()
+
+    class _CountingStore(InMemoryJobStore):
+        list_reads = 0
+
+        def list_all(self, *args, **kwargs):
+            self.list_reads += 1
+            return super().list_all(*args, **kwargs)
+
+    store = _CountingStore()
+    set_job_store(store)
+
+    def _job(job_id: str, *, at: str, findings: list[dict]) -> ScanJob:
+        job = ScanJob(
+            job_id=job_id,
+            tenant_id="tenant-alpha",
+            status=JobStatus.DONE,
+            created_at=at,
+            completed_at=at,
+            request=ScanRequest(repo_url="https://example.test/acme/repo.git"),
+        )
+        job.result = {
+            "generated_at": at,
+            "scan_sources": ["repo_tree"],
+            "findings": findings,
+            "blast_radius": findings,
+        }
+        return job
+
+    stale = {
+        "id": "retired-finding",
+        "finding_id": "retired-finding",
+        "vulnerability_id": "CVE-RETIRED",
+        "package": "demo@1",
+        "severity": "critical",
+        "soc2_tags": ["CC6.1"],
+    }
+    store.put(_job("old-with-finding", at="2026-08-20T00:00:00Z", findings=[stale]))
+    store.put(_job("new-empty", at="2026-08-21T00:00:00Z", findings=[]))
+
+    try:
+        client = TestClient(app)
+        posture = client.get("/v1/compliance", headers=proxy_headers(tenant="tenant-alpha")).json()
+        cc61 = next(control for control in posture["soc2"] if control["code"] == "CC6.1")
+        assert cc61["findings"] == 0
+        assert store.list_reads == 1
+
+        report = client.get(
+            "/v1/compliance/soc2/report",
+            headers=proxy_headers(tenant="tenant-alpha"),
+        )
+        assert report.status_code == 200
+        report_cc61 = next(control for control in report.json()["controls"] if control["control_id"] == "CC6.1")
+        assert report_cc61["finding_count"] == 0
+        assert report_cc61["evidence"] == []
+        assert store.list_reads == 2
+
+        pack = client.get(
+            "/v1/compliance/report/pack",
+            headers=proxy_headers(tenant="tenant-alpha"),
+        )
+        assert pack.status_code == 200
+        soc2 = next(bundle for bundle in pack.json()["frameworks"] if bundle["framework"] == "soc2")
+        pack_cc61 = next(control for control in soc2["controls"] if control["control_id"] == "CC6.1")
+        assert pack_cc61["finding_count"] == 0
+        assert pack_cc61["evidence"] == []
+        assert store.list_reads == 3
+    finally:
+        set_job_store(original_store)
+        set_audit_log(original_audit_log)
+
+
+def test_signed_report_and_pack_include_canonical_findings_without_blast_radius() -> None:
+    original_store = _get_store()
+    original_audit_log = get_audit_log()
+    _setup_audit_log()
+    store = InMemoryJobStore()
+    set_job_store(store)
+    finding = {
+        "id": "finding-only",
+        "finding_id": "finding-only",
+        "vulnerability_id": "CVE-2026-FINDING-ONLY",
+        "package": "demo@1.0.0",
+        "severity": "critical",
+        "soc2_tags": ["CC6.1"],
+    }
+    job = ScanJob(
+        job_id="scan-findings-only",
+        tenant_id="tenant-alpha",
+        status=JobStatus.DONE,
+        created_at="2026-08-27T00:00:00Z",
+        completed_at="2026-08-27T00:01:00Z",
+        request=ScanRequest(repo_url="https://example.test/acme/repo.git"),
+    )
+    job.result = {
+        "generated_at": "2026-08-27T00:01:00Z",
+        "scan_sources": ["repo_tree"],
+        "summary": {"total_packages": 1, "total_findings": 1},
+        "findings": [finding],
+        "blast_radius": [],
+    }
+    store.put(job)
+
+    try:
+        client = TestClient(app)
+        headers = proxy_headers(tenant="tenant-alpha")
+        report = client.get("/v1/compliance/soc2/report", headers=headers)
+        assert report.status_code == 200
+        report_control = next(control for control in report.json()["controls"] if control["control_id"] == "CC6.1")
+        assert report_control["finding_count"] == 1
+        assert report_control["evidence"][0]["finding_id"] == "finding-only"
+
+        pack = client.get("/v1/compliance/report/pack", headers=headers)
+        assert pack.status_code == 200
+        soc2 = next(bundle for bundle in pack.json()["frameworks"] if bundle["framework"] == "soc2")
+        pack_control = next(control for control in soc2["controls"] if control["control_id"] == "CC6.1")
+        assert pack_control["finding_count"] == 1
+        assert pack_control["evidence"][0]["finding_id"] == "finding-only"
+    finally:
+        set_job_store(original_store)
+        set_audit_log(original_audit_log)
+
+
 def test_report_with_no_completed_scans_marks_controls_not_evaluated() -> None:
     _setup_audit_log()
     req = _request("tenant-alpha")
@@ -444,8 +591,8 @@ def test_report_with_no_completed_scans_marks_controls_not_evaluated() -> None:
     }
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=[]):
-        with _patched_get_compliance_returns(payload):
-            resp = asyncio.run(compliance_routes.export_compliance_report(req, "owasp-llm"))
+        with _patched_compliance_builder_returns(payload):
+            resp = compliance_routes.export_compliance_report(req, "owasp-llm")
 
     body = json.loads(resp.body)
     assert body["scope"]["completed_scan_count"] == 0
@@ -469,8 +616,8 @@ def test_report_with_missing_control_evidence_is_incomplete_not_pass() -> None:
     }
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=_seed_jobs_with_findings()):
-        with _patched_get_compliance_returns(payload):
-            resp = asyncio.run(compliance_routes.export_compliance_report(req, "owasp-llm"))
+        with _patched_compliance_builder_returns(payload):
+            resp = compliance_routes.export_compliance_report(req, "owasp-llm")
 
     body = json.loads(resp.body)
     assert body["scope"]["completed_scan_count"] == 1
@@ -584,7 +731,7 @@ def test_report_fetches_audit_entries_with_tenant_scope(monkeypatch) -> None:
     monkeypatch.setattr("agent_bom.api.audit_log.get_audit_log", lambda: store)
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=jobs):
-        asyncio.run(compliance_routes.export_compliance_report(req, "owasp-llm"))
+        compliance_routes.export_compliance_report(req, "owasp-llm")
 
     assert store.captured_tenant_id == "tenant-alpha"
 
@@ -603,8 +750,8 @@ def test_report_jsonl_streams_one_record_per_line() -> None:
     req = _request("tenant-alpha")
 
     with patch.object(compliance_routes, "_tenant_jobs", return_value=jobs):
-        with _patched_get_compliance_returns(full_payload):
-            resp = asyncio.run(compliance_routes.export_compliance_report(req, "soc2", format="jsonl"))
+        with _patched_compliance_builder_returns(full_payload):
+            resp = compliance_routes.export_compliance_report(req, "soc2", format="jsonl")
 
     # jsonl path is a StreamingResponse — drain the async iterator into bytes.
     from starlette.responses import StreamingResponse
@@ -653,9 +800,9 @@ def test_unknown_framework_returns_400() -> None:
     _setup_audit_log()
     req = _request("tenant-alpha")
     with patch.object(compliance_routes, "_tenant_jobs", return_value=[]):
-        with _patched_get_compliance_returns({}):
+        with _patched_compliance_builder_returns({}):
             with pytest.raises(HTTPException) as exc:
-                asyncio.run(compliance_routes.export_compliance_report(req, "made-up-framework"))
+                compliance_routes.export_compliance_report(req, "made-up-framework")
     assert exc.value.status_code == 400
     assert "Unknown framework" in exc.value.detail
 
@@ -664,9 +811,9 @@ def test_invalid_format_returns_400() -> None:
     _setup_audit_log()
     req = _request("tenant-alpha")
     with patch.object(compliance_routes, "_tenant_jobs", return_value=[]):
-        with _patched_get_compliance_returns({}):
+        with _patched_compliance_builder_returns({}):
             with pytest.raises(HTTPException) as exc:
-                asyncio.run(compliance_routes.export_compliance_report(req, "fedramp", format="csv"))
+                compliance_routes.export_compliance_report(req, "fedramp", format="csv")
     assert exc.value.status_code == 400
     assert "format must be" in exc.value.detail
 
@@ -675,9 +822,9 @@ def test_malformed_since_returns_400() -> None:
     _setup_audit_log()
     req = _request("tenant-alpha")
     with patch.object(compliance_routes, "_tenant_jobs", return_value=[]):
-        with _patched_get_compliance_returns({}):
+        with _patched_compliance_builder_returns({}):
             with pytest.raises(HTTPException) as exc:
-                asyncio.run(compliance_routes.export_compliance_report(req, "fedramp", since="not-a-date"))
+                compliance_routes.export_compliance_report(req, "fedramp", since="not-a-date")
     assert exc.value.status_code == 400
     assert "Invalid timestamp" in exc.value.detail
 
@@ -688,15 +835,13 @@ def test_since_after_until_returns_400() -> None:
     later = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
     earlier = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     with patch.object(compliance_routes, "_tenant_jobs", return_value=[]):
-        with _patched_get_compliance_returns({}):
+        with _patched_compliance_builder_returns({}):
             with pytest.raises(HTTPException) as exc:
-                asyncio.run(
-                    compliance_routes.export_compliance_report(
-                        req,
-                        "fedramp",
-                        since=later,
-                        until=earlier,
-                    )
+                compliance_routes.export_compliance_report(
+                    req,
+                    "fedramp",
+                    since=later,
+                    until=earlier,
                 )
     assert exc.value.status_code == 400
     assert "since must be earlier" in exc.value.detail

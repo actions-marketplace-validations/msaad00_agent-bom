@@ -33,6 +33,10 @@ Fields
 - ``path``    : Glob matched against the config path of the discovering agent.
 - ``expires`` : ISO date (``YYYY-MM-DD``).  Entry is ignored after this date.
 - ``reason``  : Free-text (required for auditability).
+
+Entries with ``rule``, ``resource`` or ``type: iac``, or whose ``id`` is an IaC
+rule id, are IaC exceptions: they never apply here and are validated and applied
+by the IaC scan (``agent_bom.core.iac_exceptions``).
 """
 
 from __future__ import annotations
@@ -43,6 +47,9 @@ import logging
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from agent_bom.core.iac_exceptions import is_iac_ignore_entry
+from agent_bom.core.suppression_score import mark_blast_radius_suppressed
 
 if TYPE_CHECKING:
     from agent_bom.models import BlastRadius
@@ -70,7 +77,7 @@ def load_ignore_file(path: str | Path | None = None) -> list[dict[str, Any]]:
         return []
 
     try:
-        text = target.read_text()
+        text = target.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"Could not read ignore file {target}: {exc}") from exc
 
@@ -86,7 +93,7 @@ def load_ignore_file(path: str | Path | None = None) -> list[dict[str, Any]]:
         try:
             import tomllib as _t  # noqa: F401
         except ImportError:
-            pass
+            pass  # optional dependency absent: keep the default
         # Fall back to a minimal YAML-subset parser (key: value lines only)
         return _parse_minimal_yaml(target)
 
@@ -164,7 +171,7 @@ def _parse_flat_id_list(text: str) -> list[dict[str, Any]]:
 def _parse_minimal_yaml(path: Path) -> list[dict[str, Any]]:
     """Fallback parser for simple ignore files when PyYAML is not installed."""
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         # Try JSON as last resort
         if text.strip().startswith("{") or text.strip().startswith("["):
             data = json.loads(text)
@@ -310,6 +317,8 @@ def apply_ignores(
 
     active_entries: list[dict[str, Any]] = []
     for entry in ignore_entries:
+        if is_iac_ignore_entry(entry):
+            continue  # IaC entries are applied by the IaC scan; a rule/path entry must never hide a vulnerability
         if _entry_is_expired(entry):
             cve = entry.get("id") or entry.get("package") or entry.get("type", "?")
             logger.warning("agent-bom-ignore: entry for '%s' expired on %s — re-surfacing", cve, entry["expires"])
@@ -330,13 +339,9 @@ def apply_ignores(
                 br.package.version,
                 reason,
             )
-            br.suppressed = True
-            br.suppression_id = canonical_id("ignore", suppressed_by)
-            br.suppression_state = "accepted_risk"
-            br.suppression_reason = str(reason)
-            br.unsuppressed_risk_score = br.risk_score
-            br.risk_score = 0.0
-            br.transitive_risk_score = 0.0
+            mark_blast_radius_suppressed(
+                br, suppression_id=canonical_id("ignore", suppressed_by), state="accepted_risk", reason=str(reason)
+            )
             suppressed += 1
 
     return blast_radii, suppressed

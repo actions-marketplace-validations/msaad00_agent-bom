@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from deploy.supabase.postgres import compose_migrate as cm
+
+def _load_compose_migrate():
+    # Loaded by path: the qualification lane tests put scripts/qualification
+    # (which has its own deploy.py) first on sys.path, shadowing the deploy package.
+    path = Path(__file__).resolve().parents[1] / "deploy/supabase/postgres/compose_migrate.py"
+    spec = importlib.util.spec_from_file_location("abom_compose_migrate_under_test", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+cm = _load_compose_migrate()
 
 
 def test_resolve_database_url_requires_explicit_admin_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,7 +85,8 @@ def test_normalize_sqlalchemy_url_selects_shipped_driver(raw: str, expected: str
 
 def test_alembic_env_normalizes_driverless_postgres_urls() -> None:
     env_source = (Path(__file__).parents[1] / "deploy/supabase/postgres/alembic/env.py").read_text(encoding="utf-8")
-    assert "from deploy.supabase.postgres.compose_migrate import _normalize_sqlalchemy_url" in env_source
+    assert "from deploy.supabase.postgres.compose_migrate import" in env_source
+    assert "_normalize_sqlalchemy_url," in env_source
     assert "url = _normalize_sqlalchemy_url(url)" in env_source
 
 
@@ -151,3 +167,81 @@ def test_main_preserves_custom_alembic_config(monkeypatch: pytest.MonkeyPatch, t
 
     assert cm.main(["--config", "deploy/custom-alembic.ini"]) == 0
     assert calls == [("deploy/custom-alembic.ini", "upgrade", "head")]
+
+
+def test_bootstrap_passwords_are_bound_before_fresh_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fresh RDS has no app login; baseline role creation needs both secrets."""
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://agent_bom_app:app%27secret@db/app")
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_MAINTENANCE_URL", "postgresql://agent_bom_maintenance:maintenance-secret@db/app")
+    monkeypatch.delenv("AGENT_BOM_POSTGRES_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("AGENT_BOM_POSTGRES_MAINTENANCE_PASSWORD_FILE", raising=False)
+    calls: list[tuple[str, tuple[str, str]]] = []
+    connection = SimpleNamespace(exec_driver_sql=lambda sql, parameters: calls.append((sql, parameters)))
+    cm.configure_bootstrap_credentials(connection)
+    assert [parameters for _, parameters in calls] == [
+        ("init.app_password", "app'secret"),
+        ("init.maintenance_password", "maintenance-secret"),
+    ]
+    assert all(sql == "SELECT set_config(%s, %s, true)" for sql, _ in calls)
+    env_source = (Path(__file__).parents[1] / "deploy/supabase/postgres/alembic/env.py").read_text()
+    online = env_source.split("def run_migrations_online()", 1)[1]
+    assert (
+        online.index("with context.begin_transaction():")
+        < online.index("configure_bootstrap_credentials(connection)")
+        < online.index("context.run_migrations()")
+    )
+    assert "hide_parameters=True" in online
+
+
+@pytest.mark.parametrize("url", ["postgresql://unexpected:secret@db/app", "postgresql://agent_bom_app@db/app"])
+def test_bootstrap_credentials_reject_rebinding_and_empty_password(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", url)
+    monkeypatch.delenv("AGENT_BOM_POSTGRES_PASSWORD_FILE", raising=False)
+    calls: list[object] = []
+    with pytest.raises(SystemExit):
+        cm.configure_bootstrap_credentials(SimpleNamespace(exec_driver_sql=lambda *args: calls.append(args)))
+    assert calls == []
+
+
+def test_bootstrap_credentials_preserve_out_of_band_role_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_BOM_POSTGRES_URL", raising=False)
+    monkeypatch.delenv("AGENT_BOM_POSTGRES_MAINTENANCE_URL", raising=False)
+    calls: list[object] = []
+    cm.configure_bootstrap_credentials(SimpleNamespace(exec_driver_sql=lambda *args: calls.append(args)))
+    assert calls == []
+
+
+class _RoleConnection:
+    def __init__(self, role: str) -> None:
+        self.role = role
+        self.statements: list[str] = []
+
+    def exec_driver_sql(self, sql: str, *args: object):
+        self.statements.append(sql)
+        return SimpleNamespace(scalar=lambda: self.role)
+
+
+@pytest.mark.parametrize("role", ["agent_bom_app", "agent_bom_rls_maintenance"])
+def test_migration_role_preflight_refuses_runtime_roles(role: str) -> None:
+    """``20261023_02`` revokes ledger writes from runtime roles; migrating as one would self-revoke."""
+    connection = _RoleConnection(role)
+    with pytest.raises(RuntimeError) as excinfo:
+        cm.assert_migration_role(connection)
+    message = str(excinfo.value)
+    assert role in message
+    assert "ALEMBIC_DATABASE_URL" in message
+    assert "admin" in message.lower()
+    assert connection.statements == ["SELECT current_user"]
+
+
+@pytest.mark.parametrize("role", ["postgres", "agentbom_migration_owner", "agent_bom_maintenance"])
+def test_migration_role_preflight_allows_other_identities(role: str) -> None:
+    connection = _RoleConnection(role)
+    assert cm.assert_migration_role(connection) == role
+
+
+def test_alembic_env_checks_the_migration_role_before_any_migration_runs() -> None:
+    env_source = (Path(__file__).parents[1] / "deploy/supabase/postgres/alembic/env.py").read_text(encoding="utf-8")
+    online = env_source.split("def run_migrations_online()", 1)[1]
+    assert online.index("assert_migration_role(connection)") < online.index("configure_bootstrap_credentials(connection)")
+    assert online.index("assert_migration_role(connection)") < online.index("context.run_migrations()")

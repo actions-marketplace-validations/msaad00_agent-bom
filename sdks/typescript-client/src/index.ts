@@ -1,3 +1,7 @@
+import type { components as ConsequenceSchemas } from "./graph-consequence.generated.js";
+export type GraphConsequenceRequest = ConsequenceSchemas["schemas"]["GraphConsequenceRequest"];
+export type GraphConsequenceResponse = ConsequenceSchemas["schemas"]["GraphConsequenceResponse"];
+
 export type JsonValue =
   | string
   | number
@@ -28,9 +32,29 @@ export interface HealthResponse {
 }
 
 export interface ExposurePathQuery {
+  scanId?: string;
+  cursor?: string;
   tenantId?: string;
   limit?: number;
   minRisk?: number;
+}
+
+/** One server-resolved snapshot and scope shared by inventory counts and rows. */
+export interface InventoryQuery {
+  scanId?: string;
+  type?: string;
+  search?: string;
+  environment?: string;
+  provider?: string;
+  source?: string;
+  severity?: string;
+  minSeverity?: string;
+}
+
+export interface InventoryAssetsQuery extends InventoryQuery {
+  limit?: number;
+  offset?: number;
+  cursor?: string;
 }
 
 export interface FindingsQuery {
@@ -38,10 +62,70 @@ export interface FindingsQuery {
   sort?: string;
   limit?: number;
   offset?: number;
+  /** Return full per-finding control mappings; rows otherwise carry controls_count. */
+  includeControls?: boolean;
 }
 
+export type HopAuthorityEvidence = {
+  status: "recorded" | "partial";
+  decisions: Array<{
+    source: "authorization-evidence";
+    provider: "azure" | "gcp";
+    decision: "allow" | "explicit_deny" | "implicit_deny" | "indeterminate";
+    action: string;
+    principal_id: string | null;
+    resource: string | null;
+    binding_ids: string[];
+    observed_at: string | null;
+  }>;
+  native_grants?: Array<{
+    source: "snowflake-objects";
+    privilege: string;
+    account: string | null;
+    role: string | null;
+    object_fqn: string | null;
+    object_type: string | null;
+  }>;
+  derivation: {
+    basis: "recorded_graph_connections";
+    source_scan_id: string;
+    path_selection: "one_shortest_path_per_grant_and_access";
+    paths: Array<{
+      access: "direct" | "group" | "assume_chain";
+      grant_principal_id: string;
+      grant_edge_id: string;
+      source_edge_ids: string[];
+    }>;
+    truncated: boolean;
+  } | null;
+  reason_codes: string[];
+};
+
+export type ExposureHopEvidence = {
+  source_node_id: string;
+  target_node_id: string;
+  relationship: string;
+  source_snapshot_ids: string[];
+  relationship_provenance: "recorded" | "unavailable";
+  correlation_identity_status: "current" | "recomputation_required" | "unavailable";
+  evidence_tier: "static_scan" | "modeled_infrastructure" | "runtime_observed" | "recorded" | "derived" | "legacy_unrecorded" | "unknown";
+  confidence: number | null;
+  freshness: "fresh" | "stale" | "stale_allowed" | "unknown";
+  runtime_observed_state: "observed" | "blocked" | "not_observed" | "unknown";
+  runtime_outcome: "blocked" | "failed" | "unknown";
+  direction: "directed" | "bidirectional" | "unknown";
+  traversable: boolean;
+  complete: boolean;
+  truncated: boolean;
+  reason_codes: string[];
+  authority?: HopAuthorityEvidence | null;
+};
+
+export type ExposurePathRecord = Record<string, JsonValue> & { hopEvidence?: ExposureHopEvidence[] };
+
 export interface ExposurePathEnvelope {
-  paths: JsonValue[];
+  pagination?: { offset: number; limit: number; returned: number; has_more: boolean; next_cursor: string | null };
+  paths: ExposurePathRecord[];
   nodes?: JsonValue[];
   edges?: JsonValue[];
   stats?: Record<string, JsonValue>;
@@ -56,13 +140,19 @@ export interface DeployDecisionRequest {
 }
 
 export interface DeployDecision {
-  decision: "allow" | "warn" | "block" | string;
+  decision: "allow" | "warn" | "block" | "not_found" | string;
   reasons?: string[];
   matchedPaths?: JsonValue[];
   matchedPathCount?: number;
   maxRisk?: number;
   thresholds?: Record<string, JsonValue>;
   [key: string]: JsonValue | undefined;
+}
+
+export interface GraphExplainRequest {
+  nodeIds: string[];
+  ordered?: boolean;
+  scanId?: string;
 }
 
 export interface BulkFindingIngestRequest {
@@ -257,8 +347,23 @@ export class AgentBomClient {
     return this.request<HealthResponse>("GET", "/health");
   }
 
+  /** Return server qualifications unchanged, including additive collection fields. */
+  inventorySummary(query: InventoryQuery = {}): Promise<Record<string, JsonValue>> {
+    return this.request<Record<string, JsonValue>>("GET", `/v1/inventory/summary${formatSearch(inventorySearch(query))}`);
+  }
+
+  inventoryAssets(query: InventoryAssetsQuery = {}): Promise<Record<string, JsonValue>> {
+    const search = inventorySearch(query);
+    if (query.limit !== undefined) search.set("limit", String(query.limit));
+    if (query.offset !== undefined) search.set("offset", String(query.offset));
+    if (query.cursor !== undefined) search.set("cursor", query.cursor);
+    return this.request<Record<string, JsonValue>>("GET", `/v1/inventory/assets${formatSearch(search)}`);
+  }
+
   exposurePaths(query: ExposurePathQuery = {}): Promise<ExposurePathEnvelope> {
     const search = new URLSearchParams();
+    if (query.scanId) search.set("scan_id", query.scanId);
+    if (query.cursor) search.set("cursor", query.cursor);
     const tenantId = query.tenantId ?? this.tenantId;
     if (tenantId) {
       search.set("tenant_id", tenantId);
@@ -275,6 +380,25 @@ export class AgentBomClient {
     );
   }
 
+  /** Assess recorded consequences at one snapshot revision; never executes containment. */
+  consequenceAssessment(request: GraphConsequenceRequest): Promise<GraphConsequenceResponse> {
+    return this.request<GraphConsequenceResponse>("POST", "/v1/graph/consequences", request);
+  }
+
+  /** AI advice on recorded graph evidence: on demand, cited, and never written to the graph. */
+  explainGraphSelection(request: GraphExplainRequest): Promise<Record<string, JsonValue>> {
+    return this.request<Record<string, JsonValue>>("POST", "/v1/graph/explain", {
+      node_ids: request.nodeIds,
+      ordered: request.ordered ?? false,
+      ...(request.scanId ? { scan_id: request.scanId } : {}),
+    });
+  }
+
+  /** Whether AI advice is on for this tenant and how its last scan run went. Calls no model. */
+  aiStatus(): Promise<Record<string, JsonValue>> {
+    return this.request<Record<string, JsonValue>>("GET", "/v1/ai/status");
+  }
+
   listFindings(query: FindingsQuery = {}): Promise<Record<string, JsonValue>> {
     const search = new URLSearchParams();
     search.set("sort", query.sort ?? "effective_reach");
@@ -282,6 +406,9 @@ export class AgentBomClient {
     search.set("offset", String(query.offset ?? 0));
     if (query.severity) {
       search.set("severity", query.severity);
+    }
+    if (query.includeControls) {
+      search.set("include", "controls");
     }
     return this.request<Record<string, JsonValue>>(
       "GET",
@@ -560,6 +687,86 @@ export class AgentBomClient {
     return this.request<Record<string, JsonValue>>("GET", "/v1/intel/sources");
   }
 
+  runtimeProfiles(): Promise<Record<string, JsonValue>> {
+    return this.request("GET", "/v1/mcp-config/assignments");
+  }
+
+  createRuntimeProfile(profile: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
+    if (!profile.identity_id || !profile.environment) {
+      throw new Error("Managed runtime profiles require identity_id and environment");
+    }
+    return this.request("POST", "/v1/mcp-config/assignments", profile);
+  }
+
+  getRuntimeProfile(configId: string): Promise<Record<string, JsonValue>> {
+    return this.request("GET", `/v1/mcp-config/assignments/${encodeURIComponent(configId)}`);
+  }
+
+  updateRuntimeProfile(configId: string, profile: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
+    return this.request("PUT", `/v1/mcp-config/assignments/${encodeURIComponent(configId)}`, profile);
+  }
+
+  revokeRuntimeProfile(configId: string): Promise<Record<string, JsonValue>> {
+    return this.request("POST", `/v1/mcp-config/assignments/${encodeURIComponent(configId)}/revoke`);
+  }
+
+  /** Profile-contract preview only: does not verify credentials or authorize a call. */
+  validateRuntimeProfile(configId: string, context: RuntimeProfileContext): Promise<Record<string, JsonValue>> {
+    return this.request("POST", "/v1/runtime/profiles/evaluate", { ...context, config_id: configId });
+  }
+
+  /** Simulate a tool target without executing the upstream or its policy/DLP checks. */
+  testRuntimeProfile(configId: string, context: RuntimeProfileContext & { upstream: string; tool: string }): Promise<Record<string, JsonValue>> {
+    return this.request("POST", "/v1/runtime/profiles/evaluate", { ...context, config_id: configId });
+  }
+
+  /** One SSE connection. Persist each id only after processing the complete batch.
+   * Terminal frames are returned; callers reconnect using their last committed id.
+   */
+  async *gatewayActivity(options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): AsyncGenerator<GatewayActivityFrame> {
+    const headers = { ...this.headers(false), accept: "text/event-stream", ...(options.cursor ? { "Last-Event-ID": options.cursor } : {}) };
+    const response = await this.fetchImpl(this.url(`/v1/gateway/feed/stream?limit=${options.limit ?? 200}`), { headers, ...(options.signal ? { signal: options.signal } : {}) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new AgentBomApiError("Activity stream request failed", response.status, "");
+    }
+    if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
+      await response.body?.cancel();
+      throw new Error("Expected activity event stream");
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let buffer = "";
+    let lines: string[] = [];
+    let frameBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) return; // A partial frame is never committed.
+        buffer += decoder.decode(value, { stream: true });
+        let end: number;
+        while ((end = buffer.indexOf("\n")) >= 0) {
+          const raw = buffer.slice(0, end);
+          buffer = buffer.slice(end + 1);
+          frameBytes += new TextEncoder().encode(raw).length + 1;
+          if (frameBytes > 32 * 1024 * 1024) throw new Error("Activity stream frame exceeds limit");
+          const line = raw.replace(/\r$/, "");
+          if (line) { lines.push(line); continue; }
+          const frame = parseActivityFrame(lines);
+          lines = [];
+          frameBytes = 0;
+          if (frame) {
+            yield frame;
+            if (["gap", "unavailable", "reconnect"].includes(frame.event)) return;
+          }
+        }
+        if (frameBytes + new TextEncoder().encode(buffer).length > 32 * 1024 * 1024) throw new Error("Activity stream frame exceeds limit");
+      }
+    } finally {
+      try { await reader.cancel(); } finally { reader.releaseLock(); }
+    }
+  }
+
   async request<T>(
     method: string,
     path: string,
@@ -632,4 +839,50 @@ function stripUndefined(
       return entry[1] !== undefined;
     }),
   );
+}
+
+export interface RuntimeProfileContext {
+  issuer: string;
+  environment: string;
+  granted_scopes?: string[];
+}
+
+export interface GatewayActivityFrame {
+  event: "activity" | "checkpoint" | "gap" | "unavailable" | "reconnect";
+  id: string;
+  data: Record<string, JsonValue>;
+}
+
+function parseActivityFrame(lines: string[]): GatewayActivityFrame | undefined {
+  let event = "message", id = "";
+  const data: string[] = [];
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    const key = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+    if (key === "event") event = value;
+    else if (key === "id") id = value;
+    else if (key === "data") data.push(value);
+  }
+  if (!data.length) return undefined;
+  let payload: Record<string, JsonValue>;
+  try { payload = JSON.parse(data.join("\n")); } catch { throw new Error("Invalid activity stream JSON"); }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid activity stream payload");
+  if (event === "activity" || event === "checkpoint") {
+    if (payload.schema_version !== "gateway.activity.stream.v1" || !id || payload.next_cursor !== id || !Array.isArray(payload.events)) {
+      throw new Error("Invalid activity stream checkpoint");
+    }
+  } else if (!["gap", "unavailable", "reconnect"].includes(event)) throw new Error("Unknown activity stream event");
+  return { event: event as GatewayActivityFrame["event"], id, data: payload };
+}
+
+function inventorySearch(query: InventoryQuery): URLSearchParams {
+  const search = new URLSearchParams();
+  const fields = { scan_id: query.scanId, type: query.type, search: query.search,
+    environment: query.environment, provider: query.provider, source: query.source,
+    severity: query.severity, min_severity: query.minSeverity };
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) search.set(key, value);
+  }
+  return search;
 }

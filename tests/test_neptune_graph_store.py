@@ -5,7 +5,12 @@ import json
 import pytest
 
 from agent_bom.api import stores as api_stores
-from agent_bom.api.neptune_graph import NeptuneGraphConfig, NeptuneGraphStore, NeptuneGraphStoreConfigError
+from agent_bom.api.neptune_graph import (
+    NeptuneGraphConfig,
+    NeptuneGraphStore,
+    NeptuneGraphStoreConfigError,
+    NeptuneGraphStoreUnsupportedOperationError,
+)
 from agent_bom.graph import EntityType, RelationshipType, UnifiedEdge, UnifiedGraph, UnifiedNode
 from agent_bom.graph.analysis import GraphAnalysisState, GraphAnalysisStatus
 
@@ -169,3 +174,49 @@ def test_neptune_backend_selection_accepts_injected_client(monkeypatch: pytest.M
 
     assert isinstance(store, NeptuneGraphStore)
     assert store.config.endpoint == "wss://neptune.example:8182/gremlin"
+
+
+def test_neptune_correlation_persistence_is_explicitly_unsupported() -> None:
+    client = FakeGremlinClient()
+    store = NeptuneGraphStore(NeptuneGraphConfig(endpoint="wss://neptune.example:8182/gremlin"), client=client)
+
+    with pytest.raises(NeptuneGraphStoreUnsupportedOperationError, match="create_correlation_run"):
+        store.create_correlation_run(None)  # type: ignore[arg-type]
+    with pytest.raises(NeptuneGraphStoreUnsupportedOperationError, match="correlation snapshot persistence"):
+        store.save_graph_streaming(
+            scan_id="corr-1",
+            tenant_id="tenant-a",
+            nodes=(),
+            edges=(),
+            snapshot_kind="correlation",
+            correlation_id="corr-1",
+        )
+
+
+def test_neptune_delete_snapshot_is_bound_to_exact_tenant_and_scan() -> None:
+    client = FakeGremlinClient()
+    store = NeptuneGraphStore(NeptuneGraphConfig(endpoint="wss://neptune.example:8182/gremlin"), client=client)
+
+    assert store.delete_snapshot(tenant_id="tenant-a", scan_id="scan-1") == 3
+
+    query, bindings = client.calls[-1]
+    assert "has('tenant_id', tenant_id).has('scan_id', scan_id)" in query
+    assert bindings == {"tenant_id": "tenant-a", "scan_id": "scan-1"}
+
+
+def test_neptune_incident_edge_pages_are_explicitly_unsupported() -> None:
+    client = FakeGremlinClient()
+    store = NeptuneGraphStore(NeptuneGraphConfig(endpoint="wss://neptune.example:8182/gremlin"), client=client)
+    with pytest.raises(NeptuneGraphStoreUnsupportedOperationError, match="incident_edges_page"):
+        store.incident_edges_page(tenant_id="tenant-a", node_id="agent:a", limit=5)
+    assert client.calls == []
+
+
+def test_neptune_generation_owned_push_fails_closed_without_writes() -> None:
+    client = FakeGremlinClient()
+    store = NeptuneGraphStore(NeptuneGraphConfig(endpoint="wss://neptune.example:8182/gremlin"), client=client)
+    with pytest.raises(NeptuneGraphStoreUnsupportedOperationError):
+        store.save_graph_streaming(scan_id="s", tenant_id="t", nodes=[], edges=[], write_generation="owner")
+    with pytest.raises(NeptuneGraphStoreUnsupportedOperationError):
+        store.delete_snapshot(scan_id="s", tenant_id="t", expected_generation="owner")
+    assert client.calls == []

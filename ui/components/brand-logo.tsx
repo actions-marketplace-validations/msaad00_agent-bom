@@ -1,13 +1,14 @@
 "use client";
+import { ASSET_BASE } from "@/lib/asset-base";
 
 import { useThemeMode } from "@/lib/theme-mode";
 
 /** Bump when mark/wordmark SVGs change so browsers drop stale caches. */
-const BRAND_ASSET_REV = "v10";
+const BRAND_ASSET_REV = "v11";
 
 /**
- * Product name is always `agent-bom`. The mark is BOM with an agent HUD in the O
- * (visor slots + status bar + antenna — not an emoji smile). No lockup tagline.
+ * Product name is always `agent-bom`. The mark is BOM with a simple agent face in the O
+ * (antenna, open eyes, and a subtle smile). No decorative status bars or tagline.
  * See docs/VISUAL_LANGUAGE.md.
  */
 
@@ -35,7 +36,7 @@ export function BrandLogo({
     <span className={`inline-flex min-w-0 items-center gap-2.5 ${className}`}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
-        src={`/brand/mark-${theme}.svg?${BRAND_ASSET_REV}`}
+        src={`${ASSET_BASE}/brand/mark-${theme}.svg?${BRAND_ASSET_REV}`}
         alt=""
         aria-hidden="true"
         className={`${markClassName} shrink-0 object-contain`}
@@ -43,7 +44,7 @@ export function BrandLogo({
       {showWordmark ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
-          src={`/brand/wordmark-${theme}.svg?${BRAND_ASSET_REV}`}
+          src={`${ASSET_BASE}/brand/wordmark-${theme}.svg?${BRAND_ASSET_REV}`}
           alt="agent-bom"
           className={`${wordmarkClassName} max-w-[9.5rem] shrink-0 object-contain object-left`}
         />

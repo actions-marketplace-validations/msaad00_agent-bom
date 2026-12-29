@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import errno
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -109,6 +110,10 @@ def test_update_check_stamp_honors_state_dir(monkeypatch, tmp_path):
 def test_update_check_enospc_does_not_crash(monkeypatch, tmp_path):
     """A full disk on the update-check stamp write must not crash the thread."""
     monkeypatch.setenv("AGENT_BOM_STATE_DIR", str(tmp_path))
+    # The skip decision reads sys.argv; the runner's own flags (pytest -q) must not leak in.
+    monkeypatch.setattr(sys, "argv", ["agent-bom", "scan"])
+    monkeypatch.delenv("AGENT_BOM_SKIP_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("AGENT_BOM_OFFLINE", raising=False)
     monkeypatch.setattr(cli_common, "_update_check_result", None, raising=False)
     cli_common._update_check_done.clear()
 
@@ -157,9 +162,9 @@ def test_report_write_enospc_falls_back_to_stdout(monkeypatch, tmp_path, capsys)
     """A full disk on the -o JSON report write emits results to stdout, no traceback."""
     out = tmp_path / "report.json"
 
-    import agent_bom.output.json_fmt as json_fmt
+    import agent_bom.output.json_writer as json_writer
 
-    monkeypatch.setattr(json_fmt.Path, "open", _enospc, raising=False)
+    monkeypatch.setattr(json_writer.tempfile, "NamedTemporaryFile", _enospc)
 
     ctx = _make_ctx(_report())
     # Must NOT raise — the scan already did all the work.
@@ -189,7 +194,7 @@ def test_report_write_enospc_pdf_skips_cleanly(monkeypatch, tmp_path):
     """PDF has no stdout representation — skip with a clear message, never crash."""
     out = tmp_path / "report.pdf"
 
-    import agent_bom.cli.agents._output as out_mod
+    from agent_bom.cli.agents import _output as out_mod
 
     def _export_pdf_boom(*_a, **_k):
         raise OSError(errno.ENOSPC, "No space left on device")

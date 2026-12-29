@@ -13,8 +13,10 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from agent_bom.api import stores as api_stores
 from agent_bom.api.graph_store import SQLiteGraphStore
 from agent_bom.api.server import app
+from agent_bom.api.store import InMemoryJobStore
 from agent_bom.api.stores import set_graph_store
 from agent_bom.graph import (
     EntityType,
@@ -24,8 +26,6 @@ from agent_bom.graph import (
     UnifiedGraph,
     UnifiedNode,
 )
-
-_PROXY_SECRET = "test-inventory-proxy-secret-32-bytes-min"
 
 
 def _node(node_id: str, entity_type: EntityType, label: str, **kw: Any) -> UnifiedNode:
@@ -63,7 +63,15 @@ def _seed_graph(store: SQLiteGraphStore, *, tenant_id: str = "default", scan_id:
         )
     )
     g.add_node(
-        _node("data_store:s3", EntityType.DATA_STORE, "s3-bucket", environment="staging", provider="aws", data_sources=["cloud:aws"])
+        _node(
+            "data_store:s3",
+            EntityType.DATA_STORE,
+            "s3-bucket",
+            environment="staging",
+            provider="aws",
+            data_sources=["cloud:aws"],
+            attributes={"resource_type": "s3", "service": "S3", "bucket_policy_json": "{}"},
+        )
     )
     g.add_node(_node("account:aws", EntityType.ACCOUNT, "aws-acct-123", provider="aws", data_sources=["cloud:aws"]))
     # ── Snowflake ──
@@ -98,18 +106,18 @@ def _seed_graph(store: SQLiteGraphStore, *, tenant_id: str = "default", scan_id:
     store.save_graph(g)
 
 
-@pytest.fixture
-def inventory_store(tmp_path):
-    from agent_bom.api.stores import _get_graph_store
+@pytest.fixture(autouse=True)
+def isolated_graph_jobs(monkeypatch):
+    # Graph-only backend contracts must not inherit unrelated scan evidence.
+    monkeypatch.setattr(api_stores, "_store", InMemoryJobStore())
 
-    original = _get_graph_store()
+
+@pytest.fixture
+def inventory_store(tmp_path, monkeypatch):
     store = SQLiteGraphStore(tmp_path / "inventory.db")
     _seed_graph(store)
-    set_graph_store(store)
-    try:
-        yield store
-    finally:
-        set_graph_store(original)
+    monkeypatch.setattr(api_stores, "_graph_store", store)
+    yield store
 
 
 # ── Summary ──
@@ -146,6 +154,35 @@ def test_summary_counts_assets_by_type_and_group_excluding_findings(inventory_st
 
 
 # ── Faceted list ──
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"environment": "production", "provider": "aws"},
+        {"source": "cloud:snowflake", "type": "user,role"},
+        {"type": "server", "severity": "critical"},
+        {"search": "no matching asset"},
+    ],
+)
+def test_summary_and_drilldown_share_exact_filter_scope(inventory_store, filters):
+    client = TestClient(app)
+    summary = client.get("/v1/inventory/summary", params=filters).json()
+    page = client.get("/v1/inventory/assets", params={**filters, "scan_id": summary["scan_id"]}).json()
+    assert summary["total_assets"] == page["pagination"]["total"]
+    assert summary["by_type"] == {
+        kind: sum(row["type"] == kind for row in page["assets"]) for kind in {row["type"] for row in page["assets"]}
+    }
+    assert summary["filters"] == page["filters"]
+    assert summary["count_exact"] is True
+    assert summary["collection_coverage"]["status"] == "unknown"
+    assert summary["finding_count_scope"] == "selected_snapshot"
+
+
+def test_summary_rejects_finding_types_and_invalid_severity(inventory_store):
+    client = TestClient(app)
+    assert client.get("/v1/inventory/summary", params={"type": "vulnerability"}).status_code == 422
+    assert client.get("/v1/inventory/summary", params={"severity": "made-up"}).status_code == 422
 
 
 def test_list_returns_asset_rows_and_excludes_findings(inventory_store):
@@ -223,20 +260,28 @@ def test_facet_counts_are_self_excluding_and_severity_means_linked_finding(inven
 
 
 def test_explicit_scan_is_resolved_once_and_tenant_scoped(tmp_path):
-    from agent_bom.api.stores import _get_graph_store
-
-    original = _get_graph_store()
+    original = api_stores._graph_store
     store = SQLiteGraphStore(tmp_path / "inv-scan-scope.db")
     _seed_graph(store, tenant_id="default", scan_id="visible")
     _seed_graph(store, tenant_id="tenant-b", scan_id="hidden")
     set_graph_store(store)
     try:
-        body = TestClient(app).get("/v1/inventory/assets?scan_id=hidden&limit=100").json()
-        assert body["scan_id"] == ""
-        assert body["pagination"]["total"] == 0
-        assert body["assets"] == []
+        client = TestClient(app)
+        hidden = client.get("/v1/inventory/assets?scan_id=hidden&limit=100")
+        missing = client.get("/v1/inventory/assets?scan_id=missing&limit=100")
+        assert hidden.status_code == missing.status_code == 404
+        for key in ("code", "message", "details"):
+            assert hidden.json()["error"][key] == missing.json()["error"][key]
     finally:
         set_graph_store(original)
+
+
+def test_list_keeps_the_subtype_fields_that_name_an_asset_kind(inventory_store):
+    """The UI icon registry needs the recorded vendor subtype; other attributes stay trimmed."""
+    client = TestClient(app)
+    body = client.get("/v1/inventory/assets?limit=100").json()
+    row = next(r for r in body["assets"] if r["id"] == "data_store:s3")
+    assert row["attributes"] == {"resource_type": "s3", "service": "S3"}
 
 
 def test_list_type_filter(inventory_store):
@@ -304,9 +349,7 @@ def test_list_facet_filter_paginates_without_dropping_rows(tmp_path):
     row — not after the last consumed store page (which silently dropped the
     overflow and mis-reported ``has_more=False``). Paginating must return every
     matching asset exactly once."""
-    from agent_bom.api.stores import _get_graph_store
-
-    original = _get_graph_store()
+    original = api_stores._graph_store
     store = SQLiteGraphStore(tmp_path / "inv-many.db")
     total = 130
     g = UnifiedGraph(scan_id="inv-many", tenant_id="default")
@@ -340,9 +383,7 @@ def test_list_facet_filter_paginates_without_dropping_rows(tmp_path):
 
 def test_native_facet_query_has_no_legacy_5000_node_scan_cap(tmp_path):
     """A match sorted beyond 5,000 assets remains visible with an exact total."""
-    from agent_bom.api.stores import _get_graph_store
-
-    original = _get_graph_store()
+    original = api_stores._graph_store
     store = SQLiteGraphStore(tmp_path / "inv-over-legacy-cap.db")
     graph = UnifiedGraph(scan_id="inv-over-cap", tenant_id="default")
     for index in range(5_001):
@@ -407,14 +448,47 @@ def test_detail_unknown_id_404(inventory_store):
     assert resp.status_code == 404
 
 
+def test_detail_pages_recorded_relationships_without_loading_full_context(inventory_store, monkeypatch):
+    def forbidden(**kwargs):
+        raise AssertionError("Inventory detail must not load the unbounded node context")
+
+    monkeypatch.setattr(inventory_store, "node_context", forbidden)
+    client = TestClient(app)
+    first = client.get("/v1/inventory/assets/server:mcp", params={"limit": 1}).json()
+    assert first["scan_id"] == "inv-scan-1"
+    assert first["completeness"]["complete"] is False
+    assert len(first["edges_in"]) + len(first["edges_out"]) == 1
+    assert first["next_cursor"]
+    second = client.get(
+        "/v1/inventory/assets/server:mcp",
+        params={
+            "scan_id": first["scan_id"],
+            "cursor": first["next_cursor"],
+            "limit": 1,
+            "snapshot_generation": first["snapshot_generation"],
+        },
+    ).json()
+    assert second["next_cursor"] is None
+    assert second["completeness"]["complete"] is True
+    assert second["impact_status"] == "not_evaluated"
+    assert first["evidence_sources"] == ["mcp-scan"]
+    assert second["nodes"]
+
+
+def test_detail_cursor_rejects_replaced_snapshot(inventory_store):
+    client = TestClient(app)
+    first = client.get("/v1/inventory/assets/server:mcp", params={"limit": 1}).json()
+    _seed_graph(inventory_store)
+    response = client.get("/v1/inventory/assets/server:mcp", params={"cursor": first["next_cursor"], "limit": 1})
+    assert response.status_code == 409
+
+
 # ── Tenant isolation ──
 
 
 def test_tenant_isolation_no_cross_tenant_leak(tmp_path):
     """The endpoint scopes to the caller's tenant and never leaks another's nodes."""
-    from agent_bom.api.stores import _get_graph_store
-
-    original = _get_graph_store()
+    original = api_stores._graph_store
     store = SQLiteGraphStore(tmp_path / "iso.db")
     _seed_graph(store, tenant_id="default", scan_id="default-scan")
     # A different tenant's node must never surface in the default tenant's view.
@@ -438,3 +512,91 @@ def test_tenant_isolation_no_cross_tenant_leak(tmp_path):
         assert store.snapshot_stats(tenant_id="default").get("total_nodes") == 17  # 16 assets + 1 finding
     finally:
         set_graph_store(original)
+
+
+@pytest.mark.parametrize("endpoint", ["summary", "assets"])
+@pytest.mark.parametrize("query", ["scan_id=missing", "min_severity=typo"])
+def test_inventory_unavailable_or_invalid_scope_is_not_empty_success(inventory_store, endpoint, query):
+    response = TestClient(app).get(f"/v1/inventory/{endpoint}?{query}")
+    assert response.status_code == (404 if query.startswith("scan_id") else 422)
+
+
+@pytest.mark.asyncio
+async def test_uninitialized_inventory_store_does_not_confirm_empty_scope(tmp_path):
+    from agent_bom.api.inventory_service import InventoryError, build_summary
+
+    store = SQLiteGraphStore(tmp_path / "not-created.db")
+    with pytest.raises(InventoryError) as error:
+        await build_summary(store=store, tenant_id="default", scan_id="requested-snapshot")
+    assert error.value.status_code == 404
+
+
+@pytest.mark.parametrize("endpoint", ["summary", "assets"])
+@pytest.mark.parametrize("param", ["type", "search", "environment", "provider", "source", "severity", "min_severity"])
+def test_over_long_filter_is_rejected_before_it_reaches_the_store(inventory_store, endpoint, param):
+    from agent_bom.api.inventory_service import MAX_FILTER_LENGTH
+
+    oversized = "x" * (MAX_FILTER_LENGTH + 1)
+    response = TestClient(app).get(f"/v1/inventory/{endpoint}", params={param: oversized})
+    assert response.status_code == 422
+    assert param in str(response.json()["detail"])
+
+
+@pytest.mark.parametrize("endpoint", ["summary", "assets", "assets/server:mcp"])
+def test_over_long_scan_id_is_rejected(inventory_store, endpoint):
+    from agent_bom.api.inventory_service import MAX_SCAN_ID_LENGTH
+
+    oversized = "x" * (MAX_SCAN_ID_LENGTH + 1)
+    response = TestClient(app).get(f"/v1/inventory/{endpoint}", params={"scan_id": oversized})
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("param", ["search", "environment", "provider", "source"])
+def test_filter_at_the_length_limit_is_still_accepted(inventory_store, param):
+    from agent_bom.api.inventory_service import MAX_FILTER_LENGTH
+
+    at_limit = "x" * MAX_FILTER_LENGTH
+    response = TestClient(app).get("/v1/inventory/assets", params={param: at_limit})
+    assert response.status_code == 200
+    assert response.json()["pagination"]["total"] == 0
+
+
+def test_no_snapshot_yet_returns_an_empty_summary_not_a_404(tmp_path):
+    """Fresh install, pre-first-scan: dashboards get zero counts, not a 404."""
+    original = api_stores._graph_store
+    set_graph_store(SQLiteGraphStore(tmp_path / "no-snapshot.db"))
+    try:
+        client = TestClient(app)
+        response = client.get("/v1/inventory/summary")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["collection_coverage"]["status"] == "unknown"
+        assert all(body["facets"][key]["buckets"] == [] for key in ("type", "environment", "source", "provider", "severity"))
+        assert body["total_assets"] == 0
+        assert body["scan_id"].startswith("current-estate:")
+        assert body["completeness"]["status"] == "complete"
+        # Pinning a snapshot that does not exist is still an honest 404: the
+        # fallback must never confirm a requested scope as empty-and-clean.
+        assert client.get("/v1/inventory/summary?scan_id=nope").status_code == 404
+    finally:
+        set_graph_store(original)
+
+
+@pytest.mark.parametrize(
+    "asset_id",
+    [
+        "cloud_resource:gcp:projects/example/instances/db",
+        "cloud_resource:azure:/subscriptions/example/vaults/key",
+        "pkg:npm/@scope/library@1.0.0",
+    ],
+)
+def test_detail_accepts_encoded_provider_and_scoped_package_ids(inventory_store, asset_id):
+    from urllib.parse import quote
+
+    graph = UnifiedGraph(scan_id="slash-ids", tenant_id="default")
+    graph.add_node(_node(asset_id, EntityType.CLOUD_RESOURCE, "scoped resource"))
+    inventory_store.save_graph(graph)
+    client = TestClient(app)
+    response = client.get(f"/v1/inventory/assets/{quote(asset_id, safe='')}", params={"scan_id": "slash-ids"})
+    assert response.status_code == 200
+    assert response.json()["asset"]["id"] == asset_id

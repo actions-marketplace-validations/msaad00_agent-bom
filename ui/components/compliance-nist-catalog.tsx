@@ -6,6 +6,7 @@ import { Layers, Loader2, ShieldAlert } from "lucide-react";
 import { api } from "@/lib/api";
 import type { NistCatalogControl, NistCatalogDrill } from "@/lib/api";
 import { userFacingApiErrorMessage } from "@/lib/api-errors";
+import type { ComplianceFrameworkSummary } from "@/lib/compliance-frameworks";
 import { Collapsible } from "@/components/collapsible";
 import { isNotEvaluated, postureLabel, StatusIcon, statusColor } from "@/components/compliance-status";
 
@@ -40,18 +41,18 @@ function BucketTile({
 }) {
   const color =
     accent === "success"
-      ? "text-[color:var(--status-success)]"
+      ? "text-emerald-800 dark:text-emerald-200"
       : accent === "warn"
-        ? "text-[color:var(--status-warn)]"
+        ? "text-amber-800 dark:text-amber-200"
         : accent === "danger"
-          ? "text-[color:var(--status-danger)]"
+          ? "text-red-800 dark:text-red-200"
           : accent === "error"
-            ? "text-[color:var(--status-warn)]"
+            ? "text-amber-800 dark:text-amber-200"
             : "text-[color:var(--foreground)]";
   return (
     <div className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2">
       <div className={`text-lg font-semibold tabular-nums ${color}`}>{value}</div>
-      <div className="text-[11px] uppercase tracking-wide text-[color:var(--text-tertiary)]">{label}</div>
+      <div className="text-xs uppercase tracking-wide text-[color:var(--text-tertiary)]">{label}</div>
     </div>
   );
 }
@@ -75,7 +76,17 @@ function ControlStatusBadge({ status }: { status: string }) {
  * leads with a family rollup and lists evaluated controls only until the reader
  * opts into the full catalog — never a mile-long not_evaluated tower.
  */
-export function ComplianceNistCatalog() {
+type MappedNistSummary = Pick<ComplianceFrameworkSummary, "pass" | "warn" | "fail">;
+
+/** The framework list's row for NIST 800-53, so the panel leads with the same numbers. */
+function mappedNistLine(mapped: MappedNistSummary): string {
+  const evaluated = mapped.pass + mapped.warn + mapped.fail;
+  const failed = mapped.fail > 0 ? ` · ${mapped.fail.toLocaleString()} failed` : "";
+  const review = mapped.warn > 0 ? ` · ${mapped.warn.toLocaleString()} need review` : "";
+  return `${mapped.pass.toLocaleString()}/${evaluated.toLocaleString()} evaluated controls pass${failed}${review}`;
+}
+
+export function ComplianceNistCatalog({ mapped = null }: { mapped?: MappedNistSummary | null }) {
   const [drill, setDrill] = useState<NistCatalogDrill | null>(null);
   const [fullControls, setFullControls] = useState<NistCatalogControl[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -167,12 +178,17 @@ export function ComplianceNistCatalog() {
           <div className="flex flex-wrap items-center gap-2">
             <Layers className="h-4 w-4 text-[color:var(--accent)]" />
             <h3 className="text-sm font-semibold text-[color:var(--foreground)]">{drill.framework_label}</h3>
-            <span className="rounded-full border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[color:var(--text-tertiary)]">
+            <span className="rounded-full border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-[color:var(--text-tertiary)]">
               Vendor-asserted
             </span>
           </div>
+          {mapped ? (
+            <p className="mt-1 text-sm text-[color:var(--foreground)]" data-testid="nist-mapped-summary">
+              Framework list: {mappedNistLine(mapped)}
+            </p>
+          ) : null}
           <p className="mt-1 text-xs text-[color:var(--text-tertiary)]">
-            Full catalog scored independently over evidenced checks —{" "}
+            Catalog check scoring, a separate basis —{" "}
             {noData ? (
               "no NIST-mapped evidence yet; connect a cloud account or run a scan to evaluate controls."
             ) : (
@@ -186,13 +202,13 @@ export function ComplianceNistCatalog() {
               its count to the page total produces a number larger than the
               headline with nothing to explain the gap. It is the same CVE and
               CIS evidence, scored a second way. */}
-          <p className="mt-1 text-[11px] text-[color:var(--text-tertiary)]">
+          <p className="mt-1 text-xs text-[color:var(--text-tertiary)]">
             An alternate view of the evidence above, not additional controls — these
             controls are rescored from the same findings, so they are excluded from
             the page total and from the overall score.
           </p>
         </div>
-        <div className="flex items-center gap-1.5 self-start whitespace-nowrap">
+        <div className="flex items-center gap-1.5 self-start">
           <StatusIcon status={drill.status} className="h-4 w-4" />
           <span className={`text-sm font-semibold ${statusColor(drill.status)}`}>{postureLabel(drill.status)}</span>
         </div>
@@ -202,6 +218,7 @@ export function ComplianceNistCatalog() {
       <div
         className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8"
         data-testid="nist-catalog-buckets"
+        aria-label="Catalog check scoring"
       >
         <BucketTile label="Score" value={noData ? "—" : `${s.score}%`} />
         <BucketTile label="Coverage" value={`${s.coverage_pct}%`} />
@@ -265,7 +282,7 @@ export function ComplianceNistCatalog() {
               <button
                 type="button"
                 onClick={() => setFamilyFilter(null)}
-                className="mt-1 text-[11px] font-medium text-[color:var(--accent)] hover:underline"
+                className="mt-1 text-xs font-medium text-[color:var(--accent)] hover:underline"
               >
                 Clear {familyFilter} filter
               </button>
@@ -301,7 +318,7 @@ export function ComplianceNistCatalog() {
             >
               {loadingFull ? "Loading full catalog…" : showFullCatalog ? "Evaluated only" : "Show full catalog"}
             </button>
-            <span className="text-[11px] text-[color:var(--text-tertiary)]">
+            <span className="text-xs text-[color:var(--text-tertiary)]">
               {visibleControls.length} shown
               {showFullCatalog ? ` of ${s.catalog_size.toLocaleString()}` : ` of ${s.evaluated.toLocaleString()} evaluated`}
             </span>
@@ -324,7 +341,7 @@ export function ComplianceNistCatalog() {
                     <td className="px-2 py-1.5">
                       <div className="font-mono font-medium text-[color:var(--foreground)]">{c.control_id}</div>
                       {c.title ? (
-                        <div className="text-[11px] text-[color:var(--text-tertiary)]">{c.title}</div>
+                        <div className="text-xs text-[color:var(--text-tertiary)]">{c.title}</div>
                       ) : null}
                     </td>
                     <td className="px-2 py-1.5 whitespace-nowrap">
@@ -336,7 +353,7 @@ export function ComplianceNistCatalog() {
                           {c.evidencing_checks.map((ck) => (
                             <span
                               key={ck}
-                              className="rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-1.5 py-0.5 font-mono text-[10px] text-[color:var(--text-secondary)]"
+                              className="rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-1.5 py-0.5 font-mono text-xs text-[color:var(--text-secondary)]"
                             >
                               {ck}
                             </span>
@@ -352,7 +369,7 @@ export function ComplianceNistCatalog() {
                           {c.iso_27001_derived.map((iso) => (
                             <span
                               key={iso}
-                              className="rounded border border-[color:var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[color:var(--text-tertiary)]"
+                              className="rounded border border-[color:var(--border-subtle)] px-1.5 py-0.5 font-mono text-xs text-[color:var(--text-tertiary)]"
                             >
                               {iso}
                             </span>
@@ -380,7 +397,7 @@ export function ComplianceNistCatalog() {
             className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] p-3"
             data-testid="nist-catalog-iso"
           >
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-[color:var(--text-tertiary)]">
+            <div className="text-xs font-semibold uppercase tracking-wide text-[color:var(--text-tertiary)]">
               ISO/IEC 27001 (derived by id from crosswalk)
             </div>
             {isoControls.length ? (
@@ -388,18 +405,18 @@ export function ComplianceNistCatalog() {
                 {isoControls.map((iso) => (
                   <span
                     key={iso}
-                    className="rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[color:var(--text-secondary)]"
+                    className="rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface)] px-1.5 py-0.5 font-mono text-xs text-[color:var(--text-secondary)]"
                   >
                     {iso}
                   </span>
                 ))}
               </div>
             ) : (
-              <p className="mt-1 text-[11px] text-[color:var(--text-tertiary)]">
+              <p className="mt-1 text-xs text-[color:var(--text-tertiary)]">
                 No ISO Annex A controls implicated (no failing NIST controls).
               </p>
             )}
-            <p className="mt-2 text-[10px] leading-relaxed text-[color:var(--text-tertiary)]">{drill.iso_27001_derived.note}</p>
+            <p className="mt-2 text-xs leading-relaxed text-[color:var(--text-tertiary)]">{drill.iso_27001_derived.note}</p>
           </div>
         </div>
       </Collapsible>

@@ -35,6 +35,7 @@ import {
   AlertTriangle,
   Activity,
 } from "lucide-react";
+import { RuntimeProfilesPanel } from "./RuntimeProfilesPanel";
 import { GatewayFeedPanel } from "./GatewayFeedPanel";
 import { GatewayFeedKpiBar } from "@/components/gateway-feed-kpi-bar";
 import { useDeploymentContext } from "@/hooks/use-deployment-context";
@@ -45,14 +46,14 @@ import { useChartTheme } from "@/lib/theme-colors";
 
 const MODE_COLORS: Record<PolicyMode, string> = {
   audit: "bg-blue-950 text-blue-300 border-blue-800",
-  enforce: "bg-red-950 text-red-300 border-red-800",
+  enforce: "bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)]",
 };
 
 const RUNTIME_COLORS: Record<GatewayPolicyRuntimeSummary["rollout_mode"], string> = {
   disabled: "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
   advisory_only: "bg-blue-950 text-blue-300 border-blue-800",
-  mixed: "bg-amber-950 text-amber-300 border-amber-800",
-  default_deny: "bg-red-950 text-red-300 border-red-800",
+  mixed: "bg-[color:var(--severity-medium-bg)] text-[color:var(--severity-medium)] border-[color:var(--severity-medium-border)]",
+  default_deny: "bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)]",
   blocking: "bg-emerald-950 text-emerald-300 border-emerald-800",
 };
 
@@ -69,7 +70,7 @@ export default function GatewayPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [tab, setTab] = useState<"feed" | "policies" | "audit" | "evaluate">("feed");
+  const [tab, setTab] = useState<"feed" | "profiles" | "policies" | "audit" | "evaluate">("feed");
 
   // Evaluate form state
   const [evalTool, setEvalTool] = useState("");
@@ -200,8 +201,8 @@ export default function GatewayPage() {
       )}
 
       {/* Tabs */}
-      <div className="flex gap-1.5">
-        {(["feed", "policies", "audit", "evaluate"] as const).map((t) => (
+      <div className="flex flex-wrap gap-1.5">
+        {(["feed", "profiles", "policies", "audit", "evaluate"] as const).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -214,7 +215,7 @@ export default function GatewayPage() {
             {t === "feed" && <Activity className="w-3.5 h-3.5" />}
             {t === "feed"
               ? "Live Feed"
-              : t === "policies"
+              : t === "profiles" ? "Runtime profiles" : t === "policies"
                 ? "Policies"
                 : t === "audit"
                   ? "Audit Log"
@@ -223,20 +224,22 @@ export default function GatewayPage() {
         ))}
       </div>
 
-      {/* Live Feed tab — self-contained, has its own data + WebSocket lifecycle */}
+      {tab === "profiles" && <RuntimeProfilesPanel />}
+
+      {/* Activity stream owns its authenticated connection and resume cursor. */}
       {tab === "feed" && (
-        <GatewayFeedPanel onActivity={() => setKpiRefreshKey((current) => current + 1)} />
+        <GatewayFeedPanel preview onActivity={() => setKpiRefreshKey((current) => current + 1)} />
       )}
 
       {/* Loading */}
-      {loading && tab !== "feed" && (
+      {loading && tab !== "feed" && tab !== "profiles" && (
         <div className="flex items-center justify-center py-12">
           <Loader2 className="w-6 h-6 animate-spin text-[var(--text-tertiary)]" />
         </div>
       )}
 
       {/* Error state */}
-      {error && !loading && tab !== "feed" && (
+      {error && !loading && tab !== "feed" && tab !== "profiles" && (
         <div className="text-center py-10 border border-dashed border-red-900/50 rounded-xl space-y-3">
           <AlertTriangle className="w-8 h-8 text-red-500 mx-auto" />
           <p className="text-red-400 text-sm">Failed to load gateway data</p>
@@ -411,7 +414,7 @@ export default function GatewayPage() {
                         </button>
                         <button
                           onClick={(e) => { e.stopPropagation(); void handleDelete(policy.policy_id); }}
-                          className="text-[10px] px-2 py-0.5 rounded border transition-colors hover:opacity-80 bg-red-950 text-red-300 border-red-800 flex items-center gap-1"
+                          className="text-[10px] px-2 py-0.5 rounded border transition-colors hover:opacity-80 bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)] flex items-center gap-1"
                         >
                           <Trash2 className="w-3 h-3" />
                           Delete
@@ -478,9 +481,9 @@ export default function GatewayPage() {
                   <div className="flex items-center gap-3">
                     <span className={`text-[10px] px-1.5 py-0.5 rounded border ${
                       entry.action_taken === "blocked"
-                        ? "bg-red-950 text-red-300 border-red-800"
+                        ? "bg-[color:var(--severity-critical-bg)] text-[color:var(--severity-critical)] border-[color:var(--severity-critical-border)]"
                         : entry.action_taken === "alerted"
-                        ? "bg-yellow-950 text-yellow-300 border-yellow-800"
+                        ? "bg-[color:var(--severity-medium-bg)] text-[color:var(--severity-medium)] border-[color:var(--severity-medium-border)]"
                         : "bg-emerald-950 text-emerald-300 border-emerald-800"
                     }`}>
                       {entry.action_taken}
@@ -540,7 +543,7 @@ export default function GatewayPage() {
             <div className={`rounded-lg border p-4 ${
               evalResult.allowed
                 ? "border-emerald-800 bg-emerald-950/50"
-                : "border-red-800 bg-red-950/50"
+                : "border-[color:var(--severity-critical-border)] bg-[color:var(--severity-critical-bg)]"
             }`}>
               <div className="flex items-center gap-2">
                 {evalResult.allowed ? (
@@ -548,7 +551,7 @@ export default function GatewayPage() {
                 ) : (
                   <ShieldAlert className="w-5 h-5 text-red-400" />
                 )}
-                <span className={`text-sm font-semibold ${evalResult.allowed ? "text-emerald-300" : "text-red-300"}`}>
+                <span className={`text-sm font-semibold ${evalResult.allowed ? "text-[color:var(--status-success)]" : "text-[color:var(--status-danger)]"}`}>
                   {evalResult.allowed ? "Allowed" : "Blocked"}
                 </span>
               </div>

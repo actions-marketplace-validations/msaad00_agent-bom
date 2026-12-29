@@ -15,7 +15,7 @@ const STEPS: {
   { key: "path", label: "Path", icon: Focus, hint: "Select a ranked exposure path" },
   { key: "impact", label: "Impact", icon: Radar, hint: "Review blast radius and affected assets" },
   { key: "owner", label: "Owner", icon: UserRound, hint: "Assign an owner and remediation SLA" },
-  { key: "fix", label: "Fix", icon: Wrench, hint: "Open the recommended remediation" },
+  { key: "fix", label: "Fix", icon: Wrench, hint: "Review the recorded remediation for this path" },
   { key: "verify", label: "Verify", icon: ShieldCheck, hint: "Rescan and record the evidence-backed result" },
 ];
 
@@ -44,14 +44,13 @@ export function InvestigationStepStrip({
   /** Continue on an existing product surface instead of duplicating it here. */
   stepHrefs?: Partial<Record<InvestigationStep, string>> | undefined;
 }) {
-  const activeIndex = STEPS.findIndex((item) => item.key === step);
 
   return (
     <nav aria-label="Investigation steps" data-testid="investigation-step-strip" className="min-w-0">
       <ol className="flex min-w-0 flex-wrap gap-2">
         {STEPS.map((item, index) => {
           const active = item.key === step;
-          const done = Boolean(completed?.[item.key]) || index < activeIndex;
+          const done = Boolean(completed?.[item.key]);
           const Icon = done && !active ? CheckCircle2 : item.icon;
           const descriptionId = `investigation-step-${item.key}-hint`;
           const className = `inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition motion-reduce:transition-none ${
@@ -63,7 +62,7 @@ export function InvestigationStepStrip({
           }`;
           const content = (
             <>
-              <span className="font-mono text-[10px] opacity-70">{index + 1}</span>
+              <span className="font-mono text-xs">{index + 1}</span>
               <Icon className="h-3.5 w-3.5" aria-hidden="true" />
               {item.label}
               <span id={descriptionId} className="sr-only">{item.hint}</span>
@@ -76,6 +75,7 @@ export function InvestigationStepStrip({
                   href={stepHrefs[item.key]!}
                   aria-current={active ? "step" : undefined}
                   aria-describedby={descriptionId}
+                  data-completed={done}
                   title={item.hint}
                   className={className}
                 >
@@ -86,6 +86,7 @@ export function InvestigationStepStrip({
                   type="button"
                   aria-current={active ? "step" : undefined}
                   aria-describedby={descriptionId}
+                  data-completed={done}
                   title={item.hint}
                   onClick={() => onStepChange(item.key)}
                   className={className}

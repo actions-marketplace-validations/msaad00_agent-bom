@@ -246,7 +246,7 @@ def test_scan_ignore_file_flag_accepted(tmp_path):
         patch("agent_bom.cli.agents.scan_agents_sync", return_value=([], [])),
         patch("agent_bom.cli.agents.resolve_all_versions_sync", return_value=[]),
     ):
-        result = CliRunner().invoke(main, ["scan", "--demo", "--ignore-file", str(ignore_f), "--no-scan"])
+        result = CliRunner().invoke(main, ["scan", "--demo", "--exit-zero", "--ignore-file", str(ignore_f), "--no-scan"])
     assert result.exit_code == 0
 
 
@@ -296,8 +296,8 @@ def test_load_flat_comments_only_is_empty(tmp_path):
     assert load_ignore_file(f) == []
 
 
-def test_load_repo_image_scan_ignore_has_five_cves():
-    """The shipped .image-scan-ignore still suppresses its 5 known CVEs."""
+def test_load_repo_image_scan_ignore_has_known_cves():
+    """The shipped .image-scan-ignore suppresses exactly its reviewed CVEs."""
     from pathlib import Path
 
     repo_ignore = Path(__file__).resolve().parent.parent / ".image-scan-ignore"
@@ -342,3 +342,21 @@ def test_non_sequence_aliases_do_not_crash():
     entries = [{"id": "CVE-2024-1234", "reason": "primary id still matches"}]
     filtered, suppressed = apply_ignores([br], entries)
     assert suppressed == 1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"rule": "K8S-001", "path": "deploy/**", "reason": "debug pods"},
+        {"rule": "K8S-*", "resource": {"kind": "Pod"}, "path": "*", "reason": "x"},
+        {"type": "iac", "path": "deploy/**", "id": "K8S-001", "reason": "x"},
+    ],
+)
+def test_iac_entries_never_suppress_vulnerabilities(entry):
+    br = _make_blast_radius()
+    agent = MagicMock()
+    agent.config_path = "deploy/dev/mcp.json"
+    br.affected_agents = [agent]
+    br.suppressed = False
+    _, suppressed = apply_ignores([br], [entry])
+    assert suppressed == 0

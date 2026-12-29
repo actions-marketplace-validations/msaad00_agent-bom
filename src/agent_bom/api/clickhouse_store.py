@@ -25,9 +25,12 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
+
+from agent_bom.api.storage.analytics_contract import AnalyticsStore, NullAnalyticsStore
 
 logger = logging.getLogger(__name__)
+__all__ = ["AnalyticsStore", "NullAnalyticsStore"]  # fmt: skip
 _CLICKHOUSE_SAFE_STRING_RE = re.compile(r"[\x20-\x7E]+")
 
 
@@ -72,207 +75,6 @@ def _deterministic_row_key(kind: str, *parts: Any) -> str:
 
 def _insert_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-
-# ------------------------------------------------------------------
-# Protocol
-# ------------------------------------------------------------------
-
-
-@runtime_checkable
-class AnalyticsStore(Protocol):
-    """Protocol for analytics persistence (OLAP).
-
-    Every write carries a ``tenant_id`` so the shared ClickHouse cluster
-    stays segregated per-tenant at row level. Read methods accept an
-    optional ``tenant_id``; ``None`` is an explicit cross-tenant scan used
-    only by admin-scoped operator dashboards. All call sites on the
-    user-facing API path must supply the tenant_id from the request state.
-    """
-
-    def record_scan(
-        self,
-        scan_id: str,
-        agent_name: str,
-        vulns: list[dict],
-        *,
-        tenant_id: str = "default",
-    ) -> None:
-        """Append vulnerability scan results."""
-        ...
-
-    def record_event(self, event: dict, *, tenant_id: str = "default") -> None:
-        """Append a runtime protection event."""
-        ...
-
-    def record_events(self, events: list[dict], *, tenant_id: str = "default") -> None:
-        """Append multiple runtime protection events in one batch."""
-        ...
-
-    def record_posture(self, agent_name: str, snapshot: dict, *, tenant_id: str = "default") -> None:
-        """Append a posture score snapshot."""
-        ...
-
-    def record_fleet_snapshot(self, snapshot: dict) -> None:
-        """Append a fleet-agent snapshot."""
-        ...
-
-    def record_compliance_control(self, control: dict, *, tenant_id: str = "default") -> None:
-        """Append a compliance control measurement."""
-        ...
-
-    def record_cis_benchmark_checks(self, checks: list[dict], *, tenant_id: str = "default") -> None:
-        """Append normalized CIS benchmark check rows."""
-        ...
-
-    def record_audit_event(self, event: dict) -> None:
-        """Append an audit event for analytics/trending."""
-        ...
-
-    def query_vuln_trends(
-        self,
-        days: int = 30,
-        agent: str | None = None,
-        *,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        """Vulnerability counts grouped by day and severity."""
-        ...
-
-    def query_top_cves(self, limit: int = 20, *, tenant_id: str | None = None) -> list[dict]:
-        """Most frequent CVEs across all scans."""
-        ...
-
-    def query_posture_history(
-        self,
-        agent: str | None = None,
-        days: int = 90,
-        *,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        """Posture grade time-series."""
-        ...
-
-    def query_event_summary(self, hours: int = 24, *, tenant_id: str | None = None) -> list[dict]:
-        """Runtime event counts grouped by type."""
-        ...
-
-    def query_top_riskiest_agents(self, limit: int = 20, *, tenant_id: str | None = None) -> list[dict]:
-        """Top fleet agents by trust/risk posture."""
-        ...
-
-    def query_compliance_heatmap(self, days: int = 30, *, tenant_id: str | None = None) -> list[dict]:
-        """Compliance control pass/fail summary grouped by framework."""
-        ...
-
-    def query_cis_benchmark_checks(
-        self,
-        *,
-        cloud: str | None = None,
-        status: str | None = None,
-        priority: int | None = None,
-        limit: int = 100,
-        offset: int = 0,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        """List normalized CIS benchmark checks."""
-        ...
-
-    def record_scan_metadata(self, metadata: dict, *, tenant_id: str = "default") -> None:
-        """Record scan-level metadata (agent count, vuln count, grade)."""
-        ...
-
-    def close(self) -> None:
-        """Flush and release any buffered resources."""
-        ...
-
-
-# ------------------------------------------------------------------
-# Null implementation (default — zero overhead)
-# ------------------------------------------------------------------
-
-
-class NullAnalyticsStore:
-    """Silent no-op analytics store used when ClickHouse is not configured."""
-
-    def record_scan(
-        self,
-        scan_id: str,
-        agent_name: str,
-        vulns: list[dict],
-        *,
-        tenant_id: str = "default",
-    ) -> None:
-        pass
-
-    def record_event(self, event: dict, *, tenant_id: str = "default") -> None:
-        pass
-
-    def record_events(self, events: list[dict], *, tenant_id: str = "default") -> None:
-        pass
-
-    def record_posture(self, agent_name: str, snapshot: dict, *, tenant_id: str = "default") -> None:
-        pass
-
-    def record_fleet_snapshot(self, snapshot: dict) -> None:
-        pass
-
-    def record_compliance_control(self, control: dict, *, tenant_id: str = "default") -> None:
-        pass
-
-    def record_cis_benchmark_checks(self, checks: list[dict], *, tenant_id: str = "default") -> None:
-        pass
-
-    def record_audit_event(self, event: dict) -> None:
-        pass
-
-    def query_vuln_trends(
-        self,
-        days: int = 30,
-        agent: str | None = None,
-        *,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        return []
-
-    def query_top_cves(self, limit: int = 20, *, tenant_id: str | None = None) -> list[dict]:
-        return []
-
-    def query_posture_history(
-        self,
-        agent: str | None = None,
-        days: int = 90,
-        *,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        return []
-
-    def query_event_summary(self, hours: int = 24, *, tenant_id: str | None = None) -> list[dict]:
-        return []
-
-    def query_top_riskiest_agents(self, limit: int = 20, *, tenant_id: str | None = None) -> list[dict]:
-        return []
-
-    def query_compliance_heatmap(self, days: int = 30, *, tenant_id: str | None = None) -> list[dict]:
-        return []
-
-    def query_cis_benchmark_checks(
-        self,
-        *,
-        cloud: str | None = None,
-        status: str | None = None,
-        priority: int | None = None,
-        limit: int = 100,
-        offset: int = 0,
-        tenant_id: str | None = None,
-    ) -> list[dict]:
-        return []
-
-    def record_scan_metadata(self, metadata: dict, *, tenant_id: str = "default") -> None:
-        pass
-
-    def close(self) -> None:
-        pass
 
 
 # ------------------------------------------------------------------
@@ -383,7 +185,15 @@ class ClickHouseAnalyticsStore:
                 tool_name,
                 message,
             )
+        from agent_bom.api.proxy_provenance import GatewaySubmissionProvenance
+
+        provenance = event.get("submission_provenance")
+        typed_metadata = (
+            GatewaySubmissionProvenance.model_validate(provenance) if isinstance(provenance, GatewaySubmissionProvenance) else None
+        )
         return {
+            "producer_assurance": typed_metadata.producer_assurance if typed_metadata else "unknown",
+            "submission_provenance": typed_metadata.model_dump_json() if typed_metadata else "{}",
             "event_id": event_id,
             "event_timestamp": event_timestamp,
             "updated_at": _insert_timestamp(),
@@ -612,12 +422,20 @@ class ClickHouseAnalyticsStore:
         if tenant_id is not None:
             where += f" AND tenant_id = '{_escape(tenant_id)}'"
         query = (
-            f"SELECT event_type, severity, uniqExact(event_id) AS cnt "  # nosec B608
+            f"SELECT event_type, severity, uniqExact(event_id) AS cnt, "
+            f"uniqExactIf(event_id, producer_assurance != 'caller_asserted') AS unknown_count "  # nosec B608
             f"FROM runtime_events "
             f"WHERE {where} "
             f"GROUP BY event_type, severity ORDER BY cnt DESC"
         )
-        return self._client.query_json(query)
+        rows = self._client.query_json(query)
+        for row in rows:
+            unknown = int(row.pop("unknown_count", row.get("cnt", 0)))
+            counts = {"unknown": unknown, "caller_asserted": max(0, int(row.get("cnt", 0)) - unknown)}
+            row["producer_assurance_counts"] = counts
+            row["producer_assurance"] = "caller_asserted" if counts["caller_asserted"] > 0 and counts["unknown"] == 0 else "unknown"
+            row["producer_assurance_count_basis"] = "classified_events"
+        return rows
 
     def query_top_riskiest_agents(self, limit: int = 20, *, tenant_id: str | None = None) -> list[dict]:
         where_clause = ""

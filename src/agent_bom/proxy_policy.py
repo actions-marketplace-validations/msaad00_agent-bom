@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import random
-import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,12 +13,24 @@ from enum import Enum
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from agent_bom.core.settings import env_str
 from agent_bom.permissions import classify_tool
+from agent_bom.runtime.policy_validation import (
+    POLICY_LIMIT_REASON,
+    POLICY_REGEX_BUDGET,
+    UNICODE_POLICY_REASON,
+    PolicyEvaluationLimitError,
+    PolicyInputSemanticsError,
+    bounded_pattern_match,
+    compile_policy_pattern,
+    runtime_policy_error,
+)
+from agent_bom.runtime.risk_conditions import evaluate_risk_conditions
 from agent_bom.runtime.text_normalize import normalize_identifier
 
 logger = logging.getLogger(__name__)
+__all__ = ["_safe_compile"]  # fmt: skip
 
-_compiled_patterns: dict[str, re.Pattern] = {}
 _PATH_ARG_KEYS = {
     "path",
     "file",
@@ -63,24 +73,15 @@ _SECRET_PATH_PATTERNS = (
 _NETWORK_KEYWORDS = ("http", "fetch", "web", "request", "url", "curl", "download", "upload", "post")
 
 
-def _safe_compile(pattern: str) -> re.Pattern:
-    if pattern not in _compiled_patterns:
-        _compiled_patterns[pattern] = re.compile(pattern)
-    return _compiled_patterns[pattern]
+_safe_compile = compile_policy_pattern  # Retained as compatibility exports for proxy integrations.
 
 
-def _safe_regex_match(pattern: str, text: str) -> bool:
-    if len(text) > 10_000:
-        logger.warning("Skipping regex match on oversized input (%d chars)", len(text))
-        return False
-    return _safe_compile(pattern).match(text) is not None
+def _safe_regex_match(pattern: str, text: str, *, deadline: float | None = None) -> bool:
+    return bounded_pattern_match(pattern, text, deadline=deadline)
 
 
-def _safe_regex_search(pattern: str, text: str) -> bool:
-    if len(text) > 10_000:
-        logger.warning("Skipping regex search on oversized input (%d chars)", len(text))
-        return False
-    return _safe_compile(pattern).search(text) is not None
+def _safe_regex_search(pattern: str, text: str, *, deadline: float | None = None) -> bool:
+    return bounded_pattern_match(pattern, text, search=True, deadline=deadline)
 
 
 def _iter_argument_strings(value: object, key_hint: str = "") -> list[tuple[str, str]]:
@@ -260,6 +261,10 @@ def check_policy_detail(policy: dict, tool_name: str, arguments: dict) -> tuple[
     allowlist deliberately stays an exact match: normalizing there would turn a
     look-alike into a key for the tool the operator allowed.
     """
+    regex_deadline = time.monotonic() + POLICY_REGEX_BUDGET
+    invalid = runtime_policy_error(policy)
+    if invalid:
+        return False, invalid[0], invalid[1]
     rules = policy.get("rules", [])
     normalized_tool = normalize_identifier(tool_name)
     tool_classes = _classify_tool_classes(tool_name, arguments)
@@ -329,31 +334,21 @@ def check_policy_detail(policy: dict, tool_name: str, arguments: dict) -> tuple[
         if rule_tool and (rule_tool == tool_name or normalize_identifier(str(rule_tool)) == normalized_tool):
             return False, f"Tool '{tool_name}' blocked by rule '{rule_id}'", rule_id
 
-        pattern = rule.get("tool_name_pattern")
-        if pattern:
-            try:
-                if len(pattern) > 500:
-                    logger.warning("Skipping oversized tool_name_pattern (%d chars)", len(pattern))
-                elif _safe_regex_match(pattern, tool_name) or _safe_regex_match(pattern, normalized_tool):
-                    return False, f"Tool '{tool_name}' matches blocked pattern '{pattern}'", rule_id
-            except re.error:
-                pass
+        try:
+            pattern = rule.get("tool_name_pattern")
+            if pattern and (
+                _safe_regex_match(pattern, tool_name, deadline=regex_deadline)
+                or _safe_regex_match(pattern, normalized_tool, deadline=regex_deadline)
+            ):
+                return False, "Runtime policy tool pattern matched", rule_id
 
-        arg_patterns = rule.get("arg_pattern", {})
-        for arg_name, arg_regex in arg_patterns.items():
-            arg_value = str(arguments.get(arg_name, ""))
-            try:
-                if len(arg_regex) > 500:
-                    logger.warning("Skipping oversized arg_pattern for '%s' (%d chars)", arg_name, len(arg_regex))
-                    continue
-                if _safe_regex_search(arg_regex, arg_value):
-                    return (
-                        False,
-                        f"Argument '{arg_name}' matches blocked pattern '{arg_regex}'",
-                        rule_id,
-                    )
-            except re.error:
-                pass
+            for arg_name, arg_regex in rule.get("arg_pattern", {}).items():
+                if _safe_regex_search(arg_regex, str(arguments.get(arg_name, "")), deadline=regex_deadline):
+                    return False, "Runtime policy argument pattern matched", rule_id
+        except PolicyEvaluationLimitError:
+            return False, POLICY_LIMIT_REASON, rule_id
+        except PolicyInputSemanticsError:
+            return False, UNICODE_POLICY_REASON, rule_id
 
     return True, "", None
 
@@ -415,7 +410,7 @@ def resolve_fail_mode(explicit: str | None = None) -> str:
     then the secure default ``"closed"``. Any unrecognised value falls back to
     ``"closed"`` with a warning so a typo never silently disables enforcement.
     """
-    raw = (explicit if explicit is not None else os.environ.get(GATEWAY_FAIL_MODE_ENV, "")).strip().lower()
+    raw = (explicit if explicit is not None else env_str(GATEWAY_FAIL_MODE_ENV)).strip().lower()
     if not raw:
         return "closed"
     if raw in ("open", "closed"):
@@ -550,15 +545,9 @@ def evaluate_conditions(conditions: dict[str, Any], ctx: DecisionContext) -> tup
         if allowed_days and ctx.weekday not in allowed_days:
             return False, "request on a day outside the permitted weekday window"
 
-    min_risk = conditions.get("min_risk_score")
-    if isinstance(min_risk, (int, float)):
-        if ctx.risk_score is None or ctx.risk_score < min_risk:
-            return False, f"risk score below required minimum {min_risk}"
-
-    max_risk = conditions.get("max_risk_score")
-    if isinstance(max_risk, (int, float)):
-        if ctx.risk_score is not None and ctx.risk_score > max_risk:
-            return False, f"risk score above permitted maximum {max_risk}"
+    risk_allowed, risk_reason = evaluate_risk_conditions(conditions, ctx.risk_score)
+    if not risk_allowed:
+        return False, risk_reason
 
     required = conditions.get("required_attributes")
     if isinstance(required, dict) and required:
@@ -882,10 +871,10 @@ def deliver_policy_webhook(
     delivery never double-records downstream. ``poster``/``sleep``/``rng`` are
     injectable for tests; in production a small httpx POST is used.
     """
-    target = url if url is not None else os.environ.get(POLICY_WEBHOOK_URL_ENV, "").strip()
+    target = url if url is not None else env_str(POLICY_WEBHOOK_URL_ENV)
     if not target:
         return False
-    auth = token if token is not None else os.environ.get(POLICY_WEBHOOK_TOKEN_ENV, "").strip()
+    auth = token if token is not None else env_str(POLICY_WEBHOOK_TOKEN_ENV)
     idempotency_key = str(event.get("idempotency_key") or event.get("metadata", {}).get("uid") or "")
     headers = {"Content-Type": "application/json"}
     if idempotency_key:

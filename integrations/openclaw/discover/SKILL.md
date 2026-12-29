@@ -4,22 +4,22 @@ description: >-
   Discover AI agents, MCP servers, and configurations on this machine or
   environment. Use when: "find agents", "what's configured", "doctor",
   "what MCP servers", "show me what's installed", "mcp inventory".
-version: 0.102.0
+version: 0.116.0
 license: Apache-2.0
 compatibility: >-
   Requires Python 3.11+. Install via pipx or pip. No credentials required.
-  Registry data (1112 MCP servers) is bundled in-package with zero network calls.
+  Registry data (1597 MCP servers) is bundled in-package with zero network calls.
 metadata:
   author: msaad00
-  homepage: https://github.com/msaad00/agent-bom
-  source: https://github.com/msaad00/agent-bom
+  homepage: https://github.com/koda-ai-studio/agent-bom
+  source: https://github.com/koda-ai-studio/agent-bom
   pypi: https://pypi.org/project/agent-bom/
-  scorecard: https://securityscorecards.dev/viewer/?uri=github.com/msaad00/agent-bom
+  scorecard: https://securityscorecards.dev/viewer/?uri=github.com/koda-ai-studio/agent-bom
   tests: 7239
   install:
     pipx: agent-bom
     pip: agent-bom
-    docker: ghcr.io/msaad00/agent-bom:0.102.0
+    docker: ghcr.io/koda-ai-studio/agent-bom:0.116.0
   openclaw:
     requires:
       bins: []
@@ -29,14 +29,14 @@ metadata:
     optional_env: []
     optional_bins: []
     emoji: "\U0001F50E"
-    homepage: https://github.com/msaad00/agent-bom
-    source: https://github.com/msaad00/agent-bom
+    homepage: https://github.com/koda-ai-studio/agent-bom
+    source: https://github.com/koda-ai-studio/agent-bom
     license: Apache-2.0
     os:
       - darwin
       - linux
       - windows
-    credential_handling: "sanitize_env_vars() redacts credential-like and sensitive environment values before reporting; benign configuration values may remain in the in-memory model. Source: https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/security.py"
+    credential_handling: "sanitize_env_vars() redacts credential-like and sensitive environment values before reporting; benign configuration values may remain in the in-memory model. Source: https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/security.py"
     data_flow: "Purely local. Reads MCP client config files across 29 first-class client types. Structural fields and benign configuration values may be retained in memory; credential-like and sensitive values are redacted before reporting. No data leaves the machine."
     file_reads:
       # Claude Desktop
@@ -100,7 +100,7 @@ metadata:
 
 Discovers AI agents, MCP servers, and their configurations across 22+ AI tools
 on this machine. Shows what's installed, configured, and registered in the
-bundled 1112-entry MCP server registry.
+bundled 1597-entry MCP server registry.
 
 ## Install
 

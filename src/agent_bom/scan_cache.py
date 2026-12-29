@@ -2,8 +2,8 @@
 
 Caches OSV query results by ``(ecosystem, name, version)`` with a
 configurable TTL (default 24 h).  Cache location defaults to
-``~/.agent-bom/scan_cache.db`` and can be overridden via the
-``AGENT_BOM_SCAN_CACHE`` environment variable.
+``$AGENT_BOM_STATE_DIR/scan_cache.db`` (``~/.agent-bom`` by default).
+``AGENT_BOM_SCAN_CACHE`` or an explicit path overrides that location.
 """
 
 from __future__ import annotations
@@ -16,10 +16,26 @@ import threading
 import time
 from pathlib import Path
 
+from agent_bom.storage import state_home
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_TTL_SECONDS = 86_400  # 24 hours
-DEFAULT_CACHE_DIR = Path.home() / ".agent-bom"
+# Earlier writers cached partial lookups or queried case-sensitive names in
+# lowercase. Retain old rows but re-query under corrected lookup semantics.
+CACHE_KEY_PREFIX = "osv-complete-v3:"
+# Test/embedding override; ``None`` resolves to the active state dir per call.
+DEFAULT_CACHE_DIR: Path | None = None
+
+
+def default_cache_path() -> Path:
+    """Resolve the default cache DB: ``AGENT_BOM_SCAN_CACHE`` or ``<state dir>/scan_cache.db``."""
+    override = (os.environ.get("AGENT_BOM_SCAN_CACHE") or "").strip()
+    if override:
+        return Path(override)
+    if DEFAULT_CACHE_DIR is not None and not os.environ.get("AGENT_BOM_STATE_DIR"):
+        return DEFAULT_CACHE_DIR / "scan_cache.db"
+    return state_home.state_path("scan_cache.db")
 
 
 class ScanCache:
@@ -32,10 +48,7 @@ class ScanCache:
         max_entries: int | None = None,
     ) -> None:
         if db_path is None:
-            db_path = os.environ.get(
-                "AGENT_BOM_SCAN_CACHE",
-                str(DEFAULT_CACHE_DIR / "scan_cache.db"),
-            )
+            db_path = default_cache_path()
         self._db_path = str(db_path)
         self._ttl = ttl_seconds
         if max_entries is None:
@@ -172,4 +185,4 @@ class ScanCache:
     def _key(ecosystem: str, name: str, version: str) -> str:
         from agent_bom.package_utils import normalize_package_name
 
-        return f"{ecosystem}:{normalize_package_name(name, ecosystem)}@{version}"
+        return f"{CACHE_KEY_PREFIX}{ecosystem}:{normalize_package_name(name, ecosystem)}@{version}"

@@ -25,7 +25,7 @@ def _count_in_file(path: Path, pattern: str) -> list[tuple[int, str]]:
             if re.search(pattern, line):
                 matches.append((i, line.strip()))
     except FileNotFoundError:
-        pass
+        pass  # unreadable path: skip it and keep the default
     return matches
 
 
@@ -142,11 +142,12 @@ print()
 
 SURFACES = [
     "README.md",
-    "PYPI_README.md",
-    "DOCKER_HUB_README.md",
+    "docs/registry/PYPI_README.md",
+    "docs/registry/DOCKER_HUB_README.md",
     "docs/ARCHITECTURE.md",
     "docs/CLAUDE_INTEGRATION.md",
-    "docs/PRODUCT_BRIEF.md",
+    "docs/MCP_SERVER.md",
+    "docs/PROJECT_STRUCTURE.md",
     "pyproject.toml",
     "action.yml",
 ]
@@ -173,7 +174,7 @@ _check("Pages", str(pages), SURFACES, r"\d+-page")
 REST_SURFACES = [
     "docs/AGENT_CAPABILITY.md",
     "docs/ARCHITECTURE.md",
-    "docs/START_HERE.md",
+    "docs/FIRST_RUN.md",
     "docs/README.md",
 ]
 _check("REST operations", str(rest_operations), REST_SURFACES, r"\d+ (?:REST )?operations")

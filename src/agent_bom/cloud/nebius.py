@@ -7,24 +7,34 @@ Nebius does not have an official Python SDK, so all API calls use REST via the s
 
 from __future__ import annotations
 
-import json
-import logging
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
+from functools import partial
+from typing import Any
+from urllib.parse import quote
 
 from agent_bom import http_client
+from agent_bom.core.settings import env_opt
 from agent_bom.discovery_envelope import RedactionStatus, ScanMode, attach_envelope_to_agents
 from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, TransportType
 
 from .base import CloudDiscoveryError
-from .normalization import build_cloud_origin, build_package_purl, parse_container_image_package
-
-logger = logging.getLogger(__name__)
+from .collection_errors import COLLECTION_ERRORS, collection_warning
+from .k8s_gpu_common import (
+    build_training_agent,
+    container_image_packages,
+    iter_gpu_containers,
+    iter_infiniband_pods,
+    kubectl_command,
+    parse_kubectl_list,
+    read_once,
+)
+from .nebius_records import _container_service_agent, _gpu_instance_agent, _record, _text
+from .normalization import build_cloud_origin, build_package_purl
 
 # AI workload image patterns (lowercase) — used to identify GPU/AI instances
-_AI_IMAGE_PATTERNS = ("nvidia", "cuda", "pytorch", "tensorflow", "triton", "vllm", "tgi", "deepspeed", "nemo")
-
 _API_TIMEOUT = 15
 
 
@@ -42,57 +52,93 @@ def _nebius_get(url: str, api_key: str, params: dict | None = None) -> dict:
     return resp.json()
 
 
-def _nebius_get_all(url: str, api_key: str, items_key: str, params: dict | None = None) -> list:
+def _nebius_get_all(
+    url: str,
+    api_key: str,
+    items_key: str,
+    params: dict | None = None,
+    *,
+    warnings: list[str] | None = None,
+    resource: str | None = None,
+) -> list:
     """Paginate through a Nebius REST API list endpoint.
 
     Nebius uses ``nextPageToken`` / ``pageToken`` for cursor-based pagination.
-    Fetches all pages and returns the merged items list.
+    Strict callers raise on incomplete pagination. Discovery callers supplying
+    a warning sink retain validated items and receive an incomplete warning.
 
     Args:
         url: Full endpoint URL.
         api_key: Nebius API key.
         items_key: Top-level key containing the list (e.g. ``"models"``, ``"instances"``).
         params: Additional query parameters.
+        warnings: Optional sink for classified incomplete-collection warnings.
+        resource: Resource label for those warnings (defaults to items_key).
     """
     all_items: list = []
     page_params = dict(params or {})
     _max_pages = 50  # safety cap — prevents infinite loops on malformed responses
+    seen_tokens = {page_params["pageToken"]} if isinstance(page_params.get("pageToken"), str) else set()
 
-    with http_client.create_sync_client(timeout=_API_TIMEOUT) as client:
-        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
-        for _ in range(_max_pages):
-            resp = http_client.sync_request_with_retry(
-                client,
-                "GET",
-                url,
-                headers=headers,
-                params=page_params,
-            )
-            if resp is None:
-                raise CloudDiscoveryError("Nebius: request failed after retries")
-            resp.raise_for_status()
-            data = resp.json()
+    try:
+        with http_client.create_sync_client(timeout=_API_TIMEOUT) as client:
+            headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+            for _ in range(_max_pages):
+                resp = http_client.sync_request_with_retry(
+                    client,
+                    "GET",
+                    url,
+                    headers=headers,
+                    params=page_params,
+                )
+                if resp is None:
+                    raise CloudDiscoveryError("Nebius: request failed after retries")
+                resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    raise CloudDiscoveryError("Nebius: invalid response page") from None
+                if not isinstance(data, dict):
+                    raise CloudDiscoveryError("Nebius: invalid response page")
 
-            # Nebius API uses both "models"/"instances" keys and a generic "data" fallback
-            items = data.get(items_key, data.get("data", []))
-            all_items.extend(items if isinstance(items, list) else [])
+                # ProtoJSON omits empty repeated fields. Accept a terminal empty
+                # object and the native "items" field, but not an unrelated payload.
+                empty: list[dict] | None = [] if set(data) <= {"nextPageToken", "next_page_token"} else None
+                items = data.get(items_key, data.get("items", data.get("data", empty)))
+                if not isinstance(items, list) or (warnings is None and any(not isinstance(item, dict) for item in items)):
+                    raise CloudDiscoveryError("Nebius: invalid response page items")
+                all_items.extend(items)
 
-            next_token = data.get("nextPageToken") or data.get("next_page_token", "")
-            if not next_token:
-                break
-            page_params["pageToken"] = next_token
+                next_token = data.get("nextPageToken", data.get("next_page_token"))
+                if next_token is not None and not isinstance(next_token, str):
+                    raise CloudDiscoveryError("Nebius: invalid pagination cursor")
+                if not next_token:
+                    return all_items
+                if next_token in seen_tokens:
+                    raise CloudDiscoveryError("Nebius: repeated pagination cursor")
+                seen_tokens.add(next_token)
+                page_params["pageToken"] = next_token
 
-    return all_items
+        raise CloudDiscoveryError("Nebius: pagination page limit reached before completion")
+    except COLLECTION_ERRORS as exc:
+        if warnings is None:
+            raise
+        warnings.append(collection_warning("nebius", resource or items_key, exc))
+        return all_items
 
 
 def discover(
     api_key: str | None = None,
     project_id: str | None = None,
+    kube_context: str | None = None,
 ) -> tuple[list[Agent], list[str]]:
     """Discover AI workloads from Nebius GPU cloud.
 
     Discovers AI Studio inference endpoints, GPU compute instances,
     Managed K8s GPU pods, container services, and InfiniBand training jobs.
+    The Kubernetes passes share one ``kubectl get pods`` read, pinned to
+    ``kube_context`` (or ``NEBIUS_KUBE_CONTEXT``) when given; otherwise the
+    current kubeconfig context is used and no cluster is recorded.
 
     Returns:
         (agents, warnings) — discovered agents and non-fatal warnings.
@@ -114,50 +160,30 @@ def discover(
         warnings.append("NEBIUS_PROJECT_ID not set. Provide --nebius-project-id or set the NEBIUS_PROJECT_ID env var.")
         return agents, warnings
 
-    # ── AI Studio inference endpoints ─────────────────────────────────────
-    try:
-        ai_agents, ai_warns = _discover_ai_studio(resolved_key, resolved_project)
-        agents.extend(ai_agents)
-        warnings.extend(ai_warns)
-    except Exception as exc:
-        warnings.append(f"Nebius AI Studio discovery error: {exc}")
-
-    # ── GPU compute instances ─────────────────────────────────────────────
-    try:
-        gpu_agents, gpu_warns = _discover_gpu_instances(resolved_key, resolved_project)
-        agents.extend(gpu_agents)
-        warnings.extend(gpu_warns)
-    except Exception as exc:
-        warnings.append(f"Nebius GPU instance discovery error: {exc}")
-
-    # ── K8s GPU pods ──────────────────────────────────────────────────────
-    try:
-        k8s_agents, k8s_warns = _discover_k8s_gpu_pods(resolved_key, resolved_project)
-        agents.extend(k8s_agents)
-        warnings.extend(k8s_warns)
-    except Exception as exc:
-        warnings.append(f"Nebius K8s GPU pod discovery error: {exc}")
-
-    # ── Container services ────────────────────────────────────────────────
-    try:
-        cs_agents, cs_warns = _discover_container_services(resolved_key, resolved_project)
-        agents.extend(cs_agents)
-        warnings.extend(cs_warns)
-    except Exception as exc:
-        warnings.append(f"Nebius container service discovery error: {exc}")
-
-    # ── InfiniBand training jobs ──────────────────────────────────────────
-    try:
-        ib_agents, ib_warns = _discover_infiniband_jobs(resolved_key, resolved_project)
-        agents.extend(ib_agents)
-        warnings.extend(ib_warns)
-    except Exception as exc:
-        warnings.append(f"Nebius InfiniBand discovery error: {exc}")
+    context = kube_context or env_opt("NEBIUS_KUBE_CONTEXT")
+    pods = read_once(lambda: _kubectl_pod_items(context))
+    # Each pass is isolated: a failure becomes a warning and the next pass runs.
+    stages = (
+        (_discover_ai_studio, "Nebius AI Studio discovery error", "ai-studio"),
+        (_discover_gpu_instances, "Nebius GPU instance discovery error", "instances"),
+        (partial(_discover_k8s_gpu_pods, kube_context=context, pods=pods), "Nebius K8s GPU pod discovery error", "k8s-gpu-pods"),
+        (_discover_container_services, "Nebius container service discovery error", "containers"),
+        (partial(_discover_infiniband_jobs, kube_context=context, pods=pods), "Nebius InfiniBand discovery error", "infiniband-jobs"),
+    )
+    for stage, error_label, resource in stages:
+        try:
+            stage_agents, stage_warns = stage(resolved_key, resolved_project)
+            agents.extend(stage_agents)
+            warnings.extend(stage_warns)
+        except Exception as exc:
+            warnings.append(f"{collection_warning('nebius', resource, exc)} {error_label}.")
 
     # Per-run discovery envelope (#2083 PR B).
     scope: list[str] = []
     if resolved_project:
         scope.append(f"nebius:project/{resolved_project}")
+    if context:
+        scope.append(f"nebius:context/{context}")
     attach_envelope_to_agents(
         agents,
         scan_mode=ScanMode.CLOUD_READ_ONLY,
@@ -178,15 +204,8 @@ def discover(
 # ── AI Studio ─────────────────────────────────────────────────────────────
 
 
-def _discover_ai_studio(
-    api_key: str,
-    project_id: str,
-) -> tuple[list[Agent], list[str]]:
-    """Discover Nebius AI Studio inference endpoints via REST API.
-
-    Calls ``https://api.ai.nebius.cloud/v1/models`` to list deployed
-    model endpoints and creates an Agent for each one.
-    """
+def _discover_ai_studio(api_key: str, project_id: str) -> tuple[list[Agent], list[str]]:
+    """Discover deployed AI Studio models with per-record diagnostics."""
     agents: list[Agent] = []
     warnings: list[str] = []
 
@@ -196,62 +215,70 @@ def _discover_ai_studio(
             api_key,
             items_key="models",
             params={"project_id": project_id},
+            warnings=warnings,
+            resource="ai-studio",
         )
 
         for model in models:
-            model_id = model.get("id", "unknown")
-            model_name = model.get("name", model_id)
-            model_version = model.get("version", model.get("model_version", "latest"))
-            status = model.get("status", model.get("state", "UNKNOWN"))
+            try:
+                model = _record(model)
+                model_id = _text(model, "id") or _text(model, "name")
+                if not model_id:
+                    raise CloudDiscoveryError("Unrecognised AI Studio model record")
+                model_name = _text(model, "name") or model_id
+                model_version = _text(model, "version", allow_int=True) or _text(model, "model_version", allow_int=True) or "latest"
+                status = _text(model, "status") or _text(model, "state") or "UNKNOWN"
 
-            tools = [
-                MCPTool(
-                    name=model_name,
-                    description=f"Nebius AI Studio model — status:{status}, version:{model_version}",
-                )
-            ]
-
-            packages = [
-                Package(
-                    name=model_name,
-                    version=str(model_version),
-                    ecosystem="nebius-ai-studio",
-                    purl=build_package_purl(ecosystem="nebius-ai-studio", name=model_name, version=str(model_version)),
-                )
-            ]
-
-            server = MCPServer(
-                name=f"nebius-ai-studio:{model_name}",
-                transport=TransportType.UNKNOWN,
-                url=f"https://api.ai.nebius.cloud/v1/models/{model_id}",
-                tools=tools,
-                packages=packages,
-                env={"NEBIUS_API_KEY": "***REDACTED***"},
-            )
-
-            agent = Agent(
-                name=f"nebius-ai-studio:{model_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"nebius://{project_id}/ai-studio/{model_id}",
-                source="nebius-ai-studio",
-                version=f"{status} (v{model_version})",
-                mcp_servers=[server],
-                metadata={
-                    "cloud_origin": build_cloud_origin(
-                        provider="nebius",
-                        service="ai-studio",
-                        resource_type="model",
-                        resource_id=model_id,
-                        resource_name=model_name,
-                        project_id=project_id,
-                        raw_identity={"id": model_id, "name": model_name, "status": status, "version": model_version},
+                tools = [
+                    MCPTool(
+                        name=model_name,
+                        description=f"Nebius AI Studio model — status:{status}, version:{model_version}",
                     )
-                },
-            )
-            agents.append(agent)
+                ]
 
-    except Exception as exc:
-        warnings.append(f"Could not list Nebius AI Studio models: {exc}")
+                packages = [
+                    Package(
+                        name=model_name,
+                        version=str(model_version),
+                        ecosystem="nebius-ai-studio",
+                        purl=build_package_purl(ecosystem="nebius-ai-studio", name=model_name, version=str(model_version)),
+                    )
+                ]
+
+                server = MCPServer(
+                    name=f"nebius-ai-studio:{model_name}",
+                    transport=TransportType.UNKNOWN,
+                    url=f"https://api.ai.nebius.cloud/v1/models/{model_id}",
+                    tools=tools,
+                    packages=packages,
+                    env={"NEBIUS_API_KEY": "***REDACTED***"},
+                )
+
+                agent = Agent(
+                    name=f"nebius-ai-studio:{model_name}",
+                    agent_type=AgentType.CUSTOM,
+                    config_path=f"nebius://{project_id}/ai-studio/{model_id}",
+                    source="nebius-ai-studio",
+                    version=f"{status} (v{model_version})",
+                    mcp_servers=[server],
+                    metadata={
+                        "cloud_origin": build_cloud_origin(
+                            provider="nebius",
+                            service="ai-studio",
+                            resource_type="model",
+                            resource_id=model_id,
+                            resource_name=model_name,
+                            project_id=project_id,
+                            raw_identity={"id": model_id, "name": model_name, "status": status, "version": model_version},
+                        )
+                    },
+                )
+                agents.append(agent)
+            except COLLECTION_ERRORS as exc:
+                warnings.append(collection_warning("nebius", "ai-studio", exc))
+
+    except (*COLLECTION_ERRORS, RuntimeError) as exc:
+        warnings.append(collection_warning("nebius", "ai-studio", exc))
 
     return agents, warnings
 
@@ -263,12 +290,7 @@ def _discover_gpu_instances(
     api_key: str,
     project_id: str,
 ) -> tuple[list[Agent], list[str]]:
-    """Discover Nebius compute instances with GPU accelerators.
-
-    Calls ``https://compute.api.nebius.cloud/v1/instances`` and filters
-    for GPU-equipped instances.  Instances running AI workload images
-    (NVIDIA, CUDA, PyTorch, TensorFlow, etc.) are flagged.
-    """
+    """Discover GPU-equipped compute instances and flag AI workload images."""
     agents: list[Agent] = []
     warnings: list[str] = []
 
@@ -278,89 +300,21 @@ def _discover_gpu_instances(
             api_key,
             items_key="instances",
             params={"project_id": project_id},
+            warnings=warnings,
+            resource="instances",
         )
 
         for inst in instances:
-            inst_id = inst.get("id", "unknown")
-            inst_name = inst.get("name", inst_id)
-            platform_id = inst.get("platform_id", "")
-            status = inst.get("status", "UNKNOWN")
-
-            # Filter for GPU instances
-            resources = inst.get("resources", {})
-            gpu_count = resources.get("gpus", resources.get("gpu_count", 0))
-            is_gpu = gpu_count > 0 or "gpu" in platform_id.lower()
-
-            if not is_gpu:
+            try:
+                agent = _gpu_instance_agent(inst, project_id)
+            except COLLECTION_ERRORS as exc:
+                warnings.append(collection_warning("nebius", "instances", exc))
                 continue
+            if agent is not None:
+                agents.append(agent)
 
-            # Check boot disk image for AI workload patterns
-            boot_disk = inst.get("boot_disk", {})
-            image_id = boot_disk.get("image_id", "")
-            image_name = boot_disk.get("image_name", image_id).lower()
-            is_ai_workload = any(pat in image_name for pat in _AI_IMAGE_PATTERNS)
-
-            gpu_type = resources.get("gpu_type", platform_id)
-            desc_parts = [f"GPU:{gpu_type}x{gpu_count}", f"status:{status}"]
-            if is_ai_workload:
-                desc_parts.append(f"image:{boot_disk.get('image_name', image_id)}")
-
-            tools = [
-                MCPTool(
-                    name=inst_name,
-                    description=f"Nebius GPU instance — {', '.join(desc_parts)}",
-                )
-            ]
-
-            packages: list[Package] = []
-            if is_ai_workload:
-                packages.append(
-                    Package(
-                        name=boot_disk.get("image_name", image_id),
-                        version="detected",
-                        ecosystem="nebius-compute-image",
-                        purl=build_package_purl(
-                            ecosystem="nebius-compute-image",
-                            name=boot_disk.get("image_name", image_id),
-                            version="detected",
-                        ),
-                    )
-                )
-
-            server = MCPServer(
-                name=f"nebius-gpu:{inst_name}",
-                transport=TransportType.UNKNOWN,
-                tools=tools,
-                packages=packages,
-                env={"NEBIUS_INSTANCE_ID": inst_id},
-            )
-
-            agent = Agent(
-                name=f"nebius-gpu:{inst_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"nebius://{project_id}/compute/{inst_id}",
-                source="nebius-gpu",
-                version=status,
-                mcp_servers=[server],
-                metadata={
-                    "gpu_count": gpu_count,
-                    "gpu_type": gpu_type,
-                    "ai_workload": is_ai_workload,
-                    "cloud_origin": build_cloud_origin(
-                        provider="nebius",
-                        service="compute",
-                        resource_type="gpu-instance",
-                        resource_id=inst_id,
-                        resource_name=inst_name,
-                        project_id=project_id,
-                        raw_identity={"id": inst_id, "name": inst_name, "platform_id": platform_id, "status": status},
-                    ),
-                },
-            )
-            agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"Could not list Nebius GPU instances: {exc}")
+    except (*COLLECTION_ERRORS, RuntimeError) as exc:
+        warnings.append(collection_warning("nebius", "instances", exc))
 
     return agents, warnings
 
@@ -368,118 +322,103 @@ def _discover_gpu_instances(
 # ── K8s GPU Pods ──────────────────────────────────────────────────────────
 
 
-def _discover_k8s_gpu_pods(
-    api_key: str,
-    project_id: str,
-) -> tuple[list[Agent], list[str]]:
-    """Discover GPU pods in Nebius Managed Kubernetes clusters.
+PodReader = Callable[[], list]
 
-    Uses ``kubectl`` (same pattern as ``agent_bom.k8s``) to list pods
-    requesting ``nvidia.com/gpu`` resources, then extracts container images.
-    Requires kubectl configured with Nebius cluster credentials.
-    """
+
+def _kubectl_get_all_pods(context: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``kubectl get pods -A -o json``, pinned to ``context`` when one is named."""
+    return subprocess.run(kubectl_command(["get", "pods", "-A"], context), capture_output=True, text=True, timeout=60)
+
+
+def _kubectl_pod_items(context: str | None = None) -> list:
+    """Require an explicit pod list; elements are validated per record by the iterators."""
+    return parse_kubectl_list(_kubectl_get_all_pods(context))
+
+
+def _pod_location(kind: str, project_id: str, pod_ns: str, pod_name: str, context: str | None) -> tuple[str, list[str]]:
+    """Config path scoped by kube context, plus the unscoped path it replaces."""
+    unscoped = f"nebius://{project_id}/{kind}/{pod_ns}/{pod_name}"
+    if not context:
+        return unscoped, []
+    return f"nebius://{project_id}/{kind}/{quote(context, safe='')}/{pod_ns}/{pod_name}", [unscoped]
+
+
+def _k8s_gpu_pod_agent(
+    project_id: str, pod_ns: str, pod_name: str, containers: list[tuple[str, str, int]], context: str | None = None
+) -> Agent:
+    """One agent per GPU pod, one server per GPU container."""
+    servers = [
+        MCPServer(
+            name=f"nebius-k8s-gpu:{pod_ns}/{pod_name}/{container_name}",
+            command="docker",
+            args=["run", image_ref],
+            transport=TransportType.STDIO,
+            packages=container_image_packages(image_ref),
+        )
+        for container_name, image_ref, _gpus in containers
+    ]
+    first_name, first_image, _ = containers[0]
+    gpus = [str(count) for _name, _image, count in containers]
+    raw_identity: dict[str, Any] = {"namespace": pod_ns, "pod": pod_name, **({"context": context} if context else {})}
+    if len(containers) == 1:
+        raw_identity.update({"container": first_name, "image": first_image})
+    location, previous_paths = _pod_location("k8s-gpu", project_id, pod_ns, pod_name, context)
+    return Agent(
+        name=f"nebius-k8s-gpu:{pod_ns}/{pod_name}",
+        agent_type=AgentType.CUSTOM,
+        config_path=location,
+        source="nebius-k8s-gpu",
+        version=f"gpu-request:{'+'.join(gpus)}",
+        mcp_servers=servers,
+        metadata={
+            "image": first_image,
+            "container": first_name,
+            "containers": [{"name": name, "image": image} for name, image, _ in containers],
+            "cloud_origin": build_cloud_origin(
+                provider="nebius",
+                service="kubernetes",
+                resource_type="gpu-pod",
+                resource_id=f"{pod_ns}/{pod_name}",
+                resource_name=pod_name,
+                project_id=project_id,
+                cluster=context,
+                raw_identity=raw_identity,
+            ),
+            **({"previous_config_paths": previous_paths} if previous_paths else {}),
+        },
+    )
+
+
+def _discover_k8s_gpu_pods(
+    api_key: str, project_id: str, *, kube_context: str | None = None, pods: PodReader | None = None
+) -> tuple[list[Agent], list[str]]:
+    """Discover GPU pod images using configured Nebius kubectl credentials."""
     agents: list[Agent] = []
     warnings: list[str] = []
 
     if not shutil.which("kubectl"):
-        logger.debug("kubectl not found — skipping Nebius K8s GPU pod discovery")
+        warnings.append("Nebius K8s GPU pods not tested: kubectl not found. Install kubectl and configure Nebius cluster credentials.")
         return agents, warnings
 
     try:
-        result = subprocess.run(
-            ["kubectl", "get", "pods", "-A", "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        items = (pods or (lambda: _kubectl_pod_items(kube_context)))()
+        # Check all container types (including init containers) for GPU resource requests.
+        # One pod is one workload: each GPU container is a server under the pod's agent.
+        errors: list[Exception] = []
+        grouped: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
+        for found in iter_gpu_containers(items, include_init_containers=True, errors=errors):
+            grouped.setdefault((found.namespace, found.pod), []).append((found.container, found.image, found.gpus))
+        warnings.extend(collection_warning("nebius", "k8s-gpu-pods", exc) for exc in errors)
+        for (pod_ns, pod_name), containers in grouped.items():
+            try:
+                agents.append(_k8s_gpu_pod_agent(project_id, pod_ns, pod_name, containers, kube_context))
+            except COLLECTION_ERRORS as exc:
+                warnings.append(collection_warning("nebius", "k8s-gpu-pods", exc))
 
-        if result.returncode != 0:
-            warnings.append(f"kubectl failed for Nebius K8s GPU pods: {result.stderr.strip()[:200]}")
-            return agents, warnings
-
-        data = json.loads(result.stdout)
-        seen_images: set[str] = set()
-
-        for pod in data.get("items", []):
-            pod_name = pod.get("metadata", {}).get("name", "unknown")
-            pod_ns = pod.get("metadata", {}).get("namespace", "default")
-
-            # Check all container types for GPU resource requests
-            container_lists = [
-                pod.get("spec", {}).get("containers", []),
-                pod.get("spec", {}).get("initContainers", []),
-            ]
-
-            for container_list in container_lists:
-                for container in container_list:
-                    resources = container.get("resources", {})
-                    limits = resources.get("limits", {})
-                    requests_res = resources.get("requests", {})
-
-                    gpu_limit = limits.get("nvidia.com/gpu", "0")
-                    gpu_request = requests_res.get("nvidia.com/gpu", "0")
-
-                    if str(gpu_limit) == "0" and str(gpu_request) == "0":
-                        continue
-
-                    image_ref = container.get("image", "").strip()
-                    container_name = container.get("name", "unknown")
-
-                    if not image_ref or image_ref in seen_images:
-                        continue
-                    seen_images.add(image_ref)
-
-                    image_parts = parse_container_image_package(image_ref)
-                    packages = (
-                        [
-                            Package(
-                                name=image_parts[0],
-                                version=image_parts[1],
-                                ecosystem="container-image",
-                                purl=build_package_purl(ecosystem="container-image", name=image_parts[0], version=image_parts[1]),
-                            )
-                        ]
-                        if image_parts
-                        else []
-                    )
-
-                    server = MCPServer(
-                        name=f"nebius-k8s-gpu:{pod_ns}/{pod_name}/{container_name}",
-                        command="docker",
-                        args=["run", image_ref],
-                        transport=TransportType.STDIO,
-                        packages=packages,
-                    )
-
-                    agent = Agent(
-                        name=f"nebius-k8s-gpu:{pod_ns}/{pod_name}",
-                        agent_type=AgentType.CUSTOM,
-                        config_path=f"nebius://{project_id}/k8s-gpu/{pod_ns}/{pod_name}",
-                        source="nebius-k8s-gpu",
-                        version=f"gpu-request:{gpu_request or gpu_limit}",
-                        mcp_servers=[server],
-                        metadata={
-                            "image": image_ref,
-                            "container": container_name,
-                            "cloud_origin": build_cloud_origin(
-                                provider="nebius",
-                                service="kubernetes",
-                                resource_type="gpu-pod",
-                                resource_id=f"{pod_ns}/{pod_name}",
-                                resource_name=pod_name,
-                                project_id=project_id,
-                                raw_identity={"namespace": pod_ns, "pod": pod_name, "container": container_name, "image": image_ref},
-                            ),
-                        },
-                    )
-                    agents.append(agent)
-
-    except json.JSONDecodeError as exc:
-        warnings.append(f"kubectl produced invalid JSON for GPU pods: {exc}")
     except subprocess.TimeoutExpired:
-        warnings.append("kubectl timed out during Nebius K8s GPU pod discovery")
-    except Exception as exc:
-        warnings.append(f"Nebius K8s GPU pod discovery failed: {exc}")
+        warnings.append("nebius:k8s-gpu-pods:unavailable: kubectl timed out. Assessment incomplete.")
+    except COLLECTION_ERRORS as exc:
+        warnings.append(collection_warning("nebius", "k8s-gpu-pods", exc))
 
     return agents, warnings
 
@@ -501,48 +440,18 @@ def _discover_container_services(
             api_key,
             items_key="containers",
             params={"project_id": project_id},
+            warnings=warnings,
+            resource="containers",
         )
 
         for svc in services:
-            svc_id = svc.get("id", "unknown")
-            svc_name = svc.get("name", svc_id)
-            image = svc.get("image", "")
+            try:
+                agents.append(_container_service_agent(svc, project_id))
+            except COLLECTION_ERRORS as exc:
+                warnings.append(collection_warning("nebius", "containers", exc))
 
-            if image:
-                server = MCPServer(
-                    name=f"nebius-container:{svc_name}",
-                    command="docker",
-                    args=["run", str(image)],
-                    transport=TransportType.STDIO,
-                )
-            else:
-                server = MCPServer(
-                    name=f"nebius-container:{svc_name}",
-                    transport=TransportType.UNKNOWN,
-                )
-
-            agent = Agent(
-                name=f"nebius-container:{svc_name}",
-                agent_type=AgentType.CUSTOM,
-                config_path=f"nebius://{project_id}/containers/{svc_id}",
-                source="nebius-container",
-                mcp_servers=[server],
-                metadata={
-                    "cloud_origin": build_cloud_origin(
-                        provider="nebius",
-                        service="containers",
-                        resource_type="container",
-                        resource_id=svc_id,
-                        resource_name=svc_name,
-                        project_id=project_id,
-                        raw_identity={"id": svc_id, "name": svc_name, "image": image},
-                    )
-                },
-            )
-            agents.append(agent)
-
-    except Exception as exc:
-        warnings.append(f"Could not list Nebius container services: {exc}")
+    except (*COLLECTION_ERRORS, RuntimeError) as exc:
+        warnings.append(collection_warning("nebius", "containers", exc))
 
     return agents, warnings
 
@@ -551,116 +460,42 @@ def _discover_container_services(
 
 
 def _discover_infiniband_jobs(
-    api_key: str,
-    project_id: str,
+    api_key: str, project_id: str, *, kube_context: str | None = None, pods: PodReader | None = None
 ) -> tuple[list[Agent], list[str]]:
-    """Discover multi-node training pods using Nebius InfiniBand (rdma/ib resources).
-
-    Scans all namespaces via kubectl for pods requesting ``rdma/ib`` resources,
-    which indicates multi-node NCCL training over InfiniBand fabric.  Mirrors the
-    CoreWeave InfiniBand discovery pattern.  Requires kubectl configured with
-    Nebius cluster credentials.
-    """
+    """Discover rdma/ib training pods using configured Nebius kubectl credentials."""
     agents: list[Agent] = []
     warnings: list[str] = []
 
     if not shutil.which("kubectl"):
-        logger.debug("kubectl not found — skipping Nebius InfiniBand job discovery")
+        warnings.append("Nebius InfiniBand jobs not tested: kubectl not found. Install kubectl and configure Nebius cluster credentials.")
         return agents, warnings
 
     try:
-        result = subprocess.run(
-            ["kubectl", "get", "pods", "-A", "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-        if result.returncode != 0:
-            warnings.append(f"kubectl failed for Nebius InfiniBand jobs: {result.stderr.strip()[:200]}")
-            return agents, warnings
-
-        data = json.loads(result.stdout)
-        seen_jobs: set[str] = set()
-
-        for pod in data.get("items", []):
-            meta = pod.get("metadata", {})
-            pod_name = meta.get("name", "unknown")
-            pod_ns = meta.get("namespace", "default")
-
-            for container in pod.get("spec", {}).get("containers", []):
-                resources = container.get("resources", {})
-                limits = resources.get("limits", {})
-                requests_res = resources.get("requests", {})
-
-                ib_limit = str(limits.get("rdma/ib", "0"))
-                ib_request = str(requests_res.get("rdma/ib", "0"))
-
-                if ib_limit == "0" and ib_request == "0":
-                    continue
-
-                job_key = f"{pod_ns}/{pod_name}"
-                if job_key in seen_jobs:
-                    continue
-                seen_jobs.add(job_key)
-
-                image_ref = container.get("image", "").strip()
-                gpu_limits = str(limits.get("nvidia.com/gpu", "0"))
-
-                packages: list[Package] = []
-                if image_ref:
-                    image_parts = parse_container_image_package(image_ref)
-                    if image_parts:
-                        packages.append(
-                            Package(
-                                name=image_parts[0],
-                                version=image_parts[1],
-                                ecosystem="container-image",
-                                purl=build_package_purl(
-                                    ecosystem="container-image",
-                                    name=image_parts[0],
-                                    version=image_parts[1],
-                                ),
-                            )
-                        )
-
-                server = MCPServer(
-                    name=f"nebius-training:{pod_ns}/{pod_name}",
-                    transport=TransportType.UNKNOWN,
-                    packages=packages,
+        items = (pods or (lambda: _kubectl_pod_items(kube_context)))()
+        errors: list[Exception] = []
+        for pod_ns, pod_name, image_ref, gpu_count in iter_infiniband_pods(items, errors=errors):
+            location, previous_paths = _pod_location("training", project_id, pod_ns, pod_name, kube_context)
+            try:
+                agents.append(
+                    build_training_agent(
+                        provider="nebius",
+                        pod_ns=pod_ns,
+                        pod_name=pod_name,
+                        image_ref=image_ref,
+                        gpu_count=gpu_count,
+                        config_path=location,
+                        project_id=project_id,
+                        cluster=kube_context,
+                        previous_config_paths=previous_paths,
+                    )
                 )
+            except COLLECTION_ERRORS as exc:
+                errors.append(exc)
+        warnings.extend(collection_warning("nebius", "infiniband-jobs", exc) for exc in errors)
 
-                agent = Agent(
-                    name=f"nebius-training:{pod_ns}/{pod_name}",
-                    agent_type=AgentType.CUSTOM,
-                    config_path=f"nebius://{project_id}/training/{pod_ns}/{pod_name}",
-                    source="nebius-training",
-                    version=f"infiniband+gpu:{gpu_limits}" if gpu_limits != "0" else "infiniband",
-                    mcp_servers=[server],
-                    metadata={
-                        "training_job": True,
-                        "infiniband": True,
-                        "gpu_count": int(gpu_limits) if gpu_limits != "0" else 0,
-                        "image": image_ref,
-                        "kind": "Pod",
-                        "cloud_origin": build_cloud_origin(
-                            provider="nebius",
-                            service="kubernetes",
-                            resource_type="training-pod",
-                            resource_id=f"{pod_ns}/{pod_name}",
-                            resource_name=pod_name,
-                            project_id=project_id,
-                            raw_identity={"namespace": pod_ns, "pod": pod_name, "image": image_ref},
-                        ),
-                    },
-                )
-                agents.append(agent)
-
-    except json.JSONDecodeError as exc:
-        warnings.append(f"kubectl produced invalid JSON for InfiniBand jobs: {exc}")
     except subprocess.TimeoutExpired:
-        warnings.append("kubectl timed out during Nebius InfiniBand job discovery")
-    except Exception as exc:
-        warnings.append(f"Nebius InfiniBand job discovery failed: {exc}")
+        warnings.append("nebius:infiniband-jobs:unavailable: kubectl timed out. Assessment incomplete.")
+    except COLLECTION_ERRORS as exc:
+        warnings.append(collection_warning("nebius", "infiniband-jobs", exc))
 
     return agents, warnings

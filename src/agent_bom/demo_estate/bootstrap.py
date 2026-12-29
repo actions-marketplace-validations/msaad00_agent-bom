@@ -7,28 +7,46 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
+from functools import cache, partial
 from typing import Any
 
+from agent_bom import __version__
 from agent_bom.api.models import JobStatus, ScanJob, ScanRequest
 from agent_bom.api.pipeline import _now
 from agent_bom.api.store import DEMO_ESTATE_TRIGGERED_BY
+from agent_bom.demo_estate import demo_estate_enabled as demo_estate_enabled
+from agent_bom.demo_estate.boot_seed import serialized_seed
+from agent_bom.demo_estate.enterprise import ENTERPRISE_SCHEMA_VERSION
+from agent_bom.demo_estate.enterprise_findings import ESTATE_FINDINGS_VERSION
+from agent_bom.demo_estate.enterprise_risk import ESTATE_RISK_VERSION
+from agent_bom.demo_estate.estate_cis_benchmarks import estate_cis_benchmarks
+from agent_bom.demo_estate.estate_cis_catalog import estate_cis_passes
+from agent_bom.demo_estate.estate_graph import ESTATE_GRAPH_VERSION
+from agent_bom.demo_estate.feed_receipts import seed_demo_feed_receipts
+from agent_bom.demo_estate.maintenance import current_seed_summary
+from agent_bom.demo_estate.showcase_findings import append_showcase_graph_findings, bind_mcp_auth_findings, estate_scan_evidence
 from agent_bom.demo_estate.showcase_graph import (
-    SHOWCASE_BASELINE_CREATED_AT,
+    SHOWCASE_AGENTS,
     SHOWCASE_BASELINE_SCAN_ID,
-    SHOWCASE_CURRENT_CREATED_AT,
     SHOWCASE_PACKAGES,
     SHOWCASE_SCAN_ID,
     SHOWCASE_SERVERS,
     SHOWCASE_TENANT,
+    _existing_snapshots,
+    _showcase_seed_is_current,
     seed_showcase_fleet_and_runtime,
     seed_showcase_graph_if_empty,
     seed_showcase_identities,
 )
+from agent_bom.demo_estate.showcase_history import HISTORY_SCOPE_ID, HistoryStage, history_stages, stage_report
+from agent_bom.demo_estate.showcase_ids import showcase_agent_id
+from agent_bom.demo_estate.showcase_packages import showcase_package_holders
 from agent_bom.security import sanitize_error
 
 _logger = logging.getLogger(__name__)
 
 _TRUTHY = {"1", "true", "yes", "on"}
+DEMO_ESTATE_SEED_MARKER = (__version__, ENTERPRISE_SCHEMA_VERSION, ESTATE_GRAPH_VERSION, ESTATE_FINDINGS_VERSION, ESTATE_RISK_VERSION)
 
 # The UTC day the day-scoped demo evidence was last refreshed for. Guards the
 # per-request hook down to one string compare once the day is current.
@@ -43,8 +61,38 @@ _bootstrap_status_lock = threading.Lock()
 _bootstrap_status_by_tenant: dict[str, dict[str, Any]] = {}
 
 
-def demo_estate_enabled() -> bool:
-    return os.environ.get("AGENT_BOM_DEMO_ESTATE", "").strip().lower() in _TRUTHY
+def _demo_seed_block_reason(graph_store: Any | None, tenant_id: str) -> str | None:
+    """Why seeding would mix demo data with operator data, or ``None`` if safe.
+
+    Fails closed on two conditions: the process state dir is not the pinned
+    demo directory (so default stores would resolve to the operator's product
+    data), or the graph store already holds a non-showcase snapshot for the
+    tenant (an explicit store override points the demo at operator evidence).
+    """
+    from agent_bom.storage.state_home import demo_state_isolated
+
+    if not demo_state_isolated():
+        return "demo_state_not_isolated"
+    if graph_store is not None:
+        from agent_bom.demo_estate.showcase_graph import _existing_snapshots
+
+        showcase_ids = {SHOWCASE_SCAN_ID, SHOWCASE_BASELINE_SCAN_ID}
+        if any(str(row.get("scan_id")) not in showcase_ids for row in _existing_snapshots(graph_store, tenant_id)):
+            return "non_demo_snapshot_present"
+    return None
+
+
+def _blocked_summary(tenant_id: str, reason: str) -> dict[str, Any]:
+    _logger.error(
+        "demo estate bootstrap refused tenant=%s reason=%s: demo data must not mix with product data; "
+        "run demo mode against its own data directory (AGENT_BOM_DEMO_STATE_DIR)",
+        tenant_id,
+        reason,
+    )
+    return _remember_bootstrap_status(
+        tenant_id,
+        {"enabled": True, "tenant_id": tenant_id, "seeded": False, "graph_seeded": False, "blocked": reason},
+    )
 
 
 def reset_daily_evidence_day() -> None:
@@ -98,6 +146,11 @@ def refresh_demo_daily_evidence(*, tenant_id: str = SHOWCASE_TENANT, now: dateti
     with _daily_evidence_lock:
         if _daily_evidence_day == today:
             return {"refreshed": False, "reason": "current", "day": today}
+    if get_demo_estate_bootstrap_status(tenant_id=tenant_id).get("blocked") or _demo_seed_block_reason(None, tenant_id):
+        return {"refreshed": False, "reason": "blocked"}
+    with _daily_evidence_lock:
+        if _daily_evidence_day == today:
+            return {"refreshed": False, "reason": "current", "day": today}
         _daily_evidence_day = today
 
     summary: dict[str, Any] = {"refreshed": True, "day": today, "tenant_id": tenant_id}
@@ -144,6 +197,9 @@ def _tenant_has_demo_jobs(store: Any, tenant_id: str) -> bool:
     whose findings were never persisted) must not block reseed — that is how
     the public demo can boot with graph/catalog populated but findings=[].
     """
+    exists = getattr(store, "has_usable_demo_job", None)
+    if callable(exists):
+        return bool(exists(tenant_id))
     list_fn = getattr(store, "list_all", None)
     if not callable(list_fn):
         return False
@@ -157,38 +213,6 @@ def _tenant_has_demo_jobs(store: Any, tenant_id: str) -> bool:
     return False
 
 
-def _estate_findings(tenant_id: str) -> list[Any]:
-    """Return the composed estate's findings for the demo scan job.
-
-    Seeded through the SAME ``findings`` list every other generator uses, so the
-    findings list, the severity facets, the exec tiles, SARIF and every export
-    read one derivation. Anything else would let the demo's own surfaces
-    disagree with each other, which is precisely what the estate exists to
-    disprove.
-    """
-    from agent_bom.demo_estate.enterprise_composition import build_demo_estate
-    from agent_bom.demo_estate.enterprise_findings import build_estate_findings
-
-    return list(build_estate_findings(build_demo_estate(tenant_id=tenant_id)))
-
-
-def _estate_blast_radii(tenant_id: str) -> list[Any]:
-    """Return the blast radii behind the estate's CVE findings.
-
-    Not optional, and not a duplicate of the findings above.
-    ``output.finding_views.cve_findings`` resolves the report's CVE array from
-    ``report.blast_radii`` whenever that list is non-empty, and the unified
-    ``findings`` array excludes ``CVE`` by design. An estate that contributed
-    CVE findings but no blast radii therefore had its entire vulnerability lane
-    dropped between the seeder and the API — ``/v1/findings`` reported 1,833 of
-    2,601 seeded rows and no surface said a lane was missing.
-    """
-    from agent_bom.demo_estate.enterprise_composition import build_demo_estate
-    from agent_bom.demo_estate.enterprise_risk import build_vulnerability_blast_radii
-
-    return list(build_vulnerability_blast_radii(build_demo_estate(tenant_id=tenant_id)))
-
-
 def _stamp_showcase_graph_reachability(blast_radii: list[Any], agents: list[Any]) -> None:
     """Join demo vulnerability rows to the exact persisted showcase paths.
 
@@ -198,44 +222,52 @@ def _stamp_showcase_graph_reachability(blast_radii: list[Any], agents: list[Any]
     """
     agents_by_name = {agent.name: agent for agent in agents}
     servers_by_name = {server.name: server for agent in agents for server in agent.mcp_servers}
+    holders = showcase_package_holders()
 
     for blast_radius in blast_radii:
-        package_key = f"{blast_radius.package.name}@{blast_radius.package.version}".lower()
+        package = blast_radius.package
+        package_key = f"{package.name}@{package.version}".lower()
         path = SHOWCASE_PACKAGES.get(package_key)
         if path is None:
             continue
-        server_name, vulnerability_id, _severity, _score = path
+        _server_name, vulnerability_id, _severity, _score = path
         if blast_radius.vulnerability.id.upper() != vulnerability_id.upper():
             continue
 
-        agent_name = SHOWCASE_SERVERS[server_name][0]
-        agent = agents_by_name.get(agent_name)
-        server = servers_by_name.get(server_name)
-        if agent is None or server is None:
+        # Every server the graph draws holding this package, and the agent using each.
+        drawn: list[tuple[Any, Any]] = []
+        for name in holders.get((package.name, package.version, package.ecosystem), []):
+            agent = agents_by_name.get(SHOWCASE_SERVERS[name][0]) if name in SHOWCASE_SERVERS else None
+            server = servers_by_name.get(name)
+            if agent is not None and server is not None:
+                drawn.append((agent, server))
+        if not drawn:
             continue
-
-        if all(existing.name != agent.name for existing in blast_radius.affected_agents):
-            blast_radius.affected_agents.append(agent)
-        if all(existing.name != server.name for existing in blast_radius.affected_servers):
-            blast_radius.affected_servers.append(server)
+        for agent, server in drawn:
+            if all(existing.name != agent.name for existing in blast_radius.affected_agents):
+                blast_radius.affected_agents.append(agent)
+            if all(existing.name != server.name for existing in blast_radius.affected_servers):
+                blast_radius.affected_servers.append(server)
 
         blast_radius.graph_reachable = True
         blast_radius.graph_min_hop_distance = 3
-        blast_radius.graph_reachable_from_agents = [f"agent:{agent_name}"]
+        blast_radius.graph_reachable_from_agents = sorted({showcase_agent_id(agent.name) for agent, _server in drawn})
         blast_radius.calculate_risk_score()
 
 
 def _run_demo_scan_report(*, tenant_id: str) -> dict[str, Any]:
-    from agent_bom.cli._common import _build_agents_from_inventory
-    from agent_bom.demo import DEMO_INVENTORY
+    from agent_bom.demo import demo_inventory_document
+    from agent_bom.demo_estate.enterprise_composition import build_demo_estate
+    from agent_bom.demo_estate.showcase_owners import assign_showcase_owners
     from agent_bom.finding import blast_radius_to_finding
+    from agent_bom.inventory import build_agents_from_inventory
     from agent_bom.mcp_auth_posture import evaluate_mcp_auth_posture
     from agent_bom.mcp_blocklist import blocklist_findings_for_agents
     from agent_bom.models import AIBOMReport
     from agent_bom.output import to_json
     from agent_bom.scanners import scan_agents_sync
 
-    agents = _build_agents_from_inventory(DEMO_INVENTORY, "agent-bom --demo")
+    agents = build_agents_from_inventory(demo_inventory_document(), "agent-bom --demo")
     blast_radii = scan_agents_sync(
         agents,
         compliance_enabled=True,
@@ -243,15 +275,24 @@ def _run_demo_scan_report(*, tenant_id: str) -> dict[str, Any]:
         offline=True,
         demo_advisories=True,
     )
-    # Both halves of the vulnerability lane, or neither surfaces (see
-    # ``_estate_blast_radii``). Stamp the combined list before projecting it to
-    # findings so every API/export surface receives the same graph evidence.
-    blast_radii = [*blast_radii, *_estate_blast_radii(tenant_id)]
+    # Only the demo inventory's own blast radii sit on the hand-built path. An
+    # estate package of the same version is another asset whose graph node has
+    # no edge from that server; stamping it claimed a path the graph never draws
+    # and left the server's nested package rows with no single finding to join.
     _stamp_showcase_graph_reachability(blast_radii, agents)
     findings = [blast_radius_to_finding(br) for br in blast_radii]
+    agent_by_finding = {
+        id(finding): (br.affected_agents[0].name if br.affected_agents else None) for br, finding in zip(blast_radii, findings, strict=True)
+    }
+    assign_showcase_owners(findings, agent_of=lambda finding: agent_by_finding.get(id(finding)))
+    # Both halves of the vulnerability lane, paired in order (see
+    # ``estate_scan_evidence``).
+    estate_pairs, estate_findings = estate_scan_evidence(tenant_id)
+    blast_radii = [*blast_radii, *(br for br, _ in estate_pairs)]
+    findings.extend(finding for _, finding in estate_pairs)
     findings.extend(blocklist_findings_for_agents(agents))
-    findings.extend(evaluate_mcp_auth_posture(agents))
-    findings.extend(_estate_findings(tenant_id))
+    findings.extend(bind_mcp_auth_findings(evaluate_mcp_auth_posture(agents), SHOWCASE_SERVERS))
+    findings.extend(estate_findings)
     report = to_json(
         AIBOMReport(
             agents=agents,
@@ -261,6 +302,11 @@ def _run_demo_scan_report(*, tenant_id: str) -> dict[str, Any]:
             scan_id="showcase",
         )
     )
+    append_showcase_graph_findings(
+        report,
+        tenant_id=tenant_id,
+        agent_ids_by_label={label: showcase_agent_id(agent_id) for agent_id, label in SHOWCASE_AGENTS.items()},
+    )
 
     report.setdefault("scan_sources", [])
     if "demo" not in report["scan_sources"]:
@@ -268,28 +314,24 @@ def _run_demo_scan_report(*, tenant_id: str) -> dict[str, Any]:
     if "demo-estate" not in report["scan_sources"]:
         report["scan_sources"].append("demo-estate")
 
-    # Overlay a curated multi-cloud CIS benchmark posture so the CIS/compliance
-    # surfaces render a believable AWS/GCP/Azure pass-fail spread. The keys are
-    # exactly what build_cis_benchmark_check_rows() reads from a scan result.
-    from agent_bom.demo_estate.showcase_cis import demo_cis_benchmarks
-
-    for key, benchmark in demo_cis_benchmarks().items():
-        report.setdefault(key, benchmark)
+    # The CIS benchmark blobs the CIS/compliance surfaces read are derived from
+    # the same estate CIS findings the graph projects, so they cannot disagree.
+    report.update(estate_cis_benchmarks(report.get("findings") or [], estate_cis_passes(build_demo_estate(tenant_id=tenant_id))))
     return report
 
 
-def _store_demo_scan_job(report: dict[str, Any], *, tenant_id: str) -> str:
+def _store_demo_scan_job(report: dict[str, Any], *, tenant_id: str, job_id: str = "", completed_at: str = "") -> str:
     from agent_bom.api.stores import _get_store, _jobs_put
 
     job = ScanJob(
-        job_id=str(uuid.uuid4()),
+        job_id=job_id or str(uuid.uuid4()),
         tenant_id=tenant_id,
         triggered_by=DEMO_ESTATE_TRIGGERED_BY,
-        created_at=_now(),
+        created_at=completed_at or _now(),
         request=ScanRequest(offline=True),
     )
     job.status = JobStatus.DONE
-    job.completed_at = _now()
+    job.completed_at = completed_at or _now()
     job.result = report
     job.progress.append("Seeded demo estate scan (offline curated sample)")
     store = _get_store()
@@ -298,48 +340,33 @@ def _store_demo_scan_job(report: dict[str, Any], *, tenant_id: str) -> str:
     return job.job_id
 
 
-def _seed_showcase_posture_trends(report: dict[str, Any], *, tenant_id: str) -> int:
-    """Persist the labeled sample estate's deterministic two-point trajectory.
+def _record_showcase_trend(report: dict[str, Any], stage: HistoryStage, *, tenant_id: str) -> int:
+    from agent_bom.api.trend_recording import record_scan_trend_best_effort
 
-    The current point is derived through the same canonical scan-result adapter
-    used by completed live scans.  The older point represents the explicitly
-    synthetic estate before 25 findings were remediated; it exists only in demo
-    estate mode and uses the graph baseline's timestamp and scan identity.
-    Stable scan IDs make repeated bootstrap calls upserts rather than duplicate
-    history.
-    """
-    from dataclasses import replace
-
-    from agent_bom.api.stores import _get_trend_store
-    from agent_bom.api.trend_recording import trend_point_from_scan_result
-    from agent_bom.posture import _score_to_grade
-
-    current = trend_point_from_scan_result(
+    recorded = record_scan_trend_best_effort(
         report,
         tenant_id=tenant_id,
-        scan_id=SHOWCASE_SCAN_ID,
-        completed_at=SHOWCASE_CURRENT_CREATED_AT,
+        scan_id=stage.scan_id,
+        completed_at=stage.timestamp,
+        scope_id=HISTORY_SCOPE_ID,
+        headline_posture=True,
     )
-    if current is None:
-        return 0
+    return int(recorded)
 
-    baseline_score = max(0.0, current.posture_score - 8.0)
-    baseline = replace(
-        current,
-        timestamp=SHOWCASE_BASELINE_CREATED_AT,
-        scan_id=SHOWCASE_BASELINE_SCAN_ID,
-        total_vulns=current.total_vulns + 25,
-        critical=current.critical + 2,
-        high=current.high + 12,
-        medium=current.medium + 8,
-        low=current.low + 3,
-        posture_score=baseline_score,
-        posture_grade=_score_to_grade(baseline_score),
-    )
-    trend_store = _get_trend_store()
-    trend_store.record(baseline)
-    trend_store.record(current)
-    return 2
+
+def _seed_showcase_history_stages(report: dict[str, Any], *, tenant_id: str) -> int:
+    """Persist and trend every earlier scan of the showcase scope, oldest first.
+
+    Each stage is stored as its own demo job before its point is recorded, so
+    the point's grade and issue counts are what the posture endpoints served
+    once that scan landed. Stable job and scan ids keep reseeds idempotent.
+    """
+    recorded = 0
+    for index, stage in enumerate(history_stages()[:-1]):
+        staged = stage_report(report, index)
+        _store_demo_scan_job(staged, tenant_id=tenant_id, job_id=stage.job_id, completed_at=stage.timestamp)
+        recorded += _record_showcase_trend(staged, stage, tenant_id=tenant_id)
+    return recorded
 
 
 def _graph_owner_scan_id(graph_store: Any, tenant_id: str) -> str:
@@ -347,29 +374,14 @@ def _graph_owner_scan_id(graph_store: Any, tenant_id: str) -> str:
     try:
         latest = getattr(graph_store, "latest_snapshot_id", None)
         if callable(latest):
-            return str(latest(tenant_id=tenant_id) or "")
+            return str(latest(tenant_id=tenant_id, snapshot_kind="scan") or "")
     except Exception:  # noqa: BLE001 - never block the demo boot on a read
         _logger.debug("could not resolve graph owner scan id", exc_info=True)
     return ""
 
 
-def maybe_bootstrap_demo_estate(*, tenant_id: str = SHOWCASE_TENANT) -> dict[str, Any]:
-    """Seed showcase graph + curated findings when demo estate mode is enabled."""
-    if not demo_estate_enabled():
-        return _remember_bootstrap_status(
-            tenant_id,
-            {"enabled": False, "tenant_id": tenant_id, "seeded": False},
-        )
-
-    from agent_bom.api.stores import _get_graph_store, _get_store
-
-    store = _get_store()
-    graph_store = _get_graph_store()
-    summary: dict[str, Any] = {"enabled": True, "tenant_id": tenant_id, "seeded": False}
-    force = demo_estate_force_reseed()
-    if force:
-        summary["force"] = True
-
+def _enterprise_contract_summary(tenant_id: str) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
     # Validate and fingerprint the versioned synthetic-estate contract on every
     # demo boot. PRs that project this evidence into graph/runtime/UI surfaces
     # can now consume one deterministic source instead of inventing unrelated
@@ -392,13 +404,67 @@ def maybe_bootstrap_demo_estate(*, tenant_id: str = SHOWCASE_TENANT) -> dict[str
         _logger.warning("demo enterprise contract validation failed", exc_info=True)
         summary["enterprise_contract_error"] = True
 
+    return summary
+
+
+def _feed_receipt_summary() -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    try:
+        summary["feed_receipts"] = seed_demo_feed_receipts()
+    except Exception:
+        _logger.warning("demo feed receipt seed failed", exc_info=False)
+        summary["feed_receipts_error"] = True
+
+    return summary
+
+
+@serialized_seed
+def maybe_bootstrap_demo_estate(*, tenant_id: str = SHOWCASE_TENANT) -> dict[str, Any]:
+    """Seed showcase graph + curated findings when demo estate mode is enabled."""
+    if not demo_estate_enabled():
+        return _remember_bootstrap_status(
+            tenant_id,
+            {"enabled": False, "tenant_id": tenant_id, "seeded": False},
+        )
+
+    from agent_bom.api.stores import _get_graph_store, _get_store
+
+    if _demo_seed_block_reason(None, tenant_id):
+        return _blocked_summary(tenant_id, "demo_state_not_isolated")
+    graph_store = _get_graph_store()
+    block_reason = _demo_seed_block_reason(graph_store, tenant_id)
+    if block_reason:
+        return _blocked_summary(tenant_id, block_reason)
+    store = _get_store()
+    summary: dict[str, Any] = {
+        "enabled": True,
+        "tenant_id": tenant_id,
+        "seeded": False,
+        "estate_seed_marker": list(DEMO_ESTATE_SEED_MARKER),
+    }
+    force = demo_estate_force_reseed()
+    if force:
+        summary["force"] = True
+
+    current = current_seed_summary(
+        get_demo_estate_bootstrap_status(tenant_id=tenant_id),
+        seed_marker=DEMO_ESTATE_SEED_MARKER,
+        usable_job=not force and _tenant_has_demo_jobs(store, tenant_id),
+        snapshots_current=_showcase_seed_is_current(_existing_snapshots(graph_store, tenant_id)),
+    )
+    if current is not None:
+        refresh_demo_daily_evidence(tenant_id=tenant_id)
+        return current
+
+    summary.update(_enterprise_contract_summary(tenant_id))
+
     # Graph seed is isolated and stale-aware: a real scan is left untouched, a
     # current demo seed is a no-op, and a stale demo seed is refreshed (see
     # seed_showcase_graph_if_empty). Any failure must NOT block the findings/scan
     # or identity seeding below — those keep posture + NHI non-empty on start.
-    graph_seeded = False
+    graph_seeded, demo_report = False, cache(partial(_run_demo_scan_report, tenant_id=tenant_id))  # one scan: graph links + job
     try:
-        graph_seeded = seed_showcase_graph_if_empty(graph_store, tenant_id=tenant_id, force=force)
+        graph_seeded = seed_showcase_graph_if_empty(graph_store, tenant_id=tenant_id, force=force, scan_report=demo_report)
     except Exception:
         _logger.warning("demo estate graph seeding failed", exc_info=True)
         summary["graph_error"] = True
@@ -484,27 +550,29 @@ def maybe_bootstrap_demo_estate(*, tenant_id: str = SHOWCASE_TENANT) -> dict[str
         _logger.warning("demo estate governance/cost seeding failed", exc_info=True)
         summary["governance_cost_error"] = True
 
-    if not force and _tenant_has_demo_jobs(store, tenant_id):
+    summary.update(_feed_receipt_summary())
+
+    # A refreshed demo graph must also receive matching scan evidence. Keep
+    # prior demo jobs as history, then make subsequent boots a no-op again.
+    if not force and not graph_seeded and _tenant_has_demo_jobs(store, tenant_id):
         summary["reason"] = "demo_jobs_present"
         return _remember_bootstrap_status(tenant_id, summary)
 
     try:
-        report = _run_demo_scan_report(tenant_id=tenant_id)
+        report = demo_report()
         finding_count = len(report.get("findings") or report.get("vulnerabilities") or [])
         if finding_count < 1:
             raise RuntimeError("demo estate scan produced zero findings")
-        job_id = _store_demo_scan_job(report, tenant_id=tenant_id)
+        trend_points = 0
         try:
-            summary["posture_trend_points"] = _seed_showcase_posture_trends(
-                report,
-                tenant_id=tenant_id,
-            )
+            trend_points = _seed_showcase_history_stages(report, tenant_id=tenant_id)
         except Exception as exc:
-            _logger.warning(
-                "demo estate posture trend seeding failed: %s",
-                sanitize_error(exc, generic=True),
-            )
+            _logger.warning("demo estate scan history seeding failed: %s", sanitize_error(exc, generic=True))
             summary["posture_trend_error"] = True
+        stages = history_stages()
+        current = stage_report(report, len(stages) - 1)
+        job_id = _store_demo_scan_job(current, tenant_id=tenant_id)
+        summary["posture_trend_points"] = trend_points + _record_showcase_trend(current, stages[-1], tenant_id=tenant_id)
         summary.update(
             {
                 "seeded": True,

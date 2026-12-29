@@ -8,6 +8,13 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+try:
+    from scripts import integrations_manifest
+    from scripts.social_preview_coverage import populate as populate_coverage
+except ModuleNotFoundError:  # executed as ``python scripts/render_social_preview_svg.py``
+    import integrations_manifest  # type: ignore[no-redef]
+    from social_preview_coverage import populate as populate_coverage  # type: ignore[no-redef]
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "docs" / "images" / "social-preview.source.svg"
 OUTPUT = ROOT / "docs" / "images" / "social-preview.svg"
@@ -19,12 +26,19 @@ ICON_COLORS = {
     "clickhouse": "#ffcc00",
     "cursor": "#f8fafc",
     "databricks": "#ff3621",
+    "github": "#f8fafc",
     "githubcopilot": "#f8fafc",
     "googlecloud": "#4285f4",
+    "huggingface": "#ffd21e",
     "kubernetes": "#326ce5",
     "microsoftazure": "#0078d4",
+    "mlflow": "#0194e2",
     "okta": "#007dc1",
+    "ollama": "#f8fafc",
     "snowflake": "#29b5e8",
+    "supabase": "#3ecf8e",
+    "vercel": "#f8fafc",
+    "weightsandbiases": "#ffbe00",
     "windsurf": "#f8fafc",
 }
 
@@ -44,10 +58,67 @@ def _asset_path(source: Path, href: str) -> Path:
     return asset
 
 
-def render(source: Path = SOURCE) -> str:
-    """Inline referenced vectors as symbols and return deterministic SVG text."""
+def _describe(root: ET.Element, manifest: integrations_manifest.Manifest) -> None:
+    desc = root.find(f"{SVG}desc")
+    if desc is None:
+        raise ValueError("social preview must contain a desc element")
+    names = ", ".join(item.name for item in manifest.integrations())
+    desc.text = f"AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach. Integrations: {names}."
+
+
+def _scope_symbol_ids(symbol: ET.Element) -> None:
+    """Keep vendor gradient, mask and clip IDs local to their embedded mark."""
+    definitions: dict[str, str] = {}
+    for parent in symbol.iter(f"{SVG}defs"):
+        for child in list(parent):
+            if not (identifier := child.get("id")):
+                continue
+            canonical = ET.canonicalize(ET.tostring(child, encoding="unicode"), strip_text=True)
+            if identifier in definitions:
+                if definitions[identifier] != canonical:
+                    raise ValueError(f"conflicting vendor SVG definitions: {identifier}")
+                parent.remove(child)
+            else:
+                definitions[identifier] = canonical
+    prefix = symbol.attrib["id"]
+    ids = {
+        element.attrib["id"]: f"{prefix}-{element.attrib['id']}"
+        for element in symbol.iter()
+        if element is not symbol and "id" in element.attrib
+    }
+    for element in symbol.iter():
+        if element is not symbol and "id" in element.attrib:
+            element.set("id", ids[element.attrib["id"]])
+        for attribute, value in list(element.attrib.items()):
+            if attribute == "id":
+                continue
+            if value.startswith("#") and value[1:] in ids:
+                value = f"#{ids[value[1:]]}"
+            for old, new in ids.items():
+                for quote in ("", "'", '"'):
+                    value = value.replace(f"url({quote}#{old}{quote})", f"url({quote}#{new}{quote})")
+            element.set(attribute, value)
+
+
+def _coreweave_dark_variant(symbol: ET.Element) -> None:
+    """Use the blue C and light W from CoreWeave's current site header."""
+    for parent in symbol.iter():
+        for child in list(parent):
+            if child.tag == f"{SVG}style":
+                parent.remove(child)
+    for index, path in enumerate(symbol.iter(f"{SVG}path")):
+        path.set("fill", "#2741e7" if index == 0 else "#f8fafc")
+        if path.get("class") == "cls-2":
+            path.set("fill-rule", "evenodd")
+
+
+def render(source: Path = SOURCE, manifest_path: Path = integrations_manifest.MANIFEST) -> str:
+    """Build the coverage grid from the manifest, inline referenced vectors as symbols, return deterministic SVG text."""
     tree = ET.parse(source)
     root = tree.getroot()
+    manifest = integrations_manifest.load(manifest_path)
+    populate_coverage(root, manifest)
+    _describe(root, manifest)
     defs = root.find(f"{SVG}defs")
     if defs is None:
         raise ValueError("social preview must contain a defs element")
@@ -77,6 +148,9 @@ def render(source: Path = SOURCE) -> str:
                 for element in symbol.iter():
                     if "fill" in element.attrib:
                         element.set("fill", color)
+            _scope_symbol_ids(symbol)
+            if asset.stem == "coreweave-icon":
+                _coreweave_dark_variant(symbol)
             defs.append(symbol)
 
         use = ET.Element(
@@ -98,12 +172,21 @@ def render(source: Path = SOURCE) -> str:
     return ET.tostring(root, encoding="unicode") + "\n"
 
 
-def main() -> int:
-    output = Path(sys.argv[1]) if len(sys.argv) > 1 else OUTPUT
+def main(argv: list[str]) -> int:
+    manifest = integrations_manifest.load()
+    if "--check" in argv:
+        stale = [] if OUTPUT.read_text(encoding="utf-8") == render() else [str(OUTPUT.relative_to(ROOT))]
+        stale += integrations_manifest.stale_doc_surfaces(manifest)
+        for path in stale:
+            print(f"stale: {path} (run python scripts/render_social_preview_svg.py)")
+        return 1 if stale else 0
+    paths = [arg for arg in argv if not arg.startswith("--")]
+    output = Path(paths[0]) if paths else OUTPUT
     output.write_text(render(), encoding="utf-8")
+    integrations_manifest.write_doc_surfaces(manifest)
     print(f"Rendered portable social preview: {output}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

@@ -3,22 +3,50 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from typing import Any, Awaitable, Callable, Optional
 
-import httpx
 from rich.console import Console
 
 from agent_bom.config import SCANNER_BATCH_SIZE as _BATCH_SIZE
 from agent_bom.config import SCANNER_OSV_BATCH_CONCURRENCY as OSV_BATCH_CONCURRENCY
+from agent_bom.core.errors import (
+    UpstreamError,
+    UpstreamRateLimitedError,
+)
+from agent_bom.core.verbose_hint import verbose_hint
+from agent_bom.core.versions.osv import is_release_range, range_limits, range_match_state, range_windows
+from agent_bom.core.versions.osv import is_valid_fix_version as is_valid_fix_version
+from agent_bom.cpe_match import cpe_identity
 from agent_bom.enrichment_posture import enrichment_source_available, record_enrichment_source
 from agent_bom.http_client import OfflineModeError, create_client, request_with_retry
 from agent_bom.models import Package
+from agent_bom.os_advisory import OS_DISTRO_COMPARATOR_FAMILIES
 from agent_bom.package_utils import normalize_package_name
+from agent_bom.scanners.osv_batch import follow_result_pages, merge_batch_response, page_limit_failures, query_failures
+from agent_bom.scanners.osv_details import OSV_API_URL as OSV_API_URL
+from agent_bom.scanners.osv_details import enrich_results_if_needed as enrich_results_if_needed
+from agent_bom.scanners.osv_details import enrich_vuln_details as enrich_vuln_details
+from agent_bom.scanners.osv_details import vuln_needs_enrichment as vuln_needs_enrichment
+from agent_bom.scanners.upstream import upstream_request
+from agent_bom.version_utils import compare_version_order, is_prerelease_version
+
+__all__ = [
+    "OSV_BATCH_URL",
+    "candidate_package_names",
+    "ecosystem_matches",
+    "enrich_results_if_needed",
+    "enrich_vuln_details",
+    "osv_query_names",
+    "package_lookup_names",
+    "parse_fixed_version",
+    "query_osv_batch_impl",
+    "vuln_needs_enrichment",
+]
 
 _logger = logging.getLogger(__name__)
 
-OSV_API_URL = "https://api.osv.dev/v1"
 OSV_BATCH_URL = f"{OSV_API_URL}/querybatch"
 # Max pipeline-level pause when OSV returns persistent 429 after all per-request retries.
 # Separate from per-request exponential backoff (http_client.py) — this pauses the
@@ -26,9 +54,11 @@ OSV_BATCH_URL = f"{OSV_API_URL}/querybatch"
 _PIPELINE_429_BACKOFF = 60.0
 
 
-def candidate_package_names(package_name: str, ecosystem: str = "", source_package: str | None = None) -> set[str]:
+def candidate_package_names(
+    package_name: str, ecosystem: str = "", source_package: str | None = None, aliases: tuple[str, ...] = ()
+) -> set[str]:
     """Normalized candidate package names for matching advisories."""
-    names = {normalize_package_name(package_name, ecosystem)}
+    names = {normalize_package_name(name, ecosystem) for name in (package_name, *aliases)}
     if source_package:
         source_norm = normalize_package_name(source_package, ecosystem)
         if source_norm:
@@ -55,8 +85,12 @@ def ecosystem_matches(osv_ecosystem: str, query_ecosystem: str) -> bool:
     query_base = query_ecosystem.split(":", 1)[0].strip().lower()
     if osv_base == query_base:
         return True
-    # The queried ecosystem is often the internal code ("deb", "rpm", "conda")
-    # while OSV uses its own name ("Debian:11", "Linux", "PyPI"). Map the query
+    # Inventory uses the package-manager name; OSV uses the distro family.
+    # Product/release selection is enforced before range and fix evaluation.
+    if OS_DISTRO_COMPARATOR_FAMILIES.get(osv_base) == query_base:
+        return True
+    # The queried ecosystem is often the internal code ("deb", "conda") while
+    # OSV uses its own name ("Debian:11", "PyPI"). Map the query
     # code to its OSV ecosystem and compare on that base too.
     from agent_bom.scanners import ECOSYSTEM_MAP  # lazy: avoids import cycle
 
@@ -64,18 +98,6 @@ def ecosystem_matches(osv_ecosystem: str, query_ecosystem: str) -> bool:
     if mapped and mapped.split(":", 1)[0].strip().lower() == osv_base:
         return True
     return False
-
-
-def is_valid_fix_version(version: str) -> bool:
-    """Check if a string looks like a usable package version."""
-    if not version or not any(c.isdigit() for c in version):
-        return False
-    stripped = version.lstrip("v")
-    if len(stripped) == 40 and all(c in "0123456789abcdef" for c in stripped):
-        return False
-    if 7 <= len(stripped) <= 12 and all(c in "0123456789abcdef" for c in stripped):
-        return False
-    return True
 
 
 def package_lookup_names(pkg: Package) -> list[str]:
@@ -90,197 +112,190 @@ def package_lookup_names(pkg: Package) -> list[str]:
     return ordered
 
 
+def osv_query_names(pkg: Package) -> list[str]:
+    """Keep upstream query spelling separate from normalized local identity."""
+    if pkg.ecosystem.lower() == "maven":
+        return list(dict.fromkeys(name.strip().replace("/", ":", 1) for name in pkg.lookup_names if name.strip()))
+    if pkg.ecosystem.lower() in {"go", "golang", "nuget"}:
+        return list(dict.fromkeys(name.strip() for name in pkg.lookup_names if name.strip()))
+    return package_lookup_names(pkg)
+
+
 def parse_fixed_version(
     vuln_data: dict,
     package_name: str,
     ecosystem: str = "",
     current_version: str = "",
     source_package: str | None = None,
-    allow_prerelease: bool = False,
+    allow_prerelease: bool = True,
+    aliases: tuple[str, ...] = (),
 ) -> Optional[str]:
-    """Extract fixed version from OSV affected data."""
-    from agent_bom.version_utils import (
-        compare_version_order,
-        is_prerelease_version,
-        version_in_range,
-    )
+    """Smallest fix for the installed version's window; stable preferred, pre-release otherwise."""
+    from agent_bom.version_utils import compare_version_order, is_prerelease_version
 
-    norm_inputs = candidate_package_names(package_name, ecosystem, source_package)
-    prerelease_candidate: Optional[str] = None
-    # ``same_branch_fix`` is the fix from the affected branch that actually
-    # CONTAINS the installed version (introduced <= current < fixed); it is
-    # preferred so a multi-branch advisory never advises a cross-branch jump
-    # (e.g. urllib3 1.26.4 -> 1.26.18, not the 2.x fix 2.0.7). ``fallback_fix``
-    # (earliest valid fix) is used only when no branch contains the version.
-    same_branch_fix: Optional[str] = None
-    fallback_fix: Optional[str] = None
-    has_current = bool(current_version and current_version not in ("unknown", "latest", ""))
-
-    def _consider_fallback(candidate: str) -> None:
-        nonlocal fallback_fix
-        if fallback_fix is None:
-            fallback_fix = candidate
-            return
-        order = compare_version_order(candidate, fallback_fix, ecosystem)
-        if order is not None and order < 0:
-            fallback_fix = candidate
-
+    names = candidate_package_names(package_name, ecosystem, source_package, aliases)
+    has_current = bool(current_version and current_version not in ("unknown", "latest"))
+    stable: list[str] = []
+    prereleases: list[str] = []
+    windows: list[tuple[object, object, object, list]] = []
     for affected in vuln_data.get("affected", []):
         pkg = affected.get("package", {})
-        pkg_name = pkg.get("name", "")
-        if not pkg_name:
-            _logger.debug("Skipping affected entry with empty package name in %s", vuln_data.get("id", "?"))
-            continue
         osv_eco = pkg.get("ecosystem", ecosystem)
-        if not ecosystem_matches(osv_eco, ecosystem):
-            _logger.debug(
-                "Skipping cross-ecosystem affected entry %s/%s (want %s) in %s",
-                osv_eco,
-                pkg_name,
-                ecosystem,
-                vuln_data.get("id", "?"),
-            )
+        if not pkg.get("name") or not ecosystem_matches(osv_eco, ecosystem):
             continue
-        osv_norm = normalize_package_name(pkg_name, osv_eco)
-        if osv_norm not in norm_inputs:
+        if normalize_package_name(pkg["name"], osv_eco) not in names:
             continue
-        for rng in affected.get("ranges", []):
-            introduced: Optional[str] = None
-            for event in rng.get("events", []):
-                if "introduced" in event:
-                    introduced = event.get("introduced") or None
+        for rng in filter(is_release_range, affected.get("ranges", [])):
+            events = rng.get("events", [])
+            for introduced, fixed, last in range_windows(events, ecosystem):
+                windows.append((introduced, fixed, last, events))
+                if not isinstance(fixed, str) or not is_valid_fix_version(fixed):
                     continue
-                if "fixed" not in event:
+                # An explicit version pin can establish membership independently
+                # of a range, but cannot borrow that range's remediation. Unknown
+                # comparisons and lost/invalid limits cannot support a fix either.
+                if has_current and not any(
+                    range_match_state(current_version, introduced, fixed, last, ecosystem, limit) == "affected"
+                    for limit in range_limits(events)
+                ):
                     continue
-                fixed = event["fixed"]
-                if not is_valid_fix_version(fixed):
-                    continue
-                try:
-                    if has_current:
-                        current_cmp = compare_version_order(current_version, fixed, ecosystem)
-                        if current_cmp is not None and current_cmp > 0:
-                            _logger.debug(
-                                "Skipping fix %s < current %s for %s",
-                                fixed,
-                                current_version,
-                                package_name,
-                            )
-                            continue
-                    prerelease = is_prerelease_version(fixed, ecosystem)
-                except Exception as exc:  # noqa: BLE001
-                    _logger.debug("Version parse failed for %r: %s", fixed, exc)
-                    if has_current:
-                        current_cmp = compare_version_order(current_version, fixed, ecosystem)
-                        if current_cmp is not None and current_cmp > 0:
-                            continue
-                    prerelease = False
-
-                if prerelease:
-                    if prerelease_candidate is None:
-                        prerelease_candidate = fixed
-                    continue
-
-                if has_current and same_branch_fix is None and version_in_range(current_version, introduced, fixed, None, ecosystem):
-                    same_branch_fix = fixed
-                _consider_fallback(fixed)
-
-    if same_branch_fix is not None:
-        return same_branch_fix
-    if fallback_fix is not None:
-        return fallback_fix
-    if allow_prerelease:
-        return prerelease_candidate
-    if prerelease_candidate:
-        _logger.debug("Suppressing prerelease-only fix %s for %s", prerelease_candidate, package_name)
-    return None
+                (prereleases if is_prerelease_version(fixed, ecosystem) else stable).append(fixed)
+    candidates = stable or (prereleases if allow_prerelease else [])
+    if not candidates and has_current:
+        candidates = _next_unaffected_fixes(windows, current_version, ecosystem, allow_prerelease)
+    chosen = None
+    for candidate in candidates:
+        order = compare_version_order(candidate, chosen, ecosystem) if chosen is not None else None
+        if chosen is None or (order is not None and order < 0):
+            chosen = candidate
+    return chosen
 
 
-async def enrich_vuln_details(
-    client: httpx.AsyncClient,
-    vuln_ids: list[str],
-    *,
-    request_with_retry_fn: Callable[..., Awaitable[Any]] = request_with_retry,
-) -> dict[str, dict]:
-    """Fetch full vulnerability details from OSV /v1/vulns/{id}."""
-    if not vuln_ids:
-        return {}
+def _next_unaffected_fixes(windows: list, current_version: str, ecosystem: str, allow_prerelease: bool = True) -> list[str]:
+    """Fixes named by other windows when the installed version's window has none.
 
-    sem = asyncio.Semaphore(10)
-
-    async def _fetch_one(vid: str) -> tuple[str, dict]:
-        async with sem:
-            resp = await request_with_retry_fn(client, "GET", f"{OSV_API_URL}/vulns/{vid}")
-            if resp and resp.status_code == 200:
-                try:
-                    return vid, resp.json()
-                except (ValueError, KeyError):
-                    pass
-        return vid, {}
-
-    pairs = await asyncio.gather(*[_fetch_one(vid) for vid in vuln_ids])
-    return dict(pairs)
-
-
-def vuln_needs_enrichment(vuln: dict) -> bool:
-    """Whether an OSV record must be enriched before fix/version resolution.
-
-    The OSV ``/v1/querybatch`` endpoint returns minimal ``{id, modified}``
-    stubs, and a partially-enriched record (e.g. one carrying only a
-    ``summary`` from a prior run) can still be missing the ``affected`` block.
-    Both ``parse_fixed_version`` and version-range matching need ``affected``
-    with at least one ranges/versions entry, so gate enrichment on the presence
-    of that resolution data rather than on the ``summary`` field. Keying off
-    ``summary`` alone dropped fixes for records that had a summary but no
-    ``affected`` and, because ``summary``-less advisories (e.g. PYSEC) were
-    re-fetched every run, made the null-fix count nondeterministic across
-    cache-cold and cache-warm runs.
+    An advisory can end one release line with ``last_affected`` and fix a later
+    line (``[0, last_affected 0.6.2]`` + ``[2025.1.14, fixed 2025.7.1)``). The
+    earliest named fix above the installed version that no window still marks
+    affected is a real upgrade target, not "no fix".
     """
-    if not vuln.get("id"):
-        return False
-    affected = vuln.get("affected")
-    if not affected:
-        return True
-    return not any(isinstance(entry, dict) and (entry.get("ranges") or entry.get("versions")) for entry in affected)
+
+    def affected(version: str) -> str:
+        states = {
+            range_match_state(version, introduced, fixed, last, ecosystem, limit)
+            for introduced, fixed, last, events in windows
+            for limit in range_limits(events)
+        }
+        return "affected" if "affected" in states else "unknown" if "unknown" in states else "unaffected"
+
+    if affected(current_version) != "affected":
+        return []
+    stable: list[str] = []
+    prereleases: list[str] = []
+    for _introduced, fixed, _last, _events in windows:
+        if not isinstance(fixed, str) or not is_valid_fix_version(fixed) or fixed in stable or fixed in prereleases:
+            continue
+        order = compare_version_order(fixed, current_version, ecosystem)
+        if order is None or order <= 0 or affected(fixed) != "unaffected":
+            continue
+        (prereleases if is_prerelease_version(fixed, ecosystem) else stable).append(fixed)
+    return stable or (prereleases if allow_prerelease else [])
 
 
-async def enrich_results_if_needed(
+def _cache_ecosystem(pkg: Package, ecosystems: list[str]) -> str:
+    """Scope Swift cached evidence to the exact repository lookup aliases."""
+    ecosystem = pkg.ecosystem.lower()
+    key = ecosystem if len(ecosystems) == 1 else f"{ecosystem}|{'|'.join(ecosystems)}"
+    if ecosystem == "swift":
+        aliases = "\0".join(package_lookup_names(pkg))
+        key += "|aliases:" + hashlib.sha256(aliases.encode()).hexdigest()
+    return key
+
+
+async def _cache_complete_results(
+    cache: Any,
+    packages_to_query: list[Package],
     results: dict[str, list[dict]],
-    *,
-    console: Console,
-    record_scan_warning: Callable[[str], None],
-    create_client_fn: Callable[..., Any] = create_client,
-    request_with_retry_fn: Callable[..., Awaitable[Any]] = request_with_retry,
-) -> dict[str, list[dict]]:
-    """Enrich minimal OSV batch results with full vuln details where missing."""
-    if not results:
-        return results
-    all_vuln_ids: list[str] = []
-    for vuln_list in results.values():
-        for vuln in vuln_list:
-            if vuln_needs_enrichment(vuln):
-                all_vuln_ids.append(vuln["id"])
-    # Deterministic order/dedup: the same set of ids is enriched regardless of
-    # cache-cold vs cache-warm runs, so fix-version resolution is reproducible.
-    unique_ids = sorted(dict.fromkeys(all_vuln_ids))
-    if not unique_ids:
-        return results
-    try:
-        async with create_client_fn(timeout=20.0) as detail_client:
-            details_map = await enrich_vuln_details(
-                detail_client,
-                unique_ids,
-                request_with_retry_fn=request_with_retry_fn,
-            )
-        for key, vuln_list in results.items():
-            results[key] = [{**v, **details_map.get(v.get("id", ""), {})} for v in vuln_list]
-    except Exception as exc:  # noqa: BLE001
-        _logger.warning("OSV detail enrichment skipped (vulnerability summaries may be incomplete): %s", exc)
-        console.print(
-            "  [yellow]⚠[/yellow] OSV detail enrichment skipped — vulnerability summaries may be incomplete."
-            " [dim]Use --verbose for details.[/dim]"
+    pkg_index: dict[int, tuple[Package, str]],
+    completed_queries: set[int],
+    osv_ecosystems_for_package: Callable[[Package], list[str]],
+) -> None:
+    """Cache a package only when every contributing query completed."""
+    incomplete_packages = {
+        (pkg.ecosystem.lower(), normalize_package_name(pkg.name, pkg.ecosystem), pkg.version)
+        for index, (pkg, _name) in pkg_index.items()
+        if index not in completed_queries
+    }
+    cache_writes = [
+        (
+            _cache_ecosystem(pkg, osv_ecosystems_for_package(pkg)),
+            normalize_package_name(pkg.name, pkg.ecosystem),
+            pkg.version,
+            results.get(f"{pkg.ecosystem.lower()}:{normalize_package_name(pkg.name, pkg.ecosystem)}@{pkg.version}", []),
         )
-        record_scan_warning("OSV detail enrichment skipped")
-    return results
+        for pkg in packages_to_query
+        if (pkg.ecosystem.lower(), normalize_package_name(pkg.name, pkg.ecosystem), pkg.version) not in incomplete_packages
+    ]
+    await asyncio.to_thread(cache.put_many, cache_writes)
+
+
+def _record_batch_answered(bump_scan_perf: Callable[[str, int], None]) -> None:
+    """Count a batch OSV actually answered: the evidence that live data backed the scan."""
+    record_enrichment_source("osv", "success")
+    bump_scan_perf("osv_batches_answered", 1)
+
+
+def _record_unavailable_osv(packages: list[Package], reason: str) -> None:
+    """A skipped remote lookup must reach the same verdict gate as a failure."""
+    from agent_bom.scanners.state import record_coverage_warning
+
+    record_coverage_warning(
+        {
+            "kind": "remote_lookup_error",
+            "release": "remote:osv",
+            "ecosystems": sorted({pkg.ecosystem.lower() for pkg in packages}),
+            "package_count": len(packages),
+            "reasons": [reason],
+        }
+    )
+
+
+def _log_non_osv_package(pkg: Package, eco_key: str, non_osv_ecosystems: Any) -> None:
+    """Say why a package is not sent to OSV, at the level that matches whether anything else covers it."""
+    if eco_key in non_osv_ecosystems:
+        _logger.debug(
+            "Skipping package %s/%s: ecosystem %r is not OSV-queryable (handled by other pipeline)",
+            pkg.ecosystem,
+            pkg.name,
+            pkg.ecosystem,
+        )
+    elif cpe_identity(pkg) is not None:
+        _logger.debug(
+            "Not querying OSV for %s/%s: no OSV ecosystem; matched by CPE %s against the local advisory DB",
+            pkg.ecosystem,
+            pkg.name,
+            pkg.cpe,
+        )
+    elif eco_key == "rpm":
+        _logger.debug(
+            "Not querying OSV for %s/%s: no supported advisory feed for distro %r (reported as a coverage gap)",
+            pkg.ecosystem,
+            pkg.name,
+            getattr(pkg, "distro_name", None) or "unknown",
+        )
+    elif eco_key == "generic":
+        _logger.warning(
+            "Package %s/%s has no OSV ecosystem and no CPE identity; only opt-in CPE name matching can find advisories for it",
+            pkg.ecosystem,
+            pkg.name,
+        )
+    else:
+        _logger.warning(
+            "Skipping package %s/%s: unknown ecosystem %r — add to ECOSYSTEM_MAP or _NON_OSV_ECOSYSTEMS",
+            pkg.ecosystem,
+            pkg.name,
+            pkg.ecosystem,
+        )
 
 
 async def query_osv_batch_impl(
@@ -311,20 +326,7 @@ async def query_osv_batch_impl(
         eco_key = pkg.ecosystem.lower()
         osv_ecosystems = osv_ecosystems_for_package(pkg)
         if not osv_ecosystems:
-            if eco_key in non_osv_ecosystems:
-                _logger.debug(
-                    "Skipping package %s/%s: ecosystem %r is not OSV-queryable (handled by other pipeline)",
-                    pkg.ecosystem,
-                    pkg.name,
-                    pkg.ecosystem,
-                )
-            else:
-                _logger.warning(
-                    "Skipping package %s/%s: unknown ecosystem %r — add to ECOSYSTEM_MAP or _NON_OSV_ECOSYSTEMS",
-                    pkg.ecosystem,
-                    pkg.name,
-                    pkg.ecosystem,
-                )
+            _log_non_osv_package(pkg, eco_key, non_osv_ecosystems)
             skipped_ecosystems[eco_key] = skipped_ecosystems.get(eco_key, 0) + 1
             bump_scan_perf("skipped_non_osv_ecosystems", 1)
             continue
@@ -339,7 +341,7 @@ async def query_osv_batch_impl(
             bump_scan_perf("skipped_unresolvable_versions", 1)
             continue
         norm_name = normalize_package_name(pkg.name, eco_key)
-        cache_key_eco = eco_key if len(osv_ecosystems) == 1 else f"{eco_key}|{'|'.join(osv_ecosystems)}"
+        cache_key_eco = _cache_ecosystem(pkg, osv_ecosystems)
         if cache:
             cached = cache.get(cache_key_eco, norm_name, pkg.version)
             if cached is not None:
@@ -380,7 +382,7 @@ async def query_osv_batch_impl(
 
         osv_version = f"v{pkg.version}" if eco_key == "go" and not pkg.version.startswith("v") else pkg.version
         for osv_ecosystem in osv_ecosystems:
-            for norm_name in package_lookup_names(pkg):
+            for norm_name in osv_query_names(pkg):
                 queries.append(
                     {
                         "version": osv_version,
@@ -401,9 +403,11 @@ async def query_osv_batch_impl(
         _logger.warning("OSV enrichment circuit is open; skipping %d remote query item(s)", len(queries))
         console.print("  [yellow]⚠[/yellow] OSV enrichment circuit open — using cache/local data only")
         record_scan_warning("OSV enrichment circuit open")
+        _record_unavailable_osv(packages_to_query, "circuit_open")
         return await enrich_results_if_needed_fn(results)
 
-    lookup_errors: list[tuple[str, str, str]] = []
+    lookup_errors: list[tuple[str, str, UpstreamError]] = []
+    completed_queries: set[int] = set()
     batch_size = min(_BATCH_SIZE, 1000)
     semaphore = get_api_semaphore()
     try:
@@ -420,115 +424,67 @@ async def query_osv_batch_impl(
         batch_starts = list(range(0, len(queries), batch_size))
         batch_concurrency = max(1, min(OSV_BATCH_CONCURRENCY, len(batch_starts)))
 
-        # Pipeline-wide rate-limit gate: a 429 in any batch closes it so every
-        # other in-flight/queued batch pauses before its next request instead of
-        # piling on while one batch backs off.
+        # A 429 in any batch closes this gate so every other batch pauses before its next request.
         rate_gate = asyncio.Event()
         rate_gate.set()
 
-        async def _process_batch(batch_start: int) -> tuple[dict[str, list[dict]], list[tuple[str, str, str]]]:
+        async def _handle_batch_failure(failure: UpstreamError) -> None:
+            record_enrichment_source("osv", "failure", error=failure.detail)
+            if not isinstance(failure, UpstreamRateLimitedError):
+                console.print(f"  [red]✗[/red] OSV API error: {failure.detail}")
+                return
+            pipeline_wait = min(failure.retry_after, _PIPELINE_429_BACKOFF) if failure.retry_after is not None else _PIPELINE_429_BACKOFF
+            # Close the gate so every other batch holds before its next request;
+            # only the first batch to hit 429 owns the sleep, concurrent 429s
+            # just wait the pause out. The batch itself stays unenriched and is
+            # reported as a lookup error, never silently dropped.
+            if rate_gate.is_set():
+                rate_gate.clear()
+                console.print(f"  [yellow]⚠[/yellow] OSV rate limit (429) — pausing the OSV pipeline {pipeline_wait:.0f}s")
+                _logger.warning("OSV rate limit hit after all retries; pausing pipeline %.0fs", pipeline_wait)
+                try:
+                    await asyncio.sleep(pipeline_wait)
+                finally:
+                    rate_gate.set()
+            else:
+                await rate_gate.wait()
+
+        async def _process_batch(batch_start: int) -> tuple[dict[str, list[dict]], list[tuple[str, str, UpstreamError]]]:
             batch = queries[batch_start : batch_start + batch_size]
             partial: dict[str, list[dict]] = {}
-            batch_errors: list[tuple[str, str, str]] = []
+            batch_errors: list[tuple[str, str, UpstreamError]] = []
             bump_scan_perf("osv_batches", 1)
 
-            async with semaphore:
-                await rate_gate.wait()
-                response = await request_with_retry_fn(client, "POST", OSV_BATCH_URL, json={"queries": batch})
+            async def _fetch(indexes: list[int], request_queries: list[dict]) -> dict[int, str] | None:
+                await rate_gate.wait()  # page tokens, or None once the failure is recorded
+                try:
+                    response = await upstream_request(
+                        "osv", request_with_retry_fn, client, "POST", OSV_BATCH_URL, json={"queries": request_queries}
+                    )
+                except UpstreamError as failure:
+                    await _handle_batch_failure(failure)
+                    batch_errors.extend(query_failures(indexes, pkg_index, failure))
+                    return None
+                tokens, parse_failure = merge_batch_response(response.json, indexes, pkg_index, partial, console)
+                if parse_failure is not None:
+                    batch_errors.extend(query_failures(indexes, pkg_index, parse_failure))
+                return tokens
 
-                if response and response.status_code == 200:
-                    try:
-                        data = response.json()
-                        record_enrichment_source("osv", "success")
-                        osv_results = data.get("results", [])
-                        if len(osv_results) != len(batch):
-                            _logger.warning(
-                                "OSV batch response length mismatch: sent %d queries, got %d results. "
-                                "Some packages may have missed vulnerability detection.",
-                                len(batch),
-                                len(osv_results),
-                            )
-                            console.print(
-                                f"  [yellow]⚠[/yellow] OSV batch response length mismatch:"
-                                f" sent {len(batch)} queries, got {len(osv_results)} results."
-                                f" [dim]Some packages may have missed vulnerability detection.[/dim]"
-                            )
-                        for index, result in enumerate(osv_results):
-                            if index >= len(batch):
-                                break
-                            vulns = result.get("vulns", [])
-                            if not vulns:
-                                continue
-                            actual_idx = batch_start + index
-                            pkg_match = pkg_index.get(actual_idx)
-                            if not pkg_match:
-                                continue
-                            pkg_obj, _queried_name = pkg_match
-                            norm = normalize_package_name(pkg_obj.name, pkg_obj.ecosystem)
-                            key = f"{pkg_obj.ecosystem.lower()}:{norm}@{pkg_obj.version}"
-                            existing = partial.setdefault(key, [])
-                            seen_ids = {item.get("id") for item in existing}
-                            for vuln in vulns:
-                                if vuln.get("id") not in seen_ids:
-                                    existing.append(vuln)
-                                    seen_ids.add(vuln.get("id"))
-                    except (ValueError, KeyError) as exc:
-                        record_enrichment_source("osv", "failure", error=f"parse error: {exc}")
-                        console.print(f"  [red]✗[/red] OSV response parse error: {exc}")
-                        for idx in range(batch_start, min(batch_start + len(batch), len(queries))):
-                            pkg_err = pkg_index.get(idx)
-                            if pkg_err:
-                                batch_errors.append((pkg_err[0].name, pkg_err[0].ecosystem, f"parse error: {exc}"))
-                elif response and response.status_code == 429:
-                    record_enrichment_source("osv", "failure", error="HTTP 429 rate limited")
-                    retry_after_hdr = response.headers.get("Retry-After")
-                    pipeline_wait = _PIPELINE_429_BACKOFF
-                    if retry_after_hdr:
-                        try:
-                            pipeline_wait = min(float(retry_after_hdr), _PIPELINE_429_BACKOFF)
-                        except ValueError:
-                            pass
-                    # Close the gate so every other batch holds before its next
-                    # request; only the first batch to hit 429 owns the sleep,
-                    # concurrent 429s just wait the pause out.
-                    if rate_gate.is_set():
-                        rate_gate.clear()
-                        console.print(f"  [yellow]⚠[/yellow] OSV rate limit (429) — pausing the OSV pipeline {pipeline_wait:.0f}s")
-                        _logger.warning("OSV rate limit hit after all retries; pausing pipeline %.0fs", pipeline_wait)
-                        try:
-                            await asyncio.sleep(pipeline_wait)
-                        finally:
-                            rate_gate.set()
-                    else:
-                        await rate_gate.wait()
-                    # The batch stays unenriched: OSV kept rate-limiting after
-                    # request_with_retry exhausted its retries. Surface the gap
-                    # as a lookup error so coverage loss is visible to the caller
-                    # (logged + recorded as a scan warning) instead of silently
-                    # dropping the batch's vulnerability data.
-                    for idx in range(batch_start, min(batch_start + len(batch), len(queries))):
-                        pkg_err = pkg_index.get(idx)
-                        if pkg_err:
-                            batch_errors.append((pkg_err[0].name, pkg_err[0].ecosystem, "rate limited (HTTP 429) after retries"))
-                elif response:
-                    record_enrichment_source("osv", "failure", error=f"HTTP {response.status_code}")
-                    console.print(f"  [red]✗[/red] OSV API error: HTTP {response.status_code}")
-                    for idx in range(batch_start, min(batch_start + len(batch), len(queries))):
-                        pkg_err = pkg_index.get(idx)
-                        if pkg_err:
-                            batch_errors.append((pkg_err[0].name, pkg_err[0].ecosystem, f"HTTP {response.status_code}"))
-                else:
-                    record_enrichment_source("osv", "failure", error="unreachable after retries")
-                    console.print("  [red]✗[/red] OSV API unreachable after retries")
-                    for idx in range(batch_start, min(batch_start + len(batch), len(queries))):
-                        pkg_err = pkg_index.get(idx)
-                        if pkg_err:
-                            batch_errors.append((pkg_err[0].name, pkg_err[0].ecosystem, "unreachable"))
+            async with semaphore:
+                batch_indexes = list(range(batch_start, batch_start + len(batch)))
+                tokens = await _fetch(batch_indexes, batch)
+                if tokens is None:
+                    return partial, batch_errors
+                unfinished = await follow_result_pages(tokens, queries, _fetch, bump_scan_perf)
+                if unfinished.limit_reached:
+                    batch_errors.extend(page_limit_failures(console, unfinished.indexes, pkg_index))
+                completed_queries.update(idx for idx in batch_indexes if idx not in unfinished.indexes)
+                _record_batch_answered(bump_scan_perf)
             return partial, batch_errors
 
         batch_sem = asyncio.Semaphore(batch_concurrency)
 
-        async def _guarded_batch(batch_start: int) -> tuple[dict[str, list[dict]], list[tuple[str, str, str]]]:
+        async def _guarded_batch(batch_start: int) -> tuple[dict[str, list[dict]], list[tuple[str, str, UpstreamError]]]:
             async with batch_sem:
                 return await _process_batch(batch_start)
 
@@ -549,18 +505,7 @@ async def query_osv_batch_impl(
     await enrich_results_if_needed_fn(results)
 
     if cache:
-        cache_writes = [
-            (
-                pkg.ecosystem.lower()
-                if len(osv_ecosystems_for_package(pkg)) == 1
-                else f"{pkg.ecosystem.lower()}|{'|'.join(osv_ecosystems_for_package(pkg))}",
-                normalize_package_name(pkg.name, pkg.ecosystem),
-                pkg.version,
-                results.get(f"{pkg.ecosystem.lower()}:{normalize_package_name(pkg.name, pkg.ecosystem)}@{pkg.version}", []),
-            )
-            for pkg in packages_to_query
-        ]
-        await asyncio.to_thread(cache.put_many, cache_writes)
+        await _cache_complete_results(cache, packages_to_query, results, pkg_index, completed_queries, osv_ecosystems_for_package)
 
     total_skipped_eco = sum(skipped_ecosystems.values())
     scanned = len(packages) - skipped_versions - total_skipped_eco
@@ -580,7 +525,7 @@ async def query_osv_batch_impl(
             "%d packages had CVE lookup errors — vulnerability detection may be incomplete",
             len(lookup_errors),
         )
-        console.print(f"  [yellow]⚠[/yellow] {len(lookup_errors)} packages had lookup errors [dim](use --verbose for details)[/dim]")
+        console.print(f"  [yellow]⚠[/yellow] {len(lookup_errors)} packages had lookup errors [dim](use {verbose_hint()} for details)[/dim]")
         record_scan_warning(f"{len(lookup_errors)} package lookup error(s)")
         # Structured signal so a caller can fail closed deterministically
         # instead of string-matching the warning above. A zero-vuln result for
@@ -593,8 +538,9 @@ async def query_osv_batch_impl(
                 "release": "remote:osv",
                 "ecosystems": sorted({eco.lower() for _name, eco, _err in lookup_errors if eco}),
                 "package_count": len(lookup_errors),
+                "reasons": sorted({err.kind for _name, _eco, err in lookup_errors}),
             }
         )
         for pkg_name, eco, err in lookup_errors:
-            _logger.info("  Lookup error: %s/%s — %s", eco, pkg_name, err)
+            _logger.info("  Lookup error: %s/%s — %s", eco, pkg_name, err.detail)
     return results

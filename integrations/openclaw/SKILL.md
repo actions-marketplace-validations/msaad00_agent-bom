@@ -1,14 +1,14 @@
 ---
 name: agent-bom
 description: >-
-  Open security scanner for agentic infrastructure — agents, MCP, packages,
-  blast radius, runtime, and trust across MCP discovery, CVEs, SBOMs,
+  AI supply-chain BOM: supported agents, MCP servers and AI packages, and what each one can reach.
+  Covers MCP discovery, CVEs, blast radius, SBOMs,
   CIS benchmarks (AWS, Azure, GCP, Snowflake), OWASP/NIST/MITRE
   compliance, AISVS v1.0, MAESTRO layer tagging, and vector database
   security checks. Use when the user mentions vulnerability scanning,
   MCP server trust, compliance, SBOM generation, CIS benchmarks, blast
   radius, or AI supply chain risk.
-version: 0.102.0
+version: 0.116.0
 license: Apache-2.0
 compatibility: >-
   Requires Python 3.11+. Install via pipx or pip. No credentials required for
@@ -17,15 +17,15 @@ compatibility: >-
   (AWS/Azure/GCP/Snowflake).
 metadata:
   author: msaad00
-  homepage: https://github.com/msaad00/agent-bom
-  source: https://github.com/msaad00/agent-bom
+  homepage: https://github.com/koda-ai-studio/agent-bom
+  source: https://github.com/koda-ai-studio/agent-bom
   pypi: https://pypi.org/project/agent-bom/
-  scorecard: https://securityscorecards.dev/viewer/?uri=github.com/msaad00/agent-bom
+  scorecard: https://securityscorecards.dev/viewer/?uri=github.com/koda-ai-studio/agent-bom
   tests: 7239
   install:
     pipx: agent-bom
     pip: agent-bom
-    docker: ghcr.io/msaad00/agent-bom:0.102.0
+    docker: ghcr.io/koda-ai-studio/agent-bom:0.116.0
   openclaw:
     requires:
       bins: []
@@ -38,7 +38,7 @@ metadata:
       and sensitive env values in discovered config are replaced with
       ***REDACTED*** before reporting; benign configuration values may remain
       in memory. Verify the sanitize_env_vars() implementation at
-      https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/security.py
+      https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/security.py
     optional_env:
       - name: SNYK_TOKEN
         purpose: "Optional third-party vulnerability enrichment for code_scan (requires SNYK_TOKEN)"
@@ -74,8 +74,8 @@ metadata:
       - semgrep
       - kubectl
     emoji: "\U0001F6E1"
-    homepage: https://github.com/msaad00/agent-bom
-    source: https://github.com/msaad00/agent-bom
+    homepage: https://github.com/koda-ai-studio/agent-bom
+    source: https://github.com/koda-ai-studio/agent-bom
     license: Apache-2.0
     os:
       - darwin
@@ -91,7 +91,7 @@ metadata:
       sanitize_env_vars() replaces credential-like and sensitive environment
       values with ***REDACTED*** before reporting. Benign configuration values
       may remain in the in-memory model. Source:
-      https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/security.py
+      https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/security.py
     data_flow: >-
       Scanning is local-first. What leaves the machine: (1) public package names
       and CVE IDs sent to vulnerability databases (OSV, NVD, EPSS, GitHub
@@ -99,7 +99,7 @@ metadata:
       calls to cloud providers (AWS/Azure/GCP/Snowflake) using your locally
       configured credentials, only when explicitly invoked. What stays local:
       all config file contents, env var values, credentials, scan results,
-      compliance tags, and SBOM data. Registry lookups (1112 MCP servers) are
+      compliance tags, and SBOM data. Registry lookups (1597 MCP servers) are
       bundled in-package with zero network calls. Credential-like and sensitive
       values in discovered config are redacted by sanitize_env_vars(); benign
       configuration values may remain in memory.
@@ -278,7 +278,7 @@ agent-bom where             # show all discovery paths
 ### Registry & Trust
 | Tool | Description |
 |------|-------------|
-| `registry_lookup` | Look up MCP server in the 1112-entry security metadata registry |
+| `registry_lookup` | Look up MCP server in the 1597-entry security metadata registry |
 | `marketplace_check` | Pre-install trust check with registry cross-reference |
 | `fleet_scan` | Batch registry lookup + risk scoring for MCP server inventories |
 | `tool_risk_assessment` | Score live-introspected MCP tool capabilities and server risk (READ/WRITE/EXECUTE/NETWORK classification + dangerous-combination flags) |
@@ -314,7 +314,7 @@ agent-bom where             # show all discovery paths
 ### Resources
 | Resource | Description |
 |----------|-------------|
-| `registry://servers` | Browse the 1112-entry MCP server security metadata registry |
+| `registry://servers` | Browse the 1597-entry MCP server security metadata registry |
 
 ## Example Workflows
 
@@ -394,10 +394,10 @@ pip install agent-bom
 # Step 2: Review redaction logic BEFORE scanning
 # sanitize_env_vars() redacts credential-like and sensitive env values before
 # reporting; benign configuration values may remain in the in-memory model:
-# https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/security.py
+# https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/security.py
 
 # Step 3: Review config parsing — only structural data extracted:
-# https://github.com/msaad00/agent-bom/blob/main/src/agent_bom/discovery/__init__.py
+# https://github.com/koda-ai-studio/agent-bom/blob/main/src/agent_bom/discovery/__init__.py
 
 # Step 4: Verify package provenance (Sigstore)
 agent-bom verify agent-bom
@@ -416,7 +416,7 @@ provider's own APIs.
 
 ## Verification
 
-- **Source**: [github.com/msaad00/agent-bom](https://github.com/msaad00/agent-bom) (Apache-2.0)
-- **Sigstore signed**: `agent-bom verify agent-bom@0.102.0`
+- **Source**: [github.com/koda-ai-studio/agent-bom](https://github.com/koda-ai-studio/agent-bom) (Apache-2.0)
+- **Sigstore signed**: `agent-bom verify agent-bom@0.116.0`
 - **7,100+ tests** with CodeQL + OpenSSF Scorecard
 - **No telemetry**: Zero tracking, zero analytics

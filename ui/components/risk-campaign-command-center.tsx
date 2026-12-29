@@ -16,6 +16,7 @@ import {
 import { PageEmptyState, PageErrorState, PageLoadingState } from "@/components/states/page-state";
 import { PaginationBar } from "@/components/pagination-bar";
 import { api } from "@/lib/api";
+import { securityGraphHref } from "@/lib/page-links";
 import { ApiConflictError } from "@/lib/api-errors";
 import type {
   RiskCampaign,
@@ -38,6 +39,12 @@ const VERIFICATION_LABELS: Record<RiskCampaign["verification_status"], string> =
   verified: "Verified",
   failed: "Verification failed",
 };
+
+function verificationSummary(result: RiskCampaignVerificationResult): string {
+  if (result.remaining_count === 0) return "No matching findings remain in the current window.";
+  const count = result.remaining_count;
+  return `${count} matching finding${count === 1 ? " remains" : "s remain"} · ${result.original_member_count} findings in the verification baseline.`;
+}
 
 function formatDate(value: string | null): string {
   if (!value) return "No SLA assigned";
@@ -239,7 +246,7 @@ function CampaignCard({
         updated_at: result.verified_at,
       });
     } catch (error: unknown) {
-      setVersionConflict(error instanceof ApiConflictError);
+      setVersionConflict(error instanceof ApiConflictError && error.details?.outcome !== "unavailable_evidence");
       setActionError(error instanceof Error ? error.message : "Campaign verification failed");
     } finally {
       setBusy(false);
@@ -263,7 +270,7 @@ function CampaignCard({
           </p>
         </div>
         <span className="risk-campaign-priority">
-          Priority <strong className="ml-1 tabular-nums text-[color:var(--foreground)]">{campaign.priority_score}</strong>
+          Priority <strong className="ml-1 tabular-nums text-foreground">{campaign.priority_score}</strong>
         </span>
         <span
           className="risk-campaign-reduction"
@@ -279,11 +286,11 @@ function CampaignCard({
           ) : (
             <>
               <span className="block">Expected reduction </span>
-              <span className="block text-[9px] font-normal text-[color:var(--text-tertiary)]">Unavailable</span>
+              <span className="block text-[9px] font-normal text-ink-tertiary">Unavailable</span>
             </>
           )}
         </span>
-        <ChevronDown className="h-4 w-4 text-[color:var(--text-tertiary)] transition group-open:rotate-180" aria-hidden="true" />
+        <ChevronDown className="h-4 w-4 text-ink-tertiary transition group-open:rotate-180" aria-hidden="true" />
       </summary>
       <div className="risk-campaign-body">
         <button
@@ -326,22 +333,22 @@ function CampaignCard({
             {reductionAvailable ? (
               <>
                 <p>{campaign.expected_risk_reduction.assumption}</p>
-                <p className="mt-1 text-[color:var(--text-tertiary)]">{campaign.expected_risk_reduction.method}</p>
-                <p className="mt-1 text-[color:var(--text-tertiary)]">Scope: {campaign.expected_risk_reduction.scope}</p>
+                <p className="mt-1 text-ink-tertiary">{campaign.expected_risk_reduction.method}</p>
+                <p className="mt-1 text-ink-tertiary">Scope: {campaign.expected_risk_reduction.scope}</p>
               </>
             ) : (
-              <p className="text-[color:var(--text-tertiary)]">
+              <p className="text-ink-tertiary">
                 Expected reduction unavailable because the server did not supply its assumption, method, and scope.
               </p>
             )}
-            <p className="mt-1 text-[color:var(--text-tertiary)]">Priority method: {campaign.priority_score_method}</p>
+            <p className="mt-1 text-ink-tertiary">Priority method: {campaign.priority_score_method}</p>
           </div>
         </div>
       ) : null}
 
       <div className="risk-campaign-actions">
         <div className="flex flex-wrap items-center gap-2">
-          <label className="text-xs text-[color:var(--text-tertiary)]" htmlFor={`campaign-state-${campaign.id}`}>Campaign state</label>
+          <label className="text-xs text-ink-tertiary" htmlFor={`campaign-state-${campaign.id}`}>Campaign state</label>
           <select
             id={`campaign-state-${campaign.id}`}
             aria-label="Campaign state"
@@ -363,7 +370,13 @@ function CampaignCard({
           >
             <ShieldCheck className="h-3.5 w-3.5" /> Re-verify remediation
           </button>
-          <button type="button" disabled={!workflowActionable} onClick={() => setEditingAssignment((current) => !current)} className="risk-link-button">
+          <button type="button" disabled={!workflowActionable} onClick={() => {
+            if (!editingAssignment) {
+              setOwner(campaign.owner ?? "");
+              setSlaDate(campaign.sla_due_at?.slice(0, 10) ?? "");
+            }
+            setEditingAssignment((current) => !current);
+          }} className="risk-link-button">
             Edit owner and SLA
           </button>
         </div>
@@ -388,11 +401,11 @@ function CampaignCard({
       ) : null}
       {editingAssignment ? (
         <div className="risk-campaign-assignment">
-          <label className="text-xs text-[color:var(--text-secondary)]">
+          <label className="text-xs text-ink-secondary">
             Campaign owner
             <input aria-label="Campaign owner" value={owner} onChange={(event) => setOwner(event.target.value)} className="risk-campaign-input" />
           </label>
-          <label className="text-xs text-[color:var(--text-secondary)]">
+          <label className="text-xs text-ink-secondary">
             Campaign SLA
             <input aria-label="Campaign SLA" type="date" value={slaDate} onChange={(event) => setSlaDate(event.target.value)} className="risk-campaign-input" />
           </label>
@@ -402,10 +415,8 @@ function CampaignCard({
       {actionMessage ? <p role="status" className="risk-status-copy">{actionMessage}</p> : null}
       {verificationResult ? (
         <div role="status" className="risk-campaign-verification-result">
-          <strong className="text-[color:var(--foreground)]">
-            {verificationResult.remaining_count === 0
-              ? "No original findings remain."
-              : `${verificationResult.remaining_count} of ${verificationResult.original_member_count} original findings remain.`}
+          <strong className="text-foreground">
+            {verificationSummary(verificationResult)}
           </strong>{" "}
           Evidence: {verificationResult.evidence_scope.source.replaceAll("_", " ")}, complete {verificationResult.evidence_scope.finding_window_days}-day window.
         </div>
@@ -425,6 +436,7 @@ function VerificationQueue() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  const [verificationError, setVerificationError] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [retryCursor, setRetryCursor] = useState<string | null>(null);
@@ -457,16 +469,18 @@ function VerificationQueue() {
     }
   }, []);
 
+
+
   useEffect(() => { void load(); }, [load]);
 
   const verify = useCallback(async (entry: RiskCampaignVerificationQueueEntry) => {
     setBusyId(entry.campaign_id);
-    setError("");
+    setVerificationError("");
     setSuccessMessage("");
     try {
       const result = await api.verifyRiskCampaign(entry.campaign_id, { version: entry.version });
       if (result.verification_status === "verified") {
-        setSuccessMessage(`${entry.title} verified: no original findings remain in the complete canonical evidence window.`);
+        setSuccessMessage(`${entry.title} verified: no matching findings remain in the complete canonical evidence window.`);
         setEntries((current) => current.filter((item) => item.campaign_id !== entry.campaign_id));
         setResults((current) => {
           const next = { ...current };
@@ -486,7 +500,7 @@ function VerificationQueue() {
         setResults((current) => ({ ...current, [entry.campaign_id]: result }));
       }
     } catch (verifyError: unknown) {
-      setError(verifyError instanceof Error ? verifyError.message : "Campaign verification failed");
+      setVerificationError(verifyError instanceof Error ? verifyError.message : "Campaign verification failed");
     } finally {
       setBusyId(null);
     }
@@ -509,9 +523,10 @@ function VerificationQueue() {
         ) : <span className="risk-collapsed-label">show</span>}
       </summary>
       <div className="risk-queue-body">
-      <p className="risk-helper-copy">Inactive campaigns stay here until canonical evidence confirms the original findings are gone.</p>
+      <p className="risk-helper-copy">Inactive campaigns stay here while remediation evidence is unverified. Findings disappearing from a time window does not prove a fix.</p>
       {loading ? <p role="status" className="risk-empty-copy">Loading verification queue…</p> : null}
       {error ? <p role="alert" className="risk-error-copy">{error}</p> : null}
+      {verificationError ? <p role="alert" className="risk-error-copy">{verificationError}</p> : null}
       {successMessage ? <p role="status" className="mt-3 text-xs text-[color:var(--status-success)]">{successMessage}</p> : null}
       {!loading && entries.length === 0 && !error ? (
         <p className="risk-empty-copy">No inactive campaigns await re-verification.</p>
@@ -542,7 +557,7 @@ function VerificationQueue() {
                 </div>
                 {result ? (
                   <p role="status" className="mt-2 text-xs text-[color:var(--status-warn)]">
-                    {result.remaining_count} of {result.original_member_count} original findings remain · canonical findings spine, complete {result.evidence_scope.finding_window_days}-day window.
+                    {verificationSummary(result)} Canonical findings spine, complete {result.evidence_scope.finding_window_days}-day window.
                   </p>
                 ) : null}
               </article>
@@ -565,7 +580,7 @@ function VerificationQueue() {
   );
 }
 
-export function RiskCampaignCommandCenter() {
+export function RiskCampaignCommandCenter({ findingId, scanId }: { findingId?: string | undefined; scanId?: string | undefined } = {}) {
   const [campaigns, setCampaigns] = useState<RiskCampaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -575,13 +590,20 @@ export function RiskCampaignCommandCenter() {
   const [totalFindings, setTotalFindings] = useState<number | null>(null);
   const [totalApproximate, setTotalApproximate] = useState(false);
   const [campaignPage, setCampaignPage] = useState(1);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [totalCampaigns, setTotalCampaigns] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const response = await api.listRiskCampaigns();
+      const response = await api.listRiskCampaigns(findingId ? { findingId } : undefined);
       setCampaigns(response.campaigns);
+      setNextCursor(response.has_more ? response.next_cursor ?? null : null);
+      setTotalCampaigns(response.total_campaigns ?? response.campaigns.length);
+      setPageError("");
       setTruncated(response.truncated);
       setWindowDays(response.finding_window_days);
       setTotalFindings(response.total_findings);
@@ -598,7 +620,23 @@ export function RiskCampaignCommandCenter() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [findingId]);
+
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setPageError("");
+    try {
+      const response = await api.listRiskCampaigns({ cursor: nextCursor, ...(findingId ? { findingId } : {}) });
+      setCampaigns(current => [...current, ...response.campaigns.filter(row => !current.some(prior => prior.id === row.id))]);
+      setNextCursor(response.has_more ? response.next_cursor ?? null : null);
+      setTotalCampaigns(response.total_campaigns ?? totalCampaigns);
+    } catch {
+      setPageError("The next campaign page could not be loaded. Retry, or refresh if the evidence changed.");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [nextCursor, loadingMore, totalCampaigns, findingId]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -624,28 +662,28 @@ export function RiskCampaignCommandCenter() {
       ) : error ? (
         <PageErrorState title={error} detail="No campaign status has been inferred. Retry the authoritative API." action={{ label: "Retry campaigns", onClick: () => void load() }} />
       ) : campaigns.length === 0 ? (
-        <PageEmptyState title="No prioritized campaigns yet" detail="No campaign was returned for the current 90-day findings window. This is not an all-clear result." icon={Network} actions={[{ label: "Run a scan", href: "/scan" }, { label: "Review findings", href: "/findings", variant: "secondary" }]} />
+        <PageEmptyState title={findingId ? "No current campaign for this finding" : "No prioritized campaigns yet"} detail="No campaign was returned for the current 90-day findings window. This is not an all-clear result." icon={Network} actions={[{ label: "Run a scan", href: "/scan" }, { label: "Review findings", href: "/findings", variant: "secondary" }]} />
       ) : <div className="risk-campaign-header">
         <div>
           <div className="risk-campaign-kicker">Prioritized remediation</div>
           <h2 id="risk-campaigns-title" className="risk-page-title">Risk campaigns</h2>
           <p className="risk-page-copy">
-            Start with {campaigns[0]!.title}. {campaigns.length} prioritized action{campaigns.length === 1 ? "" : "s"} cover{campaigns.length === 1 ? "s" : ""} {campaignFindingCount} finding{campaignFindingCount === 1 ? "" : "s"} in the current evidence window.
+            Start with {campaigns[0]!.title}. {campaigns.length} loaded of {totalCampaigns} prioritized action{campaigns.length === 1 ? "" : "s"} cover{campaigns.length === 1 ? "s" : ""} {campaignFindingCount} finding{campaignFindingCount === 1 ? "" : "s"} in the current evidence window.
           </p>
           <div className="mt-3 flex flex-wrap gap-2 text-xs" aria-label="Remediation workflow summary">
-            <span className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1.5">
+            <span className="rounded-lg border border-outline bg-surface-muted px-2.5 py-1.5">
               {workflowSummary.assigned} assigned
             </span>
-            <span className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1.5">
+            <span className="rounded-lg border border-outline bg-surface-muted px-2.5 py-1.5">
               {workflowSummary.withSla} with SLA
             </span>
-            <span className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2.5 py-1.5">
+            <span className="rounded-lg border border-outline bg-surface-muted px-2.5 py-1.5">
               {workflowSummary.awaitingProof} awaiting proof
             </span>
           </div>
         </div>
         <div className="flex flex-wrap gap-2 text-xs">
-          <Link href="/security-graph" className="risk-campaign-investigate">Open investigation</Link>
+          <Link href={securityGraphHref({ finding: findingId, scan: scanId })} className="risk-campaign-investigate">Open investigation</Link>
           <span className="risk-campaign-window">Last {windowDays} days</span>
         </div>
       </div>}
@@ -653,12 +691,15 @@ export function RiskCampaignCommandCenter() {
         <div role="status" className="risk-campaign-truncated">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[color:var(--status-warn)]" />
           <span>
-            <strong className="text-[color:var(--foreground)]">Results may be incomplete.</strong>{" "}
+            <strong className="text-foreground">Results may be incomplete.</strong>{" "}
             The bounded window covers {totalFindings === null ? "an unknown total" : `${totalApproximate ? "approximately " : ""}${totalFindings.toLocaleString()} total findings`}; narrow the scope before treating this as the full estate.
           </span>
         </div>
       ) : null}
-      <VerificationQueue />
+      {findingId && !loading && !error && campaigns.length === 0 ? (
+        <Link href="/remediation?view=verification#verification" className="risk-campaign-investigate">Review completed campaigns awaiting verification</Link>
+      ) : null}
+      {!findingId && <VerificationQueue />}
       {!loading && !error && campaigns.length > 0 ? (
         <>
           <div className="grid gap-1.5">
@@ -672,9 +713,13 @@ export function RiskCampaignCommandCenter() {
               itemLabel="campaigns"
               onPrevious={() => setCampaignPage((current) => Math.max(1, current - 1))}
               onNext={() => setCampaignPage((current) => Math.min(campaignTotalPages, current + 1))}
-              className="rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-4 py-3"
+              className="rounded-xl border border-outline bg-surface-muted px-4 py-3"
             />
           ) : null}
+          {pageError ? <div role="alert" className="text-sm text-ink-secondary">{pageError} <button type="button" onClick={() => void load()}>Refresh campaigns</button></div> : null}
+          {nextCursor ? <button type="button" disabled={loadingMore} onClick={() => void loadMore()} className="risk-campaign-load-more">
+            {loadingMore ? "Loading campaigns…" : "Load next campaigns"}
+          </button> : null}
           <div className="risk-proof-note">
             <CheckCircle2 className="h-3.5 w-3.5" /> Priority is supplied by the server; modeled reduction appears only with its server-authored basis. Ticket actions use stored connections.
           </div>

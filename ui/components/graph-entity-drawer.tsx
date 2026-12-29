@@ -1,10 +1,20 @@
 "use client";
 
 import Link from "next/link";
+import { GraphFindingContext } from "@/components/graph-finding-context";
+import { GraphScopeDetail } from "@/components/graph-scope-detail";
+import { GraphScopeFindings } from "@/components/graph-scope-findings";
+import type { GraphNodeDetailResponse } from "@/lib/api-types";
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Loader2, Network, Radar, ShieldAlert } from "lucide-react";
+import { ArrowRight, Loader2, Network, Radar } from "lucide-react";
 
+import { GraphRecordedRelationships, GraphRecordedRelationshipScope } from "@/components/graph-recorded-relationships";
+import { AdminAssessment } from "@/components/graph-admin-assessment";
+import { GraphRiskContext } from "@/components/graph-risk-context";
+import { GraphConsequencePanel } from "@/components/graph-consequence-panel";
 import { LineageDetailPanel } from "@/components/lineage-detail";
+import { BlastRadiusButton } from "@/components/lineage-detail/overview";
+import { NodePathsLink } from "@/components/node-paths-link";
 import type { LineageNodeData } from "@/components/lineage-nodes";
 import { api } from "@/lib/api";
 import {
@@ -29,48 +39,56 @@ export function GraphEntityDrawer({
   onShowBlastRadius,
   blastRadiusActive = false,
   blastRadiusLoading = false,
+  onInspectNode,
   onExpandNeighbors,
+  onOpenScope,
   onShowImpact,
-  onQuarantine,
-  quarantineState = "idle",
-  quarantineMessage = "",
   remediationHref,
   enrich = true,
+  suppliedDetail,
 }: {
   data: LineageNodeData;
   onClose: () => void;
   scanId?: string | undefined;
-  variant?: "overlay" | "inline";
+  variant?: "overlay" | "inline" | "docked";
   onShowBlastRadius?: (() => void) | undefined;
   blastRadiusActive?: boolean;
   blastRadiusLoading?: boolean;
+  onInspectNode?: ((nodeId: string) => void) | undefined;
+  onOpenScope?: (() => void) | undefined;
   onExpandNeighbors?: (() => void) | undefined;
   onShowImpact?: (() => void) | undefined;
-  /** Contain this agent at the gateway. Agent nodes only; drawer stays presentational. */
-  onQuarantine?: (() => void) | undefined;
-  quarantineState?: "idle" | "confirming" | "pending" | "done" | "error";
-  quarantineMessage?: string;
   remediationHref?: string | undefined;
   /** When true and scanId is set, refresh node detail from /v1/graph/node. */
   enrich?: boolean;
+  /** A parent-owned request; null means pending/unavailable, undefined fetches locally. */
+  suppliedDetail?: GraphNodeDetailResponse | null;
 }) {
-  const [enriched, setEnriched] = useState<LineageNodeData>(data);
   const [loading, setLoading] = useState(false);
-  const nodeId = nodeIdFromLineageData(data) ?? nodeIdFromLineageData(enriched);
+  const nodeId = nodeIdFromLineageData(data);
+
+  const [loadedDetail, setLoadedDetail] = useState<{
+    scanId: string;
+    response: GraphNodeDetailResponse;
+  } | null>(null);
+  // Canvas and detail requests may finish in either order. Reapply the richer
+  // evidence to each canvas update, but only for the same node and snapshot.
+  const localDetail = enrich && loadedDetail && loadedDetail.scanId === scanId && loadedDetail.response.node.id === nodeId
+    ? loadedDetail.response : null;
+  const detail = suppliedDetail === undefined ? localDetail : suppliedDetail?.node.id === nodeId ? suppliedDetail : null;
+  const enriched = useMemo(() => detail ? mergeGraphNodeDetail(data, detail) : data, [data, detail]);
 
   useEffect(() => {
-    setEnriched(data);
-  }, [data]);
-
-  useEffect(() => {
-    if (!enrich || !scanId || !nodeId) return;
+    setLoadedDetail(null);
+    setLoading(false);
+    if (suppliedDetail !== undefined || data.rollup?.is_container || data.rollup?.has_children || !enrich || !scanId || !nodeId) return;
     let cancelled = false;
     setLoading(true);
     void api
       .getGraphNode(nodeId, scanId)
       .then((detail) => {
         if (cancelled) return;
-        setEnriched((current) => mergeGraphNodeDetail(current, detail));
+        setLoadedDetail({ scanId, response: detail });
       })
       .catch(() => {
         /* keep canvas-local fields when detail fetch fails */
@@ -81,11 +99,11 @@ export function GraphEntityDrawer({
     return () => {
       cancelled = true;
     };
-  }, [enrich, nodeId, scanId]);
+  }, [data.rollup, enrich, nodeId, scanId, suppliedDetail]);
 
   const layer = useMemo(
-    () => semanticLayerForNodeType(enriched.nodeType),
-    [enriched.nodeType],
+    () => semanticLayerForNodeType(enriched.nodeType, enriched.entityType),
+    [enriched.nodeType, enriched.entityType],
   );
   const nextAction = useMemo(
     () =>
@@ -96,115 +114,117 @@ export function GraphEntityDrawer({
     [enriched, remediationHref, scanId],
   );
   const evidenceLabel = evidenceTierLabel(enriched);
+  if (data.rollup && (data.rollup.is_container || data.rollup.has_children)) return <GraphScopeDetail item={data.rollup} onClose={onClose} onOpenScope={onOpenScope} onInspectRelationships={onExpandNeighbors} scanId={scanId} docked={variant === "docked"} />;
 
+  const relationshipSlot = enrich && scanId && nodeId
+    ? <GraphRecordedRelationships key={`${scanId}:${nodeId}`} scanId={scanId} nodeId={nodeId} onInspectNode={onInspectNode} />
+    : undefined;
+  const showNextAction = nextAction.label !== "Inspect in lineage";
+
+  const locationValue = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = enriched.attributes?.[key];
+      if (typeof value === "string" && value.trim()) return value;
+    }
+    return undefined;
+  };
+  const locationFields: [string, string | undefined][] = [
+    ["Provider", enriched.dimensions?.cloud_provider || locationValue("provider", "cloud_provider")],
+    ["Account/project", locationValue("account_scope", "account_id", "project_id", "subscription_id")],
+    ["Environment", enriched.dimensions?.environment || locationValue("environment")],
+    ["Region/location", locationValue("region", "location")],
+  ];
+  const missingLocationFields = locationFields.filter(([, value]) => !value).map(([label]) => label.toLowerCase());
   const headerSlot = (
-    <div className="space-y-2 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2">
+    <div className="space-y-3 text-xs text-ink-secondary">
+      {showNextAction && <Link href={nextAction.href}
+        className="inline-flex w-full items-center justify-between gap-2 rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-800 transition hover:border-emerald-500/60 dark:text-emerald-200">
+        <span><span className="mr-2 text-[10px] uppercase tracking-[0.16em] opacity-70">Next action</span>{nextAction.label}</span>
+        <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+      </Link>}
+      <GraphFindingContext data={enriched} />
+      <AdminAssessment attributes={enriched.attributes ?? {}} />
+      <GraphRiskContext attributes={enriched.attributes ?? {}} />
+      {enrich && scanId && nodeId && detail && ["agent", "vulnerability", "user", "role", "group", "service_account", "service_principal", "federated_identity", "managed_identity"].includes(String(detail.node.entity_type)) && <GraphConsequencePanel nodeId={nodeId} scanId={scanId} snapshotGeneration={detail?.snapshot_generation}
+        findingRoot={enriched.nodeType === "vulnerability"}
+        affectedNodeIds={detail ? [...new Set([
+          ...detail.edges_out.filter(edge => edge.source === nodeId && edge.relationship === "affects").map(edge => edge.target),
+          ...detail.edges_in.filter(edge => edge.target === nodeId && edge.relationship === "vulnerable_to").map(edge => edge.source),
+        ])] : []} />}
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        <span className="rounded border border-[color:var(--border-subtle)] px-1.5 py-0.5 font-mono text-[color:var(--text-secondary)]">
+        <span className="rounded border border-outline px-1.5 py-0.5 font-mono text-ink-secondary">
           {layer.label}
         </span>
-        <span className="rounded border border-[color:var(--border-subtle)] px-1.5 py-0.5 text-[color:var(--text-tertiary)]">
+        <span className="rounded border border-outline px-1.5 py-0.5 text-ink-tertiary">
           evidence · {evidenceLabel}
         </span>
         {loading ? (
-          <span className="inline-flex items-center gap-1 text-[color:var(--text-tertiary)]">
+          <span className="inline-flex items-center gap-1 text-ink-tertiary">
             <Loader2 className="h-3 w-3 animate-spin" />
             syncing
           </span>
         ) : null}
       </div>
-      {nodeId ? (
-        <p className="truncate font-mono text-[10px] text-[color:var(--text-tertiary)]" title={nodeId}>
-          id · {nodeId}
-        </p>
-      ) : null}
-      <div className="flex flex-wrap gap-3 text-[11px] text-[color:var(--text-secondary)]">
-        <span>in {enriched.incomingEdgeCount ?? "—"}</span>
-        <span>out {enriched.outgoingEdgeCount ?? "—"}</span>
-        <span>neighbors {enriched.neighborCount ?? "—"}</span>
-        <span>impact {enriched.impactCount ?? "—"}</span>
-      </div>
+      <details className="text-xs text-ink-secondary">
+        <summary className="cursor-pointer">Location and evidence source</summary>
+        {enriched.countScope === "loaded_graph" && <p className="mt-2">Counts cover linked entities in the graph data loaded for this investigation. They may be incomplete and are not inventory totals.</p>}
+        <dl className="mt-2 space-y-1 break-words [overflow-wrap:anywhere]">
+          {locationFields.filter(([, value]) => value).map(([label, value]) => (
+            <div key={label}><dt className="inline font-semibold">{label}: </dt><dd className="inline">{value}</dd></div>
+          ))}
+          <div><dt className="inline font-semibold">Evidence sources: </dt><dd className="inline">{enriched.dataSources?.join(", ") || "Unknown"}</dd></div>
+          <div><dt className="inline font-semibold">Last seen: </dt><dd className="inline">{enriched.lastSeen || "Unknown"}</dd></div>
+        </dl>
+        <p className="mt-2">Sources describe recorded observations. They do not establish successful execution or current access; last seen is not a fresh permission check.</p>
+        {missingLocationFields.length > 0 && <p className="mt-2">
+          {missingLocationFields.length === locationFields.length
+            ? "Location metadata is not recorded."
+            : `Not recorded: ${missingLocationFields.join(", ")}.`}
+        </p>}
+        {(enriched.nodeType === "dataStore" || enriched.nodeType === "dataset") && <p className="mt-2">Storage metadata does not establish data contents or successful reads. Inspect permission and runtime receipts separately.</p>}
+      </details>
+      {enriched.nodeType === "agent" && (
+        <details className="space-y-2 text-xs text-ink-secondary">
+          <summary className="cursor-pointer">Gateway controls and limits</summary>
+          <p>Read-only discovery cannot stop this agent. Gateway policies apply only to calls routed through the gateway with its authenticated fleet identity.</p>
+          <p>Direct cloud calls and other connections remain outside that control. Review the exact identity and business impact before changing a policy.</p>
+          <Link href="/fleet" className="inline-flex rounded-lg border border-outline px-3 py-2 font-medium text-foreground hover:bg-surface-muted">
+            Review gateway controls
+          </Link>
+        </details>
+      )}
     </div>
   );
 
+  const chip = "inline-flex items-center gap-1.5 rounded-lg border border-outline bg-surface-muted px-2.5 py-1.5 text-[11px] font-medium text-foreground transition hover:border-outline-strong";
   const footerSlot = (
-    <div className="space-y-2 border-t border-[color:var(--border-subtle)] pt-3">
-      <p className="text-[10px] uppercase tracking-[0.16em] text-[color:var(--text-tertiary)]">
-        Next action
-      </p>
-      <Link
-        href={nextAction.href}
-        className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-800 transition hover:border-emerald-500/60 dark:text-emerald-200"
-      >
-        {nextAction.label}
-        <ArrowRight className="h-3.5 w-3.5" />
-      </Link>
-      {(onExpandNeighbors || onShowImpact) && (
-        <div className="grid grid-cols-2 gap-2">
-          {onExpandNeighbors ? (
-            <button
-              type="button"
-              onClick={onExpandNeighbors}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2 py-2 text-[11px] font-medium text-[color:var(--foreground)] transition hover:border-[color:var(--border-strong)]"
-            >
-              <Network className="h-3.5 w-3.5" />
-              Expand
-            </button>
-          ) : (
-            <span />
-          )}
-          {onShowImpact ? (
-            <button
-              type="button"
-              onClick={onShowImpact}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-2 py-2 text-[11px] font-medium text-[color:var(--foreground)] transition hover:border-[color:var(--border-strong)]"
-            >
-              <Radar className="h-3.5 w-3.5" />
-              Impact
-            </button>
-          ) : null}
-        </div>
-      )}
-      {onQuarantine && enriched.nodeType === "agent" && (
-        <div className="space-y-1.5 border-t border-[color:var(--border-subtle)] pt-2">
-          <button
-            type="button"
-            onClick={onQuarantine}
-            disabled={quarantineState === "pending" || quarantineState === "done"}
-            data-testid="graph-quarantine-agent"
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-2 text-[11px] font-medium text-red-700 transition hover:border-red-500/60 disabled:opacity-60 dark:text-red-200"
-          >
-            <ShieldAlert className="h-3.5 w-3.5" />
-            {quarantineState === "confirming"
-              ? "Confirm — block every tool call"
-              : quarantineState === "pending"
-                ? "Quarantining…"
-                : quarantineState === "done"
-                  ? "Quarantined"
-                  : "Quarantine agent"}
-          </button>
-          {quarantineMessage && (
-            <p
-              className={`text-[10px] ${quarantineState === "error" ? "text-red-600 dark:text-red-300" : "text-[color:var(--text-tertiary)]"}`}
-            >
-              {quarantineMessage}
-            </p>
-          )}
-        </div>
-      )}
+    <div className="flex flex-wrap gap-1.5 border-t border-outline pt-3" data-testid="graph-drawer-actions">
+      {onShowBlastRadius && <BlastRadiusButton compact onClick={onShowBlastRadius} active={blastRadiusActive} loading={blastRadiusLoading} />}
+      {nodeId && <NodePathsLink compact scanId={scanId} nodeId={nodeId} />}
+      {onExpandNeighbors && <button type="button" onClick={onExpandNeighbors} className={chip}><Network className="h-3.5 w-3.5" />Expand</button>}
+      {onShowImpact && <button type="button" onClick={onShowImpact} className={chip}><Radar className="h-3.5 w-3.5" />Impact</button>}
+      {onOpenScope && <button type="button" onClick={onOpenScope} className={chip}><Network className="h-3.5 w-3.5" />Explore scope</button>}
     </div>
   );
 
-  return (
+  const findingCount = enriched.findingAggregate?.issue_count ?? enriched.rollup?.aggregate?.issue_count;
+  const findings = scanId && nodeId && typeof findingCount === "number" && findingCount > 0 ? { count: findingCount,
+    content: <GraphScopeFindings scanId={scanId} nodeId={nodeId} label={enriched.label} expected={findingCount}
+      onInspect={id => onInspectNode?.(id)} /> } : undefined;
+  const panel = (
     <LineageDetailPanel
+      key={`${nodeId}:${data.inspectFindings ? "findings" : "overview"}`}
+      findings={findings}
+      initialTab={data.inspectFindings && findings ? "findings" : undefined}
       data={enriched}
       onClose={onClose}
       variant={variant}
-      onShowBlastRadius={onShowBlastRadius}
-      blastRadiusActive={blastRadiusActive}
-      blastRadiusLoading={blastRadiusLoading}
+      relationshipSlot={relationshipSlot}
       headerSlot={headerSlot}
       footerSlot={footerSlot}
     />
   );
+  return enrich && scanId && nodeId
+    ? <GraphRecordedRelationshipScope scanId={scanId} nodeId={nodeId}>{panel}</GraphRecordedRelationshipScope>
+    : panel;
 }

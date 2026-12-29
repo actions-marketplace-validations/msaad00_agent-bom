@@ -1,4 +1,5 @@
 import type { LineageNodeType } from "@/lib/entity-icons";
+import { GRAPH_NODE_KIND_META, type GraphNodeKindKey } from "@/lib/graph-schema.generated";
 import { EntityType } from "@/lib/graph-schema";
 
 /**
@@ -38,6 +39,7 @@ export const GRAPH_LAYER_ENTITY_TYPES: Record<
   model: [EntityType.MODEL],
   framework: [EntityType.FRAMEWORK],
   dataset: [EntityType.DATASET],
+  evalSuite: [EntityType.EVAL_SUITE],
   container: [EntityType.CONTAINER, EntityType.APPLICATION],
   cloudResource: [EntityType.CLOUD_RESOURCE, EntityType.RESOURCE],
   vulnerability: [EntityType.VULNERABILITY],
@@ -92,4 +94,40 @@ export function lineageNodeTypeForEntity(
   entityType: EntityType | string,
 ): LineageNodeType | null {
   return ENTITY_TO_LINEAGE_NODE_TYPE.get(String(entityType)) ?? null;
+}
+
+/** Shared renderer names for every graph projection; matches lineageNodeTypes. */
+const FLOW_RENDERER_OVERRIDES: Partial<Record<LineageNodeType, string>> = {
+  "org": "providerNode",
+  "account": "providerNode",
+  "role": "credentialNode",
+  "policy": "credentialNode",
+  "servicePrincipal": "serviceAccountNode",
+  "federatedIdentity": "serviceAccountNode",
+  "vulnerability": "vulnNode",
+  "misconfiguration": "misconfigNode",
+  "directory": "containerNode",
+  "sourceFile": "packageNode",
+  "configFile": "packageNode",
+  "codeModule": "packageNode",
+  "ciJob": "toolNode",
+  "apiGateway": "cloudResourceNode",
+  "toolCall": "toolNode",
+  "blueprint": "accessPolicyNode"
+};
+
+export const FLOW_NODE_TYPES = Object.fromEntries(
+  (Object.keys(GRAPH_LAYER_ENTITY_TYPES) as LineageNodeType[]).map(type => [type, FLOW_RENDERER_OVERRIDES[type] ?? `${type}Node`]),
+) as Record<LineageNodeType, string>;
+
+
+/** Canonical type wins over its shared visual. Unknown types stay unknown. */
+export function graphKindForNode(data: { entityType?: string | undefined; nodeType?: string | undefined }): GraphNodeKindKey | null {
+  if (data.entityType) return Object.hasOwn(GRAPH_NODE_KIND_META, data.entityType) ? data.entityType as GraphNodeKindKey : null;
+  return GRAPH_LAYER_ENTITY_TYPES[data.nodeType as LineageNodeType]?.[0] ?? null;
+}
+
+export function graphMetadataForNode(data: { entityType?: string | undefined; nodeType?: string | undefined }) {
+  const kind = graphKindForNode(data);
+  return kind ? GRAPH_NODE_KIND_META[kind] : null;
 }

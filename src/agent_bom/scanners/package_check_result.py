@@ -29,8 +29,22 @@ class PackageCheckResult:
     purl: str | None = None
     is_malicious: bool = False
     malicious_reason: str | None = None
+    malicious_basis: str | None = None
     exit_code: int = 0
     source_context: dict[str, Any] = field(default_factory=dict)
+    # Freshness of the vuln data behind the verdict (scan-report shape) and
+    # whether that data was sufficient; ``None`` when no lookup ran.
+    vuln_data_freshness: dict[str, Any] | None = None
+    completeness: dict[str, str] | None = None
+    # "requested" when the caller named the version; "registry_latest" (or
+    # "registry_fallback") when none was given and the latest stable release
+    # was checked; "registry_latest_prerelease" when the registry has published
+    # only pre-releases and the newest one was checked; "unresolved" when no
+    # version could be resolved and nothing was checked.
+    version_source: str = "requested"
+    # Advisories the lookup could not decide (local rows without a range
+    # receipt, no live answer): review items, never counted as vulnerabilities.
+    possibly_affected: tuple[dict[str, Any], ...] = ()
 
     @property
     def canonical_verdict(self) -> str:
@@ -47,6 +61,7 @@ class PackageCheckResult:
         return {
             "package": self.package,
             "version": self.version,
+            "version_source": self.version_source,
             "ecosystem": ecosystem,
             "ecosystems": list(self.ecosystems),
             "package_canonical_id": self.package_canonical_id,
@@ -56,9 +71,13 @@ class PackageCheckResult:
             "lookup_mode": self.lookup_mode,
             "is_malicious": self.is_malicious,
             "malicious_reason": self.malicious_reason,
+            "malicious_basis": self.malicious_basis,
             "vulnerability_count": len(self.vulnerabilities),
             "vulnerability_details": list(self.vulnerabilities),
             "scan_warnings": list(self.warnings),
+            "vuln_data_freshness": self.vuln_data_freshness,
+            "completeness": self.completeness,
+            "possibly_affected": list(self.possibly_affected),
             **self.source_context,
         }
 
@@ -103,9 +122,14 @@ def serialize_vulnerability(vulnerability: Any) -> dict[str, Any]:
         "summary": getattr(vulnerability, "summary", None),
         "severity": severity_value,
         "fixed_version": getattr(vulnerability, "fixed_version", None),
+        "fix_is_prerelease": bool(getattr(vulnerability, "fix_is_prerelease", False)),
+        "match_confidence_tier": getattr(vulnerability, "match_confidence_tier", None),
         "is_kev": bool(getattr(vulnerability, "is_kev", False)),
         "kev_date_added": getattr(vulnerability, "kev_date_added", None),
         "kev_due_date": getattr(vulnerability, "kev_due_date", None),
+        "upstream_ids": getattr(vulnerability, "upstream_ids", []),
+        "epss_cve_id": getattr(vulnerability, "epss_cve_id", None),
+        "kev_cve_id": getattr(vulnerability, "kev_cve_id", None),
         "cvss_score": getattr(vulnerability, "cvss_score", None),
         "cvss_vector": getattr(vulnerability, "cvss_vector", None),
         "attack_vector": getattr(vulnerability, "attack_vector", None),
@@ -124,3 +148,9 @@ def serialize_vulnerability(vulnerability: Any) -> dict[str, Any]:
         "advisory_sources": list(getattr(vulnerability, "advisory_sources", []) or []),
         "compliance_tags": dict(getattr(vulnerability, "compliance_tags", {}) or {}),
     }
+
+
+def has_lookup_coverage_gap(warnings: list[dict]) -> bool:
+    """Distinguish incomplete advisory lookup from optional enrichment warnings."""
+    kinds = {"offline_ecosystem_gap", "remote_lookup_gap", "package_version_gap", "distro_release_gap"}
+    return any(warning.get("kind") in kinds for warning in warnings)

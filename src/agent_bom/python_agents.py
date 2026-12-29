@@ -21,8 +21,6 @@ Frameworks supported
 | Semantic Kernel     | semantic-kernel                     | Microsoft    |
 | Haystack            | haystack-ai, farm-haystack          | deepset      |
 
-Zero extra dependencies — uses only ``re``, ``ast``, and ``pathlib`` from stdlib.
-
 Usage::
 
     from agent_bom.python_agents import scan_python_agents
@@ -38,9 +36,13 @@ import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from agent_bom.ai_components.local_shadow import declared_framework_package, declared_python_requirements, is_sdk_import
+from agent_bom.ast.call_scopes import call_scopes
+from agent_bom.ast.source_reader import parse_python_source
 from agent_bom.ast_signal_utils import is_agent_tool_decorator
-from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, TransportType
-from agent_bom.traversal import iter_discovery_files
+from agent_bom.core.packages import normalize_package_name
+from agent_bom.models import Agent, AgentType, MCPServer, MCPTool, Package, ServerSurface, TransportType
+from agent_bom.parsers.workspace_members import first_party_frameworks
 
 # ─── Framework registry ───────────────────────────────────────────────────────
 # Maps canonical PyPI package name → (display_name, framework_key, import_roots)
@@ -66,6 +68,9 @@ _FRAMEWORKS: dict[str, tuple[str, str, list[str]]] = {
 
 # Flat set of all import roots for fast lookup
 _ALL_IMPORT_ROOTS: frozenset[str] = frozenset(root for _, _, roots in _FRAMEWORKS.values() for root in roots)
+_PACKAGES_BY_ROOT: dict[str, tuple[str, ...]] = {
+    root: tuple(pkg for pkg, (_, _, roots) in _FRAMEWORKS.items() if root in roots) for root in _ALL_IMPORT_ROOTS
+}
 
 # ─── Credential env var patterns ──────────────────────────────────────────────
 
@@ -108,6 +113,11 @@ _ENV_REF_RE = re.compile(
 )
 
 
+_SKIP_PARTS: frozenset[str] = frozenset(
+    {".venv", "venv", "env", ".env", "node_modules", "__pycache__", ".git", "dist", "build", "site-packages", "tests", "test"}
+)
+
+
 # ─── Data classes ─────────────────────────────────────────────────────────────
 
 
@@ -119,78 +129,20 @@ class _PythonAgentDef(NamedTuple):
     env_refs: list[str]  # credential env var names referenced (never values)
     file: str
     system_prompts: tuple[dict[str, Any], ...] = ()
+    # Enclosing class/function qualname; "" at module level.
+    scope: str = ""
 
 
 # ─── Requirement file parsers ─────────────────────────────────────────────────
 
 
-def _parse_requirements_txt(path: Path) -> dict[str, str]:
-    """Parse requirements.txt / constraints.txt → {package: version}."""
-    pkgs: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith(("#", "-")):
-            continue
-        # name==1.2.3, name>=1.2, name~=1.2, name[extra]==1.2
-        m = re.match(r"^([A-Za-z0-9_\-]+)(?:\[[^\]]*\])?\s*[=~!<>]+\s*([^\s;#,]+)", line)
-        if m:
-            pkgs[m.group(1).lower().replace("_", "-")] = m.group(2)
-        else:
-            # bare name with no version
-            bare = re.match(r"^([A-Za-z0-9_\-]+)", line)
-            if bare:
-                pkgs[bare.group(1).lower().replace("_", "-")] = "unknown"
-    return pkgs
-
-
-def _parse_pyproject_toml(path: Path) -> dict[str, str]:
-    """Parse pyproject.toml dependencies → {package: version}."""
-    pkgs: dict[str, str] = {}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    # Find [project.dependencies] or [tool.poetry.dependencies] sections
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r"^\[(?:project\.dependencies|tool\.poetry\.dependencies)\]", stripped):
-            in_deps = True
-            continue
-        if stripped.startswith("[") and in_deps:
-            in_deps = False
-        if not in_deps:
-            continue
-        # "package>=1.2" or package = ">=1.2"
-        m = re.match(r'^["\']?([A-Za-z0-9_\-]+)["\']?\s*(?:=\s*["\'])?[=~!<>^]*\s*([0-9][^\s"\']*)?', stripped)
-        if m and m.group(1):
-            name = m.group(1).lower().replace("_", "-")
-            ver = m.group(2) or "unknown"
-            pkgs[name] = ver
-    return pkgs
-
-
-def _collect_requirements(project: Path) -> dict[str, str]:
-    """Collect {package: version} from all requirement files in the project.
-
-    Traversal prunes vendored/generated directories and nested VCS worktrees so
-    a repository that keeps agent worktrees (each a full nested checkout) does
-    not re-count every manifest once per worktree.
-    """
-    pkgs: dict[str, str] = {}
-    for path in iter_discovery_files(project):
-        name = path.name
-        try:
-            if name.startswith("requirements") and name.endswith(".txt"):
-                pkgs.update(_parse_requirements_txt(path))
-            elif name == "pyproject.toml":
-                pkgs.update(_parse_pyproject_toml(path))
-        except OSError:
-            pass
-    return pkgs
+_collect_requirements = declared_python_requirements
 
 
 # ─── Python file analysis ─────────────────────────────────────────────────────
 
 
-def _detect_frameworks_in_imports(tree: ast.Module) -> set[str]:
+def _detect_frameworks_in_imports(tree: ast.Module, ignored_roots: frozenset[str] = frozenset()) -> set[str]:
     """Return set of framework_keys found via import statements."""
     found: set[str] = set()
     for node in ast.walk(tree):
@@ -200,7 +152,7 @@ def _detect_frameworks_in_imports(tree: ast.Module) -> set[str]:
                 root = alias.name.split(".")[0]
         elif isinstance(node, ast.ImportFrom) and node.module:
             root = node.module.split(".")[0]
-        if root and root in _ALL_IMPORT_ROOTS:
+        if root and root in _ALL_IMPORT_ROOTS and root not in ignored_roots:
             for pkg, (_, fkey, roots) in _FRAMEWORKS.items():
                 if root in roots:
                     found.add(fkey)
@@ -272,9 +224,9 @@ def _extract_env_refs_from_ast(tree: ast.Module) -> list[str]:
     return list(dict.fromkeys(refs))
 
 
-def _framework_from_content(content: str) -> str:
+def _framework_from_content(content: str, ignored_roots: frozenset[str] = frozenset()) -> str:
     framework = "unknown"
-    for root in _ALL_IMPORT_ROOTS:
+    for root in _ALL_IMPORT_ROOTS - ignored_roots:
         if re.search(rf"\bimport\s+{re.escape(root)}\b|from\s+{re.escape(root)}\b", content):
             for _, (_, fkey, roots) in _FRAMEWORKS.items():
                 if root in roots:
@@ -285,12 +237,12 @@ def _framework_from_content(content: str) -> str:
     return framework
 
 
-def _extract_agent_defs_regex(content: str, filename: str) -> list[_PythonAgentDef]:
+def _extract_agent_defs_regex(content: str, filename: str, ignored_roots: frozenset[str] = frozenset()) -> list[_PythonAgentDef]:
     """Extract agent definitions from Python source via regex fallback."""
     defs: list[_PythonAgentDef] = []
 
     # Detect framework from imports
-    framework = _framework_from_content(content)
+    framework = _framework_from_content(content, ignored_roots)
 
     # Extract @tool / @function_tool decorated functions
     tool_names = [func for decorator, func in _TOOL_DECORATOR_RE.findall(content) if is_agent_tool_decorator(decorator)]
@@ -333,15 +285,15 @@ def _extract_agent_defs_regex(content: str, filename: str) -> list[_PythonAgentD
     return defs
 
 
-def _extract_agent_defs(content: str, filename: str) -> list[_PythonAgentDef]:
+def _extract_agent_defs(content: str, filename: str, ignored_roots: frozenset[str] = frozenset()) -> list[_PythonAgentDef]:
     """Extract agent definitions from Python source with AST heuristics."""
     try:
-        tree = ast.parse(content, filename=filename)
+        tree = parse_python_source(content, filename=filename)
     except SyntaxError:
-        return _extract_agent_defs_regex(content, filename)
+        return _extract_agent_defs_regex(content, filename, ignored_roots)
 
-    frameworks = _detect_frameworks_in_imports(tree)
-    framework = sorted(frameworks)[0] if frameworks else _framework_from_content(content)
+    frameworks = _detect_frameworks_in_imports(tree, ignored_roots)
+    framework = sorted(frameworks)[0] if frameworks else _framework_from_content(content, ignored_roots)
     env_refs = _extract_env_refs_from_ast(tree)
 
     tool_values: dict[str, tuple[str, str, str]] = {}
@@ -416,6 +368,7 @@ def _extract_agent_defs(content: str, filename: str) -> list[_PythonAgentDef]:
 
     defs: list[_PythonAgentDef] = []
     candidate_calls = {"Agent", "AgentExecutor", "Crew", "create_react_agent", "initialize_agent"}
+    scopes = call_scopes(tree)
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -438,17 +391,17 @@ def _extract_agent_defs(content: str, filename: str) -> list[_PythonAgentDef]:
 
         tools_node = _keyword_value(node, "tools")
         tool_source = "keyword-tools-arg"
-        if tools_node is None and call_name == "create_react_agent" and len(node.args) >= 2:
-            tools_node = node.args[1]
+        # LangChain initialize_agent(tools, llm) reverses the LangGraph order.
+        tools_position = {"create_react_agent": 1, "initialize_agent": 0}.get(call_name)
+        if tools_node is None and tools_position is not None and len(node.args) > tools_position:
+            tools_node = node.args[tools_position]
             tool_source = "positional-tools-arg"
 
         all_tools = resolve_tool_expr(tools_node)
         if tool_source == "positional-tools-arg":
             all_tools = [(tool_name, f"{source}+{tool_source}", confidence) for tool_name, source, confidence in all_tools]
 
-        model = _extract_string_literal(_keyword_value(node, "model"))
-        if not model:
-            model = _extract_string_literal(_keyword_value(node, "llm"))
+        model = _extract_string_literal(_keyword_value(node, "model")) or _extract_string_literal(_keyword_value(node, "llm"))
         if not model and call_name == "create_react_agent" and node.args:
             model = _extract_string_literal(node.args[0])
 
@@ -460,42 +413,38 @@ def _extract_agent_defs(content: str, filename: str) -> list[_PythonAgentDef]:
                 model=model,
                 env_refs=env_refs,
                 file=filename,
+                scope=scopes.get(id(node), ""),
             )
         )
 
     if defs:
         return defs
-    return _extract_agent_defs_regex(content, filename)
+    return _extract_agent_defs_regex(content, filename, ignored_roots)
 
 
-def _scan_python_files(project: Path) -> list[_PythonAgentDef]:
-    """Walk Python files and extract agent definitions."""
+def _shadowed_roots(content: str, py_file: Path, project: Path, declared: frozenset[str]) -> frozenset[str]:
+    """Framework import roots in ``content`` that resolve to a local module rather than the SDK."""
+    return frozenset(
+        root
+        for root in _ALL_IMPORT_ROOTS
+        if root in content and not is_sdk_import(root, _PACKAGES_BY_ROOT[root], py_file, project, declared)
+    )
+
+
+def _scan_python_files(project: Path, declared: frozenset[str] = frozenset()) -> list[_PythonAgentDef]:
+    """Walk Python files and extract agent definitions.
+
+    A definition is an agent only when its file imports a framework; an
+    ``Agent(...)`` call with no framework import, or one whose import resolves
+    to a module the project ships itself, is application code.
+    """
     all_defs: list[_PythonAgentDef] = []
     seen_names: set[str] = set()
 
     py_files = sorted(project.rglob("*.py"))
-    # Exclude common non-project dirs
-    py_files = [
-        f
-        for f in py_files
-        if not any(
-            part in f.parts
-            for part in (
-                ".venv",
-                "venv",
-                "env",
-                ".env",
-                "node_modules",
-                "__pycache__",
-                ".git",
-                "dist",
-                "build",
-                "site-packages",
-                "tests",
-                "test",
-            )
-        )
-    ]
+    # Exclude common non-project dirs below the project root only; a project
+    # that itself lives under a ``tests``/``build`` directory is still scanned.
+    py_files = [f for f in py_files if not any(part in f.relative_to(project).parts[:-1] for part in _SKIP_PARTS)]
 
     for py_file in py_files[:200]:  # cap at 200 files for performance
         try:
@@ -506,10 +455,17 @@ def _scan_python_files(project: Path) -> list[_PythonAgentDef]:
         # Quick pre-filter: skip files with no agent framework imports
         if not any(root in content for root in _ALL_IMPORT_ROOTS):
             continue
+        ignored_roots = _shadowed_roots(content, py_file, project, declared)
+        if not any(root in content for root in _ALL_IMPORT_ROOTS - ignored_roots):
+            continue
 
-        defs = _extract_agent_defs(content, py_file.name)
+        defs = _extract_agent_defs(content, py_file.relative_to(project).as_posix(), ignored_roots)
         for d in defs:
-            key = f"{d.framework}:{d.name}"
+            if d.framework == "unknown":
+                continue
+            # Identity is the definition site, not the name: two ``assistant``
+            # agents in different files or functions are different agents.
+            key = f"{d.framework}:{d.file}:{d.scope}:{d.name}"
             if key not in seen_names:
                 seen_names.add(key)
                 all_defs.append(d)
@@ -520,7 +476,7 @@ def _scan_python_files(project: Path) -> list[_PythonAgentDef]:
 def _prompt_inventory_by_file(project: Path) -> dict[str, list[dict[str, Any]]]:
     """Return bounded prompt inventory keyed by relative path and basename."""
     try:
-        from agent_bom.ast_analyzer import analyze_project
+        from agent_bom.ast.project_scope import analyze_project_once as analyze_project
     except Exception:
         return {}
 
@@ -557,6 +513,86 @@ def _attach_system_prompts(agent_defs: list[_PythonAgentDef], project: Path) -> 
         prompts = tuple(prompts_by_file.get(agent_def.file, []))
         enriched.append(agent_def._replace(system_prompts=prompts))
     return enriched
+
+
+def _definition_identity(project: Path, d: _PythonAgentDef) -> tuple[str, str, dict[str, Any]]:
+    """Scope-qualified name, defining-file config path and metadata of one definition."""
+    qualified = f"{d.scope}.{d.name}" if d.scope else d.name
+    defining_file = project / d.file
+    config_path = str(defining_file) if defining_file.is_file() else str(project)
+    metadata: dict[str, Any] = {"definition_file": d.file, "definition_scope": d.scope}
+    if d.system_prompts:
+        metadata["system_prompts"] = d.system_prompts
+        metadata["system_prompt_count"] = len(d.system_prompts)
+        metadata["system_prompt_risk_flags"] = sorted({flag for prompt in d.system_prompts for flag in prompt.get("risk_flags", [])})
+    return qualified, config_path, metadata
+
+
+def _build_agents(
+    project: Path, agent_defs: list[_PythonAgentDef], framework_packages: dict[str, list[Package]], warnings: list[str]
+) -> list[Agent]:
+    """One Agent per definition; an undeclared third-party framework is warned about once per file."""
+    agents: list[Agent] = []
+    undeclared_warned: set[tuple[str, str]] = set()
+    first_party = first_party_frameworks(project, {pkg: fkey for pkg, (_, fkey, _) in _FRAMEWORKS.items()})
+    for d in agent_defs:
+        pkgs = framework_packages.get(d.framework, [])
+
+        if not pkgs and d.framework not in first_party:
+            # Framework not in requirements but used in code — add as unknown version
+            pkgs = [
+                Package(
+                    name=d.framework,
+                    version="unknown",
+                    ecosystem="pypi",
+                )
+            ]
+            if (d.framework, d.file) not in undeclared_warned:
+                undeclared_warned.add((d.framework, d.file))
+                warnings.append(
+                    f"Framework '{d.framework}' used in {d.file} but not found in "
+                    f"requirements files — version unknown, CVE scan may be incomplete"
+                )
+
+        tools = [
+            MCPTool(
+                name=name,
+                description="agent tool",
+                discovery_source=source,
+                discovery_confidence=confidence,
+            )
+            for name, source, confidence in d.tools
+        ]
+        if d.model:
+            tools.append(MCPTool(name=d.model, description="LLM model"))
+
+        cred_env = {k: "***REDACTED***" for k in d.env_refs}
+        qualified, config_path, metadata = _definition_identity(project, d)
+
+        server = MCPServer(
+            name=f"{d.framework}:{qualified}",
+            command="python",
+            # The defining file is part of the server's identity, so same-named
+            # agents from different files never share one server.
+            args=[d.file] if config_path != str(project) else [],
+            env=cred_env,
+            transport=TransportType.STDIO,
+            surface=ServerSurface.OTHER,
+            packages=pkgs,
+            config_path=config_path,
+            tools=tools,
+        )
+        agent = Agent(
+            name=f"{d.framework}:{qualified}",
+            agent_type=AgentType.CUSTOM,
+            config_path=config_path,
+            mcp_servers=[server],
+            source="python-agents",
+            metadata=metadata,
+        )
+        agents.append(agent)
+
+    return agents
 
 
 # ─── Public API ───────────────────────────────────────────────────────────────
@@ -604,16 +640,12 @@ def scan_python_agents(project_path: str) -> tuple[list[Agent], list[str]]:
         version = req_pkgs.get(pkg_name, req_pkgs.get(pkg_name.replace("-", "_")))
         if version:
             active_frameworks[fkey] = display
-            pkg = Package(
-                name=pkg_name,
-                version=version,
-                ecosystem="pypi",
-                purl=f"pkg:pypi/{pkg_name}@{version}",
-            )
+            pkg = declared_framework_package(pkg_name, version)
             framework_packages.setdefault(fkey, []).append(pkg)
 
     # 3. Scan Python files for agent definitions
-    agent_defs = _scan_python_files(project)
+    declared = frozenset(normalize_package_name(name, "pypi") for name in req_pkgs)
+    agent_defs = _scan_python_files(project, declared)
     if agent_defs:
         agent_defs = _attach_system_prompts(agent_defs, project)
 
@@ -641,65 +673,4 @@ def scan_python_agents(project_path: str) -> tuple[list[Agent], list[str]]:
         if d.env_refs:
             warnings.append(f"Credential env vars referenced in {d.file} ({d.name}): " + ", ".join(d.env_refs))
 
-    # 5. Build Agent objects
-    agents: list[Agent] = []
-    for d in agent_defs:
-        pkgs = framework_packages.get(d.framework, [])
-
-        # Include ALL non-AI packages too (for full CVE coverage)
-        if not pkgs:
-            # Framework not in requirements but used in code — add as unknown version
-            display = dict((fkey, dn) for _, (dn, fkey, _) in _FRAMEWORKS.items()).get(d.framework, d.framework)
-            pkgs = [
-                Package(
-                    name=d.framework,
-                    version="unknown",
-                    ecosystem="pypi",
-                )
-            ]
-            warnings.append(
-                f"Framework '{d.framework}' used in {d.file} but not found in "
-                f"requirements files — version unknown, CVE scan may be incomplete"
-            )
-
-        tools = [
-            MCPTool(
-                name=name,
-                description="agent tool",
-                discovery_source=source,
-                discovery_confidence=confidence,
-            )
-            for name, source, confidence in d.tools
-        ]
-        if d.model:
-            tools.append(MCPTool(name=d.model, description="LLM model"))
-
-        cred_env = {k: "***REDACTED***" for k in d.env_refs}
-
-        server = MCPServer(
-            name=f"{d.framework}:{d.name}",
-            command="python",
-            args=[],
-            env=cred_env,
-            transport=TransportType.STDIO,
-            packages=pkgs,
-            config_path=str(project),
-            tools=tools,
-        )
-        agent = Agent(
-            name=f"{d.framework}:{d.name}",
-            agent_type=AgentType.CUSTOM,
-            config_path=str(project),
-            mcp_servers=[server],
-            source="python-agents",
-            metadata={
-                "system_prompts": d.system_prompts,
-                "system_prompt_count": len(d.system_prompts),
-                "system_prompt_risk_flags": sorted({flag for prompt in d.system_prompts for flag in prompt.get("risk_flags", [])}),
-            }
-            if d.system_prompts
-            else {},
-        )
-        agents.append(agent)
-
-    return agents, warnings
+    return _build_agents(project, agent_defs, framework_packages, warnings), warnings

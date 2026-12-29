@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -272,6 +272,43 @@ class TestResolveSnowflakeAuth:
         assert "password" not in kwargs
 
 
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("get", ("job",)), ("delete", ("job",)), ("list_all", ()), ("list_summary", ()), ("count_active", ())],
+)
+def test_snowflake_jobs_missing_tenant_fails_before_connection(method, args):
+    from agent_bom.api.snowflake_store import SnowflakeJobStore
+
+    store = object.__new__(SnowflakeJobStore)
+    store._connect = MagicMock(return_value=_mock_connection())
+    with pytest.raises(ValueError, match="requires a tenant_id"):
+        getattr(store, method)(*args)
+    store._connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("get", ("job",)), ("delete", ("job",)), ("list_all", ()), ("list_summary", ())],
+)
+@pytest.mark.parametrize("tenant", [None, "tenant-a", "tenant' OR 1=1 --"])
+def test_snowflake_jobs_explicit_maintenance_scope_preserves_tenant_filter(method, args, tenant):
+    from agent_bom.api.snowflake_store import SnowflakeJobStore
+
+    conn = _mock_connection()
+    store = object.__new__(SnowflakeJobStore)
+    store._connect = MagicMock(return_value=conn)
+    getattr(store, method)(*args, tenant_id=tenant, all_tenants=True)
+    call_args = conn.cursor().execute.call_args.args
+    sql, params = call_args[0], call_args[1] if len(call_args) > 1 else ()
+    if tenant is None:
+        assert "tenant_id = %s" not in sql
+        assert "tenant-a" not in params
+    else:
+        assert "tenant_id = %s" in sql
+        assert tenant in params
+        assert tenant not in sql
+
+
 # ─── SnowflakeJobStore ───────────────────────────────────────────────────────
 
 
@@ -315,6 +352,33 @@ class TestSnowflakeJobStore:
         assert len(merge_call) > 0
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
+    def test_atomic_batch_puts_share_one_transaction(self, mock_connect):
+        conn = _mock_connection()
+        mock_connect.return_value = conn
+        store = self._make_store()
+
+        store.put_many_atomic([self._make_job("parent"), self._make_job("child")])
+
+        sql_calls = [call.args[0].strip().upper() for call in conn.cursor().execute.call_args_list]
+        assert sql_calls.count("BEGIN") == 1
+        assert sum("MERGE INTO SCAN_JOBS" in sql for sql in sql_calls) == 2
+        assert sql_calls.count("COMMIT") == 1
+
+    @patch("agent_bom.api.snowflake_store._sf_connect")
+    def test_atomic_insert_if_absent_returns_only_inserted_ids(self, mock_connect):
+        cur = _mock_cursor()
+        cur.execute.side_effect = [cur, cur, cur, cur]
+        cur.rowcount = 1
+        conn = _mock_connection(cursor=cur)
+        mock_connect.return_value = conn
+        store = self._make_store()
+
+        assert store.put_many_if_absent_atomic([self._make_job("child")]) == ["child"]
+        sql = "\n".join(call.args[0] for call in cur.execute.call_args_list)
+        assert "WHEN MATCHED THEN UPDATE" not in sql
+        assert "WHEN NOT MATCHED THEN INSERT" in sql
+
+    @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_get_found(self, mock_connect):
         job = self._make_job()
         job_json = job.model_dump_json()
@@ -334,7 +398,7 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.get("missing") is None
+        assert store.get("missing", tenant_id="default") is None
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_get_variant_dict(self, mock_connect):
@@ -345,7 +409,7 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        result = store.get("j1")
+        result = store.get("j1", tenant_id="default")
         assert result is not None
         assert result.job_id == "j1"
 
@@ -355,7 +419,8 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.delete("j1", tenant_id="default") is True
+        deleted = store.delete("j1", tenant_id="default")
+        assert deleted is True
         sql = str(conn.cursor().execute.call_args_list[-1])
         assert "DELETE FROM scan_jobs WHERE job_id = %s AND tenant_id = %s" in sql
 
@@ -365,7 +430,8 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.delete("missing") is False
+        deleted = store.delete("missing", tenant_id="default")
+        assert deleted is False
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_list_all(self, mock_connect):
@@ -375,7 +441,7 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        result = store.list_all()
+        result = store.list_all(tenant_id="default")
         assert len(result) == 2
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
@@ -384,7 +450,7 @@ class TestSnowflakeJobStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        result = store.list_summary()
+        result = store.list_summary(tenant_id="tenant-alpha")
         assert len(result) == 1
         assert result[0]["job_id"] == "j1"
         assert result[0]["tenant_id"] == "tenant-alpha"
@@ -406,14 +472,18 @@ class TestSnowflakeJobStore:
         with pytest.raises(ValueError, match="requires a tenant_id"):
             store.count_active()
 
+    @pytest.mark.parametrize("ttl_seconds", [None, 60])
     @patch("agent_bom.api.snowflake_store._sf_connect")
-    def test_cleanup_expired(self, mock_connect):
+    def test_cleanup_expired(self, mock_connect, ttl_seconds):
         cur = _mock_cursor(rowcount=3)
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        count = store.cleanup_expired(ttl_seconds=60)
+        count = store.cleanup_expired() if ttl_seconds is None else store.cleanup_expired(ttl_seconds=ttl_seconds)
         assert count == 3
+        delete_sql, params = cur.execute.call_args.args
+        assert "DELETE FROM scan_jobs" in delete_sql
+        assert params[1] == (90 * 24 * 60 * 60 if ttl_seconds is None else ttl_seconds)
 
 
 # ─── SnowflakeFleetStore ─────────────────────────────────────────────────────
@@ -437,6 +507,17 @@ class TestSnowflakeFleetStore:
             tenant_id="tenant-alpha",
             updated_at=datetime.now(timezone.utc).isoformat(),
         )
+
+    @pytest.mark.parametrize("rows", [0, 1])
+    @patch("agent_bom.api.snowflake_store._sf_connect")
+    def test_claim_reviewed_quarantine(self, mock_connect, rows):
+        store = self._make_store()
+        cur = _mock_cursor(rowcount=rows)
+        mock_connect.return_value = _mock_connection(cur)
+        assert store.quarantine_if_current("a", tenant_id="alpha", updated_at="2026-01-01T00:00:00Z") is (rows == 1)
+        sql, args = cur.execute.call_args.args
+        assert "UPDATE fleet_agents" in sql and "tenant_id = %s" in sql and "data:updated_at::STRING IN (%s, %s)" in sql
+        assert args[2:] == ("a", "alpha", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00")
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_init_creates_table(self, mock_connect):
@@ -519,7 +600,8 @@ class TestSnowflakeFleetStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.delete("a1", tenant_id="tenant-alpha") is True
+        deleted = store.delete("a1", tenant_id="tenant-alpha")
+        assert deleted is True
         sql = str(conn.cursor().execute.call_args_list[-1])
         assert "DELETE FROM fleet_agents WHERE agent_id = %s AND tenant_id = %s" in sql
 
@@ -821,7 +903,7 @@ class TestSnowflakeScheduleStore:
         conn = _mock_connection()
         mock_connect.return_value = conn
         store = self._make_store()
-        store.put(self._make_schedule())
+        store.put(self._make_schedule(), tenant_id="default")
         calls = conn.cursor().execute.call_args_list
         merge_call = [c for c in calls if "MERGE INTO scan_schedules" in str(c)]
         assert len(merge_call) > 0
@@ -854,7 +936,7 @@ class TestSnowflakeScheduleStore:
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_list_due(self, mock_connect):
         schedule = self._make_schedule("sched-due", enabled=True, next_run="2025-01-01T00:00:00Z")
-        cur = _mock_cursor(fetchall_val=[(schedule.model_dump_json(),)])
+        cur = _mock_cursor(fetchall_val=[(schedule.tenant_id, schedule.model_dump_json())])
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
@@ -868,7 +950,8 @@ class TestSnowflakeScheduleStore:
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.delete("sched-1", tenant_id="default") is True
+        deleted = store.delete("sched-1", tenant_id="default")
+        assert deleted is True
         sql = str(conn.cursor().execute.call_args_list[-1])
         assert "DELETE FROM scan_schedules WHERE schedule_id = %s AND tenant_id = %s" in sql
 
@@ -895,6 +978,8 @@ class TestSnowflakeExceptionStore:
             reason="accepted temporary risk",
             requested_by="alice@example.com",
             approved_by="bob@example.com" if status != "pending" else "",
+            approved_at="2026-01-02T00:00:00Z" if status != "pending" else "",
+            approval_version=1 if status != "pending" else 0,
             status=ExceptionStatus(status),
             created_at="2026-01-01T00:00:00Z",
             expires_at="2099-06-01T00:00:00Z",
@@ -916,7 +1001,7 @@ class TestSnowflakeExceptionStore:
         conn = _mock_connection()
         mock_connect.return_value = conn
         store = self._make_store()
-        store.put(self._make_exception())
+        store.put(self._make_exception(), tenant_id="default")
         calls = conn.cursor().execute.call_args_list
         merge_call = [c for c in calls if "MERGE INTO exceptions" in str(c)]
         assert len(merge_call) > 0
@@ -924,7 +1009,7 @@ class TestSnowflakeExceptionStore:
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_get_found(self, mock_connect):
         exc = self._make_exception()
-        cur = _mock_cursor(fetchone_val=(json.dumps(exc.to_dict()),))
+        cur = _mock_cursor(fetchone_val=(exc.tenant_id, json.dumps(exc.to_dict())))
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
@@ -938,7 +1023,7 @@ class TestSnowflakeExceptionStore:
     @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_list_all_tenant_filtered(self, mock_connect):
         exc = self._make_exception("exc-1", tenant_id="tenant-a", status="approved")
-        cur = _mock_cursor(fetchall_val=[(json.dumps(exc.to_dict()),)])
+        cur = _mock_cursor(fetchall_val=[(exc.tenant_id, json.dumps(exc.to_dict()))])
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
@@ -951,7 +1036,9 @@ class TestSnowflakeExceptionStore:
     def test_find_matching_uses_approved_and_active(self, mock_connect):
         approved = self._make_exception("exc-approved", tenant_id="tenant-a", status="approved")
         active = self._make_exception("exc-active", tenant_id="tenant-a", status="active")
-        cur = _mock_cursor(fetchall_val=[(json.dumps(approved.to_dict()),), (json.dumps(active.to_dict()),)])
+        cur = _mock_cursor(
+            fetchall_val=[(approved.tenant_id, json.dumps(approved.to_dict())), (active.tenant_id, json.dumps(active.to_dict()))]
+        )
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
@@ -960,12 +1047,23 @@ class TestSnowflakeExceptionStore:
         assert result.exception_id in {"exc-approved", "exc-active"}
 
     @patch("agent_bom.api.snowflake_store._sf_connect")
+    def test_legacy_approval_history_does_not_suppress(self, mock_connect):
+        legacy = self._make_exception("legacy", tenant_id="tenant-a", status="active")
+        legacy.approval_version = 0
+        cur = _mock_cursor(fetchall_val=[(legacy.tenant_id, json.dumps(legacy.to_dict()))])
+        mock_connect.return_value = _mock_connection(cursor=cur)
+        store = self._make_store()
+        assert store.find_matching("CVE-2026-0001", "express", "filesystem", tenant_id="tenant-a") is None
+        assert store.list_all(tenant_id="tenant-a")[0].approved_by == "bob@example.com"
+
+    @patch("agent_bom.api.snowflake_store._sf_connect")
     def test_delete_found(self, mock_connect):
         cur = _mock_cursor(rowcount=1)
         conn = _mock_connection(cursor=cur)
         mock_connect.return_value = conn
         store = self._make_store()
-        assert store.delete("exc-1", tenant_id="default") is True
+        deleted = store.delete("exc-1", tenant_id="default")
+        assert deleted is True
         sql = str(conn.cursor().execute.call_args_list[-1])
         assert "DELETE FROM exceptions WHERE exception_id = %s AND tenant_id = %s" in sql
 
@@ -975,19 +1073,31 @@ class TestSnowflakeExceptionStore:
 
 class TestServerLifespanAutoDetect:
     @patch("agent_bom.api.snowflake_store._sf_connect")
-    def test_snowflake_takes_priority(self, mock_sf_connect, monkeypatch):
+    def test_snowflake_takes_priority(self, mock_sf_connect, monkeypatch, tmp_path):
         """When SNOWFLAKE_ACCOUNT is set, Snowflake stores are used over SQLite."""
         monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "test_acct")
         monkeypatch.setenv("SNOWFLAKE_USER", "test_user")
         monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_PATH", "/keys/rsa.p8")
-        monkeypatch.setenv("AGENT_BOM_DB", "/tmp/should_not_use.db")
+        monkeypatch.setenv("AGENT_BOM_DB", str(tmp_path / "companion.db"))
         monkeypatch.setenv("AGENT_BOM_POSTGRES_URL", "postgresql://should-not-use.example/agent_bom")
         monkeypatch.delenv("SNOWFLAKE_PASSWORD", raising=False)
 
         mock_sf_connect.return_value = _mock_connection()
 
-        import agent_bom.api.server as srv
         import agent_bom.api.stores as st
+        from agent_bom.api import server as srv
+        from agent_bom.api.report_job_store import InMemoryReportJobStore
+        from agent_bom.api.skills_scan_store import InMemorySkillsScanStore
+
+        # Companion stores have independent backend selection. This startup
+        # test checks Snowflake stores, not periodic campaign reconciliation.
+        report_store = InMemoryReportJobStore()
+        monkeypatch.setattr("agent_bom.api.report_job_store.get_report_job_store", lambda: report_store)
+        skills_store = InMemorySkillsScanStore()
+        monkeypatch.setattr("agent_bom.api.skills_scan_store.get_skills_scan_store", lambda: skills_store)
+        monkeypatch.setattr(srv, "_cleanup_loop", AsyncMock())
+        postgres_pool = MagicMock(side_effect=AssertionError("Snowflake fixture attempted a real Postgres connection"))
+        monkeypatch.setattr("agent_bom.api.postgres_common._get_pool", postgres_pool)
 
         # Reset global stores
         st._store = None
@@ -1005,6 +1115,7 @@ class TestServerLifespanAutoDetect:
                 pass
 
         asyncio.run(_run())
+        report_store.close()
 
         from agent_bom.api.snowflake_store import (
             SnowflakeExceptionStore,
@@ -1019,6 +1130,7 @@ class TestServerLifespanAutoDetect:
         assert isinstance(st._policy_store, SnowflakePolicyStore)
         assert isinstance(st._schedule_store, SnowflakeScheduleStore)
         assert isinstance(st._exception_store, SnowflakeExceptionStore)
+        postgres_pool.assert_not_called()
 
         # Cleanup
         st._store = None

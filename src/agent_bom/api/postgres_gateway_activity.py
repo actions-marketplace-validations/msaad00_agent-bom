@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 from agent_bom.api.gateway_activity_store import (
     DEFAULT_MAX_EVENTS_PER_TENANT,
@@ -19,6 +20,7 @@ from agent_bom.api.gateway_activity_store import (
     GatewayActivityWindowSummary,
     _decode_cursor,
     _encode_cursor,
+    _matches_stored_digest,
     _page,
     _prepare_batch,
     _record_from_json,
@@ -26,6 +28,7 @@ from agent_bom.api.gateway_activity_store import (
     _window_summary,
 )
 from agent_bom.api.postgres_common import Connection, ConnectionPool, _ensure_tenant_rls, _get_pool, _tenant_connection
+from agent_bom.api.storage.gateway_activity_window import sql_activity_window
 from agent_bom.api.storage_schema import ensure_postgres_schema_version
 from agent_bom.storage.base import BackendKind
 
@@ -40,6 +43,7 @@ def bootstrap_postgres_gateway_activity_schema(conn: Connection) -> None:
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_activity_events_tenant_ordinal ON gateway_activity_events(tenant_id, ingest_ordinal)"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_gateway_activity_window ON gateway_activity_events(tenant_id, event_timestamp, event_id)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_gateway_activity_events_tenant_event_time "
         "ON gateway_activity_events("
@@ -132,7 +136,7 @@ class PostgresGatewayActivityStore:
                     digest = active.get(record.event_id) or tombstones.get(record.event_id)
                     if digest is None:
                         new_records.append(record)
-                    elif digest == record.event_digest:
+                    elif _matches_stored_digest(record, digest):
                         duplicates.append(record.event_id)
                     else:
                         raise GatewayActivityConflictError(f"gateway activity event_id conflict: {record.event_id}")
@@ -259,6 +263,10 @@ class PostgresGatewayActivityStore:
             max_tombstones=self.max_tombstones_per_tenant,
         )
 
+    def window_activity(self, tenant_id: str, **kwargs: Any) -> list[GatewayActivityRecord]:
+        with _tenant_connection(self._pool) as conn:
+            return [_record_from_json(row) for row in sql_activity_window(conn, tenant_id, postgres=True, **kwargs)]
+
     def summarize_window(self, tenant_id: str, *, start: str, end: str) -> GatewayActivityWindowSummary:
         with _tenant_connection(self._pool) as conn:
             rows = conn.execute(
@@ -278,12 +286,15 @@ class PostgresGatewayActivityStore:
                     SELECT
                         ((data::jsonb) ->> 'event_type') AS event_type,
                         ((data::jsonb) ->> 'reason_code') AS reason_code,
+                        CASE WHEN data::jsonb ->> 'record_schema_version' = 'gateway.activity.record.v2'
+                             AND data::jsonb #>> '{submission_provenance,producer_assurance}' = 'caller_asserted'
+                             THEN 'caller_asserted' ELSE 'unknown' END AS producer_assurance,
                         COUNT(*) AS event_count
                     FROM gateway_activity_events
                     WHERE tenant_id = %s AND event_timestamp >= %s AND event_timestamp <= %s
-                    GROUP BY 1, 2
+                    GROUP BY 1, 2, 3
                 )
-                SELECT bounds.latest, bounds.floor, grouped.event_type, grouped.reason_code, grouped.event_count
+                SELECT bounds.latest, bounds.floor, grouped.event_type, grouped.reason_code, grouped.event_count, grouped.producer_assurance
                 FROM bounds LEFT JOIN grouped ON TRUE
                 """,
                 (tenant_id, tenant_id, tenant_id, tenant_id, start, end),
@@ -294,8 +305,8 @@ class PostgresGatewayActivityStore:
             start=start,
             end=end,
             event_rows=[
-                (str(event_type), str(reason), int(count))
-                for _, _, event_type, reason, count in rows
+                (str(event_type), str(reason), int(count), str(assurance))
+                for _, _, event_type, reason, count, assurance in rows
                 if event_type is not None and count is not None
             ],
             floor=floor,

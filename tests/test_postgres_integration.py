@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+import time
 from dataclasses import replace
 from uuid import uuid4
 
@@ -33,6 +35,218 @@ def reset_postgres_pool():
     if pool is not None:
         pool.close()
     postgres_common.reset_pool()
+
+
+def test_postgres_idempotency_commit_uses_db_fence_outside_saturated_app_pool(monkeypatch):
+    """A second replica cannot take over while the first durable action runs."""
+
+    from agent_bom.api.idempotency_store import PostgresIdempotencyStore, idempotency_request_fingerprint
+    from agent_bom.api.postgres_common import _new_application_pool
+
+    monkeypatch.setenv("AGENT_BOM_IDEMPOTENCY_RESERVATION_LEASE_SECONDS", "1")
+    main_a = _new_application_pool(min_size=1, max_size=1)
+    main_b = _new_application_pool(min_size=1, max_size=1)
+    fence_a = _new_application_pool(min_size=1, max_size=1)
+    fence_b = _new_application_pool(min_size=1, max_size=1)
+    pools = (main_a, main_b, fence_a, fence_b)
+    try:
+        store_a = PostgresIdempotencyStore(pool=main_a, fence_pool=fence_a)
+        store_b = PostgresIdempotencyStore(pool=main_b, fence_pool=fence_b)
+        suffix = uuid4().hex
+        args = ("/v1/results/push", "default", f"source-{suffix}", f"key-{suffix}")
+        request_hash = idempotency_request_fingerprint({"value": 1})
+        _receipt, acquired = store_a.claim(
+            *args,
+            {"job_id": f"job-{suffix}", "committed": False},
+            request_hash=request_hash,
+            reservation_lease_seconds=1,
+            owner_token="owner-a",
+        )
+        assert acquired is True
+
+        started = threading.Event()
+        effects: list[str] = []
+        outcomes: dict[str, object] = {}
+
+        def _slow_owner() -> None:
+            try:
+
+                def _action() -> str:
+                    # Saturate replica A's only normal app connection beyond
+                    # the reservation lease. Its row fence uses another pool.
+                    with main_a.connection() as conn:
+                        conn.execute("SELECT 1")
+                        started.set()
+                        time.sleep(2)
+                        effects.append("owner-a")
+                    return "owner-a"
+
+                outcomes["owner-a"] = store_a.commit_claim(
+                    *args,
+                    {"job_id": f"job-{suffix}", "committed": True, "winner": "owner-a"},
+                    action=_action,
+                    request_hash=request_hash,
+                    owner_token="owner-a",
+                )
+            except Exception as exc:  # noqa: BLE001 - captured for a deterministic thread assertion
+                outcomes["owner-a"] = type(exc).__name__
+
+        def _rival() -> None:
+            assert started.wait(5)
+            time.sleep(1.25)
+            _receipt, rival_acquired = store_b.claim(
+                *args,
+                {"job_id": f"job-{suffix}", "committed": False},
+                request_hash=request_hash,
+                reservation_lease_seconds=1,
+                owner_token="owner-b",
+            )
+            outcomes["owner-b-acquired"] = rival_acquired
+            if rival_acquired:
+                store_b.commit_claim(
+                    *args,
+                    {"job_id": f"job-{suffix}", "committed": True, "winner": "owner-b"},
+                    action=lambda: effects.append("owner-b"),
+                    request_hash=request_hash,
+                    owner_token="owner-b",
+                )
+
+        owner_thread = threading.Thread(target=_slow_owner)
+        rival_thread = threading.Thread(target=_rival)
+        owner_thread.start()
+        rival_thread.start()
+        owner_thread.join(8)
+        rival_thread.join(8)
+        assert not owner_thread.is_alive()
+        assert not rival_thread.is_alive()
+        assert outcomes == {"owner-a": "owner-a", "owner-b-acquired": False}
+        assert effects == ["owner-a"]
+        assert store_b.get(*args, request_hash=request_hash) == {
+            "job_id": f"job-{suffix}",
+            "committed": True,
+            "winner": "owner-a",
+        }
+    finally:
+        for pool in pools:
+            pool.close()
+
+
+def test_postgres_export_destination_write_cannot_change_tenant_owner():
+    """The real RLS store preserves export ownership under a non-bypass role."""
+    from agent_bom.api.export_destination_store import ExportDestinationRecord, PostgresExportDestinationStore
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+
+    tenant_a = f"export-owner-a-{uuid4().hex}"
+    tenant_b = f"export-owner-b-{uuid4().hex}"
+    record = ExportDestinationRecord(
+        id=uuid4().hex,
+        tenant_id=tenant_a,
+        kind="s3",
+        display_name="tenant-a destination",
+        config={"bucket": "test-only"},
+        created_at="2026-09-28T00:00:00Z",
+        updated_at="2026-09-28T00:00:00Z",
+    )
+    store = PostgresExportDestinationStore()
+    token = set_current_tenant(tenant_a)
+    try:
+        store.put(record, tenant_id=tenant_a)
+        with pytest.raises(ValueError, match="authorized tenant"):
+            store.put(replace(record, tenant_id=tenant_b), tenant_id=tenant_a)
+        assert store.get(tenant_a, record.id) == record
+
+        reset_current_tenant(token)
+        token = set_current_tenant(tenant_b)
+        assert store.get(tenant_a, record.id) is None
+        assert store.list_for_tenant(tenant_a) == []
+        deleted = store.delete(tenant_a, record.id)
+        assert not deleted
+    finally:
+        reset_current_tenant(token)
+        token = set_current_tenant(tenant_a)
+        try:
+            store.delete(tenant_a, record.id)
+        finally:
+            reset_current_tenant(token)
+
+
+def test_postgres_idempotency_waiter_cannot_starve_same_replica_callback(monkeypatch):
+    """A contended claim waits on fence capacity, never the callback pool."""
+
+    from agent_bom.api.idempotency_store import PostgresIdempotencyStore, idempotency_request_fingerprint
+    from agent_bom.api.postgres_common import _new_application_pool
+
+    monkeypatch.setenv("AGENT_BOM_IDEMPOTENCY_RESERVATION_LEASE_SECONDS", "1")
+    main_pool = _new_application_pool(min_size=1, max_size=1)
+    fence_pool = _new_application_pool(min_size=1, max_size=1)
+    try:
+        store = PostgresIdempotencyStore(pool=main_pool, fence_pool=fence_pool)
+        suffix = uuid4().hex
+        args = ("/v1/results/push", "default", f"source-{suffix}", f"same-replica-{suffix}")
+        request_hash = idempotency_request_fingerprint({"value": 1})
+        _receipt, acquired = store.claim(
+            *args,
+            {"job_id": f"job-{suffix}", "committed": False},
+            request_hash=request_hash,
+            reservation_lease_seconds=1,
+            owner_token="owner-a",
+        )
+        assert acquired is True
+
+        started = threading.Event()
+        effects: list[str] = []
+        outcomes: dict[str, object] = {}
+
+        def _owner() -> None:
+            try:
+
+                def _action() -> str:
+                    started.set()
+                    # Give the waiter time to contend before the callback asks
+                    # for this replica's only normal application connection.
+                    time.sleep(0.2)
+                    with main_pool.connection() as conn:
+                        conn.execute("SELECT 1")
+                        effects.append("owner-a")
+                    return "owner-a"
+
+                outcomes["owner"] = store.commit_claim(
+                    *args,
+                    {"job_id": f"job-{suffix}", "committed": True},
+                    action=_action,
+                    request_hash=request_hash,
+                    owner_token="owner-a",
+                )
+            except Exception as exc:  # noqa: BLE001 - captured for deterministic thread assertions
+                outcomes["owner"] = type(exc).__name__
+
+        def _waiter() -> None:
+            assert started.wait(5)
+            try:
+                _receipt, waiter_acquired = store.claim(
+                    *args,
+                    {"job_id": f"job-{suffix}", "committed": False},
+                    request_hash=request_hash,
+                    reservation_lease_seconds=1,
+                    owner_token="owner-b",
+                )
+                outcomes["waiter"] = waiter_acquired
+            except Exception as exc:  # noqa: BLE001 - captured for deterministic thread assertions
+                outcomes["waiter"] = type(exc).__name__
+
+        owner_thread = threading.Thread(target=_owner)
+        waiter_thread = threading.Thread(target=_waiter)
+        owner_thread.start()
+        waiter_thread.start()
+        owner_thread.join(5)
+        waiter_thread.join(5)
+        assert not owner_thread.is_alive()
+        assert not waiter_thread.is_alive()
+        assert outcomes == {"owner": "owner-a", "waiter": False}
+        assert effects == ["owner-a"]
+    finally:
+        main_pool.close()
+        fence_pool.close()
 
 
 def test_postgres_job_store_real_roundtrip_and_tenant_filter():
@@ -149,7 +363,7 @@ def test_postgres_app_cannot_self_authorize_maintenance_and_dispatch_claim_is_te
         assert claimed is not None
         assert claimed.job_id == queued.job_id
         assert claimed.tenant_id == tenant_id
-        store.complete_dispatch(queued.job_id)
+        store.complete_dispatch(queued.job_id, tenant_id=tenant_id, claim_owner=claimed._dispatch_claim_owner)
     finally:
         cleanup_token = set_current_tenant(tenant_id)
         try:
@@ -157,6 +371,81 @@ def test_postgres_app_cannot_self_authorize_maintenance_and_dispatch_claim_is_te
             store.delete(cross_write.job_id, tenant_id=tenant_id)
         finally:
             reset_current_tenant(cleanup_token)
+
+
+@pytest.mark.parametrize("reuse_worker_id", [False, True])
+def test_postgres_dispatch_stale_claim_cannot_mutate_successor(reuse_worker_id):
+    """Concurrent stale heartbeats/completion cannot affect a reclaimed lease."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bom.api.models import JobStatus, ScanJob, ScanRequest
+    from agent_bom.api.postgres_common import _maintenance_connection, bypass_tenant_rls, reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_store import PostgresJobStore
+
+    suffix = uuid4().hex
+    tenant_id = f"dispatch-fence-{suffix}"
+    job = ScanJob(
+        job_id=f"dispatch-fence-{suffix}",
+        tenant_id=tenant_id,
+        status=JobStatus.PENDING,
+        created_at="1900-01-01T00:00:00Z",
+        request=ScanRequest(format="json"),
+    )
+    store = PostgresJobStore()
+    token = set_current_tenant(tenant_id)
+    try:
+        store.put(job)
+        store.enqueue_for_dispatch(job)
+        first = store.claim_next(f"worker-{suffix}", 30)
+        assert first is not None and first.job_id == job.job_id
+        old_owner = first._dispatch_claim_owner
+        assert old_owner
+        with bypass_tenant_rls(audit=False):
+            with _maintenance_connection() as conn:
+                conn.execute(
+                    "UPDATE scan_dispatch_queue SET lease_expires_at = '1900-01-01T00:00:00Z' WHERE job_id = %s",
+                    (job.job_id,),
+                )
+                conn.commit()
+        next_worker = f"worker-{suffix}" if reuse_worker_id else f"successor-{suffix}"
+        successor = store.claim_next(next_worker, 30)
+        assert successor is not None and successor.job_id == job.job_id
+        current_owner = successor._dispatch_claim_owner
+        assert current_owner and current_owner != old_owner
+        barrier = threading.Barrier(3)
+
+        def stale_heartbeat():
+            barrier.wait(timeout=5)
+            store.renew_leases({(tenant_id, job.job_id): old_owner}, 900)
+
+        def stale_completion():
+            barrier.wait(timeout=5)
+            store.complete_dispatch(job.job_id, tenant_id=tenant_id, claim_owner=old_owner)
+
+        def current_heartbeat():
+            barrier.wait(timeout=5)
+            store.renew_leases({(tenant_id, job.job_id): current_owner}, 120)
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(action) for action in (stale_heartbeat, stale_completion, current_heartbeat)]
+            for future in futures:
+                future.result(timeout=10)
+        with bypass_tenant_rls(audit=False):
+            with _maintenance_connection() as conn:
+                row = conn.execute(
+                    "SELECT claimed_by, lease_expires_at::timestamptz BETWEEN clock_timestamp() + interval '60 seconds' "
+                    "AND clock_timestamp() + interval '150 seconds' FROM scan_dispatch_queue WHERE job_id = %s",
+                    (job.job_id,),
+                ).fetchone()
+        assert row == (current_owner, True)
+        store.complete_dispatch(job.job_id, tenant_id=tenant_id, claim_owner=current_owner)
+        with bypass_tenant_rls(audit=False):
+            with _maintenance_connection() as conn:
+                row = conn.execute("SELECT job_id FROM scan_dispatch_queue WHERE job_id = %s", (job.job_id,)).fetchone()
+        assert row is None
+    finally:
+        store.delete(job.job_id, tenant_id=tenant_id)
+        reset_current_tenant(token)
 
 
 def test_postgres_tenant_binding_verifier_keeps_keys_out_of_the_app_role():
@@ -544,24 +833,43 @@ def test_postgres_managed_trial_invitation_is_digest_only_email_bound_and_single
 
 def test_demo_estate_bootstrap_uses_secret_aware_migrated_postgres(monkeypatch):
     """Compose's password-free app DSN must still persist demo findings."""
+    from agent_bom.api import stores as api_stores
+    from agent_bom.api.postgres_common import reset_current_tenant, reset_pool, set_current_tenant
+    from agent_bom.api.postgres_graph import PostgresGraphStore
     from agent_bom.api.postgres_store import PostgresJobStore
     from agent_bom.api.stores import set_job_store
     from agent_bom.cloud.runtime_workload_evidence_store import reset_runtime_workload_evidence_store
     from agent_bom.demo_estate.bootstrap import maybe_bootstrap_demo_estate
 
+    # Reproduce the graph singleton retained after an earlier app lifespan closes.
+    inherited = PostgresGraphStore()
+    inherited._pool.close()
+    reset_pool()
+    monkeypatch.setattr(api_stores, "_graph_store", inherited)
+    tenant_id = f"demo-secret-aware-{uuid4().hex}"
+
     monkeypatch.setenv("AGENT_BOM_DEMO_ESTATE", "1")
     monkeypatch.setenv("AGENT_BOM_DEMO_ESTATE_FORCE", "1")
     store = PostgresJobStore()
     set_job_store(store)
+    # This standalone bootstrap owns both stores, just as a fresh app lifespan does.
+    graph_store = PostgresGraphStore()
+    monkeypatch.setattr(api_stores, "_graph_store", graph_store)
     reset_runtime_workload_evidence_store()
 
-    summary = maybe_bootstrap_demo_estate()
+    token = set_current_tenant(tenant_id)
+    try:
+        summary = maybe_bootstrap_demo_estate(tenant_id=tenant_id)
 
-    assert summary.get("scan_error") is not True
-    assert summary.get("seeded") is True
-    assert int(summary.get("findings") or 0) > 0
-    jobs = store.list_all(tenant_id="default")
-    assert any(job.job_id == summary["job_id"] and job.result and job.result.get("findings") for job in jobs)
+        assert summary.get("scan_error") is not True
+        assert summary.get("seeded") is True
+        assert int(summary.get("findings") or 0) > 0
+        assert summary.get("graph_error") is not True
+        assert graph_store.snapshot_identity(tenant_id=tenant_id, scan_id=summary["graph_owner_scan_id"])[1]
+        jobs = store.list_all(tenant_id=tenant_id)
+        assert any(job.job_id == summary["job_id"] and job.result and job.result.get("findings") for job in jobs)
+    finally:
+        reset_current_tenant(token)
 
 
 def test_runtime_workload_evidence_shared_pool_roundtrip_and_rls():
@@ -822,7 +1130,6 @@ def test_policy_audit_dedup_is_tenant_safe_and_old_replica_compatible():
 _AUDITED_GLOBAL_TENANT_INDEXES = {
     # Server-issued or globally canonical opaque identifiers.
     ("agent_conditional_access_policies", "agent_conditional_access_policies_pkey"),
-    ("agent_identities", "agent_identities_pkey"),
     ("agent_identity_jit_grants", "agent_identity_jit_grants_pkey"),
     ("agents", "agents_pkey"),
     ("api_keys", "api_keys_pkey"),
@@ -845,9 +1152,11 @@ _AUDITED_GLOBAL_TENANT_INDEXES = {
     ("model_virtual_keys", "model_virtual_keys_pkey"),
     ("policy_results", "policy_results_pkey"),
     ("proxy_replay_log", "proxy_replay_log_pkey"),
-    ("scan_dispatch_queue", "scan_dispatch_queue_pkey"),
-    ("scan_jobs", "scan_jobs_pkey"),
     ("scan_schedules", "scan_schedules_pkey"),
+    # UUID5 includes tenant/provider/account/target/idempotency scope. The live
+    # side-scan contract proves equal requests in different tenants coexist and
+    # a forged execution ID cannot overwrite another tenant's state.
+    ("side_scan_execution_state", "side_scan_execution_state_pkey"),
     ("ticket_links", "ticket_links_pkey"),
     ("ticketing_connections", "ticketing_connections_pkey"),
     # Database-generated surrogate sequence keys; tenant uniqueness is carried
@@ -1209,6 +1518,52 @@ def test_postgres_scan_jobs_rls_blocks_cross_tenant_raw_select():
     )
 
 
+def test_postgres_credential_store_rejects_cross_tenant_id_takeover():
+    from agent_bom.api.models import CredentialRefRecord
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_store import PostgresCredentialRefStore
+
+    store = PostgresCredentialRefStore()
+    suffix = uuid4().hex
+    shared_id = f"credential-boundary-{suffix}"
+    tenant_a, tenant_b = f"credential-a-{suffix}", f"credential-b-{suffix}"
+
+    def _record(tenant_id: str) -> CredentialRefRecord:
+        return CredentialRefRecord(
+            credential_ref_id=shared_id,
+            tenant_id=tenant_id,
+            display_name=f"Credential {tenant_id}",
+            provider="aws",
+            mode="role_arn",
+            external_ref="arn:aws:iam::123456789012:role/read-only",
+            created_at="2026-09-28T00:00:00+00:00",
+            updated_at="2026-09-28T00:00:00+00:00",
+        )
+
+    token = set_current_tenant(tenant_a)
+    try:
+        store.put(_record(tenant_a), tenant_id=tenant_a)
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_b)
+    try:
+        with pytest.raises(ValueError, match="different tenant"):
+            store.put(_record(tenant_b), tenant_id=tenant_b)
+        assert store.get(shared_id, tenant_id=tenant_b) is None
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_a)
+    try:
+        stored = store.get(shared_id, tenant_id=tenant_a)
+        assert stored is not None and stored.tenant_id == tenant_a
+        deleted = store.delete(shared_id, tenant_id=tenant_a)
+        assert deleted
+    finally:
+        reset_current_tenant(token)
+
+
 def test_cloud_connections_rls_requires_the_scheduler_to_bind_the_record_tenant():
     """Regression cover for #4452 against a real server.
 
@@ -1349,3 +1704,618 @@ def test_audit_append_persists_entry_tenant_under_mismatched_ambient_context():
     by_id = {e.entry_id: e for e in rows}
     assert by_id[second.entry_id].prev_signature == by_id[first.entry_id].hmac_signature
     assert (verified, tampered) == (2, 0)
+
+
+def test_postgres_concurrent_first_insert_preserves_explicit_sla(monkeypatch):
+    """Two initially empty reads cannot let a derived scan erase an assignment."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bom.api import postgres_compliance_hub as hub
+    from agent_bom.api.finding_lifecycle import enriched_finding_payload
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+    from agent_bom.finding_scope import canonical_finding_payload
+
+    stores = [hub.PostgresComplianceHubStore(), hub.PostgresComplianceHubStore()]
+    tenant = f"sla-race-{uuid4().hex}"
+    finding_id = f"sla-{uuid4().hex}"
+    first_read, second_read, first_committed = threading.Event(), threading.Event(), threading.Event()
+    writer = threading.local()
+    original_fetch = hub._fetch_ledger_payloads_postgres
+
+    def coordinated_fetch(conn, tenant_id, finding_ids, **kwargs):
+        result = original_fetch(conn, tenant_id, finding_ids, **kwargs)
+        if kwargs.get("for_update") and finding_ids == [finding_id]:
+            if writer.index == 0:
+                first_read.set()
+                assert second_read.wait(10)
+            else:
+                second_read.set()
+                assert first_read.wait(10)
+                assert first_committed.wait(10)
+        return result
+
+    monkeypatch.setattr(hub, "_fetch_ledger_payloads_postgres", coordinated_fetch)
+
+    def write(index):
+        writer.index = index
+        token = set_current_tenant(tenant)
+        try:
+            row = {"id": finding_id, "severity": "high", "first_seen": "2026-08-01T00:00:00Z"}
+            if index == 0:
+                row.update(sla_due_at="2026-12-25T00:00:00Z", sla_due_at_source="explicit")
+            stores[index].add(tenant, [row])
+            if index == 0:
+                first_committed.set()
+        finally:
+            reset_current_tenant(token)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.submit(write, 0), executor.submit(write, 1)
+        first.result()
+        second.result()
+    monkeypatch.setattr(hub, "_fetch_ledger_payloads_postgres", original_fetch)
+    token = set_current_tenant(tenant)
+    try:
+        ledger = next(row for row in stores[0].list(tenant) if row["id"] == finding_id)
+        assert ledger["sla_due_at"] == "2026-12-25T00:00:00Z"
+        assert ledger["sla_due_at_source"] == "explicit"
+        rescan = {"id": finding_id, "severity": "critical", "first_seen": "2026-08-01T00:00:00Z"}
+        stores[0].upsert_current_batch(tenant, [rescan], observed_at="2026-08-01T00:00:00Z", batch_id="first")
+        current = canonical_finding_payload(enriched_finding_payload(stores[0].get_current(tenant, finding_id)))
+        assert current["sla_due_at"] == ledger["sla_due_at"]
+        assert current["sla_due_at_source"] == "explicit"
+    finally:
+        reset_current_tenant(token)
+
+
+def test_postgres_audit_filtered_totals_match_paginated_rows():
+    from agent_bom.api.audit_log import AuditEntry
+    from agent_bom.api.postgres_store import PostgresAuditLog
+
+    store = PostgresAuditLog()
+    tenant = f"audit-filter-{uuid4().hex}"
+    for action, resource, timestamp in [
+        ("scan", "image/one", "2026-09-08T01:00:00Z"),
+        ("scan", "image/two", "2026-09-08T02:00:00Z"),
+        ("scan", "image/old", "2026-09-01T01:00:00Z"),
+        ("scan", "repo/one", "2026-09-08T01:00:00Z"),
+        ("config", "image/one", "2026-09-08T01:00:00Z"),
+    ]:
+        store.append(AuditEntry(action=action, actor="operator", resource=resource, timestamp=timestamp, details={"tenant_id": tenant}))
+    filters = dict(action="scan", resource="image/", since="2026-09-08", tenant_id=tenant)
+    assert store.count(**filters) == 2
+    assert len(store.list_entries(**filters, limit=1, offset=1)) == 1
+    assert store.list_entries(**filters, limit=1, offset=2) == []
+    assert store.count(**{**filters, "tenant_id": f"other-{tenant}"}) == 0
+    assert store.count(**{**filters, "resource": "absent/"}) == 0
+
+
+@pytest.mark.parametrize("score,assessed", [(0.0, True), (9.0, False)])
+def test_graph_risk_assessment_digest_and_webhook_preserve_tenant_bound_evidence(score, assessed):
+    """The live JSON projection preserves assessed zero and legacy unknown scores."""
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_graph import PostgresGraphStore
+    from agent_bom.graph import EntityType, UnifiedGraph, UnifiedNode
+    from agent_bom.graph.webhooks import _graph_node_ref, compute_delta_alerts
+
+    suffix = uuid4().hex
+    tenant_a, tenant_b = f"risk-a-{suffix}", f"risk-b-{suffix}"
+    scan_id = f"risk-scan-{suffix}"
+    store = PostgresGraphStore()
+    original = UnifiedNode(id="agent:shared-risk", entity_type=EntityType.AGENT, label="Shared logical ID", risk_score=score)
+    if assessed:
+        original.mark_risk_assessed(basis="integration_fixture", scope="recorded_fixture_signals")
+    expected = original.risk_assessment
+    token = set_current_tenant(tenant_a)
+    try:
+        graph = UnifiedGraph(scan_id=scan_id, tenant_id=tenant_a)
+        graph.add_node(original)
+        store.save_graph(graph)
+        loaded = store.load_graph(scan_id=scan_id, tenant_id=tenant_a)
+        assert loaded is not None
+        assert loaded.nodes[original.id].risk_score == score
+        assert loaded.nodes[original.id].risk_assessment == expected
+        digest = store.prior_delta_digest(scan_id=scan_id, tenant_id=tenant_a)
+        assert digest.nodes[original.id].risk_score == score
+        assert digest.nodes[original.id].risk_assessment == expected
+        new_graph = UnifiedGraph(scan_id=f"empty-{suffix}", tenant_id=tenant_a)
+        full_alerts = compute_delta_alerts(loaded, new_graph)
+        assert full_alerts
+        assert compute_delta_alerts(digest, new_graph) == full_alerts
+        ref = _graph_node_ref(digest, original.id, role="removed")
+        assert ref is not None
+        assert ref["attributes"]["risk_assessment_status"] == expected["status"]
+        if assessed:
+            assert ref["attributes"]["risk_assessment_basis"] == expected["basis"]
+            assert ref["attributes"]["risk_assessment_scope"] == expected["scope"]
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_b)
+    try:
+        assert not store.prior_delta_digest(scan_id=scan_id, tenant_id=tenant_b).nodes
+        # Forging the explicit tenant argument cannot override the connection's RLS tenant.
+        assert not store.prior_delta_digest(scan_id=scan_id, tenant_id=tenant_a).nodes
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_a)
+    try:
+        store.delete_tenant(tenant_id=tenant_a)
+    finally:
+        reset_current_tenant(token)
+
+
+def test_postgres_schedule_store_keeps_schedule_identity_bound_to_tenant():
+    """A schedule ID is not writable, readable, or deletable across tenant scopes."""
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_store import PostgresScheduleStore
+    from agent_bom.api.schedule_store import ScanSchedule
+
+    suffix = uuid4().hex
+    schedule_id = f"tenant-boundary-{suffix}"
+    tenant_a = f"schedule-a-{suffix}"
+    tenant_b = f"schedule-b-{suffix}"
+    store = PostgresScheduleStore()
+    schedule = ScanSchedule(
+        schedule_id=schedule_id,
+        name="tenant boundary integration",
+        cron_expression="0 * * * *",
+        scan_config={"images": ["example.invalid/app:latest"]},
+        tenant_id=tenant_a,
+    )
+    token = set_current_tenant(tenant_a)
+    try:
+        store.put(schedule, tenant_id=tenant_a)
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_b)
+    try:
+        assert store.get(schedule_id, tenant_id=tenant_b) is None
+        deleted = store.delete(schedule_id, tenant_id=tenant_b)
+        assert deleted is False
+        takeover = schedule.model_copy(update={"tenant_id": tenant_b, "name": "cross-tenant takeover"})
+        with pytest.raises(ValueError, match="different tenant"):
+            store.put(takeover, tenant_id=tenant_b)
+    finally:
+        reset_current_tenant(token)
+
+    token = set_current_tenant(tenant_a)
+    try:
+        persisted = store.get(schedule_id, tenant_id=tenant_a)
+        assert persisted is not None
+        assert persisted.name == schedule.name
+        deleted = store.delete(schedule_id, tenant_id=tenant_a)
+        assert deleted is True
+    finally:
+        reset_current_tenant(token)
+
+
+@pytest.mark.parametrize("preprovisioned", [False, True])
+def test_maintenance_bootstrap_is_repeatable_under_a_non_superuser_role(preprovisioned):
+    """Managed-Postgres migrations must validate safe roles without altering SUPERUSER."""
+    from pathlib import Path
+
+    import psycopg
+    from psycopg import sql
+
+    admin_dsn = os.environ.get("AGENT_BOM_POSTGRES_ADMIN_URL", "").strip()
+    if not admin_dsn:
+        pytest.skip("AGENT_BOM_POSTGRES_ADMIN_URL is required for role-bootstrap isolation")
+    bootstrap = (Path(__file__).parents[1] / "deploy/supabase/postgres/init.sql").read_text()
+    block = bootstrap.split("-- TENANT RLS HELPERS + POLICIES", 1)[1].split("CREATE OR REPLACE FUNCTION", 1)[0]
+    suffix = uuid4().hex[:16]
+    owner, marker, login = (f"bootstrap_{kind}_{suffix}" for kind in ("owner", "marker", "login"))
+    block = block.replace("agent_bom_rls_maintenance", marker).replace("agent_bom_maintenance", login)
+    block = block.replace("agent_bom_app", f"bootstrap_absent_app_{suffix}")
+    with psycopg.connect(admin_dsn) as conn:
+        try:
+            conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN CREATEROLE NOSUPERUSER NOBYPASSRLS").format(sql.Identifier(owner)))
+            if preprovisioned:
+                conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS").format(sql.Identifier(marker)))
+                conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS").format(sql.Identifier(login)))
+                for role in (marker, login):
+                    conn.execute(sql.SQL("GRANT {} TO {} WITH ADMIN OPTION").format(sql.Identifier(role), sql.Identifier(owner)))
+            # The bootstrap grants to session_user, so SET ROLE alone would
+            # exercise a superuser login instead of a managed migration session.
+            conn.execute(sql.SQL("SET LOCAL SESSION AUTHORIZATION {}").format(sql.Identifier(owner)))
+            assert conn.execute("SELECT current_user, session_user").fetchone() == (owner, owner)
+            assert conn.execute("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user").fetchone() == (
+                False,
+                False,
+            )
+            conn.execute(block)
+            conn.execute(block)
+            assert conn.execute("SELECT rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=%s", (login,)).fetchone() == (
+                True,
+                False,
+                False,
+            )
+            conn.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(login)))
+            with pytest.raises(psycopg.errors.RaiseException, match="must be LOGIN NOSUPERUSER NOBYPASSRLS"):
+                with conn.transaction():
+                    conn.execute(block)
+        finally:
+            # Roles and grants are transactional: no cluster-global test roles remain.
+            conn.rollback()
+
+
+def test_postgres_runtime_parallel_replay_preserves_tenant_counts():
+    """Competing imports serialize identity checks and session rollups under RLS."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    from threading import Barrier
+
+    from agent_bom.api.postgres_common import _get_pool, reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_runtime_event import PostgresRuntimeEventStore
+    from agent_bom.api.runtime_event_store import RuntimeObservationRecord
+    from agent_bom.api.storage.runtime_trace_imports import TraceImportCheckpoint, TraceImportConflictError
+
+    pool = _get_pool()
+    store = PostgresRuntimeEventStore(pool=pool)
+    tenant = f"trace-replay-{uuid4().hex}"
+    records = [
+        RuntimeObservationRecord(
+            tenant_id=tenant, observation_id=f"span-{i}", session_id="trace", observed_at=datetime.now(timezone.utc).isoformat()
+        )
+        for i in range(201)
+    ]
+    ready = Barrier(4)
+
+    def write(_index):
+        token = set_current_tenant(tenant)
+        try:
+            ready.wait(timeout=5)
+            return store.put_observations_batch(records)
+        finally:
+            reset_current_tenant(token)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        inserted = list(executor.map(write, range(4)))
+    assert sum(inserted) == 201
+    token = set_current_tenant(tenant)
+    try:
+        assert len(store.list_observations(tenant, limit=300)) == 201
+        assert store.get_session(tenant, "trace").observation_count == 201
+        assert store.put_observations_batch(records) == 0
+        checkpoint = TraceImportCheckpoint(
+            tenant_id=tenant,
+            import_id="source",
+            revision=1,
+            window_start="2026-10-11T00:00:00Z",
+            window_end="2026-10-12T00:00:00Z",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            cursor="next",
+        )
+        assert store.commit_trace_page(checkpoint, records, expected_revision=0).inserted == 0
+        assert store.get_trace_import(tenant, "source") == checkpoint
+        with pytest.raises(TraceImportConflictError):
+            store.commit_trace_page(checkpoint, [replace(records[0], observation_id="stale-page")], expected_revision=0)
+        assert len(store.list_observations(tenant, limit=300)) == 201
+    finally:
+        reset_current_tenant(token)
+    wrong = set_current_tenant(f"other-{tenant}")
+    try:
+        assert store.list_observations(tenant, limit=300) == []
+        assert store.get_trace_import(tenant, "source") is None
+    finally:
+        reset_current_tenant(wrong)
+
+
+def test_postgres_runtime_batch_late_failure_rolls_back(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+
+    from agent_bom.api import postgres_runtime_event
+    from agent_bom.api.postgres_common import _get_pool, reset_current_tenant, set_current_tenant
+    from agent_bom.api.runtime_event_store import RuntimeObservationRecord
+
+    tenant = f"runtime-rollback-{uuid4().hex}"
+    store = postgres_runtime_event.PostgresRuntimeEventStore(pool=_get_pool())
+    records = [
+        RuntimeObservationRecord(
+            tenant_id=tenant, observation_id=f"event-{i}", session_id=f"session-{i}", observed_at=datetime.now(timezone.utc).isoformat()
+        )
+        for i in range(201)
+    ]
+    original = postgres_runtime_event._tenant_connection
+    session_writes = []
+
+    @contextmanager
+    def failing_connection(pool):
+        with original(pool) as connection:
+
+            class Connection:
+                def execute(self, sql, params):
+                    if sql.lstrip().startswith("INSERT INTO runtime_sessions"):
+                        session_writes.append(sql)
+                        if len(session_writes) == 2:
+                            raise RuntimeError("injected later session write failure")
+                    return connection.execute(sql, params)
+
+            yield Connection()
+
+    token = set_current_tenant(tenant)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(postgres_runtime_event, "_tenant_connection", failing_connection)
+            with pytest.raises(RuntimeError, match="injected later session"):
+                store.put_observations_batch(records)
+        assert len(session_writes) == 2
+        assert store.list_observations(tenant) == []
+        assert store.list_sessions(tenant) == []
+        assert store.put_observations_batch(records) == 201
+        assert len(store.list_observations(tenant, limit=300)) == 201
+        assert len(store.list_sessions(tenant, limit=300)) == 201
+        assert store.put_observations_batch(records) == 0
+    finally:
+        reset_current_tenant(token)
+
+
+def test_postgres_trace_checkpoint_failure_rolls_back_and_parallel_resume_has_one_winner(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    from threading import Barrier
+
+    from agent_bom.api import postgres_runtime_event
+    from agent_bom.api.postgres_common import _get_pool, reset_current_tenant, set_current_tenant
+    from agent_bom.api.runtime_event_store import RuntimeObservationRecord
+    from agent_bom.api.storage.runtime_trace_imports import TraceImportCheckpoint, TraceImportConflictError
+
+    store = postgres_runtime_event.PostgresRuntimeEventStore(pool=_get_pool())
+    tenant = f"checkpoint-{uuid4().hex}"
+    now = datetime.now(timezone.utc).isoformat()
+    row = RuntimeObservationRecord(tenant_id=tenant, observation_id="one", session_id="trace", observed_at=now)
+    page = TraceImportCheckpoint(
+        tenant_id=tenant,
+        import_id="source",
+        revision=1,
+        window_start="2026-10-11T00:00:00Z",
+        window_end="2026-10-12T00:00:00Z",
+        updated_at=now,
+        cursor="next",
+    )
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected checkpoint failure")
+
+    token = set_current_tenant(tenant)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(postgres_runtime_event, "write_checkpoint", fail)
+            with pytest.raises(RuntimeError, match="injected"):
+                store.commit_trace_page(page, [row], expected_revision=0)
+        assert store.get_trace_import(tenant, "source") is None
+        assert store.list_observations(tenant) == []
+        assert store.list_sessions(tenant) == []
+    finally:
+        reset_current_tenant(token)
+    ready = Barrier(4)
+
+    def resume(index):
+        token = set_current_tenant(tenant)
+        try:
+            ready.wait(timeout=5)
+            try:
+                return store.commit_trace_page(page, [replace(row, observation_id=f"winner-{index}")], expected_revision=0).inserted
+            except TraceImportConflictError:
+                return 0
+        finally:
+            reset_current_tenant(token)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sum(executor.map(resume, range(4))) == 1
+    token = set_current_tenant(tenant)
+    try:
+        assert len(store.list_observations(tenant)) == 1
+        assert store.get_session(tenant, "trace").observation_count == 1
+        assert store.get_trace_import(tenant, "source") == page
+        with pytest.raises(ValueError, match="window"):
+            store.commit_trace_page(replace(page, revision=2, window_start="2026-10-09T00:00:00Z"), [row], expected_revision=1)
+    finally:
+        reset_current_tenant(token)
+    token = set_current_tenant(f"other-{tenant}")
+    try:
+        with pytest.raises(Exception, match="row-level security"):
+            store.commit_trace_page(page, [row], expected_revision=0)
+        assert store.get_trace_import(tenant, "source") is None
+    finally:
+        reset_current_tenant(token)
+
+
+def test_postgres_native_revisions_preserve_history_and_rollbacks():
+    from dataclasses import replace
+
+    import pytest
+
+    from agent_bom.api.postgres_common import _get_pool, reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_runtime_event import PostgresRuntimeEventStore
+    from agent_bom.api.runtime_event_store import RuntimeObservationRecord
+    from agent_bom.api.storage.runtime_trace_imports import TraceImportCheckpoint
+
+    store = PostgresRuntimeEventStore(pool=_get_pool())
+    tenant = f"native-revisions-{uuid4().hex}"
+    token = set_current_tenant(tenant)
+    row = RuntimeObservationRecord(
+        tenant_id=tenant,
+        observation_id="one",
+        session_id="trace",
+        observed_at="2026-10-11T00:00:00Z",
+        surface="imported_trace",
+        verdict="unknown",
+    )
+    checkpoint = TraceImportCheckpoint(
+        tenant_id=tenant,
+        import_id="import",
+        revision=1,
+        window_start="2026-10-10T00:00:00Z",
+        window_end="2026-10-12T00:00:00Z",
+        updated_at=row.observed_at,
+    )
+    try:
+        assert store.commit_trace_page(checkpoint, [row], expected_revision=0).inserted == 1
+        updated = replace(row, verdict="error")
+        from agent_bom.api import postgres_runtime_event
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected revision checkpoint failure")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(postgres_runtime_event, "write_checkpoint", fail)
+            with pytest.raises(RuntimeError, match="injected"):
+                store.commit_trace_page(replace(checkpoint, revision=2), [updated], expected_revision=1)
+        assert [r.verdict for r in store.list_observation_revisions(tenant, "one")] == ["unknown"]
+        assert store.list_observations(tenant)[0].verdict == "unknown"
+        assert store.commit_trace_page(replace(checkpoint, revision=2), [updated], expected_revision=1).updated == 1
+        assert store.commit_trace_page(replace(checkpoint, revision=3), [row], expected_revision=2).unchanged == 1
+        assert [r.verdict for r in store.list_observation_revisions(tenant, "one")] == ["unknown", "error"]
+        assert store.get_session(tenant, "trace").observation_count == 1
+        assert store.get_session(tenant, "trace").verdicts == {"error": 1}
+    finally:
+        reset_current_tenant(token)
+    token = set_current_tenant(f"other-{tenant}")
+    try:
+        assert store.list_observation_revisions(tenant, "one") == []
+    finally:
+        reset_current_tenant(token)
+
+
+def test_postgres_observation_filters_count_before_paging_and_respect_rls():
+    from agent_bom.api.postgres_common import _get_pool, reset_current_tenant, set_current_tenant
+    from agent_bom.api.postgres_runtime_event import PostgresRuntimeEventStore
+    from agent_bom.api.runtime_event_store import RuntimeObservationRecord
+
+    store = PostgresRuntimeEventStore(pool=_get_pool())
+    tenant = f"observation-query-{uuid4().hex}"
+    token = set_current_tenant(tenant)
+    try:
+        store.put_observations_batch(
+            [
+                RuntimeObservationRecord(
+                    tenant_id=tenant,
+                    observation_id=str(i),
+                    session_id="session",
+                    observed_at=f"2026-10-12T00:00:0{i}Z",
+                    source="langsmith" if i % 2 else "langfuse",
+                    agent_name="exact",
+                    metadata={"connection_id": "source"},
+                )
+                for i in range(6)
+            ]
+        )
+        page = store.query_observations(tenant, source="langsmith", connection_id="source", limit=1, offset=1)
+        assert page["total"] == 3
+        assert page["sources"] == {"langsmith": 3}
+        assert [row.observation_id for row in page["observations"]] == ["3"]
+        assert store.query_observations(tenant, agent_name="exac")["total"] == 0
+        assert store.query_observations(tenant, source="x' OR 1=1 --")["total"] == 0
+    finally:
+        reset_current_tenant(token)
+    token = set_current_tenant(f"other-{tenant}")
+    try:
+        assert store.query_observations(tenant)["total"] == 0
+    finally:
+        reset_current_tenant(token)
+
+
+def _source_case(object_id: str, tenant: str):
+    from agent_bom.api.models import SourceRecord
+    from agent_bom.api.postgres_store import PostgresSourceStore
+
+    store = PostgresSourceStore()
+    record = SourceRecord(source_id=object_id, tenant_id=tenant, display_name=f"Source {tenant}", kind="scan.repo")
+    return (
+        lambda: store.put(record, tenant_id=tenant),
+        lambda: store.get(object_id, tenant_id=tenant),
+        lambda found: found.display_name,
+    )
+
+
+def _exception_case(object_id: str, tenant: str):
+    from agent_bom.api.auth import Role, create_api_key
+    from agent_bom.api.exception_store import VulnException
+    from agent_bom.api.postgres_store import PostgresExceptionStore, PostgresKeyStore
+
+    # exceptions.team_id references teams, so each tenant needs its root row.
+    _, key = create_api_key(f"owner-{tenant}", Role.ADMIN, tenant_id=tenant)
+    PostgresKeyStore().provision_tenant_key(key, team_name=f"Team {tenant}")
+    store = PostgresExceptionStore()
+    record = VulnException(exception_id=object_id, vuln_id="CVE-2026-0001", package_name="pkg", reason=tenant, tenant_id=tenant)
+    return (
+        lambda: store.put(record, tenant_id=tenant),
+        lambda: store.get(object_id, tenant_id=tenant),
+        lambda found: found.reason,
+    )
+
+
+def _jit_grant_case(object_id: str, tenant: str):
+    from agent_bom.api.identity_grants import AgentJITGrant
+    from agent_bom.api.postgres_agent_identity import PostgresAgentIdentityStore
+
+    store = PostgresAgentIdentityStore()
+    grant = AgentJITGrant(object_id, "identity", "agent", tenant, f"tool-{tenant}", "requested", "2026-11-12T00:00:00+00:00")
+    return (
+        lambda: store.put_jit_grant(grant, tenant_id=tenant),
+        lambda: store.get_jit_grant(object_id, tenant_id=tenant),
+        lambda found: found.tool_name,
+    )
+
+
+def _conditional_policy_case(object_id: str, tenant: str):
+    from agent_bom.api.identity_policies import ConditionalAccessPolicy
+    from agent_bom.api.postgres_agent_identity import PostgresAgentIdentityStore
+
+    store = PostgresAgentIdentityStore()
+    policy = ConditionalAccessPolicy(
+        policy_id=object_id,
+        tenant_id=tenant,
+        name=f"Policy {tenant}",
+        effect="require",
+        status="active",
+        created_at="2026-11-12T00:00:00+00:00",
+    )
+    return (
+        lambda: store.put_conditional_policy(policy, tenant_id=tenant),
+        lambda: store.get_conditional_policy(object_id, tenant_id=tenant),
+        lambda found: found.name,
+    )
+
+
+@pytest.mark.parametrize("case", [_source_case, _exception_case, _jit_grant_case, _conditional_policy_case])
+def test_postgres_global_id_upserts_reject_cross_tenant_takeover(case):
+    """A second tenant reusing a global object ID gets a clean refusal, never a write.
+
+    Since PostgreSQL 16.16 (CVE-2026-120154) an ON CONFLICT DO UPDATE whose
+    conflicting row fails the UPDATE row-level policies raises before any
+    `WHERE t.tenant_id = EXCLUDED.tenant_id` qual runs, so a store that relied on
+    that qual to update zero rows surfaced a raw RLS error instead.
+    """
+    from agent_bom.api.postgres_common import reset_current_tenant, set_current_tenant
+
+    suffix = uuid4().hex
+    object_id = f"takeover-{suffix}"
+    tenant_a, tenant_b = f"owner-a-{suffix}", f"owner-b-{suffix}"
+
+    def _as(tenant: str, action):
+        token = set_current_tenant(tenant)
+        try:
+            return action()
+        finally:
+            reset_current_tenant(token)
+
+    put_a, get_a, label = _as(tenant_a, lambda: case(object_id, tenant_a))
+    put_b, get_b, _label = _as(tenant_b, lambda: case(object_id, tenant_b))
+
+    _as(tenant_a, put_a)
+    _as(tenant_a, put_a)  # the owner's own rewrite still lands
+
+    def _attempt_takeover():
+        with pytest.raises(ValueError, match="(different|another) tenant"):
+            put_b()
+        return get_b()
+
+    assert _as(tenant_b, _attempt_takeover) is None
+    stored = _as(tenant_a, get_a)
+    assert stored is not None and stored.tenant_id == tenant_a
+    assert tenant_a in label(stored)

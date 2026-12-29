@@ -46,6 +46,7 @@ CORE_FLAGS: frozenset[str] = frozenset(
         "--enforce",
         "--preset",
         "--fail-on-severity",
+        "--exclude-dev",
         "--exit-zero",
         "--warn-on",
         "--fail-on-kev",
@@ -61,6 +62,9 @@ CORE_FLAGS: frozenset[str] = frozenset(
         "--page",
         "--snyk",
         "--quiet",
+        "--quick",
+        "--full-analysis",
+        "--log-json",
         "--agent-mode",
         # The scan → control-plane handoff. Hiding it stranded the whole lane.
         "--push-url",
@@ -191,6 +195,10 @@ class TieredCommand(click.Command):
                 vendor.append(record)
             else:
                 more.append(record)
+
+        if not show_all and (more or vendor):
+            formatter.write_paragraph()
+            formatter.write_text("All options: `agent-bom scan --help-all` (advanced flags and integrations).")
 
         if core:
             with formatter.section("Core options"):

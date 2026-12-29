@@ -4,7 +4,7 @@
 issues one frontier query per node it dequeues. That query asked for
 ``source_id IN (...) OR target_id IN (...)`` in a single disjunction, which
 SQLite cannot drive from either single-column index: the plan collapses to
-``SEARCH graph_edges USING INDEX idx_ge_tenant_scan (tenant_id=? AND scan_id=?)``
+``SEARCH graph_edges USING INDEX idx_ge_tenant_scan (tenant_id=? AND scan_id=?)`` (an index since dropped)
 — a scan of every edge in the snapshot, repeated once per visited node. The
 work is therefore O(visited x snapshot_edges): the *unreachable* remainder of
 the estate is re-read for every hop of a path that never touches it.
@@ -47,6 +47,10 @@ from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
 
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
+
 _PROGRESS_OPS = 1_000
 
 # SHA-256 of the 32-case attack-path answer matrix. Originally captured from
@@ -54,7 +58,11 @@ _PROGRESS_OPS = 1_000
 # rowid changed which of several equal-length routes is reported. Reachability,
 # path counts and path validity were unchanged and are asserted directly. See
 # TestFrontierQueryIsAnswerIdentical.test_reference_matches_pre_fix_release.
+# It covers the answer only: ``impact_of``'s ``affected_nodes_detail`` (a
+# presentation list derived from ``affected_nodes``) is pinned separately.
 ANSWER_GOLDEN_DIGEST = "6826d89b4c2ac7f86055a66185f4d18eed563b0aebfb1a22c28b4477e1a932c8"
+# SHA-256 of the same matrix with each impact case's ``affected_nodes_detail``.
+FULL_PAYLOAD_GOLDEN_DIGEST = "44106b6b15d9c34298c1c55d259c60b8348e47a4a2a426c71ed0dcba575a73f2"
 
 _DYNAMIC = (RelationshipType.INVOKED, RelationshipType.ACCESSED, RelationshipType.DELEGATED_TO)
 _STATIC = (RelationshipType.USES, RelationshipType.DEPENDS_ON, RelationshipType.CAN_ACCESS)
@@ -234,12 +242,13 @@ def _legacy_frontier_rows(
     to the optimised query is compared against the historical contract and not
     against itself.
 
-    ``INDEXED BY idx_ge_tenant_scan`` pins the plan the pre-fix query actually
-    ran under. It is not decoration: the disjunction never named an index, so
-    its row order was whatever the planner chose, and merely *adding* the
-    endpoint indexes moves the pre-fix query onto ``idx_ge_tenant_scan_target``
-    and reorders its rows. Forcing the historical index reproduces the
-    historical answer, which is what this reference exists to be. That the
+    The pre-fix query ran on the (tenant_id, scan_id) index, which returns one
+    snapshot's rows in rowid order; ``NOT INDEXED ... ORDER BY rowid`` pins that
+    order now that no index carries only that prefix. It is not decoration: the
+    disjunction never named an index, so its row order was whatever the planner
+    chose, and merely *adding* the endpoint indexes moves the pre-fix query onto
+    one of them and reorders its rows. Forcing the historical order reproduces
+    the historical answer, which is what this reference exists to be. That the
     reference needs pinning at all is the point: order used to be an accident of
     the planner, and ``ORDER BY rowid`` in the shipped query now makes it a
     contract. ``test_reference_matches_pre_fix_release`` cross-checks this
@@ -270,7 +279,7 @@ def _legacy_frontier_rows(
         where.append(f"relationship IN ({','.join('?' for _ in _DYNAMIC_RELATIONSHIP_VALUES)})")
         params.extend(sorted(_DYNAMIC_RELATIONSHIP_VALUES))
     return conn.execute(
-        f"SELECT * FROM graph_edges INDEXED BY idx_ge_tenant_scan WHERE {' AND '.join(where)}",  # nosec B608 - test-local reference query
+        f"SELECT * FROM graph_edges NOT INDEXED WHERE {' AND '.join(where)} ORDER BY rowid",  # nosec B608 - test-local reference query
         params,
     ).fetchall()
 
@@ -483,7 +492,16 @@ class TestFrontierQueryIsAnswerIdentical:
             cases[f"impact|{tenant}"] = tangled_store.impact_of(tenant_id=tenant, scan_id="main", node_id="v5", max_depth=4)
 
         assert len(cases) == 32
-        payload = json.dumps(cases, indent=0, sort_keys=True).encode()
+        full_payload = json.dumps(cases, indent=0, sort_keys=True).encode()
+        assert hashlib.sha256(full_payload).hexdigest() == FULL_PAYLOAD_GOLDEN_DIGEST, (
+            "attack-path or impact output diverged from the pinned payload; the answer digest below says which"
+        )
+        details: dict[str, list[dict[str, Any]]] = {}
+        answer = json.loads(full_payload)
+        for tenant in ("default", "tenant-b"):
+            impact = answer[f"impact|{tenant}"]
+            details[tenant] = impact.pop("affected_nodes_detail")
+        payload = json.dumps(answer, indent=0, sort_keys=True).encode()
         assert hashlib.sha256(payload).hexdigest() == ANSWER_GOLDEN_DIGEST, (
             "attack-path output diverged from the pinned answer. Before re-blessing, check the "
             "invariants below: if they still hold, only the representative route changed; if they "
@@ -498,6 +516,11 @@ class TestFrontierQueryIsAnswerIdentical:
         for edge in _tangled_graph(scan_id="main", tenant_id="default", nodes=120, edges=600, seed=11).edges:
             real_edges.add((edge.source, edge.target))
             real_edges.add((edge.target, edge.source))
+        for tenant, detail in details.items():
+            impact = cases[f"impact|{tenant}"]
+            assert [item["id"] for item in sorted(detail, key=lambda item: item["id"])] == impact["affected_nodes"]
+            assert all(1 <= item["depth"] <= impact["max_depth_reached"] for item in detail)
+            assert [item["depth"] for item in detail] == sorted(item["depth"] for item in detail), "nearest first"
         walked = cases["default|v0|10"]["paths"]
         assert len(walked) == 118
         assert cases["default|v0|10"]["reachable"] == sorted({node for path in walked for node in path[1:]})

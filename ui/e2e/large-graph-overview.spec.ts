@@ -1,7 +1,54 @@
-import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
+import { test } from "./helpers/playwright-test";
+import { withSemanticLayer } from "./helpers/graph-rollup-mocks";
 
 const scanId = "scan-large-overview";
 const createdAt = "2026-05-08T16:00:00Z";
+
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [1440, 390]) {
+    test(`shared scope counts stay readable in ${theme} at ${width}px`, async ({ page }, testInfo) => {
+      await routeLargeGraphPage(page);
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+      await page.route("**/v1/graph/rollup?**", route => route.fulfill({ json: {
+        scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+        top_level: ["one", "two"].map(name => ({
+          id: `account:${name}`, label: `Scope ${name}`, entity_type: "account", severity: "high",
+          is_container: true, has_children: true, direct_child_count: 1,
+          aggregate: { descendant_count: 1, by_type: { package: 1 }, severity_counts: { high: 1 },
+            worst_severity: "high", worst_severity_rank: 3, internet_exposed: false,
+            toxic_combo: false, exposed_count: 0, toxic_count: 0 },
+        })),
+        edges: [], summary: { total_nodes: 3, total_edges: 2, top_level_count: 2, container_count: 2 },
+        aggregate_count_metadata: { basis: "returned_entry_descendants", definition: "Descendants of returned scopes.",
+          distinct_descendants: 1, descendant_memberships: 2, shared_descendants: 1, extra_memberships: 1,
+          additive: false, source_truncated: false, reason: "" },
+        completeness: { status: "complete", complete: true, truncated: false, returned: 2, total: 2 },
+      } }));
+      await page.goto(`/graph?scan=${scanId}&rollup=1`);
+      const notice = page.getByText(/This level: 1 unique descendant · 2 scope memberships/);
+      await expect(notice).not.toBeVisible();
+      await page.getByText("Inventory count details", { exact: true }).click();
+      await expect(notice).toBeVisible();
+      const controls = page.getByTestId("graph-view-controls");
+      await controls.getByRole("button", { name: "View & layers" }).click();
+      await expect(controls.getByLabel("Active graph filters")).toContainText("Estate summary");
+      await controls.getByRole("button", { name: "View & layers" }).click();
+      expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await notice.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: testInfo.outputPath(`shared-scopes-${theme}-${width}.png`) });
+      await controls.getByRole("button", { name: "View & layers" }).click();
+      await controls.getByRole("button", { name: "Hide all layers" }).click();
+      await expect(notice).not.toBeVisible();
+      await expect(controls.getByLabel("Active graph filters")).toContainText("0/");
+      await controls.getByRole("button", { name: "Reset view" }).click();
+      await expect(notice).not.toBeVisible();
+      await page.getByText("Inventory count details", { exact: true }).click();
+      await expect(notice).toBeVisible();
+    });
+  }
+}
 
 type GraphNode = {
   id: string;
@@ -38,7 +85,7 @@ type GraphEdge = {
 
 function node(id: string, entityType: string, label: string, severity = "none", riskScore = 0): GraphNode {
   const severityRank: Record<string, number> = { none: 0, low: 1, medium: 2, high: 3, critical: 4 };
-  return {
+  return withSemanticLayer({
     id,
     entity_type: entityType,
     label,
@@ -55,7 +102,7 @@ function node(id: string, entityType: string, label: string, severity = "none", 
     compliance_tags: [],
     data_sources: ["e2e"],
     dimensions: {},
-  };
+  });
 }
 
 function edge(source: string, target: string, relationship: string, weight = 1): GraphEdge {
@@ -121,8 +168,13 @@ function buildLargeGraph() {
   };
 }
 
-async function routeLargeGraphPage(page: Page) {
+async function routeLargeGraphPage(page: Page, environmentFixture = false) {
+  await page.route("**/v1/**", route => route.fulfill({ status: 404, json: { detail: "Outside graph fixture" } }));
   const graph = buildLargeGraph();
+  if (environmentFixture) graph.nodes.forEach((item, index) => {
+    item.dimensions = { cloud_provider: "aws", environment: index % 3 ? "production" : "development" };
+    item.attributes = { ...item.attributes, account_scope: index % 2 ? "payments" : "analytics", region: "us-east-1" };
+  });
   const root = graph.nodes.find((entry) => entry.id === "pkg:42") ?? graph.nodes[0];
   const focusedNodes = graph.nodes.filter((entry) => ["agent:large", "pkg:41", "pkg:42", "pkg:43"].includes(entry.id));
   const focusedEdges = graph.edges.filter((entry) =>
@@ -169,6 +221,12 @@ async function routeLargeGraphPage(page: Page) {
       }),
     });
   });
+  // Graph-only fixtures expose their recorded snapshot through inventory too.
+  // Live scan-backed current-estate reconciliation is covered separately.
+  await page.route("**/v1/inventory/summary**", route => route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", total_assets: graph.nodes.length,
+    evidence_scope: "historical_snapshot", snapshot_generation: "a".repeat(32),
+  } }));
   await page.route("**/v1/graph/snapshots?**", async (route) => {
     await route.fulfill({
       contentType: "application/json",
@@ -200,7 +258,7 @@ async function routeLargeGraphPage(page: Page) {
     });
   });
   await page.route("**/v1/graph/attack-paths?**", async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify(graph) });
+    await route.fulfill({ json: { ...graph, nodes: [], edges: [], attack_paths: [], pagination: { total: 0, offset: 0, limit: 75, has_more: false } } });
   });
   await page.route("**/v1/graph/scenarios", async (route) => {
     await route.fulfill({
@@ -232,6 +290,7 @@ async function routeLargeGraphPage(page: Page) {
       contentType: "application/json",
       body: JSON.stringify({
         scan_id: scanId,
+        snapshot_generation: "a".repeat(32),
         tenant_id: "default",
         created_at: createdAt,
         nodes: focusedNodes,
@@ -252,7 +311,7 @@ async function routeLargeGraphPage(page: Page) {
         roots: ["pkg:42"],
         direction: "both",
         max_depth: 4,
-        max_nodes: 800,
+        max_nodes: 40,
         max_edges: 8000,
         timeout_ms: 2500,
         budget: {},
@@ -340,8 +399,8 @@ test("broad graph defaults to the WebGL overview above threshold", async ({ page
   // hand-rolled 2D canvas is retired.
   const sigma = page.getByTestId("sigma-graph-overview");
   await expect(sigma).toBeVisible({ timeout: 30_000 });
-  await expect(sigma.getByText("WebGL graph overview", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Draw budget:/)).toBeVisible();
+  await expect(sigma.getByText("Estate map", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Displayed:/)).toBeVisible();
   await expectSigmaCanvases(page);
   expect(failedGraphResponses).toEqual([]);
   await captureRenderedRegion(
@@ -413,7 +472,7 @@ test("webgl overview exposes its nodes and edges as text", async ({ page }) => {
   const rows = equivalent.locator("tbody tr");
   expect(await rows.count()).toBeGreaterThan(10);
   await expect(equivalent).toContainText(/Listing \d+ of [\d,]+ drawn nodes/);
-  await expect(equivalent).toContainText(/Listing \d+ of [\d,]+ drawn relationships/);
+  await expect(equivalent).toContainText(/Listing \d+ of [\d,]+ available relationships/);
 });
 
 test("retired renderer=webgl opt-in still lands on the WebGL overview", async ({ page }, testInfo: TestInfo) => {
@@ -429,8 +488,796 @@ test("retired renderer=webgl opt-in still lands on the WebGL overview", async ({
   const sigma = page.getByTestId("sigma-graph-overview");
   await expect(sigma).toBeVisible({ timeout: 30_000 });
   // Exact: the surface's screen-reader text equivalent names the renderer too.
-  await expect(sigma.getByText("WebGL graph overview", { exact: true })).toBeVisible();
-  await expect(sigma.getByText(/Sigma\.js renderer for broad estate scans/)).toBeVisible();
+  await expect(sigma.getByText("Estate map", { exact: true })).toBeVisible();
+  await expect(sigma.getByText(/Select an asset to reveal its connections/)).toBeVisible();
   await expectSigmaCanvases(page);
   await captureRenderedRegion(page, sigma, testInfo.outputPath("sigma-webgl-overview.png"));
+});
+
+
+test("identity investigation links preserve the selected root during client navigation", async ({ page }) => {
+  // App Router can render the destination before its history update commits.
+  // Make that ordering deterministic instead of relying on machine speed.
+  await page.addInitScript(() => {
+    const push = history.pushState.bind(history);
+    history.pushState = (data, unused, url) => {
+      if (String(url).startsWith("/security-graph")) {
+        setTimeout(() => push(data, unused, url), 500);
+      } else push(data, unused, url);
+    };
+  });
+  await page.route("**/v1/**", (route) => route.fulfill({ status: 404, json: { detail: "Unavailable in fixture" } }));
+  await routeLargeGraphPage(page);
+  await page.route("**/v1/graph/nhi/governance", (route) => route.fulfill({ json: {
+    scan_id: scanId, counts: { over_granted: 1 },
+    identities: [{ node_id: "pkg:42", name: "Investigated identity", risk_score: 86 }],
+  } }));
+  await page.goto("/identity");
+  await page.getByRole("tab", { name: "Discovered identity risk" }).click();
+  const query = page.waitForRequest((request) => request.url().endsWith("/v1/graph/query") && request.method() === "POST");
+  await page.getByRole("link", { name: /Investigated identity.*86/ }).click();
+  expect((await query).postDataJSON()).toMatchObject({ scan_id: scanId, roots: ["pkg:42"], max_depth: 1, max_nodes: 4, max_edges: 96 });
+  await page.locator("summary[title=\"Search graph\"]").click();
+  await expect(page.getByRole("textbox", { name: "Search nodes, tags, severities, or attributes" })).toHaveValue("Investigated identity");
+  await expect(page).toHaveURL(/root=pkg%3A42/);
+  await expect(page.getByTestId("sigma-graph-overview")).toBeHidden();
+});
+
+
+test("root investigations expose depth and direction controls with bounded requests", async ({ page }) => {
+  await page.route("**/v1/**", (route) => route.fulfill({ status: 404, json: { detail: "Fixture unavailable" } }));
+  await routeLargeGraphPage(page);
+  const initial = page.waitForRequest((request) => request.url().endsWith("/v1/graph/query"));
+  await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+  expect((await initial).postDataJSON()).toMatchObject({ roots: ["pkg:42"], max_depth: 1, max_nodes: 4 });
+  await page.getByRole("button", { name: "View & layers", exact: true }).click();
+  await page.getByRole("button", { name: /^Traversal/ }).click();
+  await expect(page.getByRole("combobox", { name: "Graph traversal depth" })).toHaveValue("1");
+  await expect(page.getByTestId("graph-headline-metrics")).toHaveCount(0);
+  await expect(page.getByText("Analysis status unavailable", { exact: true })).toHaveCount(0);
+  const deeper = page.waitForRequest((request) => request.url().endsWith("/v1/graph/query") && request.postDataJSON().max_depth === 2);
+  await page.getByRole("combobox", { name: "Graph traversal depth" }).selectOption("2");
+  expect((await deeper).postDataJSON()).toMatchObject({ roots: ["pkg:42"], scan_id: scanId, max_nodes: 4, max_edges: 96 });
+  const reverse = page.waitForRequest((request) => request.url().endsWith("/v1/graph/query") && request.postDataJSON().direction === "reverse");
+  await page.getByRole("combobox", { name: "Traversal direction" }).selectOption("reverse");
+  const reverseRequest = await reverse;
+  expect(reverseRequest.postDataJSON()).toMatchObject({ roots: ["pkg:42"], max_depth: 2 });
+  const reverseResponse = await reverseRequest.response();
+  expect(reverseResponse?.ok()).toBe(true);
+  await reverseResponse!.finished();
+  await expect(page.getByText("Loading related assets · current view retained", { exact: true })).toBeHidden();
+  await page.getByRole("button", { name: "View & layers", exact: true }).click();
+  await expect(page.getByTestId("graph-view-sheet")).toBeHidden();
+  const canvas = page.locator(".react-flow");
+  const documentTop = () => canvas.evaluate(element => element.getBoundingClientRect().top + window.scrollY);
+  const top = await documentTop();
+  await page.getByTitle("Graph options", { exact: true }).click();
+  await page.locator(".graph-legend-dock-summary:visible").click();
+  await expect(page.locator(".graph-legend-dock-content:visible").getByText(/Arrows show recorded direction/)).toBeVisible();
+  // Graph options and its legend open over the canvas, so the canvas never jumps.
+  expect(await documentTop()).toBe(top);
+  await page.locator(".graph-legend-dock-summary:visible").click();
+  expect(await documentTop()).toBe(top);
+  await expect(page).toHaveURL(/root=pkg%3A42/);
+  await expect(page.getByTestId("graph-entity-drawer").getByText("pkg:42", { exact: true })).toBeVisible();
+});
+
+for (const width of [1100, 1440]) {
+  test(`focused graph remains visible beside resized details at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await routeLargeGraphPage(page);
+    await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+    const drawer = page.getByTestId("graph-entity-drawer");
+    const canvas = page.locator(".react-flow");
+    const selected = canvas.locator('[data-id="pkg:42"]');
+    await expect(selected).toBeVisible();
+    const visibleBesideDetails = async () => {
+      const nodeBounds = await selected.boundingBox();
+      const canvasBounds = await canvas.boundingBox();
+      const drawerBounds = await drawer.boundingBox();
+      return Boolean(nodeBounds && canvasBounds && drawerBounds &&
+        canvasBounds.x + canvasBounds.width <= drawerBounds.x + 1 &&
+        nodeBounds.x >= canvasBounds.x &&
+        nodeBounds.x + nodeBounds.width <= drawerBounds.x + 1);
+    };
+    await expect.poll(visibleBesideDetails).toBe(true);
+    await drawer.getByRole("separator", { name: "Resize drawer" }).press("ArrowLeft");
+    await page.getByRole("button", { name: "Fit all", exact: true }).click();
+    await expect.poll(visibleBesideDetails).toBe(true);
+    await page.getByRole("button", { name: "Switch to light theme" }).click();
+    await expect.poll(visibleBesideDetails).toBe(true);
+  });
+}
+
+test("scope summary does not inherit the unrelated node-page warning", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  await page.route("**/v1/graph/rollup?**", (route) => route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+    top_level: [{ id: "org:estate", label: "Complete estate scope", entity_type: "org", severity: "high",
+      is_container: true, has_children: true, direct_child_count: 620,
+      aggregate: { descendant_count: 1240, by_type: { package: 620, vulnerability: 620 },
+        severity_counts: { high: 1240 }, worst_severity: "high", worst_severity_rank: 3,
+        internet_exposed: false, toxic_combo: false, exposed_count: 0, toxic_count: 0 } }],
+    edges: [], summary: { total_nodes: 1241, total_edges: 1860, top_level_count: 1, container_count: 1 },
+    completeness: { status: "complete", returned: 1, total: 1, truncated: false, reasons: [] },
+  } }));
+  await page.goto("/security-graph?lens=estate");
+  await expect(page.getByRole("group", { name: "Complete estate scope, org", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "All scopes", exact: true })).toHaveCount(1);
+  await page.getByRole("button", { name: "All scopes", exact: true }).click();
+  await expect(page.getByRole("group", { name: "Complete estate scope, org", exact: true })).toBeVisible();
+  await expect(page.getByText(/This node view includes only part/)).toHaveCount(0);
+  await expect(page.getByText("node_page_limit", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".react-flow__node")).toHaveCount(1);
+});
+
+
+const rollupAggregate = (count: number) => ({
+  descendant_count: count, by_type: { environment: count }, severity_counts: { high: count },
+  worst_severity: "high", worst_severity_rank: 3, internet_exposed: false, toxic_combo: false, exposed_count: 0, toxic_count: 0,
+});
+
+test("a lone organization opens to its ranked accounts as the first view", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  const requested: string[] = [];
+  await page.route("**/v1/graph/rollup?**", (route) => {
+    const node = new URL(route.request().url()).searchParams.get("node");
+    requested.push(node ?? "");
+    if (!node) {
+      return route.fulfill({ json: {
+        scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+        top_level: [{ id: "org:northstar", label: "Northstar org", entity_type: "org", severity: "high",
+          is_container: true, has_children: true, direct_child_count: 30, aggregate: rollupAggregate(90) }],
+        edges: [], summary: { total_nodes: 6000, total_edges: 20000, top_level_count: 1, container_count: 1 },
+        completeness: { status: "complete", returned: 1, total: 1, truncated: false, reasons: [] },
+      } });
+    }
+    const children = Array.from({ length: 30 }, (_, index) => ({
+      id: `account:${index}`, label: `account-${index}`, entity_type: "account", severity: "high",
+      is_container: true, has_children: true, direct_child_count: 3, aggregate: rollupAggregate(3),
+    }));
+    return route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "drilldown", filters: {},
+      node: { id: node, label: "Northstar org", entity_type: "org" }, children, edges: [],
+      pagination: { offset: 0, limit: 200, returned: 30, total: 30, has_more: false, next_offset: null },
+      summary: { total_nodes: 6000, total_edges: 20000 },
+      completeness: { status: "complete", returned: 30, total: 30, truncated: false, reasons: [] },
+    } });
+  });
+  // The grouped map's first frame shows organization and account groups, so the roll-up keeps the landing.
+  const scopeGroup = (key: string, count: number) => ({ id: `@group:${key}`, cluster_key: key, label: key, tier: 0, tier_label: "Scope",
+    member_count: count, worst_severity: "high", severity_counts: {}, on_attack_path_count: 0, risky: true, entity_types: {}, folded: false });
+  await page.route("**/v1/graph/cluster-map?**", route => route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", mode: "cluster_map", tiers: [], nodes: [], edges: [], focus: null,
+    clusters: [scopeGroup("type:org", 1), scopeGroup("type:account", 30)], filters: { risky_only: false, member_limit: 8 },
+  } }));
+  await page.goto(`/graph?scan=${scanId}`);
+  const summary = page.getByTestId("graph-rollup-decision-surface");
+  await expect(summary).toBeVisible({ timeout: 30_000 });
+  await expect(summary).toContainText("account-0");
+  await expect(page.getByTestId("sigma-graph-overview")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Northstar org", exact: true }).first()).toBeVisible();
+  // Ranked accounts lead; the grouped map does not take the landing from them.
+  await expect(page.getByTestId("graph-cluster-map")).toHaveCount(0);
+  expect(requested.slice(0, 2)).toEqual(["", "org:northstar"]);
+});
+
+test("a large flat estate with no scope to rank lands on the grouped map without waiting on the roll-up", async ({ page }) => {
+  // Record whether the scope-navigation loading state ever renders, not only whether it is gone at the end.
+  await page.addInitScript(() => {
+    const seen = () => { if (document.body?.innerText.includes("Loading scope navigation")) (window as unknown as { __scopeLoadingSeen?: boolean }).__scopeLoadingSeen = true; };
+    new MutationObserver(seen).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  await routeLargeGraphPage(page);
+  const clusterReads: string[] = [];
+  let rollupAnswered = false;
+  await page.route("**/v1/graph/rollup?**", async route => {
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    rollupAnswered = true;
+    await route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+    top_level: [{ id: "pkg:42", label: "pyyaml@5.3", entity_type: "package", severity: "high",
+      is_container: false, has_children: false, direct_child_count: 0, aggregate: rollupAggregate(0) }],
+    edges: [], summary: { total_nodes: 1241, total_edges: 1860, top_level_count: 1, container_count: 0 },
+    completeness: { status: "complete", returned: 1, total: 1, truncated: false, reasons: [] },
+  } }).catch(() => undefined);
+  });
+  await page.route("**/v1/graph/cluster-map?**", route => {
+    clusterReads.push(route.request().url());
+    const group = (key: string, tier: number, count: number) => ({ id: `@group:${key}`, kind: "cluster", cluster_key: key, label: key, tier,
+      member_count: count, worst_severity: "high", risky: true, expanded: false, on_attack_path_count: 0 });
+    return route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", mode: "cluster_map", tiers: [], clusters: [], filters: { risky_only: false, member_limit: 50 },
+      nodes: [group("type:agent", 1, 41), group("package:pypi", 3, 1200)],
+      edges: [{ id: "a->p", source: "@group:type:agent", target: "@group:package:pypi", count: 1860, risky: true, on_attack_path: false,
+        relationships: [{ relationship: "depends_on", count: 1860 }] }],
+      focus: null,
+      summary: { total_nodes: 1241, total_edges: 1860, cluster_count: 2, listed_cluster_count: 2, visible_cluster_count: 2, folded_cluster_count: 0,
+        filtered_node_count: 0, filtered_edge_count: 0, internal_edge_count: 0, drawn_bundle_count: 1, hidden_bundle_count: 0,
+        hidden_bundle_edge_count: 0, element_count: 3, element_budget: 60, dangling_edge_count: 0 },
+      cost: { edges_scanned: 0, bundles_considered: 1 },
+    } });
+  });
+  await page.goto(`/graph?scan=${scanId}`);
+  await expect(page.getByTestId("graph-cluster-map")).toBeVisible({ timeout: 30_000 });
+  // The grouped map is up while the roll-up read is still outstanding.
+  expect(rollupAnswered).toBe(false);
+  expect(clusterReads.length).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as unknown as { __scopeLoadingSeen?: boolean }).__scopeLoadingSeen ?? false)).toBe(false);
+  await expect(page.getByTestId("graph-rollup-decision-surface")).toHaveCount(0);
+  await expect(page.getByTestId("cluster-map-canvas").locator(".react-flow__node")).toHaveCount(2);
+});
+
+for (const theme of ["light", "dark"] as const) test(`scope rows and breadcrumbs carry the recorded provider ${theme}`, async ({ page }, testInfo) => {
+  await page.addInitScript(t => localStorage.setItem("agent-bom-theme", t), theme);
+  await routeLargeGraphPage(page);
+  await page.route("**/v1/graph/rollup?**", (route) => {
+    const node = new URL(route.request().url()).searchParams.get("node");
+    if (!node) return route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+      top_level: [{ id: "org:northstar", label: "Northstar org", entity_type: "org", severity: "high",
+        is_container: true, has_children: true, direct_child_count: 30, aggregate: rollupAggregate(90) }],
+      edges: [], summary: { total_nodes: 6000, total_edges: 20000, top_level_count: 1, container_count: 1 },
+      completeness: { status: "complete", returned: 1, total: 1, truncated: false, reasons: [] },
+    } });
+    const scoped = node.startsWith("account:") || node.startsWith("env:");
+    const inherited = node.startsWith("env:");
+    const childType = inherited ? "container" : scoped ? "environment" : "account";
+    const childPrefix = inherited ? "container" : scoped ? "env" : "account";
+    const children = Array.from({ length: 30 }, (_, index) => ({
+      id: `${childPrefix}:${index}`, label: `${childPrefix}-${index}`, entity_type: childType, severity: "high",
+      is_container: true, has_children: true, direct_child_count: 3, aggregate: rollupAggregate(3),
+      cloud_provider: scoped ? "gcp" : index % 2 ? "aws" : "gcp", cloud_provider_basis: scoped ? "inherited:contains" : "declared",
+    }));
+    return route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "drilldown", filters: {},
+      node: { id: node, label: scoped ? node.replace(":", "-") : "Northstar org", entity_type: inherited ? "environment" : scoped ? "account" : "org",
+        cloud_provider: scoped ? "gcp" : "", cloud_provider_basis: inherited ? "inherited:contains" : scoped ? "declared" : "" }, children, edges: [],
+      pagination: { offset: 0, limit: 200, returned: 30, total: 30, has_more: false, next_offset: null },
+      summary: { total_nodes: 6000, total_edges: 20000 },
+      completeness: { status: "complete", returned: 30, total: 30, truncated: false, reasons: [] },
+    } });
+  });
+  await page.goto(`/graph?scan=${scanId}`);
+  const summary = page.getByTestId("graph-rollup-decision-surface");
+  await expect(summary).toBeVisible({ timeout: 30_000 });
+  await expect(summary.getByTestId("graph-scope-eyebrow").first()).toContainText(/account · (Google Cloud|AWS)/);
+  await expect(summary.locator('[data-agent-source="gcp"]').first()).toBeVisible();
+  await expect(summary.locator('[data-agent-source="aws"]').first()).toBeVisible();
+  // An org with no recorded provider gets no mark: nothing is guessed from its name.
+  await expect(page.getByRole("navigation", { name: "Investigation scope" }).locator("[data-agent-source]")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath(`scope-provider-${theme}.png`), animations: "disabled" });
+  await summary.getByRole("button", { name: "Open scope", exact: true }).first().click();
+  const breadcrumbs = page.getByRole("navigation", { name: "Investigation scope" });
+  await expect(breadcrumbs.getByRole("img", { name: "Source: Google Cloud", exact: true })).toBeVisible();
+  await expect(summary.locator('[data-provider-basis="inherited"]').first()).toBeVisible();
+  await summary.getByRole("button", { name: "Open scope", exact: true }).first().click();
+  const inheritedCrumb = breadcrumbs.getByRole("img", { name: "Source: Google Cloud · inherited", exact: true });
+  await expect(inheritedCrumb).toBeVisible();
+  expect(await inheritedCrumb.evaluate(mark => getComputedStyle(mark).outlineStyle)).toBe("dashed");
+  await page.screenshot({ path: testInfo.outputPath(`scope-breadcrumb-provider-${theme}.png`), animations: "disabled" });
+});
+
+test("a failed scope summary never falls back to the raw estate map on its own", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  await page.route("**/v1/graph/rollup?**", (route) => route.fulfill({ status: 503, json: { detail: "Graph backend busy" } }));
+  await page.goto(`/graph?scan=${scanId}&rollup=1`);
+  await expect(page.getByText("Scope navigation did not load")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("sigma-graph-overview")).toHaveCount(0);
+  await page.getByRole("button", { name: "Open bounded map", exact: true }).click();
+  await expect(page.getByTestId("sigma-graph-overview")).toBeVisible({ timeout: 30_000 });
+});
+
+test("blast radius distinguishes related nodes from assets and keeps the type breakdown optional", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  const root = node("pkg:42", "package", "large-package-42", "high", 7.2);
+  await page.route("**/v1/graph/node/**", (route) => route.fulfill({ json: {
+    node: root, edges_in: [], edges_out: [], neighbors: [], sources: [],
+    impact: { affected_count: 3, affected_by_type: { package: 1, agent: 1, vulnerability: 1 }, max_depth_reached: 2 },
+  } }));
+  await page.route("**/v1/graph/impact?**", (route) => route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", snapshot_generation: "a".repeat(32),
+    completeness: { complete: true, truncated: false, returned: 3, total: 3 },
+    node_id: root.id, affected_count: 3, affected_nodes: ["pkg:41", "agent:large", "cve:41"],
+    affected_by_type: { package: 1, agent: 1, vulnerability: 1 }, max_depth_reached: 2,
+  } }));
+  await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+  await page.getByRole("button", { name: "Show blast radius", exact: true }).click();
+  await expect(page.getByText("3 upstream related nodes connected to large-package-42", { exact: true })).toBeVisible();
+  const breakdown = page.locator("details").filter({ has: page.locator("summary", { hasText: "Related nodes by type (3)" }) });
+  await expect(breakdown).not.toHaveAttribute("open", "");
+  await breakdown.locator("summary").click();
+  await expect(breakdown.getByText("Vulnerability: 1", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Graph relationships do not establish compromise/)).toBeVisible();
+});
+
+test("partial investigations expand only after an explicit request", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  await page.route("**/v1/graph/query", route => {
+    const limit = route.request().postDataJSON().max_nodes;
+    const nodes = Array.from({ length: limit }, (_, i) => node(`pkg:${42 + i}`, "package", `package-${42 + i}`, "none", 0));
+    return route.fulfill({ json: { scan_id: scanId, nodes, edges: nodes.slice(1).map(n => edge("pkg:42", n.id, "depends_on")), attack_paths: [], roots: ["pkg:42"], truncated: true, direction: "both", stats: {} } });
+  });
+  await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+  await expect(page.locator(".react-flow__node")).toHaveCount(4);
+  const next = page.waitForRequest(req => req.url().endsWith("/v1/graph/query") && req.postDataJSON().max_nodes === 8);
+  await page.getByRole("button", { name: "Show more connections", exact: true }).click();
+  await next;
+  // Three packages are named immediately; expand the four remaining siblings.
+  await page.getByRole("button", { name: "Expand 4 members", exact: true }).click();
+  await expect(page.getByTestId("graph-viewport-scope")).toContainText("8 nodes");
+  // Fit all frames every loaded connection, newly measured off-screen nodes included, as far as the
+  // legible zoom allows; whatever it cannot show readably is counted in view, never shrunk out of reach.
+  await page.getByRole("button", { name: "Fit all", exact: true }).click();
+  await expect(page.locator(".react-flow__node")).toHaveCount(8);
+  await expect.poll(() => page.locator(".react-flow").evaluate(canvas => {
+    const frame = canvas.getBoundingClientRect();
+    const zoom = new DOMMatrixReadOnly(getComputedStyle(canvas.querySelector(".react-flow__viewport")!).transform).a;
+    const inside = [...canvas.querySelectorAll(".react-flow__node")].filter(node => {
+      const box = node.getBoundingClientRect();
+      return box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom;
+    }).length;
+    const hint = document.querySelector("[data-testid=graph-in-view]")?.textContent ?? "";
+    return zoom >= 0.399 && (inside === 8 || hint.includes(`Showing ${inside} of 8 nodes`));
+  })).toBe(true);
+});
+
+test("slow blast radius retains the canvas and ends with a retryable timeout", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  const root = node("pkg:42", "package", "large-package-42", "high", 7.2);
+  await page.route("**/v1/graph/node/**", (route) => route.fulfill({ json: {
+    node: root, edges_in: [], edges_out: [], neighbors: [], sources: [],
+    impact: { affected_count: 0, affected_by_type: {}, max_depth_reached: 0 },
+  } }));
+  await page.route("**/v1/graph/impact?**", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 9500));
+    await route.abort().catch(() => {});
+  });
+  await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+  const canvas = page.locator(".react-flow");
+  await expect(canvas).toBeVisible();
+  await page.getByRole("button", { name: "Show blast radius", exact: true }).click();
+  await expect(page.getByText("Computing blast radius · current view retained", { exact: true })).toBeVisible();
+  await expect(canvas).toBeVisible();
+  await expect(page.getByText("Blast radius unavailable", { exact: true })).toBeVisible({ timeout: 12000 });
+  await expect(page.getByText(/Blast radius timed out/)).toBeVisible();
+  await expect(canvas).toBeVisible();
+  await expect(page.getByText("Computing blast radius", { exact: true })).toHaveCount(0);
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`summary package traversal preserves finding evidence in ${theme}`, async ({ page }, testInfo) => {
+    await routeLargeGraphPage(page);
+    await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    const root = node("pkg:42", "package", "pyyaml@5.3", "none", 0);
+    const finding = "vulnerability:CVE-2020-14343";
+    await page.route("**/v1/graph/rollup?**", (route) => route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+      top_level: [{ ...root, is_container: false, has_children: false, direct_child_count: 0,
+        aggregate: { descendant_count: 0, by_type: {}, severity_counts: {}, worst_severity: "none",
+          worst_severity_rank: 0, internet_exposed: false, toxic_combo: false, exposed_count: 0, toxic_count: 0 } }],
+      edges: [], summary: { total_nodes: 1241, total_edges: 1860, top_level_count: 1, container_count: 0 },
+      completeness: { status: "complete", returned: 1, total: 1, truncated: false, reasons: [] },
+    } }));
+    await page.route("**/v1/graph/node/**", (route) => route.fulfill({ json: {
+      node: root, edges_out: [edge(root.id, finding, "vulnerable_to")], edges_in: [edge(finding, root.id, "affects")],
+      neighbors: [finding], sources: ["scan"], impact: { affected_count: 0, affected_by_type: {}, max_depth_reached: 0 },
+    } }));
+    // A flat estate (no scope to rank) lands on the grouped map; scope navigation over it is an explicit `?rollup=1`.
+    await page.goto(`/graph?scan=${scanId}&rollup=1`);
+    await page.getByRole("button", { name: "All scopes", exact: true }).first().click();
+    await page.getByRole("button", { name: "Inspect pyyaml@5.3 (pkg:42)", exact: true }).click();
+    await expect(page.getByTestId("graph-drawer-panel-overview").getByText("Findings", { exact: true })).toBeVisible();
+    await expect(page.getByText("No known findings on this package node")).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath(`package-evidence-${theme}.png`) });
+  });
+
+  test(`package instance summary identifies the selected image in ${theme}`, async ({ page }, testInfo) => {
+    await routeLargeGraphPage(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.addInitScript((value) => localStorage.setItem("agent-bom-theme", value), theme);
+    await page.route("**/v1/graph/rollup?**", route => route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+      top_level: ["billing", "claims"].map((name, index) => ({ id: `pkg:${42 + index}`, label: "pyyaml@5.3", entity_type: "package", severity: "high",
+        context: { image: `${name}:1.0`, environment: "production", account: "northstar-001" },
+        is_container: false, has_children: false, direct_child_count: 0,
+        aggregate: { descendant_count: 0, by_type: {}, severity_counts: {}, worst_severity: "none", worst_severity_rank: 0,
+          internet_exposed: false, toxic_combo: false, exposed_count: 0, toxic_count: 0 } })),
+      edges: [], summary: { total_nodes: 2, total_edges: 0, top_level_count: 2, container_count: 0 },
+      completeness: { status: "complete", complete: true, truncated: false, returned: 2, total: 2 },
+    } }));
+    // A flat estate (no scope to rank) lands on the grouped map; scope navigation over it is an explicit `?rollup=1`.
+    await page.goto("/graph?rollup=1");
+    await page.getByRole("button", { name: "All scopes", exact: true }).first().click();
+    const summary = page.getByTestId("graph-rollup-decision-surface");
+    // Packages read under the image they were found in, one card per image.
+    await expect(summary.getByText("billing:1.0", { exact: true })).toBeVisible();
+    await expect(summary.getByText("claims:1.0", { exact: true })).toBeVisible();
+    await expect(summary.getByTestId("graph-rollup-image-level")).toContainText("2 packages grouped under 2 images");
+    await summary.getByRole("article").filter({ hasText: "billing:1.0" }).getByRole("button", { name: /Open scope/ }).click();
+    await expect(summary.getByRole("navigation", { name: "Image level" })).toContainText("billing:1.0");
+    await expect(summary.getByText(/image: billing:1.0/)).toBeVisible();
+    await summary.locator("summary", { hasText: "Details" }).first().click();
+    await expect(summary.getByText("pkg:42", { exact: true })).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath(`package-context-${theme}.png`) });
+    const request = page.waitForRequest(req => req.url().endsWith("/v1/graph/query") && req.postDataJSON().roots?.includes("pkg:42"));
+    await summary.getByRole("button", { name: "Inspect pyyaml@5.3 (pkg:42)", exact: true }).click();
+    expect((await request).postDataJSON()).toMatchObject({ roots: ["pkg:42"] });
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`leaf scope rows remain compact and inspectable on mobile ${theme}`, async ({ page }, testInfo) => {
+    await routeLargeGraphPage(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+    await page.route("**/v1/graph/rollup?**", route => route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+      top_level: Array.from({ length: 13 }, (_, i) => ({ id: `pkg:${i}`, label: `CVE-2026-${1000 + i}`, entity_type: "vulnerability", severity: "high",
+        is_container: false, has_children: false, direct_child_count: 0,
+        aggregate: { descendant_count: 0, by_type: {}, severity_counts: {}, worst_severity: "none", worst_severity_rank: 0,
+          internet_exposed: false, toxic_combo: false, exposed_count: 0, toxic_count: 0 } })),
+      edges: [], summary: { total_nodes: 13, total_edges: 0, top_level_count: 13, container_count: 0 },
+      completeness: { status: "complete", complete: true, truncated: false, returned: 13, total: 13 },
+    } }));
+    // A flat estate (no scope to rank) lands on the grouped map; scope navigation over it is an explicit `?rollup=1`.
+    await page.goto(`/graph?scan=${scanId}&rollup=1`);
+    await page.getByRole("button", { name: "All scopes", exact: true }).first().click();
+    const summary = page.getByTestId("graph-rollup-decision-surface");
+    await expect(summary.getByRole("article")).toHaveCount(12);
+    const row = summary.getByRole("article").first();
+    expect((await row.boundingBox())!.height).toBeLessThanOrEqual(140);
+    const grid = page.getByTestId("graph-rollup-card-grid");
+    expect((await grid.boundingBox())!.height).toBeLessThanOrEqual(844 * 0.6 + 1);
+    await summary.getByRole("button", { name: "Next scope page", exact: true }).click();
+    await expect(summary.getByRole("article")).toHaveCount(1);
+    await expect(summary.getByRole("button", { name: "Inspect CVE-2026-1012 (pkg:12)", exact: true })).toBeVisible();
+    await summary.locator("summary", { hasText: "Details" }).click();
+    await expect(summary.getByText("pkg:12", { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`compact-leaf-${theme}.png`), fullPage: true });
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [390, 1440]) {
+    test(`environment map focus and controls ${theme} ${width}`, async ({ page }, testInfo) => {
+      test.setTimeout(60_000);
+      await routeLargeGraphPage(page, true);
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+      await page.goto("/graph?vulnOnly=0&severity=&depth=3&pageSize=500&layers=agent,package&rollup=0");
+      const sigma = page.getByTestId("sigma-graph-overview");
+      await expect(sigma).toBeVisible();
+      await expectSigmaCanvases(page);
+      await sigma.getByText("Map controls", { exact: true }).click();
+      await sigma.getByLabel("Map grouping").selectOption("environment");
+      await expect(sigma.getByText(/Environment groups/)).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath(`environment-overview-${theme}-${width}.png`), fullPage: true });
+      await sigma.getByText(/Environment groups/).click();
+      await sigma.getByLabel("Find a group").fill("analytics");
+      await sigma.getByRole("button", { name: /aws \/ analytics \/ development · .* loaded/ }).click();
+      await expect(sigma.getByRole("button", { name: "Back to all groups" })).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath(`environment-drill-${theme}-${width}.png`), fullPage: true });
+      await sigma.getByRole("button", { name: "Back to all groups" }).click();
+      const canvas = sigma.getByTestId("sigma-graph-overview-canvas");
+      const bounds = (await canvas.boundingBox())!;
+      await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(bounds.x + bounds.width * 0.9, bounds.y + bounds.height * 0.8, { steps: 8 });
+      await page.mouse.up();
+      await sigma.getByLabel("Find a displayed asset").fill("agent:large");
+      await sigma.getByRole("button", { name: "Large Estate Agent · agent:large", exact: true }).click();
+      await expect(sigma.getByLabel("Focused graph asset")).toBeVisible();
+      await expect(sigma.getByRole("button", { name: "Clear focus" })).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath(`environment-map-${theme}-${width}.png`), fullPage: true });
+      if (width === 1440) {
+        await sigma.getByText("Explore connected assets", { exact: true }).click();
+        await sigma.getByRole("button", { name: "large-package-0 (package)", exact: true }).click();
+        await expect(sigma.getByLabel("Focused graph asset")).toContainText("large-package-0");
+        await page.screenshot({ path: testInfo.outputPath(`neighbor-focus-${theme}.png`), fullPage: true });
+      }
+      if (width === 390) await page.getByRole("complementary").getByRole("button", { name: "Close", exact: true }).click();
+      else await sigma.getByRole("button", { name: "Clear focus" }).click();
+      await expect(sigma.getByLabel("Focused graph asset")).toHaveCount(0);
+    });
+  }
+}
+
+test("estate map renders a recorded scan without fabricating environment metadata", async ({ page }, testInfo) => {
+  test.setTimeout(60_000);
+  await routeLargeGraphPage(page);
+  const { readFile } = await import("node:fs/promises");
+  const artifact = process.env.GRAPH_SCAN_ARTIFACT;
+  const fixture = buildLargeGraph();
+  fixture.nodes = [node("agent:dependencies", "agent", "Dependency fixture"), ...Array.from({ length: 701 }, (_, i) => node(`dependency:${i}`, "package", `dependency-${i}`))];
+  fixture.edges = fixture.nodes.slice(1).map(item => edge("agent:dependencies", item.id, "depends_on"));
+  fixture.stats = { ...fixture.stats, total_nodes: fixture.nodes.length, total_edges: fixture.edges.length, severity_counts: { high: 0 }, node_types: { agent: 1, package: 701, vulnerability: 0 }, relationship_types: { uses: 0, depends_on: 701, vulnerable_to: 0, related_to: 0 } };
+  const graph = artifact ? JSON.parse(await readFile(artifact, "utf8")) : fixture;
+  const response = { ...graph, pagination: { total: graph.nodes.length, offset: 0, limit: graph.nodes.length, has_more: false } };
+  await page.route("**/v1/graph?**", route => route.fulfill({ json: response }));
+  await page.route("**/v1/graph/attack-paths?**", route => route.fulfill({ json: { ...response, pagination: { total: graph.attack_paths.length, offset: 0, limit: 100, has_more: false } } }));
+  await page.route("**/v1/graph/snapshots?**", route => route.fulfill({ json: [{ scan_id: graph.scan_id, created_at: graph.created_at, node_count: graph.nodes.length, edge_count: graph.edges.length, risk_summary: graph.stats.severity_counts }] }));
+  const start = performance.now();
+  await page.goto(`/graph?scan=${encodeURIComponent(graph.scan_id)}&rollup=0&vulnOnly=0&severity=&layers=agent,server,package,framework,vulnerability,container,cloudResource,tool,credential`);
+  // A recorded inventory can have no observed findings. Explicitly request its
+  // topology instead of depending on the initial relevant-path filter.
+  const viewControls = page.getByTestId("graph-view-controls");
+  await viewControls.getByRole("button", { name: "View & layers" }).click();
+  await viewControls.getByRole("button", { name: "Expanded topology", exact: true }).click();
+  await viewControls.getByRole("button", { name: "View & layers" }).click();
+  // Real dependency scans collapse sibling packages initially; expand through the public control.
+  const collapsedPackages = page.getByRole("button", { name: /^Expand \d+ members$/ });
+  const sigma = page.getByTestId("sigma-graph-overview");
+  const fitAll = page.getByRole("button", { name: "Fit all", exact: true });
+  await expect.poll(async () => await sigma.isVisible() || await collapsedPackages.first().isVisible() || await fitAll.isVisible()).toBe(true);
+  if (!await sigma.isVisible()) {
+    if (!await collapsedPackages.first().isVisible()) await fitAll.click();
+    await expect(collapsedPackages.first()).toBeVisible();
+    await collapsedPackages.first().click();
+  }
+  await expect(sigma).toBeVisible();
+  await page.getByTestId("graph-options").locator(":scope > summary").click();
+  await expect(page.getByLabel("Relationship evidence breakdown")).toContainText("Loaded links · the map may show a subset");
+  await page.getByTestId("graph-options").locator(":scope > summary").click();
+  await expectSigmaCanvases(page);
+  const readyMs = performance.now() - start;
+  await sigma.getByText("Map controls", { exact: true }).click();
+  const groupingStart = performance.now();
+  await sigma.getByLabel("Map grouping").selectOption("environment");
+  await expect(sigma.getByText(/Environment groups/)).toBeVisible();
+  const groupingMs = performance.now() - groupingStart;
+  console.info(JSON.stringify({ evidence: artifact ? "local offline repository scan" : "synthetic CI fixture", nodes: graph.nodes.length, edges: graph.edges.length, readyMs, groupingMs }));
+  await sigma.getByText(/Environment groups/).click();
+  await expect(sigma.getByText(/Unknown fields stay unknown/)).toBeVisible();
+  const displayed = sigma.getByText(/^Displayed:/);
+  await expect(displayed).toContainText(`/${graph.nodes.length.toLocaleString()} nodes`);
+  await expect(displayed).toContainText(`/${graph.edges.length.toLocaleString()} available connections.`);
+  const counts = (await displayed.innerText()).match(/Displayed: ([\d,]+)\/[\d,]+ nodes ·\s*([\d,]+)\//)!;
+  expect(Number(counts[1]!.replaceAll(",", ""))).toBeLessThanOrEqual(100);
+  expect(Number(counts[1]!.replaceAll(",", ""))).toBeGreaterThan(0);
+  await expect(sigma.getByText("Partial overview", { exact: true })).toBeVisible();
+  await expectSigmaCanvases(page);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await page.screenshot({ path: testInfo.outputPath("recorded-scan-map.png"), fullPage: true });
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`node risk assessment disclosure in ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    await routeLargeGraphPage(page);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+    let assessed = false;
+    await page.route("**/v1/graph/node/**", route => route.fulfill({ json: {
+      node: { ...node("agent:large", "agent", "Large Estate Agent"), risk_score: 0,
+        risk_assessment: { status: assessed ? "assessed" : "not_assessed", basis: assessed ? "fixture" : null, scope: assessed ? "node" : null } },
+      edges_in: [], edges_out: [], neighbors: [], sources: [],
+      impact: { affected_count: 0, affected_by_type: {}, max_depth_reached: 0 },
+    } }));
+    for (const state of [false, true]) {
+      assessed = state;
+      await page.goto("/graph?rollup=0&vulnOnly=0&severity=&layers=agent,package");
+      const sigma = page.getByTestId("sigma-graph-overview");
+      await expect(sigma).toBeVisible();
+      await sigma.getByText("Map controls", { exact: true }).click();
+      await sigma.getByLabel("Find a displayed asset").fill("agent:large");
+      await sigma.getByRole("button", { name: "Large Estate Agent · agent:large", exact: true }).click();
+      const drawer = page.getByTestId("graph-entity-drawer");
+      await expect(drawer.getByText(assessed ? "0.0" : "Not assessed", { exact: true })).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath(`node-risk-${theme}-${assessed ? "assessed" : "unknown"}.png`), fullPage: true });
+    }
+  });
+}
+
+for (const storedAssets of [5_000, 25_000, 100_000]) {
+  test(`bounded map navigation for ${storedAssets} stored assets`, async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    await routeLargeGraphPage(page, true);
+    const graph = buildLargeGraph();
+    // Model the API's bounded page, with authoritative snapshot totals separate.
+    graph.nodes = graph.nodes.slice(0, 500);
+    const ids = new Set(graph.nodes.map(item => item.id));
+    graph.edges = graph.edges.filter(item => ids.has(item.source) && ids.has(item.target));
+    graph.nodes.forEach((item, index) => {
+      item.dimensions = { cloud_provider: "aws", environment: "production" };
+      item.attributes.account_scope = `account-${index % 5}`;
+    });
+    graph.stats.total_nodes = storedAssets;
+    graph.pagination = { total: storedAssets, offset: 0, limit: 500, has_more: true };
+    const body = JSON.stringify(graph);
+    const requests: string[] = [];
+    await page.route("**/v1/graph?**", route => {
+      requests.push(route.request().url());
+      return route.fulfill({ contentType: "application/json", body });
+    });
+    await page.route("**/v1/graph/attack-paths?**", route => route.fulfill({ json: { ...graph, nodes: [], edges: [], attack_paths: [], pagination: { total: 0, offset: 0, limit: 75, has_more: false } } }));
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    const started = performance.now();
+    await page.goto("/graph?rollup=0&vulnOnly=0&severity=&depth=3&pageSize=500&layers=agent,package,vulnerability");
+    const sigma = page.getByTestId("sigma-graph-overview");
+    await expect(sigma).toBeVisible();
+    await expectSigmaCanvases(page);
+    const readyMs = performance.now() - started;
+    await sigma.getByText("Map controls", { exact: true }).click();
+    await sigma.getByLabel("Map grouping").selectOption("environment");
+    await sigma.getByText(/Environment groups/).click();
+    const initialRequests = requests.length;
+    const samples: number[] = [];
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Performance.enable");
+    const heapBytes = async () => (await cdp.send("Performance.getMetrics")).metrics.find(metric => metric.name === "JSHeapUsedSize")?.value ?? 0;
+    const initialHeapBytes = await heapBytes();
+    const heapSamples = [initialHeapBytes];
+    for (let i = 0; i < 5; i++) {
+      await sigma.getByLabel("Find a group").evaluate(el => { el.closest("details")!.open = true; });
+      const timing = await page.evaluate(async () => {
+        const button = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="sigma-graph-overview"] button')].find(el => /account-0.*loaded$/.test(el.textContent ?? ""));
+        if (!button) throw new Error("Expected bounded group control");
+        const start = performance.now();
+        button.click();
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return performance.now() - start;
+      });
+      samples.push(timing);
+      heapSamples.push(await heapBytes());
+      await sigma.getByRole("button", { name: "Back to all groups" }).click();
+    }
+    expect(requests.length).toBe(initialRequests);
+    const canvasBox = (await sigma.getByTestId("sigma-graph-overview-canvas").boundingBox())!;
+    await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
+    await page.mouse.down();
+    const frameRecording = page.evaluate(async () => {
+      const gaps: number[] = [];
+      let previous = performance.now();
+      await new Promise<void>(resolve => {
+        const frame = (now: number) => { gaps.push(now - previous); previous = now; if (gaps.length < 60) requestAnimationFrame(frame); else resolve(); };
+        requestAnimationFrame(frame);
+      });
+      return gaps.slice(1);
+    });
+    await page.mouse.move(canvasBox.x + canvasBox.width * .7, canvasBox.y + canvasBox.height * .7, { steps: 45 });
+    await page.mouse.up();
+    const frameGaps = await frameRecording;
+    const metrics = { storedAssets, loadedAssets: graph.nodes.length, payloadBytes: Buffer.byteLength(body), readyMs,
+      interactionP95Ms: samples.sort((a, b) => a - b)[Math.ceil(samples.length * .95) - 1],
+      panFrameP95Ms: frameGaps.sort((a, b) => a - b)[Math.ceil(frameGaps.length * .95) - 1], requests: requests.length,
+      initialHeapBytes, sampledPeakHeapBytes: Math.max(...heapSamples), finalHeapBytes: await heapBytes() };
+    await testInfo.attach("bounded-map-metrics", { body: JSON.stringify(metrics, null, 2), contentType: "application/json" });
+    console.info(JSON.stringify(metrics));
+    await page.screenshot({ path: testInfo.outputPath(`bounded-map-${storedAssets}.png`), fullPage: true });
+    expect(Buffer.byteLength(body)).toBeLessThan(512 * 1024);
+  });
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`bounded blast-radius scope is readable in ${theme} theme`, async ({ page }, testInfo) => {
+    await routeLargeGraphPage(page);
+    await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    const root = node("pkg:42", "package", "large-package-42", "high", 7.2);
+    await page.route("**/v1/graph/node/**", route => route.fulfill({ json: {
+      node: root, edges_in: [], edges_out: [], neighbors: [], sources: [],
+      impact: { affected_count: 50, affected_by_type: { package: 50 }, max_depth_reached: 4 },
+    } }));
+    await page.route("**/v1/graph/impact?**", route => route.fulfill({ json: {
+      scan_id: scanId, tenant_id: "default", snapshot_generation: "a".repeat(32),
+      node_id: root.id, affected_count: 50, affected_nodes: ["pkg:41"],
+      affected_by_type: { package: 50 }, max_depth_reached: 4,
+      completeness: { complete: false, truncated: true, returned: 50, reason: "depth_limit" },
+    } }));
+    await page.goto(`/graph?scan=${scanId}&root=pkg%3A42`);
+    const query = page.waitForRequest(request => request.url().endsWith("/v1/graph/query") && Boolean(request.postDataJSON().snapshot_generation));
+    await page.getByRole("button", { name: "Show blast radius", exact: true }).click();
+    const body = (await query).postDataJSON();
+    expect(body.traversable_only).toBe(false);
+    expect(body.scan_id).toBe(scanId);
+    await expect(page.getByText("At least 50 upstream related nodes connected to large-package-42")).toBeVisible();
+    await expect(page.getByText(/The related-node count is a lower bound/)).toBeVisible();
+    await expect(page.locator(".react-flow__node")).toHaveCount(4);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await page.screenshot({ path: testInfo.outputPath(`blast-radius-${theme}.png`) });
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`bounded incident relationships stay visible in ${theme}`, async ({ page }, testInfo) => {
+    await routeLargeGraphPage(page);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+    const graph = buildLargeGraph();
+    graph.pagination.has_more = false;
+    await page.route("**/v1/graph?**", route => route.fulfill({ json: {
+      ...graph,
+      completeness: { status: "truncated", complete: false, truncated: true, sampled: false,
+        returned: graph.nodes.length, total: graph.nodes.length, reason: "incident_edge_limit",
+        edges_truncated: true, edge_limit: 1000, edge_returned: 1000,
+        edge_expansion_endpoint: "/v1/graph/incident-edges" },
+    } }));
+    await page.goto(`/graph?scan=${scanId}&rollup=0&vulnOnly=0&severity=&layers=agent,package,vulnerability`);
+    const disclosure = page.getByTestId("graph-partial-view");
+    await expect(disclosure.locator("summary")).toContainText("relationships limited");
+    await disclosure.locator("summary").click();
+    await expect(disclosure.getByText(/Select a node to investigate and page its recorded connections/)).toBeVisible();
+    await expect(disclosure.getByRole("button", { name: /Load broader map/ })).toHaveCount(0);
+    await disclosure.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath(`incident-limit-${theme}.png`) });
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  for (const width of [1440, 390]) {
+    test(`view and layer controls are direct and readable in ${theme} at ${width}px`, async ({ page }, testInfo) => {
+      await routeLargeGraphPage(page);
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(value => localStorage.setItem("agent-bom-theme", value), theme);
+      await page.goto(`/graph?scan=${scanId}`);
+      const controls = page.getByTestId("graph-view-controls");
+      await expect(controls.getByRole("button", { name: "View & layers" })).toBeVisible();
+      await expect(page.getByTestId("graph-evidence-controls")).toHaveCount(0);
+      await controls.getByRole("button", { name: "View & layers" }).click();
+      const search = controls.getByRole("searchbox", { name: "Filter graph layers" });
+      await search.fill("Packages");
+      const packages = controls.getByRole("checkbox", { name: "Packages", exact: true });
+      await expect(packages).toBeVisible();
+      const previous = await packages.isChecked();
+      await packages.click();
+      await expect(packages).toBeChecked({ checked: !previous });
+      await controls.getByRole("button", { name: "Reset view" }).click();
+      await expect(page).toHaveURL(new RegExp(`scan=${scanId}`));
+      await search.fill("");
+      await controls.evaluate(element => window.scrollTo(0, element.getBoundingClientRect().top + window.scrollY - 80));
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.screenshot({ path: testInfo.outputPath(`view-layers-${theme}-${width}.png`), fullPage: false });
+    });
+  }
+}
+
+test("changing layers leaves a focused path instead of overriding hidden layers", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  const graph = buildLargeGraph();
+  const path = { source: "agent:large", target: "cve:0", hops: ["agent:large", "pkg:0", "cve:0"],
+    edges: ["agent:large->pkg:0:uses", "pkg:0->cve:0:vulnerable_to"], composite_risk: 8,
+    summary: "Recorded dependency path", credential_exposure: [], tool_exposure: [], vuln_ids: ["CVE-2026-0000"] };
+  await page.route("**/v1/graph/attack-paths?**", route => route.fulfill({ json: {
+    ...graph, attack_paths: [path], pagination: { total: 1, offset: 0, limit: 75, has_more: false },
+  } }));
+  await page.goto(`/graph?scan=${scanId}&path=top&rollup=0`);
+  await expect(page.getByRole("button", { name: "Return to topology" })).toBeVisible();
+  const controls = page.getByTestId("graph-view-controls");
+  await controls.getByRole("button", { name: "View & layers" }).click();
+  await controls.getByRole("button", { name: "Hide all layers" }).click();
+  await expect(page.getByRole("button", { name: "Return to topology" })).not.toBeVisible();
+  await expect(controls.getByLabel("Active graph filters")).toContainText("0/");
+  expect(new URL(page.url()).searchParams.has("path")).toBe(false);
+});
+
+test("org scope cards keep counts readable and actions clear at 200% text on a phone", async ({ page }) => {
+  await routeLargeGraphPage(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/v1/graph/rollup?**", route => route.fulfill({ json: {
+    scan_id: scanId, tenant_id: "default", created_at: createdAt, mode: "rollup", filters: {},
+    top_level: Array.from({ length: 3 }, (_, i) => ({ id: `org:${i}`, label: `northstar-organization-${i}`, entity_type: "cloud_org", severity: "high",
+      is_container: true, has_children: true, direct_child_count: 12,
+      aggregate: { descendant_count: 640, by_type: {}, severity_counts: { critical: 332, high: 817 }, worst_severity: "critical", worst_severity_rank: 4,
+        internet_exposed: true, toxic_combo: false, exposed_count: 4, toxic_count: 0, issue_count: 1966, finding_occurrence_count: 2734 } })),
+    edges: [], summary: { total_nodes: 3, total_edges: 0, top_level_count: 3, container_count: 3 },
+    completeness: { status: "complete", complete: true, truncated: false, returned: 3, total: 3 },
+  } }));
+  await page.goto(`/graph?scan=${scanId}`);
+  await page.getByRole("button", { name: "All scopes", exact: true }).first().click();
+  const summary = page.getByTestId("graph-rollup-decision-surface");
+  await expect(summary.getByRole("article").first()).toBeVisible();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  const layout = await summary.getByRole("article").first().evaluate(el => {
+    const texts = [...el.querySelectorAll("p")].map(p => p.getBoundingClientRect());
+    const buttons = [...el.querySelectorAll("button")].map(b => b.getBoundingClientRect());
+    return {
+      overlapping: buttons.filter(b => texts.some(t => t.left < b.right && t.right > b.left && t.top < b.bottom && t.bottom > b.top)).length,
+      countsWidth: el.querySelector("[data-testid=graph-scope-priority-score]")!.getBoundingClientRect().width,
+    };
+  });
+  expect(layout.overlapping).toBe(0);
+  expect(layout.countsWidth).toBeGreaterThan(160);
 });

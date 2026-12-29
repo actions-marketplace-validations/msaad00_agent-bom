@@ -1,14 +1,15 @@
 "use client";
 
-import { Suspense } from "react";
+import { Suspense, useId, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Loader2, Lock, Shield } from "lucide-react";
+import { Loader2, Lock, Shield, ScanSearch } from "lucide-react";
 
 import ProxyDashboard from "@/app/proxy/ProxyDashboard";
+import Defender from "./defender/Defender";
 import GatewayPage from "@/app/gateway/GatewayDashboard";
 import { RuntimeEmbedProvider } from "@/components/runtime-embed-context";
 
-type RuntimeTab = "proxy" | "gateway";
+type RuntimeTab = "proxy" | "gateway" | "defender";
 
 const TABS: { key: RuntimeTab; label: string; icon: typeof Shield; description: string }[] = [
   {
@@ -21,14 +22,22 @@ const TABS: { key: RuntimeTab; label: string; icon: typeof Shield; description: 
     key: "gateway",
     label: "Gateway",
     icon: Lock,
-    description: "Gateway policy, fused live feed, audit trail, and evaluate sandbox.",
+    description: "Managed profiles, resumable gateway activity, policy and audit evidence.",
+  },
+  {
+    key: "defender",
+    label: "Defender",
+    icon: ScanSearch,
+    description: "Investigate submitted gateway decisions. An allow decision does not prove execution or access.",
   },
 ];
 
 function RuntimeTabs() {
+  const tabId = useId();
+  const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
   const searchParams = useSearchParams();
   const router = useRouter();
-  const tab: RuntimeTab = searchParams.get("tab") === "gateway" ? "gateway" : "proxy";
+  const tab = TABS.find((item) => item.key === searchParams.get("tab"))?.key ?? "proxy";
   const active = TABS.find((item) => item.key === tab) ?? TABS[0]!;
 
   return (
@@ -37,8 +46,7 @@ function RuntimeTabs() {
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight text-[color:var(--foreground)]">Runtime</h1>
           <p className="mt-1 max-w-3xl text-sm text-[color:var(--text-secondary)]">
-            One enforcement surface for MCP proxy telemetry and gateway policy. Switch tabs to review live
-            activity, alerts, rollout posture, and audit evidence without hopping between nav entries.
+            Review activity, investigate decisions and verify containment.
           </p>
         </div>
         <div
@@ -46,7 +54,7 @@ function RuntimeTabs() {
           role="tablist"
           aria-label="Runtime surface"
         >
-          {TABS.map((item) => {
+          {TABS.map((item, index) => {
             const Icon = item.icon;
             const selected = item.key === tab;
             return (
@@ -54,12 +62,26 @@ function RuntimeTabs() {
                 key={item.key}
                 type="button"
                 role="tab"
+                id={`${tabId}-${item.key}`}
+                aria-controls={`${tabId}-panel-${item.key}`}
                 aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                ref={(button) => { tabButtons.current[index] = button; }}
+                onKeyDown={(event) => {
+                  const nextIndex = event.key === "ArrowRight" ? (index + 1) % TABS.length
+                    : event.key === "ArrowLeft" ? (index - 1 + TABS.length) % TABS.length
+                      : event.key === "Home" ? 0
+                        : event.key === "End" ? TABS.length - 1 : null;
+                  if (nextIndex === null) return;
+                  event.preventDefault();
+                  router.replace(`/runtime?tab=${TABS[nextIndex]!.key}`);
+                  tabButtons.current[nextIndex]?.focus();
+                }}
                 onClick={() => router.replace(`/runtime?tab=${item.key}`)}
-                className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2 sm:px-3 py-1.5 text-sm font-medium transition-colors ${
                   selected
-                    ? "bg-[color:var(--accent-soft)] text-[color:var(--accent)]"
-                    : "text-[color:var(--text-tertiary)] hover:text-[color:var(--foreground)]"
+                    ? "bg-[color:var(--accent-soft)] text-emerald-800 dark:text-emerald-200"
+                    : "text-[color:var(--text-secondary)] hover:text-[color:var(--foreground)]"
                 }`}
               >
                 <Icon className="h-4 w-4" />
@@ -72,9 +94,15 @@ function RuntimeTabs() {
 
       <p className="text-xs text-[color:var(--text-tertiary)]">{active.description}</p>
 
-      <RuntimeEmbedProvider>
-        {tab === "proxy" ? <ProxyDashboard /> : <GatewayPage />}
-      </RuntimeEmbedProvider>
+      {TABS.map((item) => (
+        <div key={item.key} role="tabpanel" id={`${tabId}-panel-${item.key}`} aria-labelledby={`${tabId}-${item.key}`} hidden={tab !== item.key} tabIndex={0}>
+          {tab === item.key ? (
+            <RuntimeEmbedProvider>
+              {item.key === "proxy" ? <ProxyDashboard /> : item.key === "gateway" ? <GatewayPage /> : <Defender />}
+            </RuntimeEmbedProvider>
+          ) : null}
+        </div>
+      ))}
     </div>
   );
 }

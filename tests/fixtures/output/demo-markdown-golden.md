@@ -11,6 +11,7 @@
 | MCP servers | 1 |
 | Packages scanned | 1 |
 | Vulnerabilities | 4 |
+| Possibly affected (review required) | 0 |
 | Policy/security findings | 0 |
 | Critical | 1 |
 | High | 1 |
@@ -42,6 +43,7 @@
 > Test vulnerability
 
 - **Severity**: CRITICAL
+- **SLA due**: 2026-01-08T12:00:00+00:00
 - **CVSS**: 9.8
 - **Fix**: Upgrade to 4.17.21
 - **CWE**: CWE-1321
@@ -53,10 +55,11 @@
 > Test vulnerability
 
 - **Severity**: HIGH
+- **SLA due**: 2026-01-31T12:00:00+00:00
 - **CVSS**: 7.5
 - **Fix**: Upgrade to 2.31.0
 - **Reachability**: Unknown (code reachability not evaluated)
 - **Affected agents**: claude
 
 ---
-*Scanned by [agent-bom](https://github.com/msaad00/agent-bom) v0.70.6*
+*Scanned by [agent-bom](https://github.com/koda-ai-studio/agent-bom) v0.70.6*

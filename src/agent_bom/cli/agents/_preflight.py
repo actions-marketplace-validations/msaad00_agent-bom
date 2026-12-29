@@ -18,8 +18,9 @@ import click
 
 from agent_bom.cli.agents._context import ScanContext
 from agent_bom.cli.agents._output import render_output
-from agent_bom.graph.severity import severity_at_or_above
+from agent_bom.core.severity import severity_at_or_above
 from agent_bom.models import AIBOMReport
+from agent_bom.output.console_iac import DEFAULT_IAC_TABLE_LIMIT, iac_severity_summary, print_iac_findings_table
 
 
 def _print_scanner_verdicts(con: Any, verdicts: list) -> None:
@@ -28,7 +29,7 @@ def _print_scanner_verdicts(con: Any, verdicts: list) -> None:
     for v in verdicts:
         if v.status == "ran":
             icon, style = "✓", "green"
-            detail = f"{v.files_scanned} file(s)"
+            detail = f"{v.files_scanned} file(s)" + (f" ({v.reason})" if v.reason else "")
         elif v.status == "not-applicable":
             icon, style = "—", "dim"
             detail = "no targets"
@@ -36,6 +37,20 @@ def _print_scanner_verdicts(con: Any, verdicts: list) -> None:
             icon, style = "✗", "red"
             detail = v.reason or "locked out"
         con.print(f"  [{style}]{icon}[/{style}]  {v.scanner_id:<18} [{style}]{detail}[/{style}]")
+
+
+def _model_serving_reads(ollama_flag: bool, ollama_host: str | None, serving_targets: tuple[tuple[str, str, str | None], ...]) -> list[str]:
+    from agent_bom.cloud.serving_runtimes import SERVING_RUNTIMES
+
+    ollama = [
+        f"  [green]Would query:[/green]  Ollama API ({ollama_host or 'http://localhost:11434'}/api/tags) + ~/.ollama/models manifests"
+    ]
+    return (ollama if ollama_flag else []) + [
+        f"  [green]Would query:[/green]  {runtime} endpoint {endpoint} "
+        f"({SERVING_RUNTIMES[runtime].method} {SERVING_RUNTIMES[runtime].path})"
+        f"{f', bearer token from {token_env}' if token_env else ''}"
+        for runtime, endpoint, token_env in serving_targets
+    ]
 
 
 def emit_dry_run_plan(
@@ -82,6 +97,7 @@ def emit_dry_run_plan(
     mcp_registry_flag: bool,
     snyk_flag: bool,
     enrich: bool,
+    serving_targets: tuple[tuple[str, str, str | None], ...] = (),
 ) -> None:
     """Render the dry-run access plan and data-audit block."""
     from agent_bom.discovery import get_all_discovery_paths
@@ -159,10 +175,8 @@ def emit_dry_run_plan(
     if mlflow_flag:
         reads.append("  [green]Would query:[/green]  MLflow Tracking Server (models, experiments)")
     if openai_flag:
-        reads.append("  [green]Would query:[/green]  OpenAI Assistants/Fine-tuning APIs")
-    if ollama_flag:
-        host = ollama_host or "http://localhost:11434"
-        reads.append(f"  [green]Would query:[/green]  Ollama API ({host}/api/tags) + ~/.ollama/models manifests")
+        reads.append("  [green]Would query:[/green]  OpenAI fine-tuning jobs API")
+    reads.extend(_model_serving_reads(ollama_flag, ollama_host, serving_targets))
     if mcp_registry_flag:
         reads.append("  [green]Would query:[/green]  https://registry.modelcontextprotocol.io/v0/servers  (Official MCP Registry, no auth)")
     if snyk_flag:
@@ -171,10 +185,10 @@ def emit_dry_run_plan(
         con.print(line)
     con.print()
     con.print("  [dim]Would query:[/dim]  https://api.osv.dev/v1/querybatch  (batch CVE lookup, no auth required)")
+    con.print("  [dim]Would query:[/dim]  https://api.first.org/data/v1/epss  (exploit probability, CVE IDs only)")
+    con.print("  [dim]Would query:[/dim]  https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
     if enrich:
         con.print("  [dim]Would query:[/dim]  https://services.nvd.nist.gov/rest/json/cves/2.0  (CVSS v4)")
-        con.print("  [dim]Would query:[/dim]  https://api.first.org/data/v1/epss  (exploit probability)")
-        con.print("  [dim]Would query:[/dim]  https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
     con.print()
 
     con.print("[bold cyan]📋 Data Audit — what is extracted and transmitted[/bold cyan]\n")
@@ -182,7 +196,7 @@ def emit_dry_run_plan(
     con.print('    • Server names (e.g. "filesystem", "github")')
     con.print('    • Commands and arguments (e.g. "npx @modelcontextprotocol/server-filesystem")')
     con.print('    • Environment variable [bold]NAMES only[/bold] (e.g. "OPENAI_API_KEY")')
-    con.print("    • [dim]Values are NEVER read, stored, or logged[/dim]")
+    con.print("    • [dim]Values are read in memory only to spot a literal secret; never stored, logged or sent[/dim]")
     con.print()
     con.print("  [bold]Sent to vulnerability APIs:[/bold]")
     con.print('    • Package name + version only (e.g. "express@4.17.1")')
@@ -192,13 +206,49 @@ def emit_dry_run_plan(
     con.print("    • Credential words: KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL, AUTHORIZATION")
     con.print("    • Credential-shaped names: DATABASE_URL, CONN_STR, CA_CERT, CLIENT_CERTIFICATE")
     con.print("    • AUTH_MODE, CERTIFICATE_PATH, DB_CONNECTION_POOL_SIZE, and KEYBOARD_LAYOUT are not credentials")
-    con.print("    • [dim]Detection is purely on env var names — values are never accessed[/dim]")
+    con.print("    • [dim]Names flag credentials; a value is checked only to tell a literal secret from a ${VAR} reference[/dim]")
     con.print()
     con.print("  [bold green]✓ agent-bom is read-only.[/bold green] It never writes to configs or executes MCP servers.")
-    con.print("  [bold green]✓ Credential values are never read.[/bold green] Only env var names appear in reports.")
+    con.print("  [bold green]✓ Credential values never leave this machine.[/bold green] Only env var names appear in reports.")
     con.print(
-        "  See [link=https://github.com/msaad00/agent-bom/blob/main/PERMISSIONS.md]PERMISSIONS.md[/link] for the full trust contract."
+        "  See [link=https://github.com/koda-ai-studio/agent-bom/blob/main/docs/PERMISSIONS.md]PERMISSIONS.md[/link] for the trust model."
     )
+
+
+def iac_unevaluated_note(iac_path: str, result: Any) -> str | None:
+    """Console line for a path whose files no IaC rule module evaluated, else ``None``.
+
+    Zero findings is only "clean" when a scanner actually ran; a file type
+    with no rule module must read as not evaluated.
+    """
+    if result.findings:
+        return None
+    if result.not_evaluated:
+        names = ", ".join(result.not_evaluated)
+        return f"  [yellow]![/yellow] {iac_path}: not evaluated (no IaC rule module for {names})"
+    if not result.evaluated:
+        return f"  [yellow]![/yellow] {iac_path}: not evaluated (no supported IaC files found)"
+    return None
+
+
+def iac_partial_coverage_notes(iac_path: str, result: Any) -> list[str]:
+    """Console lines for scanners that ran with reduced coverage (e.g. Helm rendering skipped)."""
+    return [
+        f"  [yellow]![/yellow] {iac_path}: {v.scanner_id} partial — {v.reason}"
+        for v in result.verdicts
+        if v.status == "ran" and "skipped" in (v.reason or "")
+    ]
+
+
+def _print_iac_path_result(con: Any, iac_path: str, result: Any) -> None:
+    if result.findings:
+        con.print(f"  [red]⚠[/red]  {iac_path}: {len(result.findings)} finding(s) ({iac_severity_summary(result.findings)})")
+    elif note := iac_unevaluated_note(iac_path, result):
+        con.print(note)
+    else:
+        con.print(f"  [green]✓[/green] {iac_path}: no misconfigurations")
+    for coverage_note in iac_partial_coverage_notes(iac_path, result):
+        con.print(coverage_note)
 
 
 def run_iac_only_scan(
@@ -225,104 +275,34 @@ def run_iac_only_scan(
     exclude_unfixable: bool,
     fixable_only: bool,
     fail_on_severity: str | None,
+    ignore_file: str | None = None,
+    policy: str | None = None,
 ) -> None:
     """Execute the dedicated IaC-only scan path and exit from the main command."""
-    from agent_bom.iac import scan_iac_with_context
-    from agent_bom.iac.models import ScanContext as IaCContext
-    from agent_bom.k8s import CollectorState, K8sPostureStatus, scan_live_cluster_posture_with_evidence
+    from agent_bom.cli.agents._iac_controls import IaCRun
 
     iac_ctx = ScanContext(con=con)
-    all_iac_findings: list = []
-    all_iac_verdicts: list = []
+    iac_run = IaCRun.load(deployment_mode="standalone", ignore_file=ignore_file, policy_path=policy)
     k8s_posture_evidence: dict | None = None
 
     if iac_paths:
         con.print(f"\n[bold blue]Scanning {len(iac_paths)} path(s) for IaC misconfigurations...[/bold blue]\n")
-        iac_scan_ctx = IaCContext(deployment_mode="standalone")
         for iac_path in iac_paths:
-            result = scan_iac_with_context(iac_path, iac_scan_ctx)
-            all_iac_findings.extend(result.findings)
-            all_iac_verdicts.extend(result.verdicts)
-            if result.findings:
-                from collections import Counter
-
-                severity_counts = Counter(f.severity for f in result.findings)
-                severity_parts = [
-                    f"[red]{severity_counts.get('critical', 0)} critical[/red]",
-                    f"[yellow]{severity_counts.get('high', 0)} high[/yellow]",
-                ]
-                con.print(f"  [red]⚠[/red]  {iac_path}: {len(result.findings)} finding(s) ({', '.join(severity_parts)})")
-            else:
-                con.print(f"  [green]✓[/green] {iac_path}: no misconfigurations")
-        if verbose and all_iac_verdicts:
-            _print_scanner_verdicts(con, all_iac_verdicts)
+            result = iac_run.scan(iac_path)
+            iac_run.add(result)
+            _print_iac_path_result(con, iac_path, result)
+        if verbose and iac_run.verdicts:
+            _print_scanner_verdicts(con, iac_run.verdicts)
 
     if k8s_live:
-        con.print("\n[bold blue]Inspecting live Kubernetes cluster posture...[/bold blue]\n")
-        posture = scan_live_cluster_posture_with_evidence(
-            namespace=k8s_live_namespace,
-            all_namespaces=k8s_live_all_namespaces,
-            context=k8s_live_context,
-        )
-        k8s_posture_evidence = posture.to_evidence_dict()
-        benchmark = k8s_posture_evidence["benchmark"]
-        con.print(
-            f"  benchmark: {benchmark['benchmark_name']} v{benchmark['benchmark_version']} "
-            "(vendor-asserted; recommendation identifiers only)"
-        )
+        k8s_posture_evidence = _scan_live_posture(con, iac_run, k8s_live_namespace, k8s_live_all_namespaces, k8s_live_context)
 
-        # Surface every collector that could not be evaluated so a denied/partial/
-        # timeout read is explicit — it is never silently rendered as a clean pass.
-        for collector in posture.collectors:
-            if collector.state in {CollectorState.UNEVALUABLE, CollectorState.FAILED}:
-                label = "unevaluable" if collector.state is CollectorState.UNEVALUABLE else "failed"
-                con.print(f"  [yellow]○[/yellow] {collector.collector_id}: {label} — {collector.message or 'read not evaluable'}")
-
-        if posture.status is K8sPostureStatus.FAILED:
-            detail = next((collector.message for collector in posture.collectors if collector.message), "collection failed")
-            con.print(f"  [red]✗[/red] live cluster posture unavailable: {detail}")
-            raise SystemExit(1)
-
-        # A single denied read no longer aborts the run — evaluated collectors
-        # still contribute findings and the run is reported as partial.
-        all_iac_findings.extend(posture.findings)
-        if posture.findings:
-            from collections import Counter
-
-            severity_counts = Counter(f.severity for f in posture.findings)
-            severity_parts = [
-                f"[red]{severity_counts.get('critical', 0)} critical[/red]",
-                f"[yellow]{severity_counts.get('high', 0)} high[/yellow]",
-            ]
-            con.print(f"  [red]⚠[/red]  live cluster posture: {len(posture.findings)} finding(s) ({', '.join(severity_parts)})")
-        else:
-            con.print("  [green]✓[/green] live cluster posture: no misconfigurations in evaluated collectors")
-
-        if posture.status is K8sPostureStatus.PARTIAL:
-            con.print("  [yellow]partial coverage[/yellow] — some reads were unevaluable; absence of findings there is not a pass")
+    if output_format == "console" and not output and not quiet:
+        print_iac_findings_table(con, iac_run.findings, limit=None if verbose else DEFAULT_IAC_TABLE_LIMIT)
+    iac_run.print_summary(con, verbose=verbose)
 
     iac_report = AIBOMReport(agents=[], blast_radii=[])
-    iac_report.iac_findings_data = {
-        "schema_version": "1.0",
-        "document_type": "IAC-FINDINGS",
-        "spec_version": "1.0",
-        "total": len(all_iac_findings),
-        "findings": [
-            {
-                "rule_id": finding.rule_id,
-                "severity": finding.severity,
-                "title": finding.title,
-                "message": finding.message,
-                "file_path": finding.file_path,
-                "line_number": finding.line_number,
-                "category": finding.category,
-                "compliance": finding.compliance,
-                "attack_techniques": finding.attack_techniques,
-                "remediation": finding.remediation,
-            }
-            for finding in all_iac_findings
-        ],
-    }
+    iac_report.iac_findings_data = iac_run.payload(schema_version="1.0", document_type="IAC-FINDINGS", spec_version="1.0")
     if k8s_posture_evidence is not None:
         # Persist the honest posture evidence envelope (benchmark provenance +
         # per-collector execution state) alongside the findings so downstream
@@ -334,8 +314,8 @@ def run_iac_only_scan(
     if output_format == "json" or (output and output_format == "console"):
         out_data = json.dumps(iac_report.iac_findings_data, indent=2)
         if output and output != "-":
-            Path(output).write_text(out_data)
-            con.print(f"\n[green]IaC report written[/green] → {output}")
+            Path(output).write_text(out_data, encoding="utf-8")
+            con.print(f"\n[green]IaC report written[/green] → {output}", soft_wrap=True)
         else:
             click.echo(out_data)
     elif output_format != "console":
@@ -358,6 +338,42 @@ def run_iac_only_scan(
             fixable_only=fixable_only,
         )
 
-    if fail_on_severity and all_iac_findings:
-        if any(severity_at_or_above(finding.severity, fail_on_severity) for finding in all_iac_findings):
-            sys.exit(1)
+    policy_failed = iac_run.policy_result is not None and not iac_run.policy_result["passed"]
+    if policy_failed or (fail_on_severity and any(severity_at_or_above(f.severity, fail_on_severity) for f in iac_run.findings)):
+        sys.exit(1)
+
+
+def _scan_live_posture(con: Any, iac_run: Any, namespace: str, all_namespaces: bool, context: str | None) -> dict:
+    """Live cluster posture: findings join the run (exceptions applied); returns the evidence envelope."""
+    from agent_bom.k8s import CollectorState, K8sPostureStatus, scan_live_cluster_posture_with_evidence
+
+    con.print("\n[bold blue]Inspecting live Kubernetes cluster posture...[/bold blue]\n")
+    posture = scan_live_cluster_posture_with_evidence(namespace=namespace, all_namespaces=all_namespaces, context=context)
+    evidence = posture.to_evidence_dict()
+    benchmark = evidence["benchmark"]
+    con.print(
+        f"  benchmark: {benchmark['benchmark_name']} v{benchmark['benchmark_version']} (vendor-asserted; recommendation identifiers only)"
+    )
+
+    # Surface every collector that could not be evaluated so a denied/partial/
+    # timeout read is explicit — it is never silently rendered as a clean pass.
+    for collector in posture.collectors:
+        if collector.state in {CollectorState.UNEVALUABLE, CollectorState.FAILED}:
+            label = "unevaluable" if collector.state is CollectorState.UNEVALUABLE else "failed"
+            con.print(f"  [yellow]○[/yellow] {collector.collector_id}: {label} — {collector.message or 'read not evaluable'}")
+
+    if posture.status is K8sPostureStatus.FAILED:
+        detail = next((collector.message for collector in posture.collectors if collector.message), "collection failed")
+        con.print(f"  [red]✗[/red] live cluster posture unavailable: {detail}")
+        raise SystemExit(1)
+
+    # A single denied read no longer aborts the run — evaluated collectors
+    # still contribute findings and the run is reported as partial.
+    iac_run.add_live(posture.findings)
+    if posture.findings:
+        con.print(f"  [red]⚠[/red]  live cluster posture: {len(posture.findings)} finding(s) ({iac_severity_summary(posture.findings)})")
+    else:
+        con.print("  [green]✓[/green] live cluster posture: no misconfigurations in evaluated collectors")
+    if posture.status is K8sPostureStatus.PARTIAL:
+        con.print("  [yellow]partial coverage[/yellow] — some reads were unevaluable; absence of findings there is not a pass")
+    return evidence

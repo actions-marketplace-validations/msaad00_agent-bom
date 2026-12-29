@@ -11,7 +11,7 @@
 #   scripts/deploy/install.sh connect aws
 #   scripts/deploy/install.sh onboard --url https://agent-bom.example.com --api-key "$KEY"
 #
-# See docs/DEPLOY_QUICKSTART.md for the read-only cloud onboarding story.
+# See docs/DEPLOY_PLATFORM.md for the read-only cloud onboarding story.
 
 set -euo pipefail
 
@@ -107,7 +107,7 @@ Examples:
   scripts/deploy/install.sh onboard --url https://agent-bom.internal.example.com --api-key "$AGENT_BOM_API_KEY"
 
 Docs:
-  docs/DEPLOY_QUICKSTART.md   — onboarding story (deploy → connect → inventory → scans)
+  docs/DEPLOY_PLATFORM.md   — onboarding story (deploy → connect → inventory → scans)
   docs/DEPLOY_PLATFORM.md     — three-tier architecture reference
   docs/CLOUD_CONNECT.md       — read-only multicloud connect model
 EOF
@@ -169,7 +169,7 @@ Post-deploy
   onboard           Fleet bootstrap hints + pilot-verify smoke wrapper.
 
 Run: scripts/deploy/install.sh <target> --help  (via -h on this script)
-Read: docs/DEPLOY_QUICKSTART.md
+Read: docs/DEPLOY_PLATFORM.md
 EOF
 }
 
@@ -228,16 +228,58 @@ compose_bin() {
   die "Docker Compose required: install the Compose V2 plugin (docker compose) or docker-compose"
 }
 
+# name:override-variable pairs for the secret files the fullstack and platform
+# compose stacks mount; the variable overrides the default deploy/secrets/<name>.
+REQUIRED_COMPOSE_SECRETS=(
+  postgres_password:POSTGRES_PASSWORD_FILE
+  postgres_app_password:POSTGRES_APP_PASSWORD_FILE
+  postgres_maintenance_password:POSTGRES_MAINTENANCE_PASSWORD_FILE
+  api_key:API_KEY_FILE
+  audit_hmac_key:AUDIT_HMAC_KEY_FILE
+  browser_session_signing_key:BROWSER_SESSION_SIGNING_KEY_FILE
+  connections_key:CONNECTIONS_KEY_FILE
+)
+
+require_compose_secrets() {
+  local missing="" entry name var path
+  for entry in "${REQUIRED_COMPOSE_SECRETS[@]}"; do
+    name="${entry%%:*}"
+    var="${entry#*:}"
+    path="${!var:-./secrets/${name}}"
+    # Compose resolves a relative path against the compose file's directory.
+    case "$path" in
+      /*) ;;
+      *) path="deploy/${path#./}" ;;
+    esac
+    [ -s "$path" ] || missing="${missing}"$'\n'"  ${path}"
+  done
+  [ -z "$missing" ] && return 0
+  die "required secret files are missing or empty:${missing}
+
+Secrets are mounted from files, never .env. Create them with:
+  make secrets
+  # or: python scripts/deploy/hosted_poc_preflight.py --write-secret --skip-compose
+See deploy/secrets/README.md for the file list, modes, and AGENT_BOM_SECRETS_GID."
+}
+
 compose_up() {
   local file="$1"
+  local needs_secrets="${2:-0}"
   need_cmd docker
-  if [ ! -f .env ] && [ -f .env.example ]; then
-    warn ".env missing — copy .env.example and set POSTGRES_PASSWORD for non-pilot stacks"
+  if [ "$needs_secrets" -eq 1 ]; then
+    require_compose_secrets
+    # Secret-reading services join this group to read the 0640 bind mounts.
+    export AGENT_BOM_SECRETS_GID="${AGENT_BOM_SECRETS_GID:-$(id -g)}"
+    if [ ! -f .env ] && [ -f .env.example ]; then
+      warn ".env missing — optional settings fall back to defaults; secrets stay in deploy/secrets/ (see deploy/secrets/README.md)"
+    fi
   fi
   log "Starting compose stack: ${file}"
-  if [ "$DEMO_ESTATE" -eq 1 ]; then
+  if [ "$DEMO_ESTATE" -eq 1 ] || [ "${AGENT_BOM_DEMO_ESTATE:-0}" = "1" ]; then
     export AGENT_BOM_DEMO_ESTATE=1
-    log "Demo estate enabled (showcase graph + curated offline scan on API start)"
+    # Demo data must never land in the pilot's product stores.
+    export AGENT_BOM_PILOT_JOBS_DB=/home/abom/.agent-bom/demo-estate/jobs.db
+    log "Demo estate enabled (showcase graph + curated offline scan on API start; data in ~/.agent-bom/demo-estate)"
   fi
   # Intentionally unquoted: expand to `docker compose` or `docker-compose`.
   # shellcheck disable=SC2046
@@ -416,10 +458,10 @@ case "$TARGET" in
     compose_up deploy/docker-compose.pilot.yml
     ;;
   docker)
-    compose_up deploy/docker-compose.fullstack.yml
+    compose_up deploy/docker-compose.fullstack.yml 1
     ;;
   platform-docker)
-    compose_up deploy/docker-compose.platform.yml
+    compose_up deploy/docker-compose.platform.yml 1
     ;;
   eks)
     install_eks

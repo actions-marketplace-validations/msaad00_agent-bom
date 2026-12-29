@@ -1,42 +1,33 @@
-"""Registry repair must evaluate Smithery auth from the published release."""
+"""Active registry publication stays serialized and release-bound."""
 
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github" / "workflows" / "publish-registries.yml"
+WORKFLOW = ROOT / ".github/workflows/publish-registries.yml"
 
 
-def test_smithery_publish_waits_for_oauth_capable_forward_release() -> None:
+def test_registry_publication_runs_are_serialized() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    assert "smithery_oauth_ready: ${{ steps.release.outputs.smithery_oauth_ready }}" in workflow
-    assert 'git show "${RELEASE_SHA}:src/agent_bom/mcp_server_metadata.py"' in workflow
-    assert "SMITHERY_OAUTH_READY: ${{ needs.release.outputs.smithery_oauth_ready }}" in workflow
-    assert 'if [ "$SMITHERY_OAUTH_READY" != "true" ]; then' in workflow
-    assert "publish the next forward release" in workflow
-    assert '(.authentication.schemes | index("oauth2") != null)' in workflow
+    assert "concurrency:\n  group: publish-registries\n  cancel-in-progress: false" in workflow
+    assert "github.event_name == 'schedule'" in workflow.split("  clawhub:\n", 1)[1]
 
 
-def test_automatic_forward_release_cannot_report_success_when_smithery_is_skipped() -> None:
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    assert "REGISTRY_PUBLISH_REQUIRED: ${{ github.event_name == 'workflow_run' }}" in workflow
-    assert "Smithery publication is required for an automatic forward release" in workflow
-
-
-def test_smithery_publication_is_idempotent_and_waits_for_publisher_authorization() -> None:
+def test_delayed_release_event_cannot_republish_an_older_version_as_latest() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    assert "Check Smithery catalog parity" in workflow
-    assert "smithery_catalog.outputs.fresh != 'true'" in workflow
-    assert "smithery-expected-tool-names.json" in workflow
-    assert "skipping a duplicate deployment" in workflow
-    assert "for ATTEMPT in $(seq 1 90)" in workflow
-    assert "AUTH_REQUIRED)" in workflow
-    assert "authorize the pending release in the Smithery UI" in workflow
-    assert "within 15 minutes" in workflow
+    assert "publish_current: ${{ steps.release.outputs.publish_current }}" in workflow
+    assert 'LATEST_RELEASE_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)' in workflow
+    assert 'if [ "$LATEST_RELEASE_TAG" != "$RELEASE_TAG" ]; then' in workflow
+    assert "publish_current=false" in workflow
+    assert workflow.count("needs.release.outputs.publish_current == 'true'") == 2
 
 
 def test_surface_freshness_rechecks_immediately_after_registry_publication() -> None:
     workflow = (ROOT / ".github/workflows/surface-freshness.yml").read_text(encoding="utf-8")
     assert 'workflows: ["Publish to Registries"]' in workflow
-    assert "github.event.workflow_run.conclusion == 'success'" in workflow
+    job = yaml.safe_load(workflow)["jobs"]["freshness"]
+    assert "github.event_name != 'workflow_run'" in job["if"]
+    assert 'contains(fromJSON(\'["success","failure"]\'), github.event.workflow_run.conclusion)' in job["if"]

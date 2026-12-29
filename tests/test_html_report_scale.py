@@ -137,13 +137,14 @@ def test_large_finding_set_windows_rows_not_all_visible():
 
     # Every finding is present in the file (self-contained, nothing dropped)...
     assert html.count("data-cvss=") == n
-    # ...but rows beyond the first page are windowed out by default so the page
-    # does not paint 2000 rows at once. Only the vuln table overflows a page
-    # (the policy table's _POLICY_N rows fit on one page).
-    hidden_rows = html.count('class="pg-row pg-hidden"')
-    assert hidden_rows == n - _PAGE_SIZE
-    # First page of vulns + all policy rows stay visible.
-    assert html.count('class="pg-row"') == _PAGE_SIZE + _POLICY_N
+    # ...but rows beyond the first page are stored outside the live document so
+    # the page does not paint 2000 rows at once. Only the vuln table overflows a
+    # page (the policy table's _POLICY_N rows fit on one page).
+    store = html.split('<noscript class="deferred-rows" data-rows-for="vulnTable">', 1)[1].split("</noscript>", 1)[0]
+    assert store.count('class="pg-row"') == n - _PAGE_SIZE
+    # Every row is markup a browser without scripting shows; none is hidden by a class.
+    assert html.count('class="pg-row"') == n + _POLICY_N
+    assert "pg-hidden" not in store and 'class="pg-row pg-hidden"' not in html
 
 
 def test_large_report_is_single_self_contained_file():
@@ -166,9 +167,12 @@ def test_small_report_still_lists_all_rows_without_windowing():
 
 
 def test_pagination_survives_offline_mode_gracefully():
-    """Offline mode drops interactivity but must remain a valid single page."""
+    """Offline mode keeps local navigation without depending on CDN libraries."""
     report, brs = _large_report(200)
     html = to_html(report, brs, offline_assets=True)
     assert html.startswith("<!DOCTYPE html>")
-    # No dead tab bar in the static offline export.
-    assert 'class="tab-bar"' not in html
+    # Navigation and pagination run in the independent local script.
+    assert 'class="tab-bar"' in html
+    assert "function activateTab" in html
+    assert "window.PAGINATORS" in html
+    assert "<script src=" not in html

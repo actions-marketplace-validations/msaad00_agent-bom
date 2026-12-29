@@ -9,6 +9,39 @@ from click.testing import CliRunner
 from agent_bom.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_registry_docs_disclose_disk_side_scan_mutations() -> None:
+    for name in ("DOCKER_HUB_README.md", "PYPI_README.md"):
+        text = " ".join((ROOT / "docs/registry" / name).read_text().lower().split())
+        assert "temporary cloud resources" in text, name
+        assert "read-only by default" in text, name
+        assert "snapshot-based cwpp, read-only" not in text, name
+
+
+def test_registry_production_commands_link_required_secret_bootstrap() -> None:
+    for name in ("DOCKER_HUB_README.md", "PYPI_README.md"):
+        text = (ROOT / "docs/registry" / name).read_text()
+        prerequisite = "#production-externalsecrets-are-a-separate-stage"
+        assert prerequisite in text, name
+        assert text.index(prerequisite) < text.index("helm upgrade --install"), name
+
+
+def test_clickhouse_skill_uses_http_endpoint_and_registered_analytics_command() -> None:
+    import re
+    import shlex
+    from urllib.parse import urlsplit
+
+    text = (ROOT / "docs/skills/cspm-aws-benchmark.md").read_text(encoding="utf-8")
+    endpoint = re.search(r'export AGENT_BOM_CLICKHOUSE_URL="([^"]+)"', text)
+    assert endpoint is not None
+    assert urlsplit(endpoint.group(1)).scheme in {"http", "https"}
+    assert urlsplit(endpoint.group(1)).username is None
+    command = next(line for line in text.splitlines() if line.startswith("agent-bom ") and "analytics" in line)
+    result = CliRunner().invoke(main, [*shlex.split(command)[1:], "--help"])
+    assert result.exit_code == 0, result.output
+
+
 PUBLIC_CLI_DOCS = [
     ROOT / "integrations" / "cortex-code" / "SKILL.md",
     ROOT / "integrations" / "openclaw" / "analyze" / "SKILL.md",
@@ -40,36 +73,45 @@ def test_public_docs_do_not_teach_removed_cli_surfaces() -> None:
         assert command not in combined
 
 
-def test_readme_promotes_offline_demo_before_repository_scan() -> None:
+def test_readme_promotes_repository_scan_before_the_failing_demo() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    quick_start = readme.split("## Quick start", 1)[1].split("## Self-host", 1)[0]
+    quick_start = readme.split("## Quick start", 1)[1].split("\n## ", 1)[0]
 
-    assert quick_start.index("agent-bom scan --demo --offline") < quick_start.index("agent-bom scan .")
-    assert "exit status `1` is expected" in quick_start
+    repository_scan = quick_start.index("agent-bom scan .")
+    demo_warning = quick_start.index("Exit `1` is expected")
+    demo_scan = quick_start.index("agent-bom scan --demo --offline")
+
+    assert repository_scan < demo_scan < demo_warning
+    details = quick_start.index("<details>")
+    assert details < demo_scan, "the failing demo and its exit caveat stay out of the two primary paths"
+
+
+def test_readme_first_scan_output_leads_with_agent_and_mcp_findings() -> None:
+    import re
+
+    readme = (ROOT / "docs/FIRST_RUN.md").read_text(encoding="utf-8")
+    quick_start = readme.split("### Annotated demo output", 1)[1].split("## 2.", 1)[0]
+    output = re.search(r"```text\n(.*?)\n```", quick_start, re.S)
+    assert output, "quick start must show real first-scan output"
+    text = output.group(1)
+    # Same order as the real console output (tests/test_readme_demo_excerpt.py
+    # runs the command and checks each excerpt line in order).
+    agents = text.index("DISCOVER | Agents")
+    cve = text.index("CVE-")
+    mcp = text.index("No verified agent identity observed in MCP configuration")
+    assert agents < cve < mcp
+    assert "Blast:" in text
 
 
 def test_readme_first_run_explains_blast_radius_and_mcp_evidence() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    first_run = readme.split("## Discover → Scan → Correlate → Act", 1)[1].split("## Self-host", 1)[0]
-
-    for marker in (
-        "Reachable graph",
-        "Ranked path",
-        "Act and verify",
-        "agent or tool entrypoint",
-        "MCP server",
-        "package",
-        "finding",
-        "impact",
-        "owner",
-        "fix",
-        "verify",
-    ):
-        assert marker in first_run
+    tour = (ROOT / "docs/GALLERY.md").read_text()
+    normalized = " ".join(tour.lower().split())
+    for marker in ("finding", "source receipts", "graph", "modeled data asset", "owners", "fix", "re-scan", "verify"):
+        assert marker in normalized
 
 
 def test_primary_docker_scan_persists_vulnerability_state() -> None:
-    docker_hub = (ROOT / "DOCKER_HUB_README.md").read_text(encoding="utf-8")
+    docker_hub = (ROOT / "docs" / "registry" / "DOCKER_HUB_README.md").read_text(encoding="utf-8")
 
     assert docker_hub.count("-v agentbom-state:/home/abom/.agent-bom") >= 3
     assert "reuses vulnerability and scan state" in docker_hub
@@ -122,28 +164,41 @@ def test_cli_reference_lists_all_visible_root_commands() -> None:
 
 def test_public_docs_do_not_overclaim_smithery_catalog_liveness() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    smithery_doc = (ROOT / "site-docs" / "integrations" / "smithery.md").read_text(encoding="utf-8")
-
+    smithery_doc = (ROOT / "site-docs/integrations/smithery.md").read_text(encoding="utf-8")
     assert "agent-bom is published in the [Smithery]" not in smithery_doc
     assert "Also on [Glama]" not in readme
-    assert "Smithery manifest" in readme
+    assert "[Smithery migration](site-docs/integrations/smithery.md)" in readme
 
 
 def test_release_prep_does_not_call_unpublished_version_current() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    docker_hub = (ROOT / "DOCKER_HUB_README.md").read_text(encoding="utf-8")
-
+    docker_hub = (ROOT / "docs" / "registry" / "DOCKER_HUB_README.md").read_text(encoding="utf-8")
     assert "0.98.1` | Current stable" not in docker_hub
-    assert "confirm release availability before copying an" in readme
+    assert "[published release checkout](https://github.com/koda-ai-studio/agent-bom/releases)" in readme
     assert "verify registry availability before pinning" in docker_hub
 
 
 def test_readme_distinguishes_graph_relationship_provenance() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    normalized = " ".join(readme.split())
-
+    tour = (ROOT / "docs/GALLERY.md").read_text()
+    normalized = " ".join(tour.lower().split())
     assert "Graph views use observed nodes and relationships" not in readme
-    assert "collected, inferred, static, and runtime" in normalized
+    for claim in (
+        "source receipts",
+        "labeled sample data",
+        "modeled infrastructure",
+        "a blocked call does not establish that the underlying package was fixed",
+    ):
+        assert claim in normalized
+    assert "[Evidence workflow](ARCHITECTURE.md)" in tour
+    workflow = " ".join((ROOT / "docs/ARCHITECTURE.md").read_text().lower().split())
+    for boundary in (
+        "they do not merge permission-bearing runtime occurrences",
+        "observed, inferred, or modeled",
+        "a drawn connection alone is not exploit proof",
+        "labels, similar names, and mutable image tags never create a cross-source join",
+    ):
+        assert boundary in workflow
     assert "observed graph evidence" not in readme
 
 
@@ -158,122 +213,78 @@ def test_release_verification_blocks_on_stale_registry_surfaces() -> None:
 
 
 def test_readme_storefront_is_concise_ordered_and_actionable() -> None:
-    """README storefront keeps one clear story and a two-command first run."""
-    import re
-
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    markers = [
-        "## Discover → Scan → Correlate → Act",
-        "[Control-plane architecture](docs/ARCHITECTURE.md)",
-        "## Who it is for",
-        "## Quick start",
-        "## Self-host",
-        "## Trust",
-    ]
+    markers = ["## Quick start", "## Screenshots", "## Self-host in your environment", "## Trust and evidence"]
     positions = [readme.index(marker) for marker in markers]
     assert positions == sorted(positions)
-
     hero = readme[: positions[0]]
-    badges = [
-        "label=Build",
-        "pypi/v/agent-bom",
-        "badge/Python-3.11%E2%80%933.14-blue",
-        "docker/pulls/agentbom/agent-bom",
-        "License-Apache%202.0",
-        "ossf-scorecard/github.com/msaad00/agent-bom",
-        "MCP-Glama",
-        "MCP-Smithery",
-    ]
-    assert hero.count("img.shields.io/") == len(badges)
-    for badge in badges:
-        assert hero.count(badge) == 1
-    assert "pypi/pyversions/agent-bom" not in hero
-
-    assert (
-        hero.count(
-            '<p align="center"><b>Open security scanner and self-hosted control plane for AI, MCP, and cloud infrastructure.</b></p>'
-        )
-        == 1
+    # One lead message: the tagline, one audience line, one command.
+    # The headline is bounded to what discovery supports; it never claims every agent.
+    headline = (
+        '<b>AI supply-chain BOM: <a href="#what-it-covers">supported</a> agents, MCP servers and AI packages, '
+        "and what each one can reach.</b>"
     )
-    # The hero is one claim plus stable calls to action. Volatile inventory
-    # counts belong on their owning capability surfaces, not in the header.
-    assert "Scan repositories, images, and cloud accounts" not in hero
-    assert "package ecosystems" not in hero
-    assert "compliance surfaces" not in hero
-    assert "MCP tools · no account required" not in hero
-    assert '<a href="#quick-start"><b>Quick start</b></a>' in hero
-    assert '<a href="https://msaad00.github.io/agent-bom/">Docs</a>' in hero
-    # The hero links the live demo. This project operates that Cloud Run service
-    # itself (`.github/workflows/demo-deploy-cloudrun.yml`), so its uptime is ours
-    # to own, and trying the product is the first thing the README's personas —
-    # AppSec, GRC, security leadership, and the engineers who remediate — need to
-    # do. Keep the link in the hero and keep it pointed at the deployed service.
-    assert '<a href="https://agent-bom-demo-82102570041.us-central1.run.app">Live demo</a>' in hero
-    # `demo.agent-bom.com` is not currently mapped to that service. Until a Cloud
-    # Run domain mapping exists, the README must not send anyone to a hostname
-    # that resolves to nothing.
-    assert "demo.agent-bom.com" not in readme
-    assert "## How it works" not in readme
-
-    # Keep the opening short and move workflow detail into the product journey.
-    intro = readme.split("## Discover → Scan → Correlate → Act", 1)[1].split("## Who it is for", 1)[0]
-    normalized_intro = " ".join(intro.split())
-    assert "one Finding + UnifiedGraph model" in normalized_intro
-    assert "agent or tool entrypoint → MCP server → package → finding → impact → owner → fix → verify" in normalized_intro
-    assert len([line for line in intro.splitlines() if line.strip()]) <= 12
-    assert "### From source to verified action" not in intro
-
-    quick_start = readme.split("## Quick start", 1)[1].split("\n## ", 1)[0]
-    primary_block = re.search(r"```bash\n(.*?)\n```", quick_start, re.S)
-    assert primary_block is not None
-    commands = [line for line in primary_block.group(1).splitlines() if line.strip()]
-    assert commands == ["pip install agent-bom", "agent-bom scan --demo --offline"]
-
-    assert "<summary><b>Try without a repository</b></summary>" in readme
-    for stage in ("1 · Discover inventory", "2 · Scan", "3 · Reachable graph", "4 · Ranked path", "5 · Act and verify"):
-        assert stage in readme
-    for image in (
-        "inventory-live.png",
-        "jobs-pipeline-live.png",
-        "lineage-graph-live.png",
-        "security-graph-live.png",
-        "remediation-live.png",
+    assert headline in hero
+    assert "## What it covers" in readme
+    assert "every agent" not in hero
+    assert "For AppSec, platform and AI teams who run Claude Code, Cursor, Codex or any MCP" in hero
+    assert "agent → MCP server → tool" in hero
+    assert "tool → package → credential" not in " ".join(hero.split())
+    assert "packages and credential references" in hero
+    visible = readme.split("## Quick start", 1)[1].split("<details>", 1)[0]
+    for marker in (
+        "browser-helper",
+        "fetch_page_title",
+        "BROWSER_SESSION_TOKEN",
+        "configured",
+        "quickstart --project .",
+        "activation.json",
     ):
-        assert readme.count(image) == 2  # linked thumbnail: href plus src
-    assert "[Continue to runtime enforcement in the full product gallery](docs/GALLERY.md)" in readme
-    assert "gateway-policies-live.png" not in readme
+        assert marker in visible
+    assert "local scans need no account" in " ".join(hero.split()).lower()
+    assert "https://koda-ai-studio.github.io/agent-bom/demo/" in hero.split("<!-- mcp-name:", 1)[0], "the hero opens the browser demo"
+    assert "Try in browser" in hero
+    assert "Find vulnerable software behind" not in hero, "the second bold descriptor paragraph was dropped"
+    assert hero.count("img.shields.io") <= 5, "the badge rows are capped at five badges"
+    assert "docs/GALLERY.md" in hero
+    quick_start = readme.split("## Quick start", 1)[1].split("\n## ", 1)[0]
+    command = "```bash\nuvx agent-bom scan . -f html -o agent-bom-report.html\n```"
+    assert command in quick_start
+    assert "docs/images/demo-latest.gif" in quick_start.split("<details>", 1)[0], "the proof visual is visible, not collapsed"
+    assert "[Measured matcher proof](site-docs/features/scanning.md#reproducible-matching-evidence)" in readme
+    assert "agent-bom db advisory affected CVE-" in readme
+    assert "`affected_assets` tool" in readme
+    assert "#what-this-scan-does-and-does-not-establish" in quick_start
+    ladder = readme.split("## From laptop to team to org", 1)[1].split("\n## ", 1)[0]
+    for rung in ("On your laptop", "In your team", "Across your org"):
+        assert rung in ladder
+    for step in ("claude mcp add agent-bom", "koda-ai-studio/agent-bom@v0", "schedule:", "agent-bom up", "oci://"):
+        assert step in ladder
+    assert readme.index("## Quick start") < readme.index("## Screenshots") < readme.index("## From laptop to team to org")
+    assert "## Why an AI supply-chain BOM" not in readme, "the opener carries the why; no second pitch section"
+    assert "agent-bom scan --demo --offline" in quick_start
+    assert "Exit `1` is expected" in quick_start
+    assert "does not prove" in readme or "do not prove" in readme
+    published = (ROOT / "PUBLISHED_VERSION").read_text(encoding="utf-8").strip()
+    assert f"uvx --from 'agent-bom[ui]=={published}' agent-bom quickstart --run --open" in quick_start
+    assert "skips package-CVE lookup" in quick_start
+    assert "zero CVEs is not a clean verdict" in quick_start
+    assert "## Open the sample graph" not in readme
+    assert "Current source (not yet" not in readme
+    assert "## Built for the teams" not in readme
+    assert "docs/IMPORTERS.md" in readme
 
-    # Persona surfaces keep security engineering and GRC as separate lanes
-    # (never one card) — findings and reachability are not audit certification.
-    assert "AppSec/GRC" not in readme
-    assert "AppSec / GRC" not in readme
-    assert "| AppSec / product security |" in readme
-    assert "| AI / ML engineer |" in readme
-    assert "| Cloud security |" in readme
-    assert "| GRC / audit |" in readme
 
-    # Dense diagrams and the full gallery live in full-size docs; the README
-    # keeps only the five-stage investigation journey.
-    assert "architecture-dark.svg" not in readme
-    assert "persona-value-dark.svg" not in readme
-    assert readme.count("-live.png") == 10
-    assert 'width="900"' in readme
-    assert "blast-radius-dark.svg" not in readme
-
-
-def test_readme_grc_persona_row_teaches_the_real_compliance_command() -> None:
-    """The GRC row must give the same runnable entry point as the other four."""
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    assert "agent-bom report compliance-narrative" in readme
-    # No noun-phrase placeholder where a command belongs.
-    assert "| Compliance exports + control-plane evidence |" not in readme
-
+def test_readme_grc_persona_row_links_a_runnable_compliance_workflow() -> None:
+    tour = (ROOT / "docs/GALLERY.md").read_text(encoding="utf-8")
+    row = next(line for line in tour.splitlines() if line.startswith("| **GRC & audit**"))
+    assert "Open **Compliance**" in row
+    assert "GALLERY.md#scan-a-repository-before-shipping" in row
+    scenario = (ROOT / "docs/GALLERY.md").read_text().split("## Scan a repository before shipping", 1)[1].split("\n## ", 1)[0]
+    assert "agent-bom scan . -f json -o scan.json" in scenario
+    assert "agent-bom report compliance-narrative scan.json" in scenario
     result = CliRunner().invoke(main, ["report", "compliance-narrative", "--help"])
-    assert result.exit_code == 0, result.output
-    # The documented invocation passes a saved scan report positionally.
-    assert "SCAN_FILE" in result.output
+    assert result.exit_code == 0 and "SCAN_FILE" in result.output
 
 
 def test_permissions_doc_keeps_network_boundary_scoped() -> None:
@@ -284,6 +295,47 @@ def test_permissions_doc_keeps_network_boundary_scoped() -> None:
     assert "Zero network calls unless scanning for vulnerabilities" not in permissions
     assert "No hidden telemetry, analytics, or tracking." in permissions
     assert "Explicit Push, Export, and Integration Destinations" in permissions
+
+
+def test_security_trust_model_scopes_every_write_path_against_code() -> None:
+    from agent_bom.cloud.side_scan import SIDESCAN_ENV_VAR
+    from agent_bom.rbac import _PERMISSIONS, Role
+
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    permissions = (ROOT / "docs" / "PERMISSIONS.md").read_text(encoding="utf-8")
+    trust = (ROOT / "docs" / "TRUST.md").read_text(encoding="utf-8")
+
+    assert "agent-bom is a **read-only scanner**" not in security
+    assert "Never write to any cloud resource (pure read-only)" not in permissions
+    assert "## Trust model and permissions" in security
+    assert "SECURITY.md#trust-model-and-permissions" in permissions
+    assert "SECURITY.md#trust-model-and-permissions" in trust
+
+    assert f"`{SIDESCAN_ENV_VAR}=1`" in security
+    assert _PERMISSIONS["cloud_ambient"] == {Role.ADMIN}
+    assert _PERMISSIONS["config"] == {Role.ADMIN}
+    assert _PERMISSIONS["policy_write"] == {Role.ADMIN}
+    for path in (
+        "deploy/terraform/connect-aws-sidescan",
+        "deploy/terraform/connect-azure-sidescan",
+        "deploy/terraform/connect-gcp-sidescan",
+        "scripts/provision/aws_readonly_policy.json",
+    ):
+        assert path in security
+        assert (ROOT / path).exists(), path
+
+    for command, flag in (
+        ("agents", "--introspect"),
+        ("remediate", "--open-pr"),
+        ("runtime configure", "--apply"),
+        ("proxy-bootstrap", "--apply"),
+        ("mcp introspect", "--all"),
+        ("gateway serve", "--allow-insecure-no-auth"),
+        ("trust", "--format"),
+    ):
+        result = CliRunner().invoke(main, [*command.split(), "--help"])
+        assert result.exit_code == 0 and flag in result.output, command
+        assert f"agent-bom {command}" in security or f"`{flag}`" in security, command
 
 
 def test_mcp_server_instructions_do_not_overclaim_read_only_surface() -> None:
@@ -334,8 +386,8 @@ def test_public_docs_make_no_unverifiable_adoption_claim() -> None:
     root = Path(__file__).resolve().parents[1]
     surfaces = [
         root / "README.md",
-        root / "PYPI_README.md",
-        root / "DOCKER_HUB_README.md",
+        root / "docs" / "registry" / "PYPI_README.md",
+        root / "docs" / "registry" / "DOCKER_HUB_README.md",
         root / "CONTRIBUTING.md",
         *sorted((root / "docs").rglob("*.md")),
         *sorted((root / "site-docs").rglob("*.md")),
@@ -350,3 +402,31 @@ def test_public_docs_make_no_unverifiable_adoption_claim() -> None:
             if pattern.search(line):
                 offenders.append(f"{path.relative_to(root)}:{lineno}: {line.strip()}")
     assert not offenders, "unverifiable adoption claim(s) in shipped docs:\n" + "\n".join(offenders)
+
+
+def test_cloud_inventory_examples_use_synthetic_account_boundaries() -> None:
+    """Keep copyable inventories usable without embedding a customer's account."""
+    import json
+    import re
+    from urllib.parse import urlsplit
+
+    for path in (ROOT / "examples").glob("*-inventory.json"):
+        text = path.read_text(encoding="utf-8")
+        inventory = json.loads(text)
+        for account in re.findall(r"arn:aws(?:-[a-z]+)?:[^:]*:[^:]*:([^:]+):", text):
+            assert account == "123456789012", f"{path.name}: use the documented sample AWS account"
+        for agent in inventory["agents"]:
+            for server in agent.get("mcp_servers", []):
+                account = server.get("env", {}).get("SNOWFLAKE_ACCOUNT")
+                if account is not None:
+                    assert account == "EXAMPLE_ORG-EXAMPLE_ACCOUNT", f"{path.name}: use the sample Snowflake account"
+                    assert urlsplit(agent["config_path"]).netloc == account
+                host = urlsplit(server.get("url", "")).hostname or ""
+                assert not host.endswith((".snowflakecomputing.com", ".supabase.co", ".cloud.databricks.com")), (
+                    f"{path.name}: sample cloud endpoints must use a reserved .invalid hostname"
+                )
+
+
+def test_snowflake_environment_example_uses_an_account_placeholder_not_a_hostname() -> None:
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "\nSNOWFLAKE_ACCOUNT=ORG-ACCOUNT\n" in text

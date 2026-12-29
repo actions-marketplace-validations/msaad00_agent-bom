@@ -68,9 +68,11 @@ def test_headline_counts_match_unified_stream(demo_console_output, demo_json_rep
     assert int(match.group(3)) == by_sev["medium"]
 
 
-def test_progress_severity_line_is_scope_labeled(demo_console_output):
+def test_progress_severity_line_is_scope_labeled(demo_console_output, demo_json_report):
     """The scan-progress severity breakdown is package-CVE-scoped and says so."""
-    assert re.search(r"Scan complete — package CVEs: \d+ critical", demo_console_output)
+    match = re.search(r"Package scan complete — package CVEs: (\d+) critical", demo_console_output)
+    assert match, "complete package-scan severity breakdown missing"
+    assert int(match.group(1)) == demo_json_report["summary"]["critical_findings"]
 
 
 def test_unified_totals_line_reconciles_progress_with_summary(demo_console_output, demo_json_report):
@@ -100,6 +102,30 @@ def test_package_cve_instance_total_is_scope_labeled(demo_console_output):
     assert re.search(r"\d+ package CVE instance", demo_console_output)
 
 
+def test_package_cve_footer_reconciles_unique_with_headline(demo_console_output):
+    """The instance total names its unique count, and that count is the headline's."""
+    headline = re.search(r"Found (\d+) known vulnerabilit(?:y|ies) in", demo_console_output)
+    footer = re.search(r"(\d+) package CVE instances? \((\d+) unique\)", demo_console_output)
+    assert headline and footer
+    assert int(footer.group(1)) > int(footer.group(2))
+    assert footer.group(2) == headline.group(1)
+
+
+def test_catalog_size_is_not_read_as_matches(demo_console_output):
+    assert re.search(r"\d+ curated advisories in catalog", demo_console_output)
+
+
+def test_risk_ranked_findings_table_says_how_it_is_ranked(demo_console_output):
+    """A reachable MEDIUM can outrank an isolated HIGH; the table must say so."""
+    assert "Ranked by contextual risk" in demo_console_output
+
+
+def test_next_steps_lead_with_the_dashboard_graph(demo_console_output):
+    next_block = demo_console_output.split("Next", 1)[1]
+    first_step = next(line for line in next_block.splitlines() if "→" in line)
+    assert "quickstart --run --offline --open" in first_step
+
+
 def test_no_wrap_artifact_in_summary_box(demo_console_output):
     """No stray wrapped '—…' cell fragment at the default 80-col width."""
     assert not re.search(r"^│\s*—…", demo_console_output, flags=re.MULTILINE)
@@ -119,17 +145,34 @@ def test_verbose_summary_critical_row_states_its_scope(demo_verbose_console_outp
     ``print_posture_summary``'s ``N CRITICAL`` headline, which counts every
     finding category. Two different denominators, one unscoped label.
     """
-    by_sev = demo_json_report["finding_summary"]["by_severity"]
     critical_cves = demo_json_report["summary"]["critical_findings"]
-    # The demo estate is only useful as a regression lock while the two bases
-    # genuinely differ; if they converge this test stops proving anything.
-    assert critical_cves != by_sev["critical"], "demo estate no longer exercises the two bases"
 
     row = re.search(r"^\s*(Critical\b[^\d]*?)\s{2,}(\d+)\s*$", demo_verbose_console_output, flags=re.MULTILINE)
     assert row, "verbose summary box has no critical row"
     label, value = row.group(1).strip(), int(row.group(2))
     assert value == critical_cves, "the row still counts package CVEs"
     assert "CVE" in label, f"package-CVE-scoped row must say so, got {label!r}"
+
+
+def test_verbose_summary_distinguishes_non_cve_findings(monkeypatch):
+    """Exercise unequal denominators independently of the public demo catalog."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    import agent_bom.output as output
+    from agent_bom.models import Agent, AgentType, AIBOMReport, MCPServer, Package
+
+    package = Package(name="test-malicious-package", version="1.0.0", ecosystem="npm", is_malicious=True)
+    server = MCPServer(name="test-server", packages=[package])
+    report = AIBOMReport(agents=[Agent(name="test-agent", agent_type=AgentType.CUSTOM, config_path="", mcp_servers=[server])])
+    stream = StringIO()
+    monkeypatch.setattr(output, "console", Console(file=stream, width=120, color_system=None))
+    output.print_summary(report)
+    output.print_posture_summary(report)
+    rendered = stream.getvalue()
+    assert re.search(r"Critical package CVEs\s+0", rendered)
+    assert re.search(r"SECURITY POSTURE:\s+1 CRITICAL", rendered)
 
 
 def test_verbose_posture_headline_matches_unified_stream(demo_verbose_console_output, demo_json_report):
@@ -140,3 +183,36 @@ def test_verbose_posture_headline_matches_unified_stream(demo_verbose_console_ou
     assert int(match.group(1)) == by_sev["critical"]
     assert int(match.group(2)) == by_sev["high"]
     assert int(match.group(3)) == by_sev["medium"]
+
+
+def test_final_totals_include_project_ast_findings(tmp_path, monkeypatch):
+    """Project AST findings arrive after graph analysis but belong in final totals."""
+    import agent_bom.db.schema as db_schema
+
+    monkeypatch.setattr(db_schema, "DB_PATH", tmp_path / "empty-vulns.db")
+    project = tmp_path / "sample"
+    output = tmp_path / "report.json"
+    runner = CliRunner()
+    generated = runner.invoke(main, ["samples", "first-run", "-o", str(project)], catch_exceptions=False)
+    assert generated.exit_code == 0
+    # The safe first-run helper is not a SAST finding. Supply an actual
+    # dangerous capability so this test exercises late-arriving AST evidence.
+    (project / "unsafe-command.js").write_text(
+        "import { execSync } from 'node:child_process';\nexecSync(process.env.USER_COMMAND);\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        main,
+        ["scan", "--demo", "-p", str(project), "--offline", "--no-auto-update-db", "-f", "json", "-o", str(output)],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 1, result.output  # Curated critical CVEs produce the expected scan verdict.
+    report = json.loads(output.read_text())
+    assert report["scan_run"]["outcome"] == "complete"
+    assert report["finding_summary"]["by_type"]["SAST"] > 0
+    terminal = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+    headline = re.search(r"Findings — (.*?) \(all finding categories\)", terminal)
+    assert headline, terminal
+    expected = report["finding_summary"]["by_severity"]
+    actual = {severity: int(count) for count, severity in re.findall(r"(\d+) (critical|high|medium|low|unknown)", headline.group(1))}
+    assert actual == {severity: count for severity, count in expected.items() if count}

@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
-import ast
-from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
+from agent_bom.mcp_tools.catalog import registered_mcp_tool_decorator_names
+from agent_bom.mcp_tools.metadata_routes import attach_metadata_routes
+from agent_bom.mcp_tools.server_payloads import build_health_payload, build_root_metadata, registry_server_count
+from agent_bom.mcp_tools.tool_capabilities import _TOOL_CAPABILITY_CLASSES as _TOOL_CAPABILITY_CLASSES
+
+# Immutable release metadata: older releases without this field expose the full catalog.
+_DEFAULT_PROFILE_TOOL_NAMES = ["scan", "check", "intel_lookup", "exposure_paths", "compliance",
+    "remediate", "generate_sbom", "policy_check"]  # fmt: skip
+__all__ = ["_DEFAULT_PROFILE_TOOL_NAMES", "attach_metadata_routes", "build_health_payload", "build_root_metadata",
+    "registered_mcp_tool_decorator_names"]  # fmt: skip
+
 _SERVER_CARD_TOOLS = [
-    {"name": "scan", "description": "Full discovery → scan → output pipeline", "annotations": {"readOnlyHint": True}},
+    {"name": "endpoint_inventory", "description": "Read scoped endpoint inventory and freshness", "annotations": {"readOnlyHint": True}},
+    {
+        "name": "endpoint_sync",
+        "description": "Collect read-only endpoint inventory into durable evidence",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+    },
+    {"name": "scan", "description": "Full scan pipeline", "annotations": {"readOnlyHint": False, "destructiveHint": False}},
     {"name": "check", "description": "Check a specific package for CVEs before installing", "annotations": {"readOnlyHint": True}},
     {
         "name": "intel_lookup",
         "description": "Look up a CVE, GHSA, or OSV advisory from local threat intel",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "affected_assets",
+        "description": "List the scanned assets an advisory affects, possibly affects (distro) or does not, with patch targets",
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -37,16 +56,73 @@ _SERVER_CARD_TOOLS = [
     },
     {"name": "blast_radius", "description": "Look up blast radius for a specific CVE", "annotations": {"readOnlyHint": True}},
     {
+        "name": "executive_brief",
+        "description": "Current tenant posture, remediation priorities, ranked paths, scope-aware history and signed evidence-pack links",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
         "name": "exposure_paths",
         "description": "Return ranked ExposurePath JSON for headless security agents and MCP clients",
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "consequence_assessment",
+        "description": "Trace experimental action consequences, exact blockers and missing prerequisites on a pinned snapshot",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    {
+        "name": "compromise_assessment",
+        "description": "Inspect scoped permission receipts under an explicit control assumption on a pinned graph snapshot",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    {
+        "name": "graph_correlate",
+        "description": "Create a bounded immutable correlation over exact tenant-scoped graph snapshot receipts",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "graph_correlation_status",
+        "description": "Read correlation state, source receipts, freshness, conflicts, output snapshot, and analysis bounds",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    {
         "name": "should_i_deploy",
         "description": (
             "Pre-deployment gate: resolves a candidate (package, CVE, resource, or graph node) against the"
-            " latest security-graph snapshot and returns an allow/warn/block decision from its top ExposurePath risk score"
+            " every ranked path of the latest security-graph snapshot by exact identifier and returns allow/warn/block from"
+            " the matched paths' risk and KEV exposure, or not_found when no path names the candidate"
         ),
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "cross_vendor_paths",
+        "description": "Attack paths whose source and target nodes are in different recorded vendors, with path counts per vendor pair",
+        "annotations": {"readOnlyHint": True},
+    },
+    {"name": "agent_architecture", "description": "Multi-agent harness layers, flow and findings", "annotations": {"readOnlyHint": True}},
+    {
+        "name": "graph_reach",
+        "description": "Page what can reach a graph node (or what it reaches) over recorded edges, with walk completeness",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "graph_diff",
+        "description": "What changed between two graph snapshots: summary counts and highlights, or filtered cursor-paged change rows",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "findings_query",
+        "description": "Query tenant findings with the /v1/findings filters, sort and cursor in a compact projection",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "am_i_affected",
+        "description": "Am I affected: findings, exposure window and reach for an advisory or package",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "finding_detail",
+        "description": "One finding with the graph paths that carry it, who reaches it, and its triage/VEX state",
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -114,14 +190,23 @@ _SERVER_CARD_TOOLS = [
         "name": "tool_risk_assessment",
         "description": (
             "Live-introspect configured MCP servers via tools/list and score each exposed tool by capability"
-            " (filesystem, network, code execution, credential access) to rate per-tool and per-server blast radius"
+            " (filesystem, network, code execution, credential access) to rate per-tool and per-server blast radius;"
+            " launching an unblocked stdio command requires explicit opt-in"
         ),
-        "annotations": {"readOnlyHint": True},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
     },
     {
         "name": "inventory",
         "description": "Quick agent and server discovery without vulnerability scanning — shows what's configured, not what's vulnerable",
         "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "agent_activity",
+        "description": (
+            "Local review of Claude Code and Codex session history: MCP usage, configured-but-unused servers,"
+            " risky actions with redacted evidence, and installed packages"
+        ),
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     {
         "name": "diff",
@@ -159,6 +244,11 @@ _SERVER_CARD_TOOLS = [
     {
         "name": "kspm_cluster_posture",
         "description": "Evaluate live Kubernetes cluster posture (KSPM) vs the CIS Kubernetes Benchmark, with honest per-collector state",
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "kspm_workload_inventory",
+        "description": "Read the live Kubernetes workload inventory: workloads, images by digest, service accounts and RBAC grants",
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -291,7 +381,10 @@ _SERVER_CARD_TOOLS = [
     },
     {
         "name": "gpu_infra_scan",
-        "description": "Discover GPU containers, K8s GPU nodes, CUDA versions, and unauthenticated DCGM endpoints (MAESTRO KC6)",
+        "description": (
+            "Discover GPU containers, K8s GPU nodes and GPU workloads (pool, service account, IRSA role, host driver/toolkit), "
+            "CUDA versions, unauthenticated DCGM endpoints and GPU posture findings (MAESTRO KC6)"
+        ),
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -301,7 +394,7 @@ _SERVER_CARD_TOOLS = [
     },
     {
         "name": "dataset_card_scan",
-        "description": "Scan dataset cards (HuggingFace, DVC) for licensing, provenance, and compliance tags (LLM03, ART-10)",
+        "description": "Scan dataset cards (HuggingFace, DVC) for licensing, provenance, and compliance tags (LLM04, ART-10)",
         "annotations": {"readOnlyHint": True},
     },
     {
@@ -359,9 +452,11 @@ _SERVER_CARD_TOOLS = [
         "name": "runtime_evidence_ingest",
         "description": (
             "Ingest CWPP runtime/EDR workload signals into the durable evidence store "
-            "(authenticated source; metadata only; never writes to a customer cloud target)"
+            "through the configured API (source-scoped credential with at most one-hour lifetime; "
+            "source matching the server tenant; admin + findings:write + "
+            "audit reason; metadata only; never writes to a customer cloud target)"
         ),
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
     },
     {
         "name": "cost_forecast",
@@ -435,93 +530,6 @@ _SERVER_CARD_TOOLS = [
     },
 ]
 
-_TOOL_CAPABILITY_CLASSES = {
-    "scan": ["READ", "NETWORK", "LOCAL_FILE_READ"],
-    "check": ["READ", "NETWORK"],
-    "intel_lookup": ["READ", "THREAT_INTEL"],
-    "intel_match": ["READ", "THREAT_INTEL", "INVENTORY"],
-    "intel_sources": ["READ", "THREAT_INTEL"],
-    "intel_daily_brief": ["READ", "THREAT_INTEL", "INVENTORY"],
-    "blast_radius": ["READ", "ANALYZE"],
-    "exposure_paths": ["READ", "GRAPH", "ANALYZE"],
-    "should_i_deploy": ["READ", "GRAPH", "POLICY"],
-    "policy_check": ["READ", "POLICY"],
-    "registry_lookup": ["READ", "REGISTRY"],
-    "generate_sbom": ["READ", "EXPORT"],
-    "compliance": ["READ", "COMPLIANCE"],
-    "remediate": ["READ", "PLAN"],
-    "skill_scan": ["READ", "LOCAL_FILE_READ"],
-    "skill_verify": ["READ", "LOCAL_FILE_READ", "PROVENANCE"],
-    "skill_trust": ["READ", "LOCAL_FILE_READ"],
-    "verify": ["READ", "NETWORK", "PROVENANCE"],
-    "where": ["READ", "LOCAL_FILE_READ"],
-    "inventory_summary": ["READ", "GRAPH", "INVENTORY"],
-    "inventory_list": ["READ", "GRAPH", "INVENTORY"],
-    "inventory_asset": ["READ", "GRAPH", "INVENTORY", "ANALYZE"],
-    "tool_risk_assessment": ["READ", "ANALYZE"],
-    "inventory": ["READ", "LOCAL_FILE_READ"],
-    "diff": ["WRITE", "READ", "LOCAL_FILE_READ", "ANALYZE", "HISTORY"],
-    "marketplace_check": ["READ", "REGISTRY"],
-    "code_scan": ["READ", "LOCAL_FILE_READ", "SAST"],
-    "context_graph": ["READ", "GRAPH", "ANALYZE"],
-    "graph_export": ["READ", "GRAPH", "EXPORT"],
-    "analytics_query": ["READ", "ANALYTICS"],
-    "cis_benchmark": ["READ", "NETWORK", "CLOUD"],
-    "kspm_cluster_posture": ["READ", "NETWORK", "CLOUD"],
-    "fleet_scan": ["READ", "REGISTRY", "ANALYZE"],
-    "runtime_correlate": ["READ", "LOCAL_FILE_READ", "RUNTIME"],
-    "runtime_production_index": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "runtime_blueprints": ["READ", "RUNTIME", "POLICY"],
-    "runtime_blueprint_drift": ["READ", "RUNTIME", "POLICY", "ANALYZE"],
-    "cost_report": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "anomaly_scan": ["READ", "RUNTIME", "OBSERVABILITY", "ANALYZE"],
-    "drift_incidents": ["READ", "RUNTIME", "POLICY", "ANALYZE"],
-    "proxy_status": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "proxy_alerts": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "gateway_status": ["READ", "RUNTIME", "POLICY"],
-    "shield_status": ["READ", "RUNTIME", "SECURITY"],
-    "shield_start": ["WRITE", "RUNTIME", "SECURITY", "AUDIT"],
-    "shield_unblock": ["WRITE", "RUNTIME", "SECURITY", "AUDIT"],
-    "shield_break_glass": ["WRITE", "RUNTIME", "SECURITY", "AUDIT"],
-    "identity_issue": ["WRITE", "IDENTITY", "AUDIT"],
-    "identity_rotate": ["WRITE", "IDENTITY", "AUDIT"],
-    "identity_revoke": ["WRITE", "IDENTITY", "AUDIT"],
-    "identity_grant_jit": ["WRITE", "IDENTITY", "AUDIT"],
-    "identity_revoke_jit": ["WRITE", "IDENTITY", "AUDIT"],
-    "firewall_check": ["READ", "RUNTIME", "POLICY"],
-    "audit_query": ["READ", "AUDIT"],
-    "audit_integrity": ["READ", "AUDIT", "PROVENANCE"],
-    "vector_db_scan": ["READ", "NETWORK", "RUNTIME"],
-    "aisvs_benchmark": ["READ", "COMPLIANCE"],
-    "gpu_infra_scan": ["READ", "NETWORK", "INFRA"],
-    "registry_sweep_scan": ["READ", "NETWORK", "INFRA"],
-    "dataset_card_scan": ["READ", "LOCAL_FILE_READ", "COMPLIANCE"],
-    "training_pipeline_scan": ["READ", "LOCAL_FILE_READ", "LINEAGE"],
-    "browser_extension_scan": ["READ", "LOCAL_FILE_READ"],
-    "model_provenance_scan": ["READ", "NETWORK", "PROVENANCE"],
-    "prompt_scan": ["READ", "LOCAL_FILE_READ", "SAST"],
-    "model_file_scan": ["READ", "LOCAL_FILE_READ"],
-    "ai_inventory_scan": ["READ", "LOCAL_FILE_READ"],
-    "license_compliance_scan": ["READ", "LOCAL_FILE_READ", "COMPLIANCE"],
-    "ingest_external_scan": ["WRITE", "LOCAL_FILE_READ", "INGEST"],
-    "runtime_evidence_ingest": ["WRITE", "INGEST"],
-    # access_review recomputes and persists campaign status as a side effect of
-    # a read-shaped call → WRITE (idempotent, non-destructive).
-    "access_review": ["WRITE", "READ", "IDENTITY", "GOVERNANCE", "AUDIT"],
-    "nhi_discover": ["READ", "NETWORK", "IDENTITY"],
-    "cloud_inventory": ["READ", "NETWORK", "CLOUD", "INVENTORY"],
-    "credential_expiry": ["READ", "SECURITY", "AUDIT"],
-    "cost_forecast": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "cost_allocation": ["READ", "RUNTIME", "OBSERVABILITY"],
-    "create_ticket": ["WRITE", "NETWORK", "INTEGRATION"],
-    "sync_ticket_status": ["WRITE", "NETWORK", "INTEGRATION"],
-    "findings_triage": ["WRITE", "GOVERNANCE", "AUDIT"],
-    "list_exceptions": ["READ", "GOVERNANCE", "AUDIT"],
-    "request_exception": ["WRITE", "GOVERNANCE", "AUDIT"],
-    "approve_exception": ["WRITE", "GOVERNANCE", "AUDIT"],
-    "risk_campaign_workflow": ["WRITE", "GOVERNANCE", "AUDIT"],
-    "cloud_side_scan": ["WRITE", "NETWORK", "CLOUD", "CWPP", "AUDIT"],
-}
 
 for _tool in _SERVER_CARD_TOOLS:
     _tool["capability_classes"] = _TOOL_CAPABILITY_CLASSES.get(str(_tool["name"]), ["READ"])
@@ -530,25 +538,6 @@ for _tool in _SERVER_CARD_TOOLS:
 def server_card_tool_names() -> frozenset[str]:
     """Return the MCP server-card tool names advertised to clients."""
     return frozenset(str(tool["name"]) for tool in _SERVER_CARD_TOOLS)
-
-
-def _is_mcp_tool_decorator(node: ast.expr) -> bool:
-    target = node.func if isinstance(node, ast.Call) else node
-    return isinstance(target, ast.Attribute) and target.attr == "tool" and isinstance(target.value, ast.Name) and target.value.id == "mcp"
-
-
-def registered_mcp_tool_decorator_names() -> frozenset[str]:
-    """Return MCP tool function names across server registration modules."""
-    package_root = Path(__file__).resolve().parent
-    names: set[str] = set()
-    for path in sorted(package_root.glob("mcp_server*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if any(_is_mcp_tool_decorator(decorator) for decorator in node.decorator_list):
-                names.add(node.name)
-    return frozenset(names)
 
 
 _SERVER_CARD_PROMPTS = [
@@ -563,6 +552,7 @@ _SERVER_CARD_PROMPTS = [
 ]
 
 _SERVER_CARD_RESOURCES = [
+    {"uri": "profiles://catalog", "description": "Task profiles and startup commands without tool schemas"},
     {"uri": "registry://servers", "description": "MCP server security metadata registry"},
     {"uri": "policy://template", "description": "Default security policy-as-code template"},
     {"uri": "metrics://tools", "description": "Bounded MCP tool execution metrics"},
@@ -572,27 +562,18 @@ _SERVER_CARD_RESOURCES = [
 ]
 
 
-def build_server_card(*, auth_required: bool = False) -> dict[str, Any]:
+def build_server_card(
+    *, auth_required: bool = False, profile: str = "full", oauth: bool = False, anonymous_tools: list[str] | None = None
+) -> dict[str, Any]:
     from agent_bom import __version__
-    from agent_bom.mcp_server_helpers import get_registry_data
 
-    try:
-        registry_servers = int(get_registry_data().get("_total_servers") or 0)
-    except Exception:
-        registry_servers = 0
-    if registry_servers <= 0:
-        # Fall back to counting the bundled map when the header is missing.
-        try:
-            servers = get_registry_data().get("servers") or {}
-            registry_servers = len(servers) if isinstance(servers, dict) else 0
-        except Exception:
-            registry_servers = 0
+    registry_servers = registry_server_count()
 
-    card = {
+    card: dict[str, Any] = {
         "name": "agent-bom",
         "version": __version__,
         "description": ("Security scanner and graph for AI supply chain and infrastructure — agents, MCP, runtime, and blast radius."),
-        "repository": "https://github.com/msaad00/agent-bom",
+        "repository": "https://github.com/koda-ai-studio/agent-bom",
         "transport": ["stdio", "sse", "streamable-http"],
         "tools": _SERVER_CARD_TOOLS,
         "resources": _SERVER_CARD_RESOURCES,
@@ -613,93 +594,38 @@ def build_server_card(*, auth_required: bool = False) -> dict[str, Any]:
                 "SBOMs",
             ],
             "registry_servers": registry_servers,
-            # Scanner/graph tools are read-only; Shield / identity / ticket tools
-            # are write-gated. Do not claim a fully read-only server.
+            # Scanner/graph tools are read-only; Shield/identity/ticket tools are write-gated: never claim a read-only server.
             "read_only": False,
         },
         "license": "Apache-2.0",
         "pypi": "agent-bom",
         "install": "pip install agent-bom[mcp-server]",
     }
+    from agent_bom.mcp_tools.profiles import PROFILE_VERSION, get_profile
+
+    selected = get_profile(profile)
+    card["profile"] = profile
+    card["profile_version"] = PROFILE_VERSION
+    for field, key, allowed in (
+        ("tools", "name", selected.tools),
+        ("prompts", "name", selected.prompts),
+        ("resources", "uri", selected.resources),
+    ):
+        if allowed is not None:
+            card[field] = [entry for entry in card[field] if entry[key] in allowed]
+    card["capabilities"]["read_only"] = all(tool.get("annotations", {}).get("readOnlyHint") is True for tool in card["tools"])
     # SEP-1649 shape consumed by Smithery and other MCP marketplaces. Retain
     # the established top-level fields above for existing agent-bom clients.
     card["serverInfo"] = {"name": card["name"], "version": card["version"]}
     card["authentication"] = {
         "required": auth_required,
-        # The protected remote exposes RFC 9728/8414 discovery, dynamic client
-        # registration, PKCE authorization and token endpoints.  Marketplaces
-        # must discover that OAuth flow rather than ask users for an opaque
-        # upstream bearer token as session configuration.
-        "schemes": ["oauth2"] if auth_required else [],
+        # Static mode accepts operator-provisioned bearer credentials only.
+        # OAuth mode validates tokens from the external issuer named in the
+        # protected-resource metadata; static credentials are then rejected.
+        # Neither mode issues tokens or exposes registration endpoints.
+        "schemes": (["oauth2"] if oauth else ["bearer"]) if auth_required else [],
+        # Opt-in public tier: these tools answer without a credential.
+        "public_readonly": anonymous_tools is not None,
+        "anonymous_tools": list(anonymous_tools or []),
     }
     return card
-
-
-def build_root_metadata(*, auth_required: bool) -> dict[str, Any]:
-    from agent_bom import __version__
-
-    return {
-        "name": "agent-bom",
-        "version": __version__,
-        "description": ("Security scanner and graph for AI supply chain and infrastructure — agents, MCP, runtime, and blast radius."),
-        "homepage": "https://github.com/msaad00/agent-bom",
-        "source": "https://github.com/msaad00/agent-bom",
-        "license": "Apache-2.0",
-        "pypi": "https://pypi.org/project/agent-bom/",
-        "documentation": "https://github.com/msaad00/agent-bom#readme",
-        "server_card": "/.well-known/mcp/server-card.json",
-        "auth_required": auth_required,
-    }
-
-
-def build_health_payload(*, auth_required: bool, tool_metrics_summary: dict[str, Any]) -> dict[str, Any]:
-    from agent_bom import __version__
-
-    return {
-        "status": "healthy",
-        "name": "agent-bom",
-        "version": __version__,
-        "auth_required": auth_required,
-        "tool_count": tool_metrics_summary["tool_count"],
-        "mcp_metrics": tool_metrics_summary,
-    }
-
-
-def attach_metadata_routes(
-    mcp: Any,
-    *,
-    auth_required: bool,
-    tool_metrics_snapshot: Callable[[], dict[str, Any]],
-) -> None:
-    @mcp.custom_route("/.well-known/mcp/server-card.json", methods=["GET"])
-    async def server_card_route(request):
-        from starlette.responses import JSONResponse
-
-        card = build_server_card(auth_required=auth_required)
-        # The static metadata catalog owns descriptions and capability classes;
-        # the live FastMCP registry owns exact JSON input/output schemas. Serve
-        # the latter here so marketplaces never index a hand-maintained schema.
-        live_tools = await mcp.list_tools()
-        metadata_by_name = {str(tool["name"]): tool for tool in card["tools"]}
-        rendered_tools: list[dict[str, Any]] = []
-        for tool in live_tools:
-            payload = tool.model_dump(by_alias=True, exclude_none=True)
-            metadata = metadata_by_name.get(str(payload.get("name")), {})
-            if metadata.get("capability_classes"):
-                payload["capability_classes"] = list(metadata["capability_classes"])
-            rendered_tools.append(payload)
-        card["tools"] = rendered_tools
-        return JSONResponse(card)
-
-    @mcp.custom_route("/", methods=["GET"])
-    async def root_metadata_route(request):
-        from starlette.responses import JSONResponse
-
-        return JSONResponse(build_root_metadata(auth_required=auth_required))
-
-    @mcp.custom_route("/health", methods=["GET"])
-    async def health_route(request):
-        from starlette.responses import JSONResponse
-
-        metrics = tool_metrics_snapshot()["summary"]
-        return JSONResponse(build_health_payload(auth_required=auth_required, tool_metrics_summary=metrics))

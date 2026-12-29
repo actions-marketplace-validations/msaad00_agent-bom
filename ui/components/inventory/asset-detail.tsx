@@ -1,12 +1,14 @@
 "use client";
 
+import { nodeRiskLabel } from "@/lib/node-risk-assessment";
 import Link from "next/link";
 import { Bug, ExternalLink, FileCheck, Network, Share2 } from "lucide-react";
 
 import { SeverityBadge } from "@/components/severity-badge";
 import { ICON_SIZE } from "@/lib/icon-sizes";
+import { assetIcon, assetKindLabel } from "@/lib/asset-icon-registry";
 import type { InventoryAssetDetailResponse } from "@/lib/api";
-import type { AssetKindConfig, AssetRow } from "@/lib/inventory";
+import type { AssetRow } from "@/lib/inventory";
 import {
   complianceHref,
   findingsHref,
@@ -20,7 +22,7 @@ function MetaRow({ label, value }: { label: string; value: React.ReactNode }) {
       <dt className="shrink-0 text-[11px] font-medium uppercase tracking-[0.1em] text-[color:var(--text-tertiary)]">
         {label}
       </dt>
-      <dd className="min-w-0 truncate text-right text-sm text-[color:var(--foreground)]">{value}</dd>
+      <dd className="min-w-0 break-words [overflow-wrap:anywhere] text-right text-sm text-[color:var(--foreground)]">{value}</dd>
     </div>
   );
 }
@@ -48,38 +50,41 @@ function readableAttributes(attributes: Record<string, unknown>): [string, strin
 
 export function AssetDetail({
   row,
-  config,
   detail,
   loading = false,
   error = "",
   scanId,
 }: {
   row: AssetRow;
-  config: AssetKindConfig;
   detail?: InventoryAssetDetailResponse | undefined;
   loading?: boolean | undefined;
   error?: string | undefined;
   scanId?: string | undefined;
 }) {
-  const Icon = config.icon;
   const attributes = detail?.asset.attributes ?? row.attributes;
+  const Icon = assetIcon({ entityType: row.entityType, attributes });
+  const kindLabel = assetKindLabel({ entityType: row.entityType, attributes });
   const attrRows = readableAttributes(attributes);
-  const compliance = complianceHref(row);
-  const relationshipCount = detail
-    ? detail.edges_in.length + detail.edges_out.length
-    : null;
+  const relationships = detail
+    ? [...new Map([...detail.edges_in, ...detail.edges_out].map((edge) => [
+      JSON.stringify([edge.source, edge.target, edge.relationship]), edge,
+    ])).values()]
+    : [];
+  const endpoints = new Map((detail?.nodes ?? []).map((node) => [String(node.id), node]));
+  const effectiveScanId = detail?.scan_id || scanId;
+  const compliance = complianceHref(row, effectiveScanId);
 
   return (
-    <div className="flex flex-col gap-4 rounded-xl border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-4 elev-1">
+    <div className="flex min-w-0 flex-col gap-4">
       <header className="flex items-start gap-3">
         <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] text-[color:var(--text-secondary)]">
           <Icon className={ICON_SIZE.sm} aria-hidden="true" />
         </span>
         <div className="min-w-0">
           <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">
-            {config.singular} · {row.entityType}
+            {kindLabel}
           </p>
-          <h2 className="mt-0.5 break-words text-lg font-semibold text-[color:var(--foreground)]">
+          <h2 className="mt-0.5 break-words [overflow-wrap:anywhere] text-lg font-semibold text-[color:var(--foreground)]">
             {row.label}
           </h2>
         </div>
@@ -109,48 +114,101 @@ export function AssetDetail({
         </div>
         <div className="bg-[color:var(--surface)] px-3 py-2">
           <p className="text-[10px] uppercase tracking-[0.1em] text-[color:var(--text-tertiary)]">Risk</p>
-          <p className="mt-0.5 font-mono text-lg font-semibold text-[color:var(--foreground)]">
-            {row.riskScore ? row.riskScore.toFixed(0) : "—"}
+          <p className="mt-0.5 font-mono text-sm font-semibold text-[color:var(--foreground)]">
+            {nodeRiskLabel(row.riskScore, row.riskAssessment)}
           </p>
         </div>
       </div>
 
+      <div className="mt-1 flex flex-col gap-2 border-t border-[color:var(--border-subtle)] pt-3">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">
+          Correlate
+        </p>
+        <div className="grid grid-cols-2 gap-2">
+          <CorrelationLink href={findingsHref(row, effectiveScanId)} icon={Bug} label="Findings" hint="Recorded component evidence" />
+          <CorrelationLink href={securityGraphHref(row, effectiveScanId)} icon={Network} label="Security graph" hint="Blast radius" />
+          <CorrelationLink href={lineageHref(row, effectiveScanId)} icon={Share2} label="Lineage" hint="Upstream & downstream" />
+          {compliance ? (
+            <CorrelationLink href={compliance} icon={FileCheck} label="Compliance" hint="Recorded control evidence" />
+          ) : null}
+        </div>
+      </div>
+
+      <details>
+        <summary className="cursor-pointer text-sm font-medium">Provenance and attributes</summary>
       <dl className="divide-y divide-[color:var(--border-subtle)]">
         <MetaRow label="Status" value={row.status} />
         {row.version ? <MetaRow label="Version" value={row.version} /> : null}
         {row.ecosystem ? <MetaRow label="Ecosystem" value={row.ecosystem} /> : null}
         {row.provider ? <MetaRow label="Provider" value={row.provider} /> : null}
         {row.environment ? <MetaRow label="Environment" value={row.environment} /> : null}
+        <MetaRow label="First seen" value={row.firstSeen || "Not recorded"} />
+        <MetaRow label="Last seen" value={row.lastSeen || "Not recorded"} />
         <MetaRow
           label="Sources"
-          value={row.dataSources.length > 0 ? row.dataSources.join(", ") : "—"}
+          value={(detail?.evidence_sources ?? row.dataSources).join(", ") || "Not recorded"}
         />
         {attrRows.map(([key, value]) => (
           <MetaRow key={key} label={key.replace(/_/g, " ")} value={value} />
         ))}
       </dl>
 
-      <section className="rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-muted)] px-3 py-2">
+      </details>
+
+      <section className="border-t border-[color:var(--border-subtle)] pt-3">
         <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--text-tertiary)]">
-          Snapshot context
+          Evidence context
         </p>
         {loading ? (
-          <p className="mt-1 text-xs text-[color:var(--text-secondary)]">Loading relationships and impact…</p>
+          <p className="mt-1 text-xs text-[color:var(--text-secondary)]">Loading recorded relationships…</p>
         ) : error ? (
           <p className="mt-1 text-xs text-[color:var(--status-danger)]">{error}</p>
         ) : detail ? (
-          <dl className="mt-1 divide-y divide-[color:var(--border-subtle)]">
-            <MetaRow label="Relationships" value={relationshipCount?.toLocaleString() ?? "0"} />
-            <MetaRow label="Neighbors" value={detail.neighbors.length.toLocaleString()} />
-            <MetaRow label="Evidence sources" value={detail.sources.length.toLocaleString()} />
-            <MetaRow
-              label="Impact fields"
-              value={Object.keys(detail.impact ?? {}).length.toLocaleString()}
-            />
-          </dl>
+          <>
+            <dl className="mt-1 divide-y divide-[color:var(--border-subtle)]">
+              <MetaRow label="Scope" value={detail.evidence_scope === "current_estate" ? "Current tenant estate" : detail.scan_id} />
+
+              <MetaRow label="Relationships shown" value={relationships.length.toLocaleString()} />
+            </dl>
+            <p className="mt-2 text-xs text-[color:var(--text-secondary)]">
+              {detail.completeness.complete
+                ? "Recorded relationship page complete. Collection coverage and blast radius are not assessed here."
+                : "Partial relationship page. More records or missing endpoints may remain; this is not the full component chain."}
+            </p>
+            <ul aria-label="Recorded component relationships" className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+              {relationships.map((edge) => {
+                const incoming = edge.target === row.id;
+                const endpointId = String(incoming ? edge.source : edge.target);
+                const endpoint = endpoints.get(endpointId);
+                const relationship = String(edge.relationship).replace(/_/g, " ");
+                const hierarchy = edge.relationship === "contains" ? (incoming ? "Parent" : "Child") : (incoming ? "Incoming" : "Outgoing");
+                const params = new URLSearchParams({ lens: "estate", node: endpointId });
+                if (effectiveScanId) params.set("scan", effectiveScanId);
+                return (
+                  <li key={JSON.stringify([edge.source, edge.target, edge.relationship])} className="rounded border border-[color:var(--border-subtle)] bg-[color:var(--surface)] p-2 text-xs">
+                    <p className="text-[color:var(--text-secondary)]">{hierarchy} · {relationship}</p>
+                    <Link href={`/security-graph?${params.toString()}`} className="mt-1 block break-words font-medium underline underline-offset-2">
+                      {String(endpoint?.label || endpointId)}
+                    </Link>
+                    <details className="mt-1 text-[color:var(--text-secondary)]">
+                      <summary className="cursor-pointer">Recorded evidence</summary>
+                      <p className="mt-1 break-all">{String(edge.source)} → {String(edge.target)}</p>
+                      <p>Last seen: {String(edge.last_seen || "Not recorded")}</p>
+                      <p>Source scan: {String(edge.source_scan_id || "Not recorded")}</p>
+                      <p>Direction: {String(edge.direction || "Not recorded")}</p>
+                    </details>
+                  </li>
+                );
+              })}
+            </ul>
+            {relationships.length === 0 ? <p className="mt-2 text-xs">No relationships recorded on this page.</p> : null}
+            <Link href={securityGraphHref(row, effectiveScanId)} className="mt-3 block text-xs underline underline-offset-2">
+              Inspect relationships in the security graph
+            </Link>
+          </>
         ) : (
           <p className="mt-1 text-xs text-[color:var(--text-secondary)]">
-            Select this row to resolve its tenant-scoped relationships and impact.
+            Select this row to resolve its tenant-scoped recorded relationships.
           </p>
         )}
       </section>
@@ -168,19 +226,7 @@ export function AssetDetail({
         </div>
       ) : null}
 
-      <div className="mt-1 flex flex-col gap-2 border-t border-[color:var(--border-subtle)] pt-3">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[color:var(--text-tertiary)]">
-          Correlate
-        </p>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <CorrelationLink href={findingsHref(row, scanId)} icon={Bug} label="Findings" hint={`${row.findingCount} correlated`} />
-          <CorrelationLink href={securityGraphHref(row, scanId)} icon={Network} label="Security graph" hint="Blast radius" />
-          <CorrelationLink href={lineageHref(row, scanId)} icon={Share2} label="Lineage" hint="Upstream & downstream" />
-          {compliance ? (
-            <CorrelationLink href={compliance} icon={FileCheck} label="Compliance" hint={row.complianceTags[0]} />
-          ) : null}
-        </div>
-      </div>
+
     </div>
   );
 }
@@ -205,7 +251,7 @@ function CorrelationLink({
       <span className="min-w-0">
         <span className="block text-sm font-medium text-[color:var(--foreground)]">{label}</span>
         {hint ? (
-          <span className="block truncate text-[11px] text-[color:var(--text-tertiary)]">{hint}</span>
+          <span className="block break-words text-[11px] text-[color:var(--text-tertiary)]">{hint}</span>
         ) : null}
       </span>
       <ExternalLink

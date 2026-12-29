@@ -1,57 +1,173 @@
 # Connecting Clouds to agent-bom
 
-How agent-bom reads, ingests, and integrates AWS, Azure, GCP, and Snowflake —
-and **why** every step is read-only, least-privilege, and zero-trust by design.
+Connect AWS, Azure, GCP, and Snowflake to the self-hosted control plane, verify
+read access, and collect inventory and posture evidence.
 
-agent-bom is a **scanner and self-hosted control plane**, not a hosted data
-mover. It connects to each source with the least privilege that still lets it
-*see*, reads inventory and posture through control-plane list/get APIs only,
-normalizes what it sees into one graph, and emits findings. It never writes,
-never reads secret contents, never moves data out of your account, and never
-stores a password.
+Discovery uses read APIs with operator-granted permissions. Optional content
+and deep-scan collection requires explicit scope configuration. Evidence is
+normalized into the control plane's graph and findings stores. Workload identity
+avoids stored connection secrets where supported; legacy credential modes store
+encrypted provider credentials, including database connection strings. Runtime
+enforcement and export destinations have separate permissions and data boundaries.
 
 ---
 
-## 1b. Generate the read-only AWS grant
+## Provider setup
 
-The first path works from the installed wheel and does not require a source
-checkout or Terraform:
+| Provider | First command | Grant, evidence and limits |
+|---|---|---|
+| AWS | `agent-bom connect aws --emit --out agent-bom-aws-readonly.json` | [AWS setup](cloud/aws.md) |
+| Azure | `agent-bom connect azure` | [Azure setup](cloud/azure.md) |
+| GCP | `agent-bom connect gcp` | [GCP setup](cloud/gcp.md) |
+| Snowflake | `agent-bom connect snowflake` | [Snowflake setup](cloud/snowflake.md) |
+
+Deploy the grant in the source account, establish a connection, run inventory,
+and inspect the returned source coverage before interpreting findings. See
+[provider coverage](VENDOR_COVERAGE.md) for the generated collector catalog.
+
+## Verify collection before interpreting posture
+
+Run a metadata-only inventory with the existing provider credential, for example:
 
 ```bash
-pip install agent-bom
-agent-bom connect aws --emit --out agent-bom-aws-readonly.json
+AGENT_BOM_AWS_INVENTORY=1 agent-bom cloud inventory --provider aws --profile scanner -f json > inventory.json
 ```
 
-The command writes a deployable CloudFormation template to the named file and
-prints the next `agent-bom connect aws` command to stderr. Review and deploy the
-template in AWS, then use its role ARN and the generated ExternalId to establish
-the connection. The emitted baseline is read-only and least-privilege; content
-reads remain explicit `--deep-scan` opt-ins.
+The artifact contains native resource lists under `providers` and execution
+coverage under `scan_run`. Azure and GCP use `--subscription` and `--project`
+with `AGENT_BOM_AZURE_INVENTORY=1` and `AGENT_BOM_GCP_INVENTORY=1`, respectively.
+Keep artifacts private: resource and identity metadata can identify an estate.
 
-### Other grant methods (pick what your rights allow)
+Inspect `scan_run.outcome` and its scopes before calling the collection complete.
+The command can exit successfully while some reads were denied. Stored cloud
+connection reports also derive partial coverage from inventory warnings,
+missing permissions, and errored or no-data benchmark checks. Failed controls
+alone do not mean collection failed: a complete read can establish bad posture.
+Collection gaps remain partial even when other accounts in the same run succeed.
 
-The **same read-only grant** can be minted three ways. Choose based on who is
-allowed to change IAM / RBAC in your org — not based on what agent-bom prefers.
+For the authenticated `GET /v1/cloud/{provider}/inventory` summary and MCP
+`cloud_inventory` tool, inspect both the overall `status` and each provider's
+status. Overall `ok` requires every enabled provider to complete without
+collection warnings; `partial` includes missing credentials, missing SDKs,
+unknown outcomes and denied or incomplete reads, even if the counts are zero.
+`disabled` means no selected provider was enabled. Disabled providers remain
+listed but are outside the attempted collection. Successful resource counts
+remain visible when another provider is incomplete; zero findings or assets
+alone are not a clean security verdict.
 
-| Method | When to use | Where |
-|--------|-------------|--------|
-| **Packaged emit (start here)** | You installed agent-bom from PyPI and want a reviewable deploy artifact | `agent-bom connect aws --emit --out agent-bom-aws-readonly.json` |
-| **CloudShell** | No local Terraform; you can open the vendor browser shell | Same recipes, framed for AWS CloudShell / Azure Cloud Shell / Google Cloud Shell / Snowsight |
-| **Repository Terraform (optional)** | Platform/SRE has a source checkout, owns apply rights, and wants Terraform state | `deploy/terraform/connect-*` + Connections wizard **Terraform** tab |
+Azure's optional Entra directory read includes human users, service principals,
+groups and bounded membership expansion. It requires the separate Microsoft
+Graph token and `AGENT_BOM_ENTRA_DISCOVERY=1`; ARM Reader alone does not enable
+directory collection. User metadata comes from the read-only
+[Microsoft Graph users endpoint](https://learn.microsoft.com/en-us/graph/api/user-list?view=graph-rest-1.0).
+Unavailable pages and pagination limits leave coverage incomplete.
 
-`agent-bom connect <provider>` prints all three. The control-plane Connections
-wizard lets you copy the matching script. Secondary vendors (Databricks,
-CoreWeave, HF, W&B, …) stay under `scripts/provision/` until they join the
-brokered catalog.
+After a stored connection scan, inspect its inventory, findings and graph in the
+same tenant. Full-snapshot reconciliation retains earlier evidence for a partial
+target; a later complete snapshot can remove assets no longer present. This is
+snapshot reconciliation, not a native incremental change feed. Validate updates,
+deletions and reappearance in isolated replays before relying on removal behavior.
+Cross-cloud links require matching identifiers or recorded relationships; having
+three connected clouds does not itself establish communication between them.
 
-With connection flags, `connect` is safe to chain (`agent-bom connect aws &&
-<next step>`): it exits `0` only after the read-only credential actually
-verified, and on failure it exits non-zero and prints the same curated,
-secret-free reason the API and the Connections drawer show — never "see server
-logs". Codes are in
-[`site-docs/reference/exit-codes.md`](../site-docs/reference/exit-codes.md).
+## Interpret network and identity relationships
 
----
+After collecting inventory, open a relationship in Investigation or Connections
+and inspect its source, configuration receipt and unknowns. Inventory placement,
+group membership, permission grants and observed calls have different meanings;
+account ownership or shared VPC membership does not establish communication.
+
+AWS load-balancer instance links require target-group registration with matching
+account, region and VPC scope. The collector reads `DescribeTargetGroups` and
+`DescribeTargetHealth`; denied reads preserve incomplete backend coverage. IP,
+Lambda and load-balancer target registrations remain metadata until their graph
+resolution is supported. A registered private backend remains visible without a
+claim that the internet can reach it.
+
+Subnet routing classification uses the explicit association, or the collected
+VPC main route table, and active IPv4/IPv6 internet-gateway default routes.
+Missing or transitional route evidence stays unknown. A public address, public
+subnet classification, permissive rule or WAF association alone does not prove
+end-to-end reachability or vulnerability mitigation. Configuration-only network
+bindings are non-traversable for attack-path derivation and retain
+`network_reachability: unknown` in their evidence. This excludes unsupported
+attack paths; it does not assert that the resources are isolated.
+
+Local compute and network identifiers include account and location scope.
+Kubernetes AWS provider IDs lack an account: without a recorded
+`k8s_cloud_account_id` in imported server connection metadata, that host remains
+separate from account-qualified inventory. Existing stored snapshots retain their
+original identifiers; recollection builds the scoped identifiers.
+
+## Repository Terraform (optional)
+
+The repository also includes `deploy/terraform/connect-*` grants for
+operator-managed infrastructure workflows. Start with the wheel-safe command
+above; each [provider guide](#provider-setup) describes the optional Terraform
+path and its permissions.
+
+## Workload identity for stored connections
+
+Azure and GCP connections can use an operator-managed workload binding instead
+of a stored client secret or service-account key. AWS continues to use STS
+AssumeRole. Existing encrypted credential connections remain supported.
+
+The operator mounts a JSON file and sets
+`AGENT_BOM_CONNECTION_WORKLOAD_BINDINGS_FILE` to its path. Keep this file writable
+only by the operator and mount projected token files read-only. A binding names
+one agent-bom tenant, provider identity, target subscription/project, and expiry:
+
+```json
+{"bindings":{"azure-reader":{
+  "tenant_id":"customer-a","provider":"azure","auth_mode":"workload_identity",
+  "role_ref":"application-client-id","scope_id":"subscription-id",
+  "directory_tenant_id":"entra-tenant-id",
+  "token_file_path":"/var/run/secrets/azure/tokens/azure-identity-token",
+  "expires_at":"2027-01-01T00:00:00Z"
+}}}
+```
+
+Register it with `POST /v1/cloud/connections` using the authenticated tenant:
+
+```json
+{"provider":"azure","display_name":"Production","role_ref":"application-client-id",
+ "auth_params":{"tenant_id":"entra-tenant-id","subscription_id":"subscription-id",
+ "auth_mode":"workload_identity","credential_binding":"azure-reader"},
+ "auto_scan_on_create":false}
+```
+
+Omit `external_id` for workload modes. Then call
+`POST /v1/cloud/connections/{id}/test` to verify provider access and
+`POST /v1/cloud/connections/{id}/scan` to collect evidence. A configured binding
+is not verified access or completed assessment.
+
+For Azure user-assigned managed identity use `auth_mode=managed_identity` and
+omit the token file. For GCP use `provider=gcp`, `auth_mode=workload_identity`,
+`role_ref=<service-account>@<project>.iam.gserviceaccount.com`, `scope_id=<project>`,
+an operator-mounted JWT `token_file_path`, and the exact `audience`
+`//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+GCP public `auth_params` contains `project_id`, `auth_mode`, and
+`credential_binding`; omit Azure-only fields. GCP exchanges the projected JWT
+with Google's fixed STS endpoint, then impersonates the bound service account
+with the read-only cloud-platform scope and a 3,600-second token lifetime.
+
+Configure issuer, subject, audience and attribute restrictions in the provider's
+federation trust and grant only required discovery permissions. The provider
+verifies the signed token; agent-bom does not treat decoded claims as proof.
+Bindings default to `inventory_scope=account`; organization fan-out requires
+`inventory_scope=organization` in both operator binding and connection.
+
+Every broker use reloads the binding. Missing, disabled, expired, malformed or
+mismatched bindings fail closed, with no fallback to stored or ambient keys.
+Disabling a binding prevents new broker sessions; revoke already-issued tokens
+through the provider when immediate revocation is required. Rotation of mounted
+projected tokens is handled by the provider SDK. This is an operator-managed
+reference, not an automatic vault integration.
+
+SDK references: [Azure workload identity](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.workloadidentitycredential),
+[Azure managed identity](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.managedidentitycredential),
+[Google identity pools](https://google-auth.readthedocs.io/en/latest/reference/google.auth.identity_pool.html),
+[Google impersonation](https://google-auth.readthedocs.io/en/latest/reference/google.auth.impersonated_credentials.html).
 
 ## 1c. Control-plane Connections wizard (browser onboarding)
 
@@ -199,62 +315,15 @@ carries plaintext secrets in the compose.
 
 ---
 
-## 1. The approach (why it is safe to point at production)
+## Collection and permission boundary
 
-| Principle | What it means here |
-|-----------|--------------------|
-| **Read-only** | Only `List*` / `Describe*` / `Get*` (AWS), `list` / `get` ARM (Azure), Google Cloud list/get permissions (GCP), and `SELECT` / `SHOW` over `ACCOUNT_USAGE` (Snowflake). No create/update/delete, ever. |
-| **Least privilege** | Read-only managed roles per source (AWS `SecurityAudit`, Azure `Reader`/`Security Reader`, GCP inventory + IAM review + Cloud Asset roles, Snowflake `ABOM_READONLY`). Nothing broader. |
-| **Zero trust / no passwords** | Short-lived tokens, key-pairs, or federated identity only. No long-lived password is ever accepted (Snowflake password auth is deprecated and warns). |
-| **No data exfiltration** | Secret *metadata* is read (a secret exists, when it rotated) but never secret *values*. No object/blob/row data is read. Errors are sanitized before display. |
-| **Customer-owned** | Findings stay in your environment. agent-bom has no phone-home; the discovery envelope on every payload records `ScanMode.CLOUD_READ_ONLY` and the exact permissions used. |
-| **Accurate** | Coverage is provable: a guard test asserts every SDK client used is real; misconfigurations converge into the same findings stream and exit-code gate as vulnerabilities, so nothing is "shown but unenforced". |
-
-All four connectors are **opt-in and default-off**, gated by per-provider env
-flags. With the flags unset, agent-bom does zero cloud or warehouse network I/O.
-
-**One pattern, not four.** The *only* thing that differs per source is the one
-line that mints the read-only role — because each platform's grant primitive is
-different (AWS IAM policy, Azure RBAC role, GCP IAM role binding, Snowflake
-role+grant). Everything else is identical: enable with
-`AGENT_BOM_<PROVIDER>_INVENTORY=1`, authenticate with the provider's own
-identity (never a password handed to agent-bom), get the same graph and findings
-out. This mirrors how connector-based scanners work — a per-provider role
-template, one uniform flow around it.
-
----
-
-## 2. End-to-end: how data flows
-
-```
-  connect            discover               normalize            integrate            enforce
- (read-only      (control-plane          (CloudResource +      (one unified         (findings +
-  credential) ─▶  list/get APIs)   ─▶     identity model)  ─▶   graph: nodes    ─▶   --fail-on-
-                  per provider            + discovery            + edges)             severity gate)
-                                          envelope
-```
-
-1. **Connect** — the connector resolves a credential from the standard chain for
-   that cloud (never from agent-bom config). If no credential resolves, the
-   provider is skipped with a warning; a scan never fails because a cloud is
-   unreachable.
-2. **Discover** — each provider runs a set of read-only discovery functions
-   concurrently. Every function is wrapped so one failing API (or a missing
-   optional SDK) degrades to a warning instead of sinking the scan.
-3. **Normalize** — raw responses become a provider-neutral `CloudResource` /
-   identity model, each stamped with a **discovery envelope**
-   (`ScanMode.CLOUD_READ_ONLY`, `permissions_used`, redaction status).
-4. **Integrate** — the graph builder projects resources, identities, and their
-   relationships into one `UnifiedGraph` (`CONTAINS` hierarchy, `HAS_PERMISSION`
-   for CIEM, `EXPOSED_TO` for network reach, `STORES` for data paths). The same
-   builder fuses CNAPP overlays and attack paths across clouds.
-5. **Enforce** — CIS benchmark failures and graph toxic-combinations are
-   converted to `Finding` objects that flow into `report.to_findings()`, so
-   `--fail-on-severity` can fail a build on a real misconfiguration or exposure,
-   not just draw it on a graph.
-
-This is the same code path for the CLI and the API, so both surfaces produce
-identical results.
+Baseline inventory uses scoped metadata reads. Opt-in content inspection and
+disk side-scans require separate permissions; disk side-scans may create and
+clean up temporary resources. Stored connection secrets are encrypted in the
+configured control plane. External enrichment and exports have their own egress
+boundary. Read [Trust](TRUST.md) and [permissions](PERMISSIONS.md) before enabling
+a collection lane. Missing permissions, partial results and unsupported
+collectors do not establish a clean estate.
 
 ### Authorization evidence completeness
 
@@ -278,286 +347,12 @@ successfully scanned.
 
 ---
 
-## 3. AWS — connect in two steps
+## Provisioning identity controls
 
-**Grant** (read-only, managed): attach the AWS-managed **`SecurityAudit`** policy
-(or `ViewOnlyAccess`) to the principal agent-bom will use. That single policy
-covers every action the scanner needs.
-
-**Authenticate** via the standard boto3 chain — pick one, no secrets in agent-bom:
-- a named profile (`AWS_PROFILE`), or
-- env keys (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`), or
-- an instance/EKS/ECS role, or SSO.
-
-```bash
-export AGENT_BOM_AWS_INVENTORY=1            # opt-in (per-provider, symmetric)
-export AGENT_BOM_AWS_ORG_INVENTORY=1        # fan out across every member account
-export AWS_PROFILE=abom-readonly            # SecurityAudit-attached profile
-agent-bom agents --preset enterprise --aws --aws-cis-benchmark
-```
-
-**What it reads** (all read-only): S3, EC2 + security groups, IAM
-roles/users/policies and the permission edges between them, RDS, DynamoDB,
-Lambda, EKS, ELB/ALB/NLB, VPCs, KMS, Secrets Manager (metadata only), CloudFront,
-ECR, Redshift, SNS/SQS — plus AWS **Organizations** (OU tree → accounts → SCPs)
-for multi-account estates, and **60 CIS checks**.
-
-**Org scale (cross-account fan-out):** with `AGENT_BOM_AWS_ORG_INVENTORY=1` the
-connector enumerates every member account of the organization, assumes a
-read-only role in each via `sts:AssumeRole` from the management /
-delegated-admin account (keyless, short-lived, ExternalId-capable), and runs the
-inventory + CIS benchmark against each — partitioned in the graph by account
-under the org → OU `CONTAINS` tree so cross-account attack paths correlate. This
-is the AWS analogue of `AGENT_BOM_AZURE_ALL_SUBSCRIPTIONS` and
-`AGENT_BOM_GCP_ALL_PROJECTS`. Partial-permission tolerant: an account that denies
-the role is skipped with a warning, never a hard failure; the report's
-`aws_organization.account_scan` block summarises accounts scanned / skipped /
-errored. A defensive `AGENT_BOM_AWS_MAX_ACCOUNTS` cap (default 200) bounds blast
-radius.
-
-> **Read-only role expectation.** The conventional `OrganizationAccountAccessRole`
-> is full-admin and is *not* used. Deploy a least-privilege read-only role
-> (SecurityAudit / ViewOnlyAccess) named `agent-bom-readonly` to every account —
-> a CloudFormation **StackSet** targeting the org/OUs is the supported pattern.
-> Override the name with `AGENT_BOM_AWS_ORG_ROLE_NAME`, the trust ExternalId with
-> `AGENT_BOM_AWS_ORG_EXTERNAL_ID`. The role's trust policy grants
-> `sts:AssumeRole` only to the management/delegated-admin principal running the
-> scan.
-
-> **Control-plane identity (the *caller*, not the role).** When you onboard a
-> connection through the Connections wizard, the control plane assumes the
-> read-only role for you via `sts:AssumeRole`. That call is made by the control
-> plane's **own** identity — the *caller* — which is separate from the read-only
-> role the connection points at. If the control plane has no base credentials,
-> Test/scan fails with **"Control plane has no AWS credentials to assume the
-> role"** — the connection's role is fine; the caller has no identity. Provide one:
->
-> - **Production:** run the control plane with an **EC2 instance profile** or
->   **IRSA** (EKS) — no static keys. This is the recommended, keyless path.
-> - **Local / dev:** configure standard AWS credentials for the control-plane
->   process (`AWS_PROFILE` or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`).
-> - The caller identity also needs **`sts:AssumeRole`** permission on the target
->   role; for a **same-account** role, the base identity needs `sts:AssumeRole`
->   too (cross-account is covered by the role's trust policy + ExternalId).
-
-**Why read-only is enough:** the connector calls only `List*`/`Describe*`/`Get*`
-and `sts:GetCallerIdentity`. The exact action set is declared as permission
-constants in `cloud/aws_inventory.py` (`_AWS_*_PERMISSIONS`) and
-`cloud/aws_organizations.py` (`_AWS_ORG_PERMISSIONS`). Secret *values* are never
-read — only existence and rotation state.
-
-**Secure-by-default provisioning** (`deploy/terraform/connect-aws`): the read-only
-role gets a **unique, non-guessable name** (`abom-readonly-<random hex>`) and an
-**always-enforced, high-entropy `sts:ExternalId`** — generated automatically when
-you don't supply one and surfaced via a *sensitive* `external_id` output. The
-confused-deputy condition can never be silently omitted, and a predictable
-principal name can't be squatted or targeted. Both have override variables for
-operators who need a fixed name or a BYO External ID.
-
-**One SDK, proven current:** AWS support uses a single dependency (`boto3`, the
-`aws` extra). A guard test (`tests/test_aws_boto3_client_coverage.py`) scrapes
-every `.client("…")` the code uses and asserts each is a real service in the
-pinned boto3 — so a typo or too-old pin fails CI, not production.
-
----
-
-## 4. Azure — connect with the credential you already have
-
-**Grant** (read-only, built-in): assign **`Reader`** (and **`Security Reader`**
-for Defender posture) at the subscription, or at the **tenant root management
-group** to cover every subscription at once.
-
-**Authenticate** via `DefaultAzureCredential` — no password, pick one:
-- `az login` (cached CLI token), or
-- a service principal with a **certificate** (not a secret), or
-- a system/user-assigned **managed identity**, or
-- workload identity federation (Kubernetes).
-
-```bash
-export AGENT_BOM_AZURE_INVENTORY=1
-export AGENT_BOM_AZURE_ALL_SUBSCRIPTIONS=1   # fan out across the tenant
-agent-bom agents --preset enterprise --azure
-```
-
-**What it reads:** storage accounts, VMs, AKS, App Services, disks, NSGs,
-managed identities + **RBAC role assignments** (CIEM edges), Key Vaults,
-container registries, Cosmos/SQL/PostgreSQL/MySQL, VNets/public-IPs/load
-balancers/Front Door/API Management, Event Hubs/Service Bus/Redis,
-**management groups** for hierarchy, and **96 CIS checks**.
-
-**Tenant scale (zero trust at scale):** with `AGENT_BOM_AZURE_ALL_SUBSCRIPTIONS=1`
-the connector walks the management-group tree, enumerates every subscription,
-and scans each independently — partitioned in the graph by account so thousands
-of subscriptions stay separable. A defensive `AGENT_BOM_AZURE_MAX_SUBSCRIPTIONS`
-cap (default 500) bounds blast radius.
-
-> **Mass-onboarding grant.** Rather than assigning `Reader` per subscription,
-> assign it **once at a management group** (the tenant root covers everything)
-> so a single assignment covers every subscription under it — the Azure analogue
-> of the AWS Organizations StackSet (§3) and the GCP org/folder binding (§5). The
-> `connect-azure` module does this with `scope_override` set to a management-group
-> ID (`/providers/Microsoft.Management/managementGroups/<id>`); the assignment
-> stays read-only (`Reader` + optional `Security Reader`).
-
-**SDK fragility, handled:** Azure SDKs are per-service distributions, so each is
-imported under `try/except ImportError` and degrades to a warning if absent —
-one missing package never crashes a scan.
-
-**Secure-by-default provisioning** (`deploy/terraform/connect-azure`): the
-optional keyless **federated identity credential** is pinned to an exact
-**issuer + subject + audience** (`api://AzureADTokenExchange`). The plan fails if
-the subject is empty or contains a wildcard, so only one specific external
-workload can exchange a token for the scanner principal — never a wide-open
-trust. The GCP module (`deploy/terraform/connect-gcp`) is locked the same way:
-Workload Identity Federation cannot be enabled without a scoped
-`attribute_condition`, pinned audiences, and a specific `principalSet`, and the
-service account gets a unique, non-guessable name.
-
----
-
-## 5. GCP — connect with read-only inventory and IAM review roles
-
-**Grant** (read-only, predefined): bind the scanner service account to
-**`roles/viewer`** for inventory, **`roles/iam.securityReviewer`** for IAM,
-**`roles/cloudasset.viewer`** for resource-local policies, and
-**`roles/serviceusage.serviceUsageConsumer`** for Cloud Asset API quota attribution.
-Together they provide read-only relationship and policy visibility. For fleet-wide scans, grant the same roles
-at the organization or folder level and enable project fan-out.
-
-**Authenticate** through Application Default Credentials — no password, pick
-one:
-- `gcloud auth application-default login` for an operator-run scan, or
-- service account impersonation (`AGENT_BOM_GCP_IMPERSONATE_SA`), or
-- Workload Identity Federation for CI/Kubernetes without a key file.
-
-```bash
-export AGENT_BOM_GCP_INVENTORY=1
-export AGENT_BOM_GCP_ALL_PROJECTS=1        # fan out across org/folders/projects
-export AGENT_BOM_GCP_IMPERSONATE_SA=agent-bom-readonly@PROJECT_ID.iam.gserviceaccount.com
-agent-bom cloud gcp --project PROJECT_ID --cis
-```
-
-**What it reads:** projects, folders, organization hierarchy, IAM policies and
-service accounts, Cloud Run, Vertex AI, GKE, Compute Engine, Artifact Registry,
-Cloud SQL, Cloud Storage, Pub/Sub, KMS, Secret Manager metadata, VPC/firewall
-posture, logging posture, and CIS checks.
-
-**Org scale:** with `AGENT_BOM_GCP_ALL_PROJECTS=1` the connector discovers the
-organization → folders → projects hierarchy, runs each project scan separately,
-and writes graph nodes under the right org/folder/project parent so exposures
-stay drillable at tenant scale. `AGENT_BOM_GCP_MAX_PROJECTS` bounds the run.
-
-> **Mass-onboarding grant.** Rather than granting the read-only role set per
-> project, bind them **once at the organization or folder** so a single grant
-> covers every project the fan-out reaches — the GCP analogue of the AWS
-> Organizations StackSet (§3) and the Azure management-group scope (§4). The
-> `connect-gcp` module does this with `iam_binding_scope = "organization"` (or
-> `"folder"`); the bindings stay strictly read-only.
-
-**Secure-by-default provisioning** (`deploy/terraform/connect-gcp`): the module
-mints a unique read-only service account and binds only `roles/viewer`,
-`roles/iam.securityReviewer`, `roles/cloudasset.viewer`, and
-`roles/serviceusage.serviceUsageConsumer` — at the project by default, or
-org/folder-wide via `iam_binding_scope` for fleet onboarding. Optional Workload Identity Federation
-is locked to a scoped `attribute_condition`, pinned audiences, and a specific
-`principalSet`; broad wildcard federation is rejected.
-
-**Why read-only is enough:** the connector uses list/get style APIs and IAM
-policy reads. Secret Manager values, object contents, and table rows are not
-read. Missing optional APIs degrade to provider warnings so partial permissions
-are visible without turning one blocked service into a failed estate scan.
-
----
-
-## 6. Snowflake — connect with a key-pair, never a password
-
-**Grant** (read-only role + key-pair user). Run once as `ACCOUNTADMIN`:
-
-```sql
-USE ROLE ACCOUNTADMIN;
-CREATE ROLE IF NOT EXISTS ABOM_READONLY;
-
--- ACCOUNT_USAGE powers inventory + the CIS benchmark
-GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE ABOM_READONLY;
--- account/warehouse visibility for SHOW-based discovery (tasks, streams, stages…)
-GRANT MONITOR USAGE ON ACCOUNT TO ROLE ABOM_READONLY;
-GRANT USAGE ON WAREHOUSE COMPUTE_WH TO ROLE ABOM_READONLY;   -- swap to your WH
-
--- key-pair scanner user (no password)
-CREATE USER IF NOT EXISTS ABOM_SCANNER
-  DEFAULT_ROLE = ABOM_READONLY
-  DEFAULT_WAREHOUSE = 'COMPUTE_WH'
-  RSA_PUBLIC_KEY = '<PEM public key, no headers>';
-GRANT ROLE ABOM_READONLY TO USER ABOM_SCANNER;
-```
-
-**Why each grant — mapped to what it unlocks:**
-
-| Grant | Unlocks |
-|-------|---------|
-| `IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE` | `ACCOUNT_USAGE.*` and `INFORMATION_SCHEMA.*` — object/lineage graph, grants, auth posture, login anomalies, exfil tags, CIS checks |
-| `MONITOR USAGE ON ACCOUNT` | `SHOW …` commands — warehouses, databases/schemas, tasks, streams, pipes, stages, shares, integrations, external/iceberg tables |
-| `USAGE ON WAREHOUSE` | the compute to run the read-only `SELECT`s |
-
-**Authenticate** with the matching private key — no password ever:
-
-```bash
-export SNOWFLAKE_ACCOUNT="ORG-ACCOUNT"      # or LOCATOR.region.cloud, e.g. xy12345.ca-central-1.aws
-export SNOWFLAKE_USER="ABOM_SCANNER"
-export SNOWFLAKE_AUTHENTICATOR="snowflake_jwt"
-export SNOWFLAKE_PRIVATE_KEY_PATH="/path/to/abom_key.p8"
-agent-bom agents --snowflake
-```
-
-**Why key-pair over password:** key-pair (RSA JWT) means no shared secret ever
-transits or is stored; the private key stays on the scanner host. Password auth
-is deprecated in the connector and emits a runtime warning. SSO
-(`externalbrowser`) and OAuth are also supported for interactive use.
-
-**What it reads:** the **AI-BOM** (Cortex agents, MCP servers, Snowpark
-packages, UDFs/procedures, notebooks, Streamlit apps); the object + lineage
-graph (tables/views + `OBJECT_DEPENDENCIES`, grants, role memberships); data-exit
-surface (outbound shares, external stages, sensitivity-tagged objects); per-user
-auth posture (MFA / key-pair / password, network policies); login anomalies
-(impossible travel, IP spread, failed-login bursts); warehouses/databases/schemas;
-pipeline objects (tasks/streams/pipes); account integrations; iceberg/external
-tables; and **14 CIS checks**.
-
-**Honest caveats (accuracy):** `ACCOUNT_USAGE` views have ingestion latency
-(minutes to hours), so freshly-created objects and tags may lag one scan.
-Discoveries that need a grant you didn't give degrade to empty rather than error
-— so apply the full grant block above for complete coverage.
-
----
-
-## 7. Security guarantees, restated
-
-- **No writes.** No connector calls a create/update/delete API in any cloud.
-- **No secret contents.** Secret/Key-Vault/Secrets-Manager *metadata* only.
-- **No data movement.** No object, blob, queue, or table-row data leaves your
-  account; agent-bom reads catalog and posture, not payload.
-- **No phone-home.** Results are written where you point them. The discovery
-  envelope on every payload records the read-only scan mode and the exact
-  permissions exercised, so an auditor can verify the blast radius.
-- **Sanitized errors.** Connector exceptions pass through a central sanitizer
-  before they reach logs or output, so a malformed credential can't leak.
-- **Secure-by-default identities.** The Terraform connect modules mint the
-  read-only identity so it is **unique, unguessable, and not exploitable**: a
-  randomized principal name (anti-squatting), a mandatory high-entropy AWS
-  `ExternalId` (confused-deputy defense), and federation that is locked to a
-  specific issuer + subject + audience (no wide-open trust). Overrides exist for
-  operators who need fixed values; only the *defaults* changed, so existing
-  configs that pin a name/External ID still apply unchanged.
-
-> **Threat note (provisioning).** Two classic IAM pitfalls these defaults close:
-> the **confused-deputy** problem — where a third party that learns your role
-> ARN tricks the shared scanner account into assuming it without an ExternalId
-> guard — and **name-squatting / targeting** of a predictable principal name.
-> Wide-open federation (an OIDC trust with no subject/condition) is the cloud
-> equivalent: any token from the issuer could impersonate the read-only
-> identity. The modules now make the secure path the default one.
-
----
+The connect modules use randomized principal names, an AWS ExternalId, and
+issuer/subject/audience constraints for federation. Review the emitted grant
+and the source account's trust policy; these controls do not establish complete
+least privilege or immunity from credential misuse.
 
 ## 7a. Audit-trail behavioral edges — no new role
 
@@ -591,62 +386,6 @@ standard setups, **no new permission**.
 
 ---
 
-## 7b. Agentless EBS disk side-scan (opt-in, scoped role)
-
-The disk side-scan snapshots a target EBS volume, attaches a temp volume to an
-**in-account collector** instance, mounts it read-only, and returns a
-metadata-only result — package SBOM, matched CVEs, and secret *type/location*
-(never values, never file contents). Snapshot → volume → mount are always torn
-down in a guaranteed cleanup; a pre-run sweep reaps anything a prior crash
-stranded. No disk image or block data leaves the account.
-
-It is OFF unless `AGENT_BOM_SIDESCAN=1`. Run it from the collector (or any host
-with the scoped snapshot role) with:
-
-```bash
-AGENT_BOM_SIDESCAN=1 agent-bom cloud side-scan \
-  --volume-id vol-0abc123 \
-  --collector-instance-id i-0def456 \
-  --availability-zone us-east-1a \
-  --region us-east-1
-```
-
-Use `--instance-id i-...` instead of `--volume-id` to scan every EBS volume
-attached to an instance. `--no-secrets` returns SBOM + CVEs only;
-`--no-sweep-orphans` skips the pre-run stranded-snapshot sweep. With the flag
-unset the command prints how to enable it and exits non-zero — it never starts a
-snapshot implicitly.
-
-Azure Managed Disk and GCP Persistent Disk inventory also emits
-`side_scan_targets` records with provider, target id, location, size, encryption,
-and execution state. Those records are graph-visible workload-disk targets.
-The repository defines a versioned provider-neutral lifecycle/evidence contract
-and concrete Azure Managed Disk and GCP Persistent Disk adapters that accept
-already-authenticated SDK clients. Separate least-privilege Terraform modules
-grant the snapshot/temp-disk/collector lifecycle. Both providers now ship a CLI
-executor — `agent-bom cloud side-scan --provider azure|gcp` drives the same
-snapshot → temp-disk → collector-mount → SBOM/CVE/secret → guaranteed-cleanup
-lifecycle as AWS EBS, resolving scoped snapshot/temp-disk credentials from the provider's
-default chain (never embedded). No live credentialed smoke is claimed for any
-provider yet (`credentialed_smoke=false`). An opt-in scheduler auto-trigger
-re-runs the same executor for each configured target on a cadence — off unless
-both `AGENT_BOM_SIDESCAN_SCHEDULER` (the loop gate) and `AGENT_BOM_SIDESCAN`
-(the executor gate) are set — so a CWPP side-scan keeps evaluating without a
-manual call.
-
-All provider lifecycle implementations must persist explicit
-`disabled`/`denied`/`partial`/`failed`/`scan_complete` state and separate cleanup
-state. A scan is complete only after owned temporary resources are deleted;
-zero findings are scoped to the scanned disk and never assert that a workload is
-clean. Snapshot operations remain opt-in because they are not read-only.
-`side_scan_lifecycle.py` supplies the versioned records, deterministic ownership
-tags, stale-worker protection, and tenant-scoped SQLite or Postgres lifecycle
-persistence (with ephemeral memory only by explicit opt-out). The
-injected-SDK adapters consume that state; the `side-scan --provider azure|gcp`
-CLI executor (`run_provider_side_scan`) drives them, and the opt-in scheduler
-loop (`api/side_scan_scheduler.py`) re-runs configured targets on a cadence
-through the same executor and the same durable lifecycle store.
-
 ## 7c. Runtime/EDR workload evidence (optional, read-only, additive)
 
 Disk side-scan is agentless and point-in-time. When an operator *already* runs an
@@ -658,8 +397,10 @@ evidence never replaces disk evidence.
 
 Ingest is hardened and fails closed (`runtime_workload_evidence.py`):
 
-- **Authenticated source.** Each source registers with a hashed shared secret;
-  a batch is accepted only after a constant-time secret check. Tenant, provider,
+- **Authenticated source.** Sources register identity metadata only. Batches require a
+  verified API key or OIDC bearer credential with the exact
+  `runtime:ingest:<source-id>` scope and a lifetime of at most one hour.
+  Expired, revoked, unscoped and non-expiring keys fail closed. Tenant, provider,
   and account are taken from the authenticated source — a payload that claims a
   different provider/account is rejected (confused-deputy guard).
 - **Freshness + provenance.** Every accepted signal must provide `observed_at`;
@@ -698,8 +439,49 @@ the tenant durable evidence store is non-empty (`AGENT_BOM_TENANT_ID`). The
 findings Evidence drawer shows a dedicated Workload runtime evidence panel
 (separate from proxy/gateway reach badges). CLI
 `agent-bom cloud side-scan-capabilities` prints the honest provider surface;
-`agent-bom cloud side-scan --provider azure|gcp` runs the shipped executor
+`agent-bom cloud side-scan --provider azure` (or `--provider gcp`) runs the shipped executor
 (opt-in via `AGENT_BOM_SIDESCAN`).
+
+### Runtime producer authentication
+
+Register source metadata on the control plane through
+`AGENT_BOM_RUNTIME_EVIDENCE_SOURCES`, for example:
+
+```json
+[{"source_id":"edr-1","tenant_id":"tenant-alpha","provider":"aws","account_id":"123456789012","kind":"edr"}]
+```
+
+Use the existing authenticated `POST /v1/auth/keys` endpoint to provision a
+producer key with the exact scope `runtime:ingest:edr-1`, its tenant, an admin role, and an explicit `expires_at` no more than one hour after issuance.
+Alternatively, configure the existing OIDC verifier and use a verified bearer
+JWT with the same exact scope, tenant binding, `iat` and `exp`. Source identifiers
+in scopes are percent-encoded (for example, `edr/1` becomes `edr%2F1`). Wildcard
+scopes do not grant source authority. Rotate credentials before expiry; API key
+revocation is checked on each ingestion request.
+
+For CLI and MCP, configure `AGENT_BOM_API_URL` and exactly one of
+`AGENT_BOM_API_KEY` or `AGENT_BOM_API_TOKEN` in the process environment through
+external credential provisioning. Use an HTTPS origin; HTTP is accepted only
+for a loopback host. Set `AGENT_BOM_TENANT_ID` to the intended
+tenant. Credentials are transmitted in authentication headers, never evidence
+JSON or model-visible tool arguments. The MCP caller must independently pass
+its existing authenticated write-authorization gate.
+
+```bash
+agent-bom cloud runtime-evidence-ingest --source-id edr-1 --file signals.json \
+  --reason "Import approved runtime observations"
+```
+
+The command reports accepted, rejected and persisted counts. Inspect the
+corresponding finding's workload runtime evidence next. `--no-persist` validates
+through the same authenticated API without storing signals. It still requires a
+configured control plane. Successful writes include audit status; an audit sink
+failure after persistence is reported as partial, not as a successful audit.
+
+**Migration:** remove `secret` and `secret_hash` from source registrations;
+legacy registrations fail closed. Remove `secret` from API/MCP payloads and
+`--secret` / `AGENT_BOM_RUNTIME_EVIDENCE_SOURCE_SECRET` from producers. There is
+no shared-secret fallback. Evidence storage and existing receipts are unchanged.
 
 The Azure/GCP disk side-scan is now surface-aligned across CLI
 (`agent-bom cloud side-scan`), REST (`POST /v1/cloud/side-scan`), MCP
@@ -707,30 +489,115 @@ The Azure/GCP disk side-scan is now surface-aligned across CLI
 (`AGENT_BOM_SIDESCAN_SCHEDULER`, off by default) that re-runs each configured
 target on a cadence — every surface driving the same `run_provider_side_scan`
 executor and reading the same durable lifecycle store. The executors ship as
-injected-SDK lifecycle adapters, but no credentialed live smoke is claimed yet
-(`credentialed_smoke=false`) — live proof waits on read-only Azure/GCP
-credentials.
+concrete Azure Managed Disk and GCP Persistent Disk adapters with injected SDK
+clients, but no credentialed live smoke is claimed yet
+(`credentialed_smoke=false`) — live proof requires scoped snapshot/attach/delete
+permissions and execution on the selected collector host. Server triggers use a tenant-owned connection with an operator lifecycle grant; supplying a collector ID does not dispatch work to a
+remote host.
 
----
+Azure/GCP setup failures are stored as terminal, unevaluable executions with a
+safe failure code. Exact retries with the same idempotency key return the stored
+state and counts without running another cloud lifecycle. Changed collector,
+location, or scan options conflict; legacy records without a request fingerprint
+cannot prove equivalence and are rejected without rewriting history. A running
+execution remains running on retry. A new CLI invocation creates a new execution;
+it does not automatically resume an earlier cleanup.
 
-## 8. Why it scales and stays accurate
+### Authorize a server-side side-scan
 
-- **Scale:** When credentials and org fan-out flags are set, AWS Organizations,
-  Azure management-group fan-out, and GCP org/folder/project fan-out walk the
-  reachable estate; the graph partitions by account, subscription, or project
-  so multi-account/multi-tenant estates stay separable, with explicit caps to
-  bound a run. In-repo CI coverage for org fan-out is mocked/fixture-based;
-  live least-privilege org smoke remains environment-owned and is not claimed
-  as proven here.
-- **Alignment:** every datum a connector collects is wired end-to-end —
-  data model → graph nodes/edges → JSON output → CLI/API → tests — so nothing is
-  "collected but dropped". A guard test keeps the AWS SDK surface honest.
-- **Enforcement:** CIS misconfigurations and graph toxic-combinations become
-  first-class `Finding`s, so `--fail-on-severity` fails a pipeline on a real
-  exposure — posture is enforced, not just visualized.
+REST, MCP, the dashboard, and scheduled targets require `connection_id` for a
+non-demo Azure/GCP workload connection in the authenticated tenant. Add an
+explicit `side_scan` grant to its operator-owned workload binding (§1b):
 
-> Pointing agent-bom at a new cloud is a managed read-only role plus a few lines
-> of env. That is the whole integration surface — by design.
+```json
+"side_scan": {
+  "targets": ["/subscriptions/subscription-id/resourceGroups/workloads/providers/Microsoft.Compute/disks/os"],
+  "collectors": ["collector-vm"],
+  "locations": ["eastus"],
+  "collector_resource_groups": ["collectors"]
+}
+```
+
+These are exact allowlists; wildcards do not grant access. For GCP, use the disk
+or image resource path, collector instance name and zone; omit the Azure
+resource-group list. Organization bindings cannot authorize this lifecycle.
+Grant the selected provider identity only the required snapshot, temporary disk,
+attach and cleanup permissions in the selected account.
+
+Submit `POST /v1/cloud/side-scan` with an authenticated admin session:
+
+```json
+{"connection_id":"connection-id","provider":"azure",
+ "account_id":"subscription-id","location":"eastus",
+ "target_id":"/subscriptions/subscription-id/resourceGroups/workloads/providers/Microsoft.Compute/disks/os",
+ "collector_id":"collector-vm","collector_resource_group":"collectors",
+ "idempotency_key":"disk-assessment-1"}
+```
+
+Use the same `connection_id` in MCP `cloud_side_scan` and scheduler target
+configuration. Inspect the returned execution ID through `GET /v1/cloud/side-scan`
+for scan status, cleanup state and evidence. A missing, foreign, expired, revoked
+or mismatched grant fails closed before provider clients are built. The binding
+is rechecked before credential construction; changing it invalidates the request
+fingerprint used for retries. Server triggers have no ambient credential fallback.
+Standalone CLI execution retains its explicitly configured provider credential
+chain and is not a multi-tenant server authorization boundary.
+
+Ordinary GCP discovery keeps the read-only OAuth scope even when its binding has
+a lifecycle grant. Only the authorized side-scan path requests cloud-platform
+scope for the same bound principal. Provider IAM still limits effective permissions.
+These fixture-tested controls do not establish live provider qualification.
+
+Scan completion and cleanup completion are separate. Failed unmounts remain
+recorded as partial cleanup; the owned attachment, clone disk and snapshot are
+retained for operator recovery. No detach or delete is attempted on that path. Inspect the
+execution's owned resources and warning codes before operator recovery; there is
+no automatic acknowledgement of a failed local unmount. Zero findings apply only
+to completed scan stages, never to a clean workload. The durable side-scan
+lifecycle record itself holds metadata and counts only; packages and CVEs reach
+the graph through the scan record described next.
+
+### Side-scan coverage: packages and CVEs per VM, and machine images
+
+**Not read-only.** Every side-scan executor creates, attaches and deletes
+temporary snapshots/disks in the target account. It is opt-in
+(`AGENT_BOM_SIDESCAN=1`), needs the separate lifecycle role above, and never
+modifies the scanned disk or image. Image scanning reuses this same opt-in
+mechanism; it is not a read-only scan either.
+
+What a completed side-scan produces (identical across CLI `-f json`, REST, MCP
+and the scan report's `side_scan_results` section):
+
+- **Owning VM.** Read from the provider, never inferred from names: the AWS
+  volume attachment (plus the account from the snapshot's `OwnerId` and the
+  scan region), the Azure disk's `managed_by` VM, and the GCE disk's `users`
+  link resolved to the numeric instance id with a read-only `instances.get`.
+  A failed or empty lookup records no owner; packages then stay on the disk node.
+- **Packages and CVEs**, vulnerable packages first, capped at 500 packages per
+  disk with `packages_truncated` / `packages_omitted` stated explicitly. A
+  replayed execution carries durable counts only and is reported as truncated,
+  never as an empty disk.
+- **Graph.** The VM node is keyed exactly as cloud inventory keys it (EC2
+  instance, Azure VM ARM id, GCE instance), so `VM -> package -> CVE` lands on
+  the inventory node and component attack paths end at the CVE through the VM.
+  `POST /v1/cloud/side-scan` persists a completed scan as a tenant-scoped scan
+  job and graph snapshot (`graph.scan_id` in the response); each scanned disk or
+  image is its own replacement scope, so a rescan replaces that target only.
+  The MCP tool and CLI return the same record but do not write the API graph
+  store.
+
+| Provider | Disk | Machine image |
+|----------|------|---------------|
+| AWS | EBS volume (by volume or instance id) | AMI: temp volume from the AMI's root EBS snapshot; the AMI and its snapshot are never deleted or deregistered. Instance-store AMIs are refused. |
+| Azure | Managed Disk | **Not supported.** Creating a temp disk from a managed image (`Microsoft.Compute/images`) or a Compute Gallery image version is not implemented or proven; the CLI, API and MCP refuse it with that reason. Scan the managed disk of a VM built from the image. |
+| GCP | Persistent Disk | Image: temp disk created from `sourceImage` (no snapshot); the image is never modified. |
+
+An image record becomes an image node; instances that cloud inventory recorded
+as launched from that image (`image_id`) depend on it, so the image's CVEs
+reach those VMs' attack paths. Limits: AWS executes through the CLI only (the
+REST/MCP surfaces are Azure/GCP), one target per Azure/GCP execution, and no
+credentialed live smoke has run for any provider (`credentialed_smoke=false`).
+`agent-bom cloud side-scan-capabilities` reports `image_scan` per provider.
 
 ---
 
@@ -756,7 +623,8 @@ the freshness of the SDK layer is surfaced, never left silent.
     SDK with its installed version, the recommended floor, and an upgrade hint.
   - `--agent-mode` scan metadata carries a `cloud_sdk_freshness` block
     (`status`, `stale_count`, and the flat list of warning messages) under
-    `summary`, alongside the vuln-DB freshness fields.
+    `summary`, alongside the vuln-DB freshness fields, when the scan read a
+    cloud provider. Scans that call no cloud API omit it.
 - **How to refresh.** Upgrade the matching extra, e.g.
   `pip install -U 'agent-bom[aws]'` (or `[azure]` / `[gcp]` / `[snowflake]`).
 - **Staying current automatically.** Dependabot keeps the provider SDKs on a
@@ -794,3 +662,68 @@ silently.
     `removed_count`, `at_risk_count`, `gated`, `warnings`) nested under
     `cloud_sdk_freshness`; `doctor --agent-mode` emits a
     `cloud_api_deprecations` section in its envelope.
+
+### Duplicate control identifiers in earlier reports
+
+New AWS benchmark runs evaluate VPC flow logging once, as check `3.9`; the
+duplicate implementation under `5.6` has been removed. New Azure benchmark
+runs evaluate storage account default network denial once, as check `3.8`;
+the duplicate implementation under `3.2` has been removed. Update check-ID
+filters from AWS `5.6` to `3.9` and Azure `3.2` to `3.8`. These are corrections
+to agent-bom's implemented catalog, not a claim of complete benchmark coverage.
+
+Each condition now contributes one result to pass/fail totals, the evaluated
+denominator, findings and remediation. Previously saved reports retain their
+original identifiers and totals; run a fresh assessment for corrected counts.
+The generated benchmark inventory records the implemented checks. An official
+coverage percentage remains unavailable without a repository-provenanced
+authoritative catalog.
+
+## Integration surfaces
+
+
+The marks in the README header identify supported product surfaces. They do
+not all mean the same kind of connector, and they do not imply identical depth.
+This matrix names the shipped role and a direct way to verify it.
+
+| Marks | Role | Shipped capability | First proof |
+|---|---|---|---|
+| Claude, Cursor, GitHub Copilot, Windsurf, Codex CLI, VS Code, Cortex Code | Client discovery | Discover local and project MCP/client configuration, instruction files, servers, tools, packages, and relationships. These are configuration discovery paths, not vendor-account API connections. | `agent-bom where --json`, then `agent-bom scan .` |
+| AWS, Azure, GCP | Read-only cloud connection | Connect with provider-native credentials; inventory cloud and AI assets; run posture, IAM, and benchmark checks with explicit permission gaps. | `agent-bom connect aws --emit --out agent-bom-aws-readonly.json`, deploy it, then connect with its outputs |
+| Kubernetes | Scan and deploy | Scan Kubernetes and Helm configuration, inspect live cluster posture when access is supplied, and deploy the self-hosted control plane with Helm. | `agent-bom iac k8s/`; see [Kubernetes deployment](../site-docs/deployment/kubernetes.md) |
+| Okta | Identity | Use Okta as an OIDC provider and optionally run gated, read-only non-human identity discovery. This is not presented as a full Okta CSPM connector. | `agent-bom identity discover --provider okta --format json` |
+| Snowflake | Data platform | Read-only source and posture evidence, Native App packaging, and selected warehouse-backed product paths. | `agent-bom connect snowflake`; see [cloud connections](cloud/snowflake.md#6-snowflake--connect-with-a-key-pair-never-a-password) |
+| Databricks | Data platform | SDK-backed discovery of clusters, libraries, and model-serving endpoints plus read-only security best-practice checks. | `agent-bom scan --databricks --databricks-security` |
+| Prowler, AWS Security Hub | Report import | Import existing Prowler JSON-OCSF and Security Hub ASFF files as cloud posture and CVE findings with account, region, resource, compliance and tool provenance. File-based: no credentials, no network, no tool execution. | `agent-bom agents --external-scan prowler-output.ocsf.json`; see [scanner importers](IMPORTERS.md) |
+| ClickHouse | Analytics backend | Optional tenant-scoped analytics store for findings, posture history, trends, and runtime events. It is a backend, not a scanned cloud account. | `agent-bom report analytics --clickhouse-url URL` |
+
+Across these surfaces, raw credential values remain in the operator boundary.
+Connections use environment references, provider credential chains, or
+customer-managed secrets; partial permissions remain visible in scan outcomes.
+
+See [product boundaries](PRODUCT_BOUNDARIES.md), [provider setup](#provider-setup),
+and [agentic workflows](../site-docs/reference/agentic-workflows.md) for the
+exact credential, artifact, and next-step contracts.
+
+## Hugging Face partial inventory
+
+Hugging Face Hub discovery continues reading models, Spaces and inference
+endpoints when one resource read fails. The existing warnings list identifies
+failed reads with `huggingface:<resource>:denied`, `:throttled` or `:unavailable`.
+Denied reads require checking the token and resource permissions; throttled
+reads can be retried after the provider rate limit clears. Warnings exclude
+provider exception text. A failed read, including interrupted pagination, is
+incomplete evidence; successful results from other resource types are retained.
+A successful empty read produces no warning and does not establish security
+posture beyond the inventory visible to the supplied identity.
+
+### Partial inventory in the graph
+
+An inventory payload with explicit `partial` status retains the assets actually
+collected, including managed Kubernetes GPU pools and their cluster relationships.
+The scan remains partial: missing assets in that collection do not retire previously
+retained assets in the same source scope. A later complete snapshot can reconcile
+that scope. Failed, unavailable or unknown-status payloads do not project assets.
+
+Use the scan coverage details alongside the graph. A retained relationship records
+its source evidence; it does not prove runtime activity or exploitability.

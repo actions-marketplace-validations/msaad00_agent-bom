@@ -35,15 +35,42 @@ function bool(value: boolean | undefined): boolean {
 export function deploymentModeLabel(mode?: DeploymentMode): string {
   switch (mode) {
     case "fleet":
-      return "Fleet";
+      return "Fleet inventory";
     case "cluster":
-      return "Cluster";
+      return "Cluster scans";
     case "hybrid":
-      return "Hybrid";
+      return "Mixed sources";
     case "local":
+      return "Local scans";
+    case "ci":
+      return "CI/CD";
+    case "ingest":
+      return "Evidence intake";
+    case "unknown":
     default:
-      return "Local";
+      return "Not observed";
   }
+}
+
+/** Recorded collection sources do not determine hosting or enforcement. */
+export function evidenceSourceDescription(mode?: DeploymentMode): string {
+  switch (mode) {
+    case "local": return "Inventory was collected by local scans.";
+    case "fleet": return "Inventory was synced from endpoints or collectors. Fleet collection does not enable runtime enforcement.";
+    case "cluster": return "Inventory was collected from Kubernetes clusters.";
+    case "hybrid": return "Evidence from multiple source types is available in this workspace.";
+    case "ci": return "Evidence was collected by CI/CD scans.";
+    case "ingest": return "Imported evidence is available in this workspace.";
+    default: return "No evidence source has been observed yet. Connect a source or run a scan.";
+  }
+}
+
+/**
+ * The seeded demo estate. Its backend refuses operator-only surfaces (cloud
+ * governance mining, control-plane self-posture), so the UI must not link them.
+ */
+export function isDemoEstate(counts: PostureCountsResponse | null): boolean {
+  return Boolean(counts?.scan_sources?.includes("demo-estate"));
 }
 
 export function hasDeploymentSignals(counts: PostureCountsResponse | null): boolean {
@@ -66,8 +93,8 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
   agents: {
     label: "Agents",
     navHref: "/agents",
-    isAvailable: (counts) => bool(counts?.has_local_scan),
-    requirement: "Local agent discovery or workstation scan evidence",
+    isAvailable: (counts) => bool(counts?.has_local_scan) || bool(counts?.has_agent_context),
+    requirement: "Recorded agent discovery or ingested agent evidence",
     command: "agent-bom agents --push-url https://<control-plane>/v1/fleet/sync",
     actionHref: "/scan",
     actionLabel: "Run a scan",
@@ -77,7 +104,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Agent detail views sourced from local scan output",
     ],
     summary: (mode) =>
-      `The Agents page is populated by local workstation discovery. Your current deployment mode is ${mode}, so this surface stays empty until local agent scans are pushed into the control plane.`,
+      `The Agents page uses recorded agent evidence. The observed evidence label is ${mode}; collect or ingest agent inventory to populate this surface.`,
   },
   fleet: {
     label: "Fleet",
@@ -91,7 +118,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Persisted endpoint evidence separate from one-off local scans",
     ],
     summary: (mode) =>
-      `The Fleet page is populated by persisted endpoint sync, not by standalone local scans. Your current deployment mode is ${mode}, so this surface remains empty until fleet ingest is enabled.`,
+      `The Fleet page is populated by persisted endpoint sync, not by standalone local scans. Your observed evidence source is ${mode}, so this surface remains empty until fleet ingest is enabled.`,
   },
   mesh: {
     label: "Agent Mesh",
@@ -107,7 +134,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Runtime-aware graph exploration instead of a raw scan list",
     ],
     summary: (mode) =>
-      `The Agent Mesh needs relationship-rich scan data. Your current deployment mode is ${mode}, so this page stays empty until scans produce mesh context for agents, workloads, or fleet inventory.`,
+      `The Agent Mesh needs relationship-rich scan data. Your observed evidence source is ${mode}, so this page stays empty until scans produce mesh context for agents, workloads, or fleet inventory.`,
   },
   context: {
     label: "Context Map",
@@ -123,7 +150,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Direct drilldown into MCP interaction risk instead of raw findings only",
     ],
     summary: (mode) =>
-      `The Context Map is built from MCP-aware scan results. Your current deployment mode is ${mode}, so this page stays empty until scans collect agent and MCP context.`,
+      `The Context Map is built from MCP-aware scan results. Your observed evidence source is ${mode}, so this page stays empty until scans collect agent and MCP context.`,
   },
   proxy: {
     label: "Proxy",
@@ -137,21 +164,21 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Proxy-specific metrics separate from control-plane-only scans",
     ],
     summary: (mode) =>
-      `The Proxy dashboard is only populated when runtime proxy telemetry is present. Your current deployment mode is ${mode}, so this surface is idle until proxy enforcement is enabled.`,
+      `The Proxy dashboard is only populated when runtime proxy telemetry is present. Your observed evidence source is ${mode}, so this surface is idle until proxy enforcement is enabled.`,
   },
   gateway: {
     label: "Gateway",
     navHref: "/gateway",
     isAvailable: (counts) => bool(counts?.has_gateway),
     requirement: "Gateway policy usage or managed runtime policy state",
-    command: "helm upgrade --install agent-bom deploy/helm/agent-bom --set gateway.enabled=true",
+    command: "helm upgrade --install agent-bom oci://ghcr.io/koda-ai-studio/charts/agent-bom --version 0.116.0 --set gateway.enabled=true",
     capabilities: [
       "Central gateway policy inventory and evaluation",
       "Gateway audit entries tied to runtime enforcement",
       "A shared relay/policy surface for cluster or hybrid MCP traffic",
     ],
     summary: (mode) =>
-      `The Gateway page becomes active when the shared runtime gateway is in use. Your current deployment mode is ${mode}, so this surface remains optional until gateway policy management is enabled.`,
+      `The Gateway page becomes active when the shared runtime gateway is in use. Your observed evidence source is ${mode}, so this surface remains optional until gateway policy management is enabled.`,
   },
   traces: {
     label: "Traces",
@@ -165,7 +192,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Manual or pipeline-fed runtime evidence beyond static scans",
     ],
     summary: (mode) =>
-      `The Traces page needs runtime telemetry, not just stored scan results. Your current deployment mode is ${mode}, so this surface stays empty until traces or proxy/gateway telemetry are pushed in.`,
+      `The Traces page needs runtime telemetry, not just stored scan results. Your observed evidence source is ${mode}, so this surface stays empty until traces or proxy/gateway telemetry are pushed in.`,
   },
   audit: {
     label: "Audit Log",
@@ -179,7 +206,7 @@ const SURFACE_DEFINITIONS: Record<DeploymentSurface, DeploymentSurfaceDefinition
       "Integrity status for operator-visible audit history",
     ],
     summary: (mode) =>
-      `The Audit Log becomes useful when runtime or policy surfaces emit audit events. Your current deployment mode is ${mode}, so this page stays quiet until those surfaces are active.`,
+      `The Audit Log becomes useful when runtime or policy surfaces emit audit events. Your observed evidence source is ${mode}, so this page stays quiet until those surfaces are active.`,
   },
 };
 

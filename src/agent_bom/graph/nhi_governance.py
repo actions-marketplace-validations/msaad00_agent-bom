@@ -21,13 +21,13 @@ the three core NHI governance analytics that close the 2026-06-19 audit gap:
 
 3. **Per-identity risk score (0-100).** A single sortable score aggregating
    privilege level (admin / escalation), internet-exposure reachability,
-   credential staleness (reusing :mod:`agent_bom.api.credential_expiry`), and
+   credential staleness (reusing :mod:`agent_bom.identity.credential_policy`), and
    dormancy. The score is written back onto the ``managed_identity`` node so the
    graph, API, and findings all rank the same way.
 
 The verdict covers every non-human identity type in the graph — Azure/
 discovered ``managed_identity`` nodes plus AWS IAM ``role`` and GCP
-``service_account`` nodes — so CIEM over-grant / dormant / orphan findings span
+``service_account`` nodes and Azure ``service_principal`` nodes — so CIEM over-grant / dormant / orphan findings span
 all three clouds. For the cloud-inventory role/service-account types, which do
 not carry owner or last-used as a first-class contract, absent evidence is
 fail-closed: it is never turned into a dormant / over-grant / orphan verdict.
@@ -45,28 +45,27 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from agent_bom.api.credential_expiry import classify_credential
+from agent_bom.cloud.normalization import coerce_truthy
+from agent_bom.core.timestamps import parse_identity_timestamp as _parse_timestamp
 from agent_bom.finding import Asset, Finding, FindingSource, FindingType, stable_id
 from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
-
-_OVERLAY_SOURCE = "nhi-governance"
+from agent_bom.identity.credential_policy import classify_credential
 
 DEFAULT_DORMANT_DAYS = 90
 
-# Identity node types that carry a governance verdict. MANAGED_IDENTITY (Azure /
-# discovered NHIs) is the original; ROLE (AWS IAM roles, Snowflake roles) and
-# SERVICE_ACCOUNT (GCP service accounts) are governed too so CIEM over-grant /
-# dormant findings cover AWS and GCP, not just Azure.
-_GOVERNED_ENTITY_TYPES = frozenset({EntityType.MANAGED_IDENTITY, EntityType.ROLE, EntityType.SERVICE_ACCOUNT})
+# Inventory roles, service accounts and Azure service principals share the NHI
+# governance evaluator with discovered managed identities.
+_GOVERNED_ENTITY_TYPES = frozenset({EntityType.MANAGED_IDENTITY, EntityType.ROLE, EntityType.SERVICE_ACCOUNT, EntityType.SERVICE_PRINCIPAL})
 
 # For these types the base cloud inventory does NOT carry owner / last-used as a
 # first-class contract, so ABSENT evidence must never be turned into a dormant /
 # over-grant / orphan verdict (fail-closed). MANAGED_IDENTITY keeps its legacy
 # "no timestamp == dormant" / "no owner == orphaned" semantics because the NHI
-# discovery overlay always supplies those fields.
-_STRICT_EVIDENCE_TYPES = frozenset({EntityType.ROLE, EntityType.SERVICE_ACCOUNT})
+# discovery overlay always supplies those fields. Cloud-inventory managed
+# identities do not supply that contract and also require explicit evidence.
+_STRICT_EVIDENCE_TYPES = frozenset({EntityType.ROLE, EntityType.SERVICE_ACCOUNT, EntityType.SERVICE_PRINCIPAL})
 
 # Permission/scope edges that count as a *granted* capability for right-sizing.
 _GRANT_RELS = frozenset({RelationshipType.HAS_PERMISSION, RelationshipType.SCOPED_TO})
@@ -107,23 +106,6 @@ def _env_int(name: str, default: int) -> int:
 def dormant_days() -> int:
     """Configured dormancy window in days (default 90)."""
     return _env_int("AGENT_BOM_NHI_DORMANT_DAYS", DEFAULT_DORMANT_DAYS)
-
-
-def _parse_timestamp(raw: Any) -> datetime | None:
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
 
 
 def _days_since(ts: datetime, now: datetime) -> int:
@@ -220,7 +202,7 @@ def _node_provider(attrs: Mapping[str, Any]) -> str | None:
 
 
 def _exposed_targets(graph: UnifiedGraph, targets: set[str]) -> bool:
-    return any(graph.nodes.get(tid) is not None and bool(graph.nodes[tid].attributes.get("internet_exposed")) for tid in targets)
+    return any(graph.nodes.get(tid) is not None and coerce_truthy(graph.nodes[tid].attributes.get("internet_exposed")) for tid in targets)
 
 
 def evaluate_identity_governance(
@@ -244,11 +226,11 @@ def evaluate_identity_governance(
         for key, vals in usage.items():
             usage_map[str(key)] = {str(v) for v in vals}
 
-    identities = [n for n in graph.nodes.values() if n.entity_type in _GOVERNED_ENTITY_TYPES]
+    identities = graph.nodes_of_types(_GOVERNED_ENTITY_TYPES)
     results: list[IdentityGovernance] = []
     for node in identities[:_MAX_IDENTITIES]:
         attrs = node.attributes
-        strict = node.entity_type in _STRICT_EVIDENCE_TYPES
+        strict = node.entity_type in _STRICT_EVIDENCE_TYPES or attrs.get("source") == "cloud-inventory"
         identity_id = str(attrs.get("identity_id") or node.id)
         owner = attrs.get("owner")
         owner_str = str(owner).strip() if isinstance(owner, str) and str(owner).strip() else None
@@ -261,7 +243,7 @@ def evaluate_identity_governance(
         observed = mapped_usage | edge_usage
         has_observed_signal = bool(mapped_usage or edge_usage)
         if strict and not has_observed_signal:
-            # Fail-closed: without a per-target usage signal for an AWS/GCP
+            # Fail-closed: without a per-target usage signal for a cloud
             # identity we cannot claim any grant is unused — never fabricate an
             # over-grant from absent evidence.
             unused: list[str] = []
@@ -276,7 +258,7 @@ def evaluate_identity_governance(
             dormancy_days = max(0, _days_since(last_used_dt, now))
             is_dormant = dormancy_days >= window
         elif strict:
-            # No real last-used telemetry for an AWS/GCP identity → not
+            # No real last-used telemetry for a cloud identity → not
             # assessable. Fail-closed: absence of evidence is never dormancy.
             is_dormant = False
         else:
@@ -284,14 +266,14 @@ def evaluate_identity_governance(
             is_dormant = True
         # Orphan detection needs an owner *contract*: MANAGED_IDENTITY always
         # carries an ``owner`` attribute (empty when unowned), so a missing owner
-        # is a real orphan. Cloud-inventory ROLE/SERVICE_ACCOUNT nodes carry no
+        # is a real orphan. Cloud-inventory role, service account and service principal nodes carry no
         # owner key, so their absence is "not tracked", not "orphaned".
         is_orphaned = ("owner" in attrs) and owner_str is None if strict else owner_str is None
 
         # ── Privilege / exposure ──
         is_privileged = bool(attrs.get("escalates_to_admin") or attrs.get("is_admin") or attrs.get("privilege_level") == "admin")
         can_escalate = bool(attrs.get("can_escalate_privilege"))
-        internet_exposed = bool(attrs.get("internet_exposed")) or _exposed_targets(graph, set(granted))
+        internet_exposed = coerce_truthy(attrs.get("internet_exposed")) or _exposed_targets(graph, set(granted))
 
         # ── Credential staleness (reuse credential_expiry classifier) ──
         cred_state = classify_credential(
@@ -414,7 +396,7 @@ def build_nhi_governance_findings(
             findings.append(
                 Finding(
                     finding_type=FindingType.CIEM_OVER_PRIVILEGE,
-                    source=FindingSource.MCP_SCAN,
+                    source=FindingSource.GRAPH_ANALYSIS,
                     asset=asset,
                     node_id=v.node_id,
                     severity="medium" if v.is_privileged else "low",
@@ -448,7 +430,7 @@ def build_nhi_governance_findings(
             findings.append(
                 Finding(
                     finding_type=FindingType.CREDENTIAL_EXPOSURE,
-                    source=FindingSource.MCP_SCAN,
+                    source=FindingSource.GRAPH_ANALYSIS,
                     asset=asset,
                     node_id=v.node_id,
                     severity="high" if (v.is_privileged or v.internet_exposed) else "medium",
@@ -636,7 +618,10 @@ def apply_nhi_governance(
             node.attributes["nhi_risk_factors"] = list(v.risk_factors)
         # Surface the score on the node's own risk_score (0-10) so default graph
         # ranking reflects it, without dropping the precise 0-100 attribute.
-        node.risk_score = max(node.risk_score, round(v.risk_score / 10.0, 2))
+        candidate_score = round(v.risk_score / 10.0, 2)
+        if candidate_score > node.risk_score or (candidate_score == node.risk_score and node.risk_assessment["status"] != "assessed"):
+            node.risk_score = candidate_score
+            node.mark_risk_assessed(basis="identity_governance_verdict_scaled_to_10", scope="recorded_identity_governance_signals")
         if v.unused_targets:
             over_granted += 1
         if v.is_dormant:

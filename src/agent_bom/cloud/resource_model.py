@@ -21,6 +21,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from agent_bom.canonical_ids import canonical_id
+from agent_bom.core.cloud_scope import cloud_scope_attributes
+
 
 class CloudResourceType(str, Enum):
     """Provider-agnostic resource categories.
@@ -86,6 +89,7 @@ class CloudResource:
             "resource_group": self.resource_group,
             "tags": dict(self.tags),
             "owner": self.owner,
+            **cloud_scope_attributes(self.provider, {**self.raw, "resource_id": self.resource_id}, self.account),
         }
 
 
@@ -151,8 +155,99 @@ def normalize_azure_inventory(inventory: dict[str, Any]) -> list[CloudResource]:
     return resources
 
 
+def supabase_project_node_id(account: str, ref: str) -> str:
+    """Identity uses provider, organization and native project ref, never label."""
+    return "resource:supabase:" + canonical_id("supabase", account, "project", ref)
+
+
+def normalize_supabase_inventory(inventory: dict[str, Any]) -> list[CloudResource]:
+    """Normalize allowlisted Management API projects without reading database data."""
+    account = inventory.get("account_id")
+    if not isinstance(account, str) or not account:
+        return []
+    resources: list[CloudResource] = []
+    for project in inventory.get("projects", []):
+        if not isinstance(project, dict) or project.get("organization_id") != account:
+            continue
+        ref, name = project.get("ref"), project.get("name")
+        if not isinstance(ref, str) or not ref or not isinstance(name, str) or not name:
+            continue
+        resources.append(
+            CloudResource(
+                provider="supabase",
+                resource_type=CloudResourceType.DATABASE,
+                native_type="supabase.project",
+                resource_id=f"supabase://{account}/projects/{ref}",
+                name=name,
+                account=account,
+                region=str(project.get("region") or ""),
+                resource_group=ref,
+                raw={
+                    key: project[key]
+                    for key in (
+                        "id",
+                        "ref",
+                        "organization_id",
+                        "name",
+                        "region",
+                        "status",
+                        "node_id",
+                        "database_version",
+                        "database_postgres_engine",
+                        "database_release_channel",
+                    )
+                    if key in project
+                },
+            )
+        )
+    return resources
+
+
+def normalize_vercel_inventory(inventory: dict[str, Any]) -> list[CloudResource]:
+    """Keep only scoped, declared project/deployment metadata from imports."""
+    account = inventory.get("account_id")
+    if not isinstance(account, str) or not account:
+        return []
+    resources = []
+    allowed = (
+        "id",
+        "name",
+        "account_id",
+        "project_id",
+        "framework",
+        "node_version",
+        "git_fork_protection",
+        "public_source",
+        "git_connected",
+        "git_provider",
+        "sso_protection",
+        "state",
+        "target",
+    )
+    for collection, kind in (("projects", "project"), ("deployments", "deployment")):
+        for item in inventory.get(collection, []):
+            if not isinstance(item, dict) or item.get("account_id") != account:
+                continue
+            if not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str):
+                continue
+            resources.append(
+                CloudResource(
+                    provider="vercel",
+                    resource_type=CloudResourceType.OTHER,
+                    native_type="vercel." + kind,
+                    resource_id=f"vercel://{account}/{collection}/{item['id']}",
+                    name=item["name"],
+                    account=account,
+                    raw={key: item[key] for key in allowed if key in item and (item[key] is None or isinstance(item[key], (str, bool)))},
+                )
+            )
+    return resources
+
+
 _PROVIDER_NORMALIZERS = {
     "azure": normalize_azure_inventory,
+    "supabase": normalize_supabase_inventory,
+    "vercel": normalize_vercel_inventory,
 }
 
 

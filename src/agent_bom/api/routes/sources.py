@@ -2,28 +2,56 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, cast
 from urllib.parse import urlsplit
 
 import anyio.to_thread
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import ValidationError
 
+from agent_bom.api.ambient_access import caller_may_use_ambient, require_connector_health_caller
 from agent_bom.api.audit_log import log_action
+from agent_bom.api.correlation_cohort_receipts import CorrelationCohortReceiptError, issue_correlation_cohort_child_receipt
+from agent_bom.api.idempotency_store import (
+    IdempotencyConflictError,
+    IdempotencyReservationHeartbeat,
+    idempotency_owner_token,
+    idempotency_request_fingerprint,
+    idempotency_reservation_lease_seconds,
+)
 from agent_bom.api.models import (
     CredentialRefStatus,
+    ScanJob,
     ScanRequest,
+    SourceCohortRunRequest,
+    SourceCohortRunResponse,
     SourceCreate,
+    SourceCredentialMode,
     SourceKind,
     SourceRecord,
     SourceStatus,
     SourceUpdate,
 )
-from agent_bom.api.routes.scan import _sanitize_scan_request_paths, enqueue_scan_job
-from agent_bom.api.stores import _get_credential_ref_store, _get_source_store, _get_store
+from agent_bom.api.read_models import SourcesResponse, documented, governance_b
+from agent_bom.api.routes.scan import correlation_cohort_id
+from agent_bom.api.scan_batches import scan_request_targets
+from agent_bom.api.scan_cohort_submission import enqueue_correlation_cohort
+from agent_bom.api.scan_cohorts import correlation_cohort_parent_job_id
+from agent_bom.api.scan_job_submission import enqueue_scan_job
+from agent_bom.api.scan_request_context import _sanitize_scan_request_paths
+from agent_bom.api.stores import (
+    _get_credential_ref_store,
+    _get_idempotency_store,
+    _get_schedule_store,
+    _get_source_store,
+    _get_store,
+)
 from agent_bom.api.tenancy import require_body_tenant_match, require_request_tenant_id
+from agent_bom.api.tenant_quota import enforce_active_scan_quota, enforce_retained_jobs_quota, tenant_quota_guard
+from agent_bom.security import sanitize_error, sanitize_text
 
 router = APIRouter()
 
@@ -38,6 +66,13 @@ _RUNNABLE_SOURCE_KINDS = frozenset(
         SourceKind.CONNECTOR_CLOUD_READ_ONLY,
         SourceKind.CONNECTOR_REGISTRY,
         SourceKind.CONNECTOR_WAREHOUSE,
+    }
+)
+_COHORT_EXTERNAL_SOURCE_KINDS = frozenset(
+    {
+        SourceKind.INGEST_RESULT_PUSH,
+        SourceKind.RUNTIME_PROXY,
+        SourceKind.RUNTIME_GATEWAY,
     }
 )
 
@@ -67,28 +102,45 @@ def _actor(request: Request) -> str:
 
 
 def _source_for_request(request: Request, source_id: str) -> SourceRecord:
-    source = _get_source_store().get(source_id)
     tenant_id = _tenant_id(request)
+    source = _get_source_store().get(source_id, tenant_id=tenant_id)
     if source is None or source.tenant_id != tenant_id:
         raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
     return source
 
 
 def _validate_credential_ref(request: Request, source: SourceRecord) -> None:
+    _validate_credential_ref_for_tenant(_tenant_id(request), source)
+
+
+def _validate_credential_ref_for_tenant(tenant_id: str, source: SourceRecord) -> None:
+    credential_mode = source.credential_mode or SourceCredentialMode.NONE
     if not source.credential_ref:
+        if credential_mode == SourceCredentialMode.REFERENCE:
+            raise HTTPException(status_code=422, detail="credential_mode=reference requires credential_ref")
         return
-    tenant_id = _tenant_id(request)
+    if credential_mode != SourceCredentialMode.REFERENCE:
+        raise HTTPException(status_code=422, detail="credential_ref requires credential_mode=reference")
     credential = _get_credential_ref_store().get(source.credential_ref, tenant_id=tenant_id)
     if credential is None or credential.tenant_id != tenant_id:
         raise HTTPException(status_code=409, detail="Source credential_ref is not available in this tenant")
     if not credential.enabled or credential.status in (CredentialRefStatus.DISABLED, CredentialRefStatus.RETIRED):
         raise HTTPException(status_code=409, detail="Source credential_ref is disabled or retired")
+    if source.kind in _RUNNABLE_SOURCE_KINDS:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "credential_ref is governance metadata and is not an executable credential binding; "
+                "use a brokered cloud connection or server-configured connector credentials"
+            ),
+        )
 
 
 def _apply_update(source: SourceRecord, body: SourceUpdate) -> SourceRecord:
     # Stores may return a live object reference. Validate a detached candidate
     # so a rejected update cannot mutate the persisted source in place.
     source = source.model_copy(deep=True)
+    nullable_fields = {"connector_name", "credential_ref"}
     for field in (
         "display_name",
         "description",
@@ -100,8 +152,10 @@ def _apply_update(source: SourceRecord, body: SourceUpdate) -> SourceRecord:
         "status",
         "config",
     ):
+        if field not in body.model_fields_set:
+            continue
         value = getattr(body, field)
-        if value is not None:
+        if value is not None or field in nullable_fields:
             setattr(source, field, value)
     source.updated_at = _now()
     if not source.enabled:
@@ -164,7 +218,7 @@ def _validate_source_repo_url(request: ScanRequest) -> ScanRequest:
     return request.model_copy(update={"repo_url": repo_url})
 
 
-def _request_for_source(source: SourceRecord) -> ScanRequest:
+def _request_for_source(source: SourceRecord, *, ambient_caller: bool) -> ScanRequest:
     config = dict(source.config or {})
     if "scan_request" in config and isinstance(config["scan_request"], dict):
         config = dict(config["scan_request"])
@@ -195,11 +249,11 @@ def _request_for_source(source: SourceRecord) -> ScanRequest:
     # Source runs enqueue directly rather than entering POST /v1/scan. Apply
     # the identical local-path jail before either Test or Run can accept the
     # source configuration.
-    return _sanitize_scan_request_paths(request)
+    return _sanitize_scan_request_paths(request, tenant_id=source.tenant_id, ambient_caller=ambient_caller)
 
 
 @router.post("/sources", tags=["sources"], status_code=201)
-async def create_source(request: Request, body: SourceCreate) -> dict:
+def create_source(request: Request, body: SourceCreate) -> dict:
     tenant_id = _tenant_id(request)
     require_body_tenant_match(body.tenant_id, tenant_id)
 
@@ -220,10 +274,11 @@ async def create_source(request: Request, body: SourceCreate) -> dict:
         created_at=now,
         updated_at=now,
     )
-    _validate_credential_ref(request, source)
-    if source.kind in _RUNNABLE_SOURCE_KINDS:
-        _request_for_source(source)
-    _get_source_store().put(source)
+    with tenant_quota_guard(tenant_id):
+        _validate_credential_ref_for_tenant(tenant_id, source)
+        if source.kind in _RUNNABLE_SOURCE_KINDS:
+            _request_for_source(source, ambient_caller=caller_may_use_ambient(request))
+        _get_source_store().put(source, tenant_id=tenant_id)
     log_action(
         "source.create",
         actor=_actor(request),
@@ -235,8 +290,8 @@ async def create_source(request: Request, body: SourceCreate) -> dict:
     return source.model_dump()
 
 
-@router.get("/sources", tags=["sources"])
-async def list_sources(
+@router.get("/sources", **documented(SourcesResponse), tags=["sources"])
+def list_sources(
     request: Request,
     # cap pagination so hostile callers cannot probe an
     # entire tenant's source registry in a single request.
@@ -258,18 +313,20 @@ async def list_sources(
     }
 
 
-@router.get("/sources/{source_id}", tags=["sources"])
-async def get_source(request: Request, source_id: str) -> dict:
+@router.get("/sources/{source_id}", **documented(governance_b.SourceDetailResponse), tags=["sources"])
+def get_source(request: Request, source_id: str) -> dict:
     return _source_for_request(request, source_id).model_dump()
 
 
 @router.put("/sources/{source_id}", tags=["sources"])
-async def update_source(request: Request, source_id: str, body: SourceUpdate) -> dict:
-    source = _apply_update(_source_for_request(request, source_id), body)
-    _validate_credential_ref(request, source)
-    if source.kind in _RUNNABLE_SOURCE_KINDS:
-        _request_for_source(source)
-    _get_source_store().put(source)
+def update_source(request: Request, source_id: str, body: SourceUpdate) -> dict:
+    tenant_id = _tenant_id(request)
+    with tenant_quota_guard(tenant_id):
+        source = _apply_update(_source_for_request(request, source_id), body)
+        _validate_credential_ref_for_tenant(tenant_id, source)
+        if source.kind in _RUNNABLE_SOURCE_KINDS:
+            _request_for_source(source, ambient_caller=caller_may_use_ambient(request))
+        _get_source_store().put(source, tenant_id=tenant_id)
     log_action(
         "source.update",
         actor=_actor(request),
@@ -282,24 +339,42 @@ async def update_source(request: Request, source_id: str, body: SourceUpdate) ->
 
 
 @router.delete("/sources/{source_id}", tags=["sources"], status_code=204)
-async def delete_source(request: Request, source_id: str) -> None:
-    source = _source_for_request(request, source_id)
-    _get_source_store().delete(source_id)
+def delete_source(request: Request, source_id: str) -> None:
+    tenant_id = _tenant_id(request)
+    with tenant_quota_guard(tenant_id):
+        source = _source_for_request(request, source_id)
+        schedule_store = _get_schedule_store()
+        linked_schedules = [
+            schedule
+            for schedule in schedule_store.list_all(tenant_id=tenant_id)
+            if str(schedule.scan_config.get("source_id") or "") == source_id
+        ]
+        # Disable first so any backend failure after source removal remains
+        # fail-safe: a retained cleanup record cannot launch another scan.
+        for schedule in linked_schedules:
+            schedule.enabled = False
+            schedule.next_run = None
+            schedule.updated_at = _now()
+            schedule_store.put(schedule, tenant_id=tenant_id)
+        if not _get_source_store().delete(source_id, tenant_id=tenant_id):
+            raise HTTPException(status_code=409, detail="Source changed while it was being deleted; retry")
+        for schedule in linked_schedules:
+            schedule_store.delete(schedule.schedule_id, tenant_id=tenant_id)
     log_action(
         "source.delete",
         actor=_actor(request),
         resource=f"source/{source_id}",
         tenant_id=source.tenant_id,
         kind=source.kind.value,
+        linked_schedules=len(linked_schedules),
     )
 
 
 @router.post("/sources/{source_id}/test", tags=["sources"])
 async def test_source(request: Request, source_id: str) -> dict:
-    source = _source_for_request(request, source_id)
+    tenant_id = _tenant_id(request)
+    source = _source_for_request(request, source_id).model_copy(deep=True)
     _validate_credential_ref(request, source)
-    message = "Configuration recorded"
-    status = SourceStatus.CONFIGURED
 
     if (
         source.kind
@@ -312,9 +387,10 @@ async def test_source(request: Request, source_id: str) -> dict:
     ):
         from agent_bom.connectors import check_connector_health
 
-        connector_status = check_connector_health(source.connector_name)
+        require_connector_health_caller(request)
+        connector_status = await anyio.to_thread.run_sync(check_connector_health, source.connector_name)
         status = SourceStatus.HEALTHY if connector_status.state.value == "healthy" else SourceStatus.DEGRADED
-        message = connector_status.message
+        message = sanitize_text(connector_status.message)
     elif source.kind in (SourceKind.RUNTIME_PROXY, SourceKind.RUNTIME_GATEWAY):
         message = "Runtime source is configured. Health comes from proxy/gateway audit and alert streams."
         status = SourceStatus.CONFIGURED
@@ -322,17 +398,23 @@ async def test_source(request: Request, source_id: str) -> dict:
         message = "Push-driven source is configured. Evidence arrives through authenticated ingest routes."
         status = SourceStatus.CONFIGURED
     else:
-        _request_for_source(source)
+        _request_for_source(source, ambient_caller=caller_may_use_ambient(request))
         message = "Direct scan source is valid and can be launched from the control plane."
         status = SourceStatus.CONFIGURED
 
-    source.last_tested_at = _now()
-    source.last_test_status = status.value
-    source.last_test_message = message
-    if source.enabled:
-        source.status = status
-    source.updated_at = _now()
-    _get_source_store().put(source)
+    with tenant_quota_guard(tenant_id):
+        current = _source_for_request(request, source_id)
+        if current != source:
+            raise HTTPException(status_code=409, detail="Source changed while the health check was running; retry")
+        _validate_credential_ref_for_tenant(tenant_id, current)
+        current.last_tested_at = _now()
+        current.last_test_status = status.value
+        current.last_test_message = message
+        if current.enabled:
+            current.status = status
+        current.updated_at = _now()
+        _get_source_store().put(current, tenant_id=tenant_id)
+        source = current
     log_action(
         "source.test",
         actor=_actor(request),
@@ -349,22 +431,38 @@ async def test_source(request: Request, source_id: str) -> dict:
 
 
 @router.post("/sources/{source_id}/run", tags=["sources"], status_code=202)
-async def run_source(request: Request, source_id: str) -> dict:
-    source = _source_for_request(request, source_id)
+def run_source(request: Request, source_id: str) -> dict:
+    tenant_id = _tenant_id(request)
+    source = _source_for_request(request, source_id).model_copy(deep=True)
     if not source.enabled:
         raise HTTPException(status_code=409, detail="Source is disabled")
     _validate_credential_ref(request, source)
-    job = enqueue_scan_job(
-        tenant_id=source.tenant_id,
-        triggered_by=f"{_actor(request)}:source:{source.source_id}",
-        request_body=_request_for_source(source),
-        source_id=source.source_id,
-    )
-    source.last_run_at = _now()
-    source.last_run_status = job.status.value
-    source.last_job_id = job.job_id
-    source.updated_at = _now()
-    _get_source_store().put(source)
+    _request_for_source(source, ambient_caller=caller_may_use_ambient(request))
+    with tenant_quota_guard(tenant_id):
+        current = _source_for_request(request, source_id)
+        if current != source:
+            raise HTTPException(status_code=409, detail="Source changed while the scan was being prepared; retry")
+        if not current.enabled:
+            raise HTTPException(status_code=409, detail="Source is disabled")
+        _validate_credential_ref_for_tenant(tenant_id, current)
+        request_body = _request_for_source(current, ambient_caller=caller_may_use_ambient(request))
+        target_count = len(scan_request_targets(request_body))
+        attempted_jobs = target_count + 1 if target_count > 1 else 1
+        enforce_active_scan_quota(tenant_id, attempted=attempted_jobs)
+        enforce_retained_jobs_quota(tenant_id, attempted=attempted_jobs)
+        job = enqueue_scan_job(
+            tenant_id=current.tenant_id,
+            triggered_by=f"{_actor(request)}:source:{current.source_id}",
+            request_body=request_body,
+            source_id=current.source_id,
+            quota_guarded=True,
+        )
+        current.last_run_at = _now()
+        current.last_run_status = job.status.value
+        current.last_job_id = job.job_id
+        current.updated_at = _now()
+        _get_source_store().put(current, tenant_id=tenant_id)
+        source = current
     log_action(
         "source.run",
         actor=_actor(request),
@@ -375,7 +473,241 @@ async def run_source(request: Request, source_id: str) -> dict:
     return {"source_id": source.source_id, "job_id": job.job_id, "status": job.status.value}
 
 
-@router.get("/sources/{source_id}/jobs", tags=["sources"])
+def _source_cohort_response(
+    *,
+    parent: ScanJob,
+    sources: list[SourceRecord],
+    body: SourceCohortRunRequest,
+) -> SourceCohortRunResponse:
+    """Rebuild the stable API receipt from durable parent and child jobs."""
+
+    decision = (parent.result or {}).get("auto_correlation") if isinstance(parent.result, dict) else None
+    child_receipts = []
+    source_by_id = {source.source_id: source for source in sources}
+    for child_job_id in parent.child_job_ids:
+        child = _get_store().get(child_job_id, tenant_id=parent.tenant_id)
+        if child is None or not child.source_id:
+            raise CorrelationCohortReceiptError("invalid_cohort_state")
+        try:
+            source = source_by_id[child.source_id]
+        except KeyError as exc:
+            raise CorrelationCohortReceiptError("invalid_cohort_state") from exc
+        if source.kind in _COHORT_EXTERNAL_SOURCE_KINDS:
+            child_receipts.append(
+                issue_correlation_cohort_child_receipt(
+                    parent=parent,
+                    child=child,
+                    source_kind=source.kind.value,
+                )
+            )
+    return SourceCohortRunResponse(
+        correlation_cohort_id=parent.correlation_cohort_id or "",
+        cohort_manifest_hash=parent.correlation_cohort_manifest_hash or "",
+        parent_job_id=parent.job_id,
+        child_job_ids=list(parent.child_job_ids),
+        source_ids=list(body.source_ids),
+        max_age_hours=body.max_age_hours,
+        status=parent.status,
+        auto_correlation=decision if isinstance(decision, dict) else None,
+        child_receipts=child_receipts,
+    )
+
+
+def _update_cohort_sources(*, parent: ScanJob, sources: list[SourceRecord]) -> None:
+    """Project durable cohort membership onto source status without order joins."""
+
+    child_by_source = {
+        child.source_id: child
+        for child_job_id in parent.child_job_ids
+        if (child := _get_store().get(child_job_id, tenant_id=parent.tenant_id)) is not None
+    }
+    for source in sources:
+        child = child_by_source.get(source.source_id)
+        if child is None:
+            continue
+        source.last_run_at = parent.created_at
+        source.last_run_status = child.status.value
+        source.last_job_id = child.job_id
+        source.updated_at = parent.created_at
+        _get_source_store().put(source, tenant_id=parent.tenant_id)
+
+
+@router.post(
+    "/sources/run-cohort",
+    tags=["sources"],
+    status_code=202,
+    response_model=SourceCohortRunResponse,
+)
+async def run_source_cohort(
+    request: Request,
+    body: SourceCohortRunRequest,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)],
+) -> SourceCohortRunResponse:
+    """Run exact registered sources and auto-correlate their immutable scan outputs."""
+
+    tenant_id = _tenant_id(request)
+    idempotency_key = idempotency_key.strip()
+    if not idempotency_key:
+        raise HTTPException(status_code=422, detail="Idempotency-Key header is required")
+    if len(idempotency_key) > 200:
+        raise HTTPException(status_code=422, detail="Idempotency-Key must be at most 200 characters")
+
+    sources: list[SourceRecord] = []
+    source_requests: list[tuple[str, ScanRequest]] = []
+    external_sources: list[tuple[str, str]] = []
+    for source_id in body.source_ids:
+        source = _source_for_request(request, source_id).model_copy(deep=True)
+        if not source.enabled:
+            raise HTTPException(status_code=409, detail=f"Source {source_id} is disabled")
+        _validate_credential_ref(request, source)
+        if source.kind in _COHORT_EXTERNAL_SOURCE_KINDS:
+            external_sources.append((source_id, source.kind.value))
+        else:
+            source_request = _request_for_source(source, ambient_caller=caller_may_use_ambient(request))
+            if len(scan_request_targets(source_request)) != 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Source {source_id} must resolve to exactly one scan target for a correlation cohort",
+                )
+            source_requests.append((source_id, source_request))
+        sources.append(source)
+
+    request_hash = idempotency_request_fingerprint(body)
+    cohort_id = correlation_cohort_id(tenant_id=tenant_id, idempotency_key=idempotency_key)
+    parent_job_id = correlation_cohort_parent_job_id(
+        tenant_id=tenant_id,
+        correlation_cohort_id=cohort_id,
+    )
+    idempotency_store = _get_idempotency_store()
+    owner_token = idempotency_owner_token()
+    try:
+        receipt, claimed = idempotency_store.claim(
+            "/v1/sources/run-cohort",
+            tenant_id,
+            "source-cohort",
+            idempotency_key,
+            {"parent_job_id": parent_job_id, "committed": False},
+            request_hash=request_hash,
+            reservation_lease_seconds=idempotency_reservation_lease_seconds(),
+            owner_token=owner_token,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=sanitize_error(exc)) from exc
+
+    if not claimed:
+        stored_response = receipt.get("response") if receipt.get("committed") is True else receipt
+        if isinstance(stored_response, dict) and "correlation_cohort_id" in stored_response:
+            return SourceCohortRunResponse.model_validate(stored_response)
+        for _attempt in range(100):
+            current_receipt = await asyncio.to_thread(
+                idempotency_store.get,
+                "/v1/sources/run-cohort",
+                tenant_id,
+                "source-cohort",
+                idempotency_key,
+                request_hash=request_hash,
+            )
+            stored_response = current_receipt.get("response") if current_receipt and current_receipt.get("committed") is True else None
+            if isinstance(stored_response, dict):
+                return SourceCohortRunResponse.model_validate(stored_response)
+            await asyncio.sleep(0.01)
+        raise HTTPException(
+            status_code=409,
+            detail="An identical correlation cohort is still being prepared; retry shortly.",
+            headers={"Retry-After": "1"},
+        )
+
+    heartbeat = IdempotencyReservationHeartbeat(
+        idempotency_store,
+        "/v1/sources/run-cohort",
+        tenant_id,
+        "source-cohort",
+        idempotency_key,
+        request_hash=request_hash,
+        owner_token=owner_token,
+        lease_seconds=idempotency_reservation_lease_seconds(),
+    )
+    heartbeat.__enter__()
+    heartbeat_stopped = False
+    try:
+
+        def _prepare_cohort() -> tuple[ScanJob, SourceCohortRunResponse]:
+            parent = enqueue_correlation_cohort(
+                tenant_id=tenant_id,
+                triggered_by=f"{_actor(request)}:source-cohort",
+                correlation_cohort_id=cohort_id,
+                source_requests=source_requests,
+                external_sources=external_sources,
+                max_age_hours=body.max_age_hours,
+            )
+            _update_cohort_sources(parent=parent, sources=sources)
+            response = _source_cohort_response(parent=parent, sources=sources, body=body)
+            return parent, response
+
+        heartbeat.ensure_owned()
+        heartbeat.__exit__()
+        heartbeat_stopped = True
+        try:
+            parent, response = cast(
+                tuple[ScanJob, SourceCohortRunResponse],
+                await asyncio.to_thread(
+                    idempotency_store.commit_claim,
+                    "/v1/sources/run-cohort",
+                    tenant_id,
+                    "source-cohort",
+                    idempotency_key,
+                    lambda result: {
+                        "parent_job_id": result[0].job_id,
+                        "committed": True,
+                        "response": result[1].model_dump(mode="json"),
+                    },
+                    action=_prepare_cohort,
+                    request_hash=request_hash,
+                    owner_token=owner_token,
+                ),
+            )
+        except ValueError as exc:
+            idempotency_store.release(
+                "/v1/sources/run-cohort",
+                tenant_id,
+                "source-cohort",
+                idempotency_key,
+                request_hash=request_hash,
+                owner_token=owner_token,
+            )
+            raise HTTPException(status_code=409, detail="Correlation cohort conflicts with persisted immutable state") from exc
+        except CorrelationCohortReceiptError as exc:
+            raise HTTPException(status_code=409, detail="Correlation cohort receipt could not be issued") from exc
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail="Idempotency reservation ownership was lost") from exc
+        except Exception as exc:  # noqa: BLE001 - durable cohort is reconciled by the next retry
+            persisted = _get_store().get(parent_job_id, tenant_id=tenant_id)
+            if persisted is None:
+                idempotency_store.release(
+                    "/v1/sources/run-cohort",
+                    tenant_id,
+                    "source-cohort",
+                    idempotency_key,
+                    request_hash=request_hash,
+                    owner_token=owner_token,
+                )
+            raise HTTPException(status_code=503, detail="Correlation cohort could not be prepared") from exc
+        log_action(
+            "source.cohort.run",
+            actor=_actor(request),
+            resource=f"correlation-cohort/{cohort_id}",
+            tenant_id=tenant_id,
+            source_count=len(sources),
+            max_age_hours=body.max_age_hours,
+            parent_job_id=parent.job_id,
+        )
+        return response
+    finally:
+        if not heartbeat_stopped:
+            heartbeat.__exit__()
+
+
+@router.get("/sources/{source_id}/jobs", **documented(governance_b.SourceJobsResponse), tags=["sources"])
 async def list_source_jobs(request: Request, source_id: str) -> dict:
     def _load() -> dict:
         source = _source_for_request(request, source_id)

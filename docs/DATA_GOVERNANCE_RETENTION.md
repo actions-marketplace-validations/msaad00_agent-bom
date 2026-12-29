@@ -25,7 +25,8 @@ launched.
 
 | Data class | Control | Default | Code path |
 |---|---|---|---|
-| API scan jobs | `AGENT_BOM_API_JOB_TTL` | `3600` seconds | `src/agent_bom/config.py`, `src/agent_bom/api/server.py`, store `cleanup_expired()` |
+| API scan jobs and result evidence | `AGENT_BOM_API_JOB_TTL` | `7776000` seconds (90 days) | `src/agent_bom/config.py`, `src/agent_bom/api/server.py`, store `cleanup_expired()` |
+| Per-finding lifecycle dates and the last redacted finding row (`finding_lifecycle`), plus one row per scan (`finding_lifecycle_scans`) | no TTL: removed by tenant data deletion, or with the scan when an explicit scan delete removes the only scan reporting a finding | kept past `AGENT_BOM_API_JOB_TTL` | `src/agent_bom/api/storage/finding_lifecycle.py`, `DELETE /v1/tenant/{id}/data` |
 | Retained scan jobs per tenant | `AGENT_BOM_API_MAX_RETAINED_JOBS_PER_TENANT` | `500` | `src/agent_bom/config.py`, `src/agent_bom/api/tenant_quota.py` |
 | Scan cache | `AGENT_BOM_SCAN_CACHE`, `AGENT_BOM_SCAN_CACHE_MAX_ENTRIES` | local cache, `100000` entries | `src/agent_bom/scan_cache.py`, `src/agent_bom/config.py` |
 | Enrichment cache | `AGENT_BOM_ENRICHMENT_TTL`, `AGENT_BOM_ENRICHMENT_MAX_CACHE` | `604800` seconds, `10000` entries | `src/agent_bom/enrichment.py`, `src/agent_bom/config.py` |
@@ -36,10 +37,18 @@ launched.
 | Compliance bundle links | `AGENT_BOM_COMPLIANCE_BUNDLE_TTL_SECONDS` | `86400` seconds | `src/agent_bom/api/routes/compliance.py` |
 | Audit HMAC posture | `AGENT_BOM_AUDIT_HMAC_KEY`, `AGENT_BOM_REQUIRE_AUDIT_HMAC`, rotation metadata env vars | self-hosted operator supplied | `src/agent_bom/api/audit_log.py` |
 | ClickHouse analytics TTL | table TTL clauses | 2 years for analytics tables | `src/agent_bom/cloud/clickhouse.py` |
+| Local scan analytics mirror | `AGENT_BOM_ANALYTICS_MAX_EVENTS`, `AGENT_BOM_ANALYTICS_MAX_FINDINGS`, `AGENT_BOM_ANALYTICS_MAX_PACKAGES`, `AGENT_BOM_ANALYTICS_MAX_RUN_AGE_DAYS`, `AGENT_BOM_ANALYTICS_MAX_BYTES` | `50000` runs, `250000` findings, `500000` packages, `90` days, 2 GiB live bytes | `src/agent_bom/config.py`, `src/agent_bom/analytics_retention.py`, `agent-bom report prune --apply --compact` |
+| Current-estate projection cache | `AGENT_BOM_CURRENT_ESTATE_CACHE_MAX_AGE_DAYS` | `14` days unused; newest 8 always kept | `src/agent_bom/config.py`, `src/agent_bom/storage/projection_cache.py`, `agent-bom db prune` |
 
 Backup retention, object lock, legal hold, and immutable evidence archive
 windows are not set by the application. They belong in the operator's database,
 bucket, and backup policy.
+
+Job expiration removes the scan results used by findings and posture. An explicit
+shorter TTL is honored; deletion is not evidence that findings were remediated.
+Graph snapshots have an independent retention policy. See the
+[persistent API setup](STORAGE_BACKENDS.md#durable-by-default-lifecycle-state)
+for configuration and the storage/quota tradeoff.
 
 ## Tenant Data Export
 
@@ -162,15 +171,15 @@ Example final-delete response:
 
 | Control | Test evidence |
 |---|---|
-| Export is tenant-scoped and redacts source secrets | `tests/test_api_privacy.py::test_tenant_data_export_is_tenant_scoped_and_redacts_source_secrets` |
-| HTTP endpoint requires authenticated admin access | `tests/test_api_privacy.py::test_tenant_data_http_endpoint_requires_authenticated_admin` |
-| Cross-tenant export is rejected | `tests/test_api_privacy.py::test_tenant_data_export_rejects_cross_tenant_access` |
-| Delete defaults to dry-run | `tests/test_api_privacy.py::test_tenant_data_delete_defaults_to_dry_run` |
-| Final delete requires exact confirmation | `tests/test_api_privacy.py::test_tenant_data_delete_requires_exact_confirmation` |
-| Final delete removes only the authenticated tenant | `tests/test_api_privacy.py::test_tenant_data_delete_removes_only_authenticated_tenant` |
-| Graph tenant delete removes all graph row families | `tests/test_api_privacy.py::test_sqlite_graph_store_delete_tenant_removes_graph_rows` |
-| Middleware maps tenant-data routes to privacy scopes | `tests/test_api_operator_policy.py` |
-| Cross-tenant leakage guardrails | `tests/test_api_cross_tenant_matrix.py`, `tests/test_cross_tenant_leakage.py` |
+| Export is tenant-scoped and redacts source secrets | `tests/api/test_api_privacy.py::test_tenant_data_export_is_tenant_scoped_and_redacts_source_secrets` |
+| HTTP endpoint requires authenticated admin access | `tests/api/test_api_privacy.py::test_tenant_data_http_endpoint_requires_authenticated_admin` |
+| Cross-tenant export is rejected | `tests/api/test_api_privacy.py::test_tenant_data_export_rejects_cross_tenant_access` |
+| Delete defaults to dry-run | `tests/api/test_api_privacy.py::test_tenant_data_delete_defaults_to_dry_run` |
+| Final delete requires exact confirmation | `tests/api/test_api_privacy.py::test_tenant_data_delete_requires_exact_confirmation` |
+| Final delete removes only the authenticated tenant | `tests/api/test_api_privacy.py::test_tenant_data_delete_removes_only_authenticated_tenant` |
+| Graph tenant delete removes all graph row families | `tests/api/test_api_privacy.py::test_sqlite_graph_store_delete_tenant_removes_graph_rows` |
+| Middleware maps tenant-data routes to privacy scopes | `tests/api/test_api_operator_policy.py` |
+| Cross-tenant leakage guardrails | `tests/api/test_api_cross_tenant_matrix.py`, `tests/test_cross_tenant_leakage.py` |
 
 ## Operator Caveats
 

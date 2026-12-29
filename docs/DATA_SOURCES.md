@@ -26,11 +26,11 @@ cloud grants: [CLOUD_CONNECT.md](CLOUD_CONNECT.md)
 | Source | Mechanism | Enable / first command | Permission boundary |
 |---|---|---|---|
 | **Repo** | Direct scan (filesystem + lockfiles) | `agent-bom agents -p .` | Local read-only; no network unless enrichment enabled |
-| **CI** | Direct scan in pipeline + optional push | `uses: msaad00/agent-bom@v…` or `agent-bom agents … --push-url …/v1/results/push` | CI runner filesystem; push uses API key to *your* control plane |
+| **CI** | Direct scan in pipeline + optional push | `uses: koda-ai-studio/agent-bom@v…` or `agent-bom agents … --push-url …/v1/results/push` | CI runner filesystem; push uses API key to *your* control plane |
 | **MCP** | Config discovery + optional live introspection | `agent-bom agents -p .` or `agent-bom mcp introspect` | Reads MCP configs; no credential values |
 | **Image** | Container image scanner driver | `agent-bom image <ref>` | Local daemon/registry/tarball read |
-| **IaC** | Terraform/K8s/Helm scanner drivers | `agent-bom iac -p .` | Local/IaC tree read-only |
-| **SBOM** | SBOM import driver | `agent-bom sbom ingest <file>` | Parses supplied artifact only |
+| **IaC** | Terraform/K8s/Helm scanner drivers | `agent-bom iac .` | Local/IaC tree read-only |
+| **SBOM** | SBOM import driver | `agent-bom sbom <file>` | Parses supplied artifact only |
 | **Model** | Model advisory / Hugging Face paths | `agent-bom agents --huggingface` (etc.) | Token read from env at runtime; never stored |
 | **AWS** | Read-only IAM role (`SecurityAudit` + optional `ViewOnlyAccess`) | `agent-bom connect aws --emit --out agent-bom-aws-readonly.json` → deploy → connect with outputs → `agent-bom cloud aws` | Emitted CloudFormation; optional [Terraform](../deploy/terraform/connect-aws/README.md); STS `AssumeRole` + `ExternalId` for org fan-out |
 | **Azure** | `Reader` + `Security Reader` | `agent-bom connect azure` → `AGENT_BOM_AZURE_INVENTORY=1` → `agent-bom cloud azure` | [connect-azure](../deploy/terraform/connect-azure/README.md); `DefaultAzureCredential` chain |
@@ -42,7 +42,7 @@ cloud grants: [CLOUD_CONNECT.md](CLOUD_CONNECT.md)
 ```bash
 pip install 'agent-bom[snowflake]'
 # One-time (ACCOUNTADMIN): deploy ABOM_READONLY grant — see scripts/provision/snowflake_readonly.sql
-export SNOWFLAKE_ACCOUNT=xy12345
+export SNOWFLAKE_ACCOUNT="ORG-ACCOUNT"  # replace with your organization-account identifier
 export SNOWFLAKE_USER=AGENT_BOM
 export SNOWFLAKE_WAREHOUSE=COMPUTE_WH
 # Default: browser SSO (externalbrowser). CI: SNOWFLAKE_AUTHENTICATOR=snowflake_jwt + SNOWFLAKE_PRIVATE_KEY_PATH
@@ -58,6 +58,9 @@ agent-bom agents --snowflake
 | `POST /v1/findings/bulk` | Normalized findings batch | API / integrations |
 | `POST /v1/ocsf/ingest` | OCSF security events | SIEM / observability hooks |
 | `POST /v1/sources` + `POST /v1/sources/{id}/run` | Registered connector/source registry | Dashboard **Scan → Sources** |
+| `POST /v1/sources/run-cohort` | Exact registered-source cohort → child scans → strict-freshness automatic correlation | API; poll the returned parent job and open `auto_correlation.output_scan_id` when complete |
+
+A report from `agent-bom scan --demo` lists `demo` in `scan_sources`, and the control plane adds that label to any pushed report built from the bundled demo advisory database. The dashboard then shows its "Demo data" banner for the tenant until that scan is deleted, so push sample data into a separate tenant or a throwaway control plane rather than one that holds real inventory.
 
 Hosted source kinds (`scan.*`, `connector.*`, `ingest.*`, `runtime.*`) are defined in `src/agent_bom/api/models.py` (`SourceKind`).
 
@@ -72,7 +75,7 @@ Hosted source kinds (`scan.*`, `connector.*`, `ingest.*`, `runtime.*`) are defin
 
 ## Related docs
 
-- [PRODUCT_MAP.md](PRODUCT_MAP.md) — lanes and surfaces
+- [DEPLOY_PLATFORM.md](DEPLOY_PLATFORM.md) — lanes and surfaces
 - [FIRST_RUN.md](FIRST_RUN.md) — local first scan
 - [DEPLOY_PLATFORM.md](DEPLOY_PLATFORM.md) — self-host the control plane
 - [MCP_SERVER.md](MCP_SERVER.md) — agent tool intake (`ingest_external_scan`)

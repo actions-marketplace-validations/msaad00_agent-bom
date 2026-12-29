@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import DemoEstatePage from "@/app/demo-estate/page";
 import type { EnterpriseDemoStory } from "@/lib/api";
+import { ApiError, ApiNetworkError } from "@/lib/api-errors";
 
 const { apiMock } = vi.hoisted(() => ({
   apiMock: {
@@ -194,15 +195,15 @@ describe("DemoEstatePage", () => {
     expect(screen.getByText("GCP Audit Logs")).toBeInTheDocument();
     expect(screen.getByText("2 records · google-cloud-audit-log")).toBeInTheDocument();
     expect(screen.getByText("workflow_run")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Open security graph/ })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: /Investigate incident/ })).toHaveAttribute(
       "href",
-      "/security-graph?scan=showcase",
+      "/security-graph?scan=showcase&investigate=1&root=github%3Aworkflow&lens=lineage",
     );
     expect(screen.getByText("Demo findings")).toBeInTheDocument();
     expect(screen.getByText("Evidence-linked correlations")).toBeInTheDocument();
     expect(screen.queryByText("Attack paths")).not.toBeInTheDocument();
     const incident = screen.getByRole("heading", { name: /Sensitive-data path stopped/i }).closest("section");
-    expect(within(incident!).getByTitle(story.primary_correlation.asset_path[0]!)).toHaveClass("break-all");
+    expect(within(incident!).getByText(story.primary_correlation.asset_path[0]!)).toHaveClass("break-all");
     const starts = screen.getByRole("region", { name: /Start by workflow/i });
     for (const label of [
       "CLI scan",
@@ -216,26 +217,59 @@ describe("DemoEstatePage", () => {
     }
   });
 
-  it("names an operator-owned graph instead of linking to a missing showcase", async () => {
+  it("does not carry incident assets into a different showcase snapshot", async () => {
+    apiMock.getEnterpriseDemoStory.mockResolvedValue({ ...story, graph_snapshot_id: "older-showcase" });
+    render(<DemoEstatePage />);
+    expect(await screen.findByRole("heading", { name: "Northstar Health AI" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Investigate incident" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Inspect .* in graph/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Open security graph/ })).toHaveAttribute("href", "/security-graph?scan=showcase");
+  });
+
+  it("qualifies a legitimate baseline while the showcase is prepared", async () => {
+    apiMock.getEnterpriseDemoStory.mockResolvedValue(story);
+    apiMock.getDemoEstateStatus.mockResolvedValue({ ...alignedStatus, showcase_available: false, graph_owner_scan_id: null, graph_alignment: "unavailable", reason: "showcase_preparation_incomplete" });
+    render(<DemoEstatePage />);
+    expect(await screen.findByText(/Sample graph preparation is incomplete/)).toBeVisible();
+    expect(screen.queryByText(/holds non-demo graph data/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Investigate incident/ })).not.toBeInTheDocument();
+  });
+
+  it("never links a non-demo graph from the demo page when the demo is blocked", async () => {
     apiMock.getEnterpriseDemoStory.mockResolvedValue(story);
     apiMock.getDemoEstateStatus.mockResolvedValue({
       ...alignedStatus,
       showcase_available: false,
-      graph_owner_scan_id: "operator-import",
-      graph_alignment: "operator_default",
-      reason: "operator_snapshot_preserved",
+      graph_owner_scan_id: null,
+      graph_alignment: "blocked",
+      reason: "non_demo_snapshot_present",
     });
 
     render(<DemoEstatePage />);
 
     expect(await screen.findByTestId("demo-estate-graph-scope")).toHaveTextContent(
-      /operator scan owns the default graph/i,
+      /holds non-demo graph data/i,
     );
-    expect(screen.getByRole("link", { name: /Open operator graph/i })).toHaveAttribute(
+    expect(screen.queryByRole("link", { name: /graph/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps the explicit showcase link when a blocked store still holds the showcase", async () => {
+    apiMock.getEnterpriseDemoStory.mockResolvedValue(story);
+    apiMock.getDemoEstateStatus.mockResolvedValue({
+      ...alignedStatus,
+      showcase_available: true,
+      graph_owner_scan_id: null,
+      graph_alignment: "blocked",
+      reason: "non_demo_snapshot_present",
+    });
+
+    render(<DemoEstatePage />);
+
+    expect(await screen.findByTestId("demo-estate-graph-scope")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Investigate incident/i })).toHaveAttribute(
       "href",
-      "/security-graph?scan=operator-import",
+      `/security-graph?scan=${alignedStatus.showcase_snapshot_id}&investigate=1&root=github%3Aworkflow&lens=lineage`,
     );
-    expect(screen.queryByRole("link", { name: /Open security graph/i })).not.toBeInTheDocument();
   });
 
   it("renders each finding as a chain, with counts that reconcile", async () => {
@@ -355,11 +389,61 @@ describe("DemoEstatePage", () => {
   });
 
   it("does not substitute live data when demo mode is unavailable", async () => {
-    apiMock.getEnterpriseDemoStory.mockRejectedValue(new Error("Demo estate is not enabled"));
+    const notEnabled = new ApiError("Demo estate is not enabled", {
+      status: 404,
+      statusText: "Not Found",
+      url: "/v1/demo-estate/status",
+      method: "GET",
+    });
+    apiMock.getDemoEstateStatus.mockRejectedValue(notEnabled);
+    apiMock.getEnterpriseDemoStory.mockRejectedValue(notEnabled);
     render(<DemoEstatePage />);
 
     await waitFor(() => expect(screen.getByTestId("demo-estate-error")).toBeInTheDocument());
     expect(screen.getByText("Enterprise demo is not enabled")).toBeInTheDocument();
     expect(screen.getByText("agent-bom serve --demo-estate --allow-insecure-no-auth")).toBeInTheDocument();
+    expect(apiMock.getEnterpriseDemoStory).not.toHaveBeenCalled();
   });
+
+  it("treats a slow cold story build as still preparing, not disabled, and recovers on retry", async () => {
+    const timeout = new ApiNetworkError("Network request failed: The operation timed out.", {
+      url: "/v1/demo-estate/story",
+      method: "GET",
+      cause: new DOMException("The operation timed out.", "TimeoutError"),
+    });
+    apiMock.getEnterpriseDemoStory.mockRejectedValueOnce(timeout).mockResolvedValueOnce(story);
+    render(<DemoEstatePage />);
+
+    await waitFor(() => expect(screen.getByTestId("demo-estate-preparing")).toBeInTheDocument());
+    expect(screen.queryByText("Enterprise demo is not enabled")).not.toBeInTheDocument();
+    expect(screen.getByText("Enterprise demo is still preparing")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByTestId("demo-estate-preparing")).not.toBeInTheDocument());
+    expect(apiMock.getEnterpriseDemoStory).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("demo-estate-error")).not.toBeInTheDocument();
+  });
+
+  it("reports a server failure as unavailable rather than disabled", async () => {
+    apiMock.getEnterpriseDemoStory.mockRejectedValue(
+      new ApiError("boom", { status: 500, statusText: "Internal Server Error", url: "/v1/demo-estate/story", method: "GET" }),
+    );
+    render(<DemoEstatePage />);
+
+    await waitFor(() => expect(screen.getByTestId("demo-estate-error")).toBeInTheDocument());
+    expect(screen.queryByText("Enterprise demo is not enabled")).not.toBeInTheDocument();
+    expect(screen.getByText("Enterprise demo is unavailable")).toBeInTheDocument();
+  });
+});
+
+it("opens a guided static-demo journey without calling the live estate service", () => {
+  vi.stubEnv("NEXT_PUBLIC_STATIC_DEMO", "1");
+  try {
+    apiMock.getDemoEstateStatus.mockClear();
+    render(<DemoEstatePage />);
+    expect(screen.getByRole("heading", { name: "Explore the sample estate" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Inspect sample sources" })).toHaveAttribute("href", "/connections?tab=sources");
+    expect(screen.getByRole("link", { name: "Review sample findings" })).toHaveAttribute("href", expect.stringContaining("/findings"));
+    expect(apiMock.getDemoEstateStatus).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
 });

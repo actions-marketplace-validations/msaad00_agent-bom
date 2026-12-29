@@ -4,41 +4,29 @@ Derives network-exposure and data-at-rest structure from signals already in
 the graph (CIS/IaC misconfigurations + cloud resources), without needing new
 scanner inputs:
 
-- Cloud resources flagged public/internet-reachable by a misconfiguration are
+- Cloud resources with structured public-network evidence are
   marked ``internet_exposed`` and linked ``EXPOSED_TO`` the data stores they can
   reach.
 - Data-store-like cloud resources (buckets, databases, lakes, warehouses) gain a
   ``DATA_STORE`` companion node via ``STORES`` so path-to-sensitive-data is
   traversable.
-- An exposed + vulnerable resource is recorded as a toxic combination — the
-  classic "internet-reachable and exploitable" chain.
+- An exposed resource with qualified vulnerability reachability is recorded as
+  a toxic combination; this is not proof of successful exploitation.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 
+from agent_bom.cloud.normalization import coerce_bool_or_none, coerce_truthy
 from agent_bom.graph.container import InteractionRisk, UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.reachability_truth import node_reachability
 from agent_bom.graph.types import EntityType, NodeStatus, RelationshipType
+from agent_bom.security import sanitize_sensitive_payload
 
 _OVERLAY_SOURCE = "cnapp-overlay"
-
-# Keywords that, in a misconfiguration label/finding, indicate public exposure.
-_EXPOSURE_KEYWORDS = (
-    "public",
-    "0.0.0.0/0",
-    "::/0",
-    "internet",
-    "anonymous",
-    "unauthenticated",
-    "publicly accessible",
-    "world-readable",
-    "open to the world",
-    "allow_all",
-)
 
 # Keywords that mark a cloud resource as a data store.
 _DATA_STORE_KEYWORDS = (
@@ -95,9 +83,9 @@ def _text_of(node: UnifiedNode) -> str:
     return " ".join(parts).lower()
 
 
-def _sensitive_text(node: UnifiedNode) -> str:
+def _sensitive_text(node: UnifiedNode, *, include_label: bool = True) -> str:
     """Gather the text that may signal the node holds sensitive data."""
-    parts = [node.label]
+    parts = [node.label] if include_label else []
     desc = node.attributes.get("description")
     if isinstance(desc, str):
         parts.append(desc)
@@ -173,6 +161,16 @@ def _is_sensitive(node: UnifiedNode) -> bool:
     return _matches(_sensitive_text(node), _SENSITIVE_KEYWORDS)
 
 
+def _sensitivity_basis(node: UnifiedNode, prefix: str = "") -> list[str]:
+    """Which carriers matched: ``name`` (the label alone) and/or ``metadata`` (tags, descriptions, classification)."""
+    basis = []
+    if _matches(node.label.lower(), _SENSITIVE_KEYWORDS):
+        basis.append(f"{prefix}name")
+    if _matches(_sensitive_text(node, include_label=False), _SENSITIVE_KEYWORDS):
+        basis.append(f"{prefix}metadata")
+    return basis
+
+
 # Regulatory frameworks inferred from METADATA only (labels, compliance tags,
 # dataset-card flags) — never from data contents. Ordered by remediation
 # severity so the first match names the headline regulation at risk. The first
@@ -238,140 +236,172 @@ def _content_classification_evidence(node: UnifiedNode) -> dict[str, object]:
     return evidence
 
 
-def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
-    """Enrich ``graph`` with exposure + data-store structure in place.
+# Trace order (``TRACE_STEP``) is deliberately absent: the next asset a trace
+# touched is sequence context, not an access grant or an observed access.
+_DATA_ACCESS_RELATIONSHIPS = frozenset(
+    {
+        RelationshipType.CAN_ACCESS,
+        RelationshipType.HAS_PERMISSION,
+        RelationshipType.ACCESSED,
+        RelationshipType.STORES,
+        RelationshipType.EXPOSED_TO,
+    }
+)
 
-    Returns counts of exposed nodes, data stores, and toxic combinations added.
-    Never raises into the builder.
-    """
+
+def _classify_sensitive_data(graph: UnifiedGraph) -> set[str]:
+    """Label datasets and data stores whose metadata names sensitive data; return their ids."""
+    sensitive_ids: set[str] = set()
+    for node in graph.nodes_of_types((EntityType.DATASET, EntityType.DATA_STORE)):
+        backing = graph.nodes.get(node.attributes.get("backed_by", "")) if node.entity_type == EntityType.DATA_STORE else None
+        if _is_sensitive(node) or (backing is not None and _is_sensitive(backing)):
+            node.attributes["data_sensitivity"] = "sensitive"
+            # Record which carrier established the label so a name-only match
+            # stays distinguishable from a recorded classification.
+            basis = _sensitivity_basis(node)
+            if backing is not None and _is_sensitive(backing):
+                basis += [item for item in _sensitivity_basis(backing, "backing_resource_") if item not in basis]
+            node.attributes["data_sensitivity_basis"] = basis
+            # Which regulatory regimes govern this store (PCI/HIPAA/GDPR/SOC2),
+            # merged from the store and the resource it backs — metadata only.
+            frameworks = _classify_regulatory_frameworks(node)
+            if backing is not None:
+                for code in _classify_regulatory_frameworks(backing):
+                    if code not in frameworks:
+                        frameworks.append(code)
+            if frameworks:
+                node.attributes["data_regulatory_frameworks"] = frameworks
+            sensitive_ids.add(node.id)
+    return sensitive_ids
+
+
+def _partition_resources(graph: UnifiedGraph) -> tuple[list[UnifiedNode], list[UnifiedNode]]:
     # Single streaming pass over the node set that keeps only the (bounded)
     # cloud-resource and misconfiguration subsets — never a full materialised list
     # of every node — so the producer's peak stays bounded when the graph is
-    # store-backed (#4055/#4075). Byte-identical to the prior two comprehensions.
+    # store-backed (#4055/#4075).
     cloud_resources: list[UnifiedNode] = []
     misconfigs: list[UnifiedNode] = []
-    for n in graph.nodes.values():
+    for n in graph.nodes_of_types((EntityType.CLOUD_RESOURCE, EntityType.RESOURCE, EntityType.SERVER, EntityType.MISCONFIGURATION)):
         et = n.entity_type
         if et in (EntityType.CLOUD_RESOURCE, EntityType.RESOURCE, EntityType.SERVER):
             cloud_resources.append(n)
         elif et == EntityType.MISCONFIGURATION:
             misconfigs.append(n)
+    return cloud_resources, misconfigs
 
-    # Resource id → set of vulnerability node ids affecting it (via VULNERABLE_TO).
+
+def _edge_indexes(graph: UnifiedGraph) -> tuple[set[str], set[str], dict[str, list[str]]]:
+    """Exploit-chain vulnerable resources, WAF-associated targets, and misconfig → affected resources."""
     vulnerable_resources: set[str] = set()
     for edge in graph.edges:
         if edge.relationship == RelationshipType.VULNERABLE_TO:
             vulnerability = graph.nodes.get(edge.target)
             if vulnerability is not None and node_reachability(vulnerability.attributes).permits_exploit_chain:
                 vulnerable_resources.add(edge.source)
-
-    # Resources fronted by a WAF / API gateway (a PROTECTS edge). A protected
-    # resource's internet exposure is mitigated — its exposure verdict is
-    # downgraded below an unprotected peer's so the graph does not score a
-    # WAF-fronted asset identically to a bare one.
-    protected_ids: set[str] = set()
+    # A protection association is inventory, not evidence that any particular
+    # vulnerability is mitigated. Keep the association without lowering risk.
+    waf_associated_ids: set[str] = set()
     for edge in graph.edges:
         if edge.relationship == RelationshipType.PROTECTS:
-            protected_ids.add(edge.target)
-
-    # Map a misconfiguration to the resources it AFFECTS so exposure can attach
-    # to the real asset rather than the finding node.
+            source = graph.nodes.get(edge.source)
+            if source is not None and source.attributes.get("resource_type") == "waf":
+                waf_associated_ids.add(edge.target)
+    # Exposure attaches to the real asset a misconfiguration AFFECTS, not the finding node.
     affected_by_misconfig: dict[str, list[str]] = {}
     for edge in graph.edges:
         if edge.relationship == RelationshipType.AFFECTS:
             affected_by_misconfig.setdefault(edge.source, []).append(edge.target)
+    return vulnerable_resources, waf_associated_ids, affected_by_misconfig
 
+
+def _record_rule_exposure(graph: UnifiedGraph, misconfigs: list[UnifiedNode], affected_by_misconfig: dict[str, list[str]]) -> set[str]:
     exposed_ids: set[str] = set()
     for mc in misconfigs:
-        # Prefer structured network_exposure (open ports/CIDR to the internet,
-        # emitted by the cloud scanner) over keyword-matching the evidence text.
+        # A descriptive name or finding title is search context, not a network
+        # exposure receipt. Only explicitly scoped collector evidence qualifies.
         structured = [e for e in (mc.attributes.get("network_exposure") or []) if isinstance(e, dict) and e.get("scope") == "internet"]
-        if not structured and not _matches(_text_of(mc), _EXPOSURE_KEYWORDS):
+        if not structured:
             continue
         ports = [{"from_port": e.get("from_port"), "to_port": e.get("to_port"), "protocol": e.get("protocol", "tcp")} for e in structured]
         for target_id in affected_by_misconfig.get(mc.id, []):
             node = graph.nodes.get(target_id)
             if node is not None:
+                # Keep the original inventory flags alongside the independent
+                # rule that justifies this derived exposure flag.
+                receipt = node.attributes.setdefault(
+                    "internet_exposure_evidence", {"source": _OVERLAY_SOURCE, "basis": "recorded_network_rules", "inputs": {}}
+                )
+                if isinstance(receipt, dict):
+                    rules = receipt.setdefault("network_rules", [])
+                    rule_receipt = {
+                        "finding_id": mc.id,
+                        "sources": list(mc.data_sources),
+                        "rules": sanitize_sensitive_payload(structured),
+                    }
+                    if isinstance(rules, list) and rule_receipt not in rules:
+                        rules.append(rule_receipt)
                 node.attributes["internet_exposed"] = True
                 exposed_ids.add(target_id)
                 if ports:
                     node.attributes.setdefault("exposed_ports", []).extend(ports)
-    # Also mark cloud resources whose own attributes/label signal public exposure.
-    # Re-resolve through the graph before mutating so the write persists on a
-    # store-backed container (a held subset object may have been evicted from the
-    # LRU during the scan above); in-RAM this returns the same object, byte-identical.
-    for resource in cloud_resources:
-        node = graph.nodes.get(resource.id)
-        if node is None:
-            continue
-        if node.attributes.get("internet_exposed") or _matches(_text_of(node), _EXPOSURE_KEYWORDS):
-            node.attributes["internet_exposed"] = True
-            exposed_ids.add(node.id)
+    return exposed_ids
 
-    # Record exposure mitigation on every protected + exposed resource so its
-    # verdict differs from an unprotected peer, whether or not it is vulnerable.
-    mitigated = 0
-    for resource_id in exposed_ids & protected_ids:
-        node = graph.nodes.get(resource_id)
-        if node is None:
-            continue
-        node.attributes["exposure_mitigated"] = True
-        node.attributes["protected_by_waf"] = True
-        mitigated += 1
 
-    # Classify data stores and attach a DATA_STORE companion node.
+def _data_store_node(node: UnifiedNode) -> UnifiedNode:
+    # The companion inherits the backing resource's estate coordinates.
+    # Without them a crown-jewel data store carries no provider, account,
+    # region, or environment and silently falls out of every scoped
+    # projection (/v1/graph/scoped, /v1/inventory facets) while the
+    # resource it mirrors stays in — two views of one asset disagreeing.
+    return UnifiedNode(
+        id=f"data_store:{node.id}",
+        entity_type=EntityType.DATA_STORE,
+        label=f"data: {node.label}",
+        severity="info",
+        data_sources=[_OVERLAY_SOURCE],
+        attributes={
+            "backed_by": node.id,
+            "internet_exposed": coerce_bool_or_none(node.attributes.get("internet_exposed")),
+            **(
+                {"internet_exposure_evidence": dict(node.attributes["internet_exposure_evidence"])}
+                if isinstance(node.attributes.get("internet_exposure_evidence"), dict)
+                else {}
+            ),
+            **{
+                key: value
+                for key in ("cloud_provider", "account_id", "location", "environment", "resource_name")
+                if (value := node.attributes.get(key))
+            },
+        },
+        dimensions=replace(node.dimensions),
+    )
+
+
+def _attach_data_stores(graph: UnifiedGraph, cloud_resources: list[UnifiedNode]) -> tuple[dict[str, str], int]:
+    """Give each data-store-like resource a DATA_STORE companion; return resource → store id and count added."""
     data_stores_added = 0
     data_store_for_resource: dict[str, str] = {}
-    # Re-resolve each held subset node through the graph so the exposure verdict read
-    # below (``internet_exposed``, set above) reflects the store-canonical object, not
-    # a possibly-evicted held copy. In-RAM this is the same object, byte-identical.
+    # Re-resolve each held subset node through the graph so the exposure verdict
+    # reflects the store-canonical object, not a possibly-evicted held copy.
     for resource in cloud_resources:
         node = graph.nodes.get(resource.id)
-        if node is None:
-            continue
-        if node.entity_type == EntityType.SERVER:
-            continue
-        if not _matches(_text_of(node), _DATA_STORE_KEYWORDS):
+        if node is None or node.entity_type == EntityType.SERVER or not _matches(_text_of(node), _DATA_STORE_KEYWORDS):
             continue
         ds_id = f"data_store:{node.id}"
         data_store_for_resource[node.id] = ds_id
         if ds_id not in graph.nodes:
-            # The companion inherits the backing resource's estate coordinates.
-            # Without them a crown-jewel data store carries no provider, account,
-            # region, or environment and silently falls out of every scoped
-            # projection (/v1/graph/scoped, /v1/inventory facets) while the
-            # resource it mirrors stays in — two views of one asset disagreeing.
-            graph.add_node(
-                UnifiedNode(
-                    id=ds_id,
-                    entity_type=EntityType.DATA_STORE,
-                    label=f"data: {node.label}",
-                    severity="info",
-                    data_sources=[_OVERLAY_SOURCE],
-                    attributes={
-                        "backed_by": node.id,
-                        "internet_exposed": bool(node.attributes.get("internet_exposed")),
-                        **{
-                            key: value
-                            for key in ("cloud_provider", "account_id", "location", "environment", "resource_name")
-                            if (value := node.attributes.get(key))
-                        },
-                    },
-                    dimensions=replace(node.dimensions),
-                )
-            )
+            graph.add_node(_data_store_node(node))
             data_stores_added += 1
         graph.nodes[ds_id].attributes.update(_content_classification_evidence(node))
         graph.add_edge(
-            UnifiedEdge(
-                source=node.id,
-                target=ds_id,
-                relationship=RelationshipType.STORES,
-                provenance={"source": _OVERLAY_SOURCE},
-            )
+            UnifiedEdge(source=node.id, target=ds_id, relationship=RelationshipType.STORES, provenance={"source": _OVERLAY_SOURCE})
         )
+    return data_store_for_resource, data_stores_added
 
-    # EXPOSED_TO: an internet-exposed resource reaches the data stores it backs.
+
+def _link_exposed_data_stores(graph: UnifiedGraph, exposed_ids: set[str], data_store_for_resource: dict[str, str]) -> None:
+    """EXPOSED_TO: an internet-exposed resource reaches the data stores it backs."""
     for resource_id in exposed_ids:
         exposed_ds = data_store_for_resource.get(resource_id)
         if exposed_ds:
@@ -386,32 +416,13 @@ def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
                 )
             )
 
-    # Toxic combinations: internet-exposed AND vulnerable. A WAF/API-gateway in
-    # front of the resource mitigates the exposure, so the verdict is downgraded
-    # (lower risk, distinct pattern) instead of the full toxic escalation.
+
+def _flag_exposed_vulnerable(graph: UnifiedGraph, resource_ids: list[str]) -> int:
+    """Recorded public exposure plus a vulnerability; an associated control alone cannot lower that risk."""
     toxic = 0
-    toxic_mitigated = 0
-    for resource_id in sorted(exposed_ids & vulnerable_resources):
+    for resource_id in resource_ids:
         node = graph.nodes.get(resource_id)
         if node is None:
-            continue
-        if resource_id in protected_ids:
-            node.attributes["toxic_exposed_vulnerable_mitigated"] = True
-            if node.risk_score < 6.5:
-                node.risk_score = 6.5
-            graph.interaction_risks.append(
-                InteractionRisk(
-                    pattern="internet_exposed_vulnerable_mitigated",
-                    agents=[node.label],
-                    risk_score=6.5,
-                    description=(
-                        f"{node.label} carries a known vulnerability and is internet-exposed but fronted by a WAF/API gateway "
-                        "(exposure mitigated)."
-                    ),
-                    owasp_agentic_tag=None,
-                )
-            )
-            toxic_mitigated += 1
             continue
         node.attributes["toxic_exposed_vulnerable"] = True
         if node.risk_score < 9.0:
@@ -427,60 +438,36 @@ def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
             )
         )
         toxic += 1
+    return toxic
 
-    # ── Data sensitivity (PII/PHI/secrets) on datasets and data stores ──
-    sensitive_ids: set[str] = set()
-    for node in graph.nodes.values():
-        if node.entity_type not in (EntityType.DATASET, EntityType.DATA_STORE):
+
+def _access_subjects(graph: UnifiedGraph, node: UnifiedNode) -> list[dict[str, str]]:
+    """Distinct traversable identity/tool sources with data access to ``node``, excluding its backing resource."""
+    subjects: list[dict[str, str]] = []
+    seen_subjects: set[str] = set()
+    for edge in graph.edges:
+        if not edge.traversable or edge.target != node.id or edge.relationship not in _DATA_ACCESS_RELATIONSHIPS:
             continue
-        backing = graph.nodes.get(node.attributes.get("backed_by", "")) if node.entity_type == EntityType.DATA_STORE else None
-        if _is_sensitive(node) or (backing is not None and _is_sensitive(backing)):
-            node.attributes["data_sensitivity"] = "sensitive"
-            # Which regulatory regimes govern this store (PCI/HIPAA/GDPR/SOC2),
-            # merged from the store and the resource it backs — metadata only.
-            frameworks = _classify_regulatory_frameworks(node)
-            if backing is not None:
-                for code in _classify_regulatory_frameworks(backing):
-                    if code not in frameworks:
-                        frameworks.append(code)
-            if frameworks:
-                node.attributes["data_regulatory_frameworks"] = frameworks
-            sensitive_ids.add(node.id)
+        if edge.source == node.attributes.get("backed_by"):
+            continue
+        source = graph.nodes.get(edge.source)
+        if source is None or source.id in seen_subjects:
+            continue
+        seen_subjects.add(source.id)
+        subjects.append(
+            {"id": source.id, "label": source.label, "entity_type": source.entity_type.value, "relationship": edge.relationship.value}
+        )
+    return subjects
 
-    # Who/what can reach sensitive data stores. This is intentionally derived
-    # from existing permission/runtime edges so DSPM risk follows the same graph
-    # evidence as the rest of ContextGraph.
-    access_relationships = {
-        RelationshipType.CAN_ACCESS,
-        RelationshipType.HAS_PERMISSION,
-        RelationshipType.ACCESSED,
-        RelationshipType.STORES,
-        RelationshipType.EXPOSED_TO,
-    }
+
+def _record_sensitive_access(graph: UnifiedGraph, sensitive_ids: set[str]) -> int:
+    """Who/what can reach sensitive data stores, from the same permission/runtime edges as ContextGraph."""
     sensitive_access_paths = 0
     for node_id in sorted(sensitive_ids):
         node = graph.nodes.get(node_id)
         if node is None:
             continue
-        subjects: list[dict[str, str]] = []
-        seen_subjects: set[str] = set()
-        for edge in graph.edges:
-            if edge.target != node_id or edge.relationship not in access_relationships:
-                continue
-            if edge.source == node.attributes.get("backed_by"):
-                continue
-            source = graph.nodes.get(edge.source)
-            if source is None or source.id in seen_subjects:
-                continue
-            seen_subjects.add(source.id)
-            subjects.append(
-                {
-                    "id": source.id,
-                    "label": source.label,
-                    "entity_type": source.entity_type.value,
-                    "relationship": edge.relationship.value,
-                }
-            )
+        subjects = _access_subjects(graph, node)
         if not subjects:
             continue
         sensitive_access_paths += len(subjects)
@@ -497,12 +484,15 @@ def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
                 owasp_agentic_tag=None,
             )
         )
+    return sensitive_access_paths
 
-    # Toxic: sensitive data that is internet-exposed.
+
+def _flag_exposed_sensitive(graph: UnifiedGraph, sensitive_ids: set[str]) -> int:
+    """Toxic: sensitive data that is internet-exposed."""
     exposed_sensitive = 0
     for node_id in sorted(sensitive_ids):
         node = graph.nodes.get(node_id)
-        if node is None or not node.attributes.get("internet_exposed"):
+        if node is None or not coerce_truthy(node.attributes.get("internet_exposed")):
             continue
         node.attributes["toxic_exposed_sensitive"] = True
         if node.risk_score < 9.5:
@@ -526,13 +516,43 @@ def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
             )
         )
         exposed_sensitive += 1
+    return exposed_sensitive
+
+
+def apply_cnapp_overlay(graph: UnifiedGraph) -> dict[str, int]:
+    """Enrich ``graph`` with exposure + data-store structure in place.
+
+    Returns counts of exposed nodes, data stores, and toxic combinations added.
+    Never raises into the builder.
+    """
+    cloud_resources, misconfigs = _partition_resources(graph)
+    vulnerable_resources, waf_associated_ids, affected_by_misconfig = _edge_indexes(graph)
+    exposed_ids = _record_rule_exposure(graph, misconfigs, affected_by_misconfig)
+    # Read explicit resource flags without turning string false/unknown values
+    # or resource names into observed exposure. Re-resolve through the graph so
+    # a write persists on a store-backed container whose LRU evicted the held copy.
+    for resource in cloud_resources:
+        node = graph.nodes.get(resource.id)
+        if node is not None and coerce_truthy(node.attributes.get("internet_exposed")):
+            exposed_ids.add(node.id)
+    for resource_id in waf_associated_ids:
+        node = graph.nodes.get(resource_id)
+        if node is not None:
+            node.attributes["waf_association_recorded"] = True
+
+    data_store_for_resource, data_stores_added = _attach_data_stores(graph, cloud_resources)
+    _link_exposed_data_stores(graph, exposed_ids, data_store_for_resource)
+    toxic = _flag_exposed_vulnerable(graph, sorted(exposed_ids & vulnerable_resources))
+    sensitive_ids = _classify_sensitive_data(graph)
+    sensitive_access_paths = _record_sensitive_access(graph, sensitive_ids)
+    exposed_sensitive = _flag_exposed_sensitive(graph, sensitive_ids)
 
     return {
         "exposed_nodes": len(exposed_ids),
         "data_stores_added": data_stores_added,
         "toxic_combinations": toxic,
-        "toxic_combinations_mitigated": toxic_mitigated,
-        "exposure_mitigated_nodes": mitigated,
+        "toxic_combinations_mitigated": 0,
+        "exposure_mitigated_nodes": 0,
         "sensitive_data_nodes": len(sensitive_ids),
         "sensitive_data_access_paths": sensitive_access_paths,
         "exposed_sensitive_data": exposed_sensitive,

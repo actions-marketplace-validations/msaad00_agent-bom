@@ -25,6 +25,9 @@ from typing import Callable
 
 from fastapi import HTTPException, Request
 
+from agent_bom.api.tenancy import require_request_tenant_id
+from agent_bom.cloud.ambient_credentials import ambient_tenant_permitted
+
 logger = logging.getLogger(__name__)
 
 
@@ -119,15 +122,21 @@ _ROLE_UI_NAMES: dict[Role, str] = {
 _ROLE_DESCRIPTIONS: dict[Role, str] = {
     Role.ADMIN: "Full control-plane administration, protected writes, and tenant-scoped key/policy/fleet management.",
     Role.ANALYST: "Contributor-level operator access for scans, source management, runtime ingest, and exception workflows.",
-    Role.VIEWER: "Read-only operator access to inventory, findings, graph, remediation, audit, and posture surfaces.",
+    Role.VIEWER: "Read-only operator access to inventory, findings, graph, remediation, and posture surfaces.",
 }
 
 _CAPABILITY_DEFINITIONS: tuple[CapabilityDefinition, ...] = (
     CapabilityDefinition(
         id="inventory.read",
-        label="View inventory, findings, graph, and audit",
-        description="See agents, fleet, findings, posture, compliance, graph, governance, and audit state.",
+        label="View inventory, findings, and graph",
+        description="See agents, fleet, findings, posture, compliance, graph, and governance state.",
         minimum_role=Role.VIEWER,
+    ),
+    CapabilityDefinition(
+        id="audit.read",
+        label="View audit evidence",
+        description="Read tenant audit records, integrity checks, and audit exports.",
+        minimum_role=Role.ANALYST,
     ),
     CapabilityDefinition(
         id="scan.run",
@@ -201,7 +210,7 @@ _ROLE_ACCESS_SUMMARY: dict[Role, dict[str, list[str]]] = {
     },
     Role.VIEWER: {
         "can_see": [
-            "Read-only inventory, findings, fleet, graph, remediation, governance, posture, and audit surfaces",
+            "Read-only inventory, findings, fleet, graph, remediation, governance, and posture surfaces",
         ],
         "can_do": [],
         "cannot_do": [
@@ -457,7 +466,7 @@ def require_authenticated_permission(action: str) -> Callable:
         x_tenant_id: str | None = Header(None, alias="X-Agent-Bom-Tenant-ID"),
         x_proxy_secret: str | None = Header(None, alias="X-Agent-Bom-Proxy-Secret"),
     ) -> Role:
-        from agent_bom.api.middleware import get_auth_runtime_status
+        from agent_bom.api.auth_runtime_state import get_auth_runtime_status
 
         state_role = getattr(request.state, "api_key_role", None)
         if state_role:
@@ -465,9 +474,8 @@ def require_authenticated_permission(action: str) -> Callable:
                 role = Role(str(state_role).lower())
             except ValueError as exc:
                 raise HTTPException(status_code=403, detail=f"Invalid authenticated role '{state_role}'") from exc
-            if not getattr(request.state, "tenant_id", None):
-                request.state.tenant_id = "default"
-            return _authorize(role, action)
+            request.state.tenant_id = require_request_tenant_id(request)
+            return _authorize_request(request, role, action)
 
         auth_runtime = get_auth_runtime_status()
         from agent_bom.api.secret_source import secret_is_configured
@@ -491,7 +499,7 @@ def require_authenticated_permission(action: str) -> Callable:
             request.state.api_key_role = _no_auth_role().value
             request.state.tenant_id = getattr(request.state, "tenant_id", None) or "default"
             request.state.auth_method = "no_auth"
-            return _authorize(_no_auth_role(), action)
+            return _authorize_request(request, _no_auth_role(), action)
 
         trusted_proxy_enabled = os.environ.get("AGENT_BOM_TRUST_PROXY_AUTH", "").strip().lower() in {
             "1",
@@ -507,7 +515,7 @@ def require_authenticated_permission(action: str) -> Callable:
                 role = Role(x_role.lower())
             except ValueError as exc:
                 raise HTTPException(status_code=403, detail=f"Invalid proxy role '{x_role}'") from exc
-            if not x_tenant_id:
+            if not x_tenant_id or not x_tenant_id.strip():
                 raise HTTPException(
                     status_code=401,
                     detail="Authentication required — trusted proxy requests must include X-Agent-Bom-Tenant-ID",
@@ -517,7 +525,7 @@ def require_authenticated_permission(action: str) -> Callable:
             request.state.api_key_name = getattr(request.state, "api_key_name", None) or "proxy-header"
             request.state.auth_method = getattr(request.state, "auth_method", None) or "proxy_header"
             request.state.proxy_auth_attested = True
-            return _authorize(role, action)
+            return _authorize_request(request, role, action)
 
         raise HTTPException(
             status_code=401,
@@ -528,6 +536,15 @@ def require_authenticated_permission(action: str) -> Callable:
         )
 
     return Depends(_check)
+
+
+def _authorize_request(request: Request, role: Role, action: str) -> Role:
+    """``_authorize`` plus the operator's tenant binding for ambient credentials."""
+    authorized = _authorize(role, action)
+    if action == "cloud_ambient":
+        if not ambient_tenant_permitted(str(getattr(request.state, "tenant_id", "") or "")):
+            raise HTTPException(status_code=403, detail="This tenant may not use the control plane's own credentials.")
+    return authorized
 
 
 def _authorize(role: Role, action: str) -> Role:

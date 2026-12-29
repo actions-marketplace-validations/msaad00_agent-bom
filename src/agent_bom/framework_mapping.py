@@ -82,6 +82,7 @@ __all__ = [
     "iso_control_provenance_for_cwes",
     "iso_controls_for_cwes_via_nist",
     "select_frameworks",
+    "controls_for_finding_shape",
     "is_framework_relevant",
     "ALL_FRAMEWORKS",
     "CIS_FOUNDATIONS_TO_NIST_800_53",
@@ -93,37 +94,32 @@ __all__ = [
 # ─── CWE -> per-framework control resolution (paths 1 + 2) ───────────────────
 
 
-def controls_for_cwe(cwe: str, framework_key: str, *, normalize: bool = True) -> list[str]:
+def controls_for_cwe(cwe: str, framework_key: str) -> list[str]:
     """Return the control IDs a single CWE evidences under one framework.
 
     Args:
-        cwe: A CWE identifier, e.g. ``"CWE-89"``.
+        cwe: A CWE identifier, e.g. ``"CWE-89"`` (case/whitespace-insensitive).
         framework_key: The framework key used inside ``CWE_COMPLIANCE_MAP``
             (``"cis"``, ``"nist_800_53"``, ``"iso_27001"``, ``"owasp_llm"``,
             ``"soc2"``, ``"nist_csf"``, ``"pci_dss"``).
-        normalize: Upper-case the CWE id before lookup. The blast-radius taggers
-            normalize (``cwe.upper()``); ``vuln_compliance`` looks up the raw id,
-            so it passes ``normalize=False``. Preserved verbatim so the
-            consolidation is behavior-identical.
 
     Returns:
         The control-ID list (empty for an unknown CWE or framework key). The
         returned list is the mapping's own list; callers must not mutate it.
     """
-    key = cwe.upper() if normalize else cwe
+    key = cwe.strip().upper()
     return CWE_COMPLIANCE_MAP.get(key, {}).get(framework_key, [])
 
 
-def controls_for_cwes(cwe_ids: Iterable[str], framework_key: str, *, normalize: bool = True) -> list[str]:
+def controls_for_cwes(cwe_ids: Iterable[str], framework_key: str) -> list[str]:
     """Resolve a collection of CWEs to one framework's controls, deduped.
 
-    First-seen order is preserved (matching ``vuln_compliance``'s
-    order-preserving append); the blast-radius taggers fold the result into a
-    set and sort, so order is immaterial to them.
+    First-seen order is preserved for ``vuln_compliance``; the blast-radius
+    taggers sort the result, so order is immaterial to them.
     """
     out: list[str] = []
     for cwe in cwe_ids:
-        for control in controls_for_cwe(cwe, framework_key, normalize=normalize):
+        for control in controls_for_cwe(cwe, framework_key):
             if control not in out:
                 out.append(control)
     return out
@@ -175,7 +171,7 @@ def nist_to_iso(control_id: str) -> list[str]:
     return framework_catalog.iso_controls_for_nist(control_id)
 
 
-def iso_control_provenance_for_cwes(cwe_ids: Iterable[str], *, normalize: bool = True) -> dict[str, tuple[str, ...]]:
+def iso_control_provenance_for_cwes(cwe_ids: Iterable[str]) -> dict[str, tuple[str, ...]]:
     """Compose CWE -> NIST assertions with NIST's official ISO crosswalk.
 
     The first edge is an agent-bom, vendor-asserted signal mapping.  The second
@@ -184,7 +180,7 @@ def iso_control_provenance_for_cwes(cwe_ids: Iterable[str], *, normalize: bool =
     the result into an unqualified CWE -> ISO assertion.
     """
     provenance: dict[str, list[str]] = {}
-    for nist_control in controls_for_cwes(cwe_ids, "nist_800_53", normalize=normalize):
+    for nist_control in controls_for_cwes(cwe_ids, "nist_800_53"):
         for iso_control in nist_to_iso(nist_control):
             contributors = provenance.setdefault(iso_control, [])
             if nist_control not in contributors:
@@ -192,9 +188,9 @@ def iso_control_provenance_for_cwes(cwe_ids: Iterable[str], *, normalize: bool =
     return {control: tuple(contributors) for control, contributors in provenance.items()}
 
 
-def iso_controls_for_cwes_via_nist(cwe_ids: Iterable[str], *, normalize: bool = True) -> list[str]:
+def iso_controls_for_cwes_via_nist(cwe_ids: Iterable[str]) -> list[str]:
     """Return CWE-derived ISO IDs through the single NIST/OLIR spine."""
-    return list(iso_control_provenance_for_cwes(cwe_ids, normalize=normalize))
+    return list(iso_control_provenance_for_cwes(cwe_ids))
 
 
 # ─── Framework slug vocabulary ───────────────────────────────────────────────
@@ -434,6 +430,108 @@ def is_framework_relevant(
     )
 
 
+# ─── Finding-shape -> control tags (non-advisory findings) ────────────────────
+# Committed credentials, committed personal data and first-party code flaws
+# carry no package advisory, so the CVE taggers never see them. Without this
+# table they reached every report with empty control lists and dropped out of
+# the compliance narrative entirely. Conservative by design: only controls whose
+# objective the finding directly evidences, only IDs in the scoring catalogs (pinned
+# by test_compliance_catalog_alignment), and ISO only via NIST's 800-53 crosswalk.
+
+# Committed credentials are CWE-798; its curated row (LLM02, PR.AA-01, CC6.1,
+# CIS-16.1, IA-5, SC-28) is the one mapping source for them.
+_CREDENTIAL_CWES: tuple[str, ...] = ("CWE-798",)
+# Personal data in a file is data at rest that should not be there. It is not a
+# credential, so none of the identity-management controls apply.
+_PERSONAL_DATA_TAGS: dict[str, tuple[str, ...]] = {
+    "owasp_tags": ("LLM02",),
+    "nist_csf_tags": ("PR.DS-01",),
+    "nist_800_53_tags": ("SC-28",),
+}
+# A first-party code flaw is evidence against the secure-development controls
+# regardless of which CWE (if any) the detector attached.
+_SECURE_DEVELOPMENT_TAGS: dict[str, tuple[str, ...]] = {
+    "nist_csf_tags": ("PR.PS-06",),
+    "iso_27001_tags": ("A.8.28",),
+    "soc2_tags": ("CC8.1",),
+    "pci_dss_tags": ("6.2.4",),
+    "cis_tags": ("CIS-16.1",),
+}
+_CWE_TABLE_TAG_FIELDS: dict[str, str] = {
+    "owasp_llm": "owasp_tags",
+    "nist_csf": "nist_csf_tags",
+    "nist_800_53": "nist_800_53_tags",
+    "soc2": "soc2_tags",
+    "cis": "cis_tags",
+    "pci_dss": "pci_dss_tags",
+}
+
+
+def _is_mcp_location(source: FindingSource, asset_type: str | None, location: str | None) -> bool:
+    if source is FindingSource.MCP_SCAN or (asset_type or "").startswith("mcp"):
+        return True
+    basename = (location or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return "mcp" in basename
+
+
+def controls_for_finding_shape(
+    finding_type: FindingType,
+    *,
+    source: FindingSource,
+    cwe_ids: Iterable[str] = (),
+    asset_type: str | None = None,
+    location: str | None = None,
+    rule_id: str | None = None,
+) -> dict[str, list[str]]:
+    """Return ``{tag_field: [control, ...]}`` for a non-advisory finding.
+
+    Empty for every finding type this table does not own (CVE findings are
+    tagged from their advisory by the CVE taggers, rule-keyed shapes by ``rule_id``).
+    """
+    from agent_bom.evidence.control_modes import finding_taggable_controls
+    from agent_bom.evidence.vendor_rule_controls import RULE_KEYED_CONTROLS
+    from agent_bom.fedramp import FEDRAMP_MODERATE
+
+    tags: dict[str, list[str]] = {}
+
+    def add(field_name: str, controls: Iterable[str]) -> None:
+        bucket = tags.setdefault(field_name, [])
+        for control in controls:
+            if control not in bucket:
+                bucket.append(control)
+
+    def add_cwe_rows(cwes: Iterable[str]) -> None:
+        cwe_list = list(cwes)
+        for framework_key, field_name in _CWE_TABLE_TAG_FIELDS.items():
+            add(field_name, controls_for_cwes(cwe_list, framework_key))
+
+    if finding_type is FindingType.CREDENTIAL_EXPOSURE:
+        add_cwe_rows(_CREDENTIAL_CWES)
+        if _is_mcp_location(source, asset_type, location):
+            add("owasp_mcp_tags", ("MCP01",))
+    elif finding_type is FindingType.PII_EXPOSURE:
+        for field_name, controls in _PERSONAL_DATA_TAGS.items():
+            add(field_name, controls)
+    elif finding_type is FindingType.SAST:
+        for field_name, controls in _SECURE_DEVELOPMENT_TAGS.items():
+            add(field_name, controls)
+        add_cwe_rows(cwe_ids)
+    elif rule_tags := RULE_KEYED_CONTROLS.get(finding_type.value, {}).get(rule_id or ""):
+        for field_name, controls in rule_tags.items():
+            add(field_name, controls)
+    else:
+        return {}
+
+    nist_ids = tags.get("nist_800_53_tags", [])
+    add("iso_27001_tags", (iso for nist_id in nist_ids for iso in nist_to_iso(nist_id)))
+    add("fedramp_tags", (f"FedRAMP-{nist_id}" for nist_id in nist_ids if nist_id in FEDRAMP_MODERATE))
+    return {
+        field_name: sorted(finding_taggable_controls(field_name, controls))
+        for field_name, controls in tags.items()
+        if finding_taggable_controls(field_name, controls)
+    }
+
+
 # ─── PR3: check -> NIST 800-53 control curation (VENDOR-ASSERTED) ─────────────
 # Two curated, in-repo sources decide which agent-bom check evidences which NIST
 # SP 800-53 Rev 5 control. Neither is an authority-published crosswalk; both are
@@ -494,7 +592,6 @@ CIS_FOUNDATIONS_TO_NIST_800_53: dict[tuple[str, str], tuple[str, ...]] = {
     ("aws", "5.2"): ("SC-7",),  # security groups restrict admin-port ingress
     ("aws", "5.3"): ("SC-7",),  # default security group restricts all traffic
     ("aws", "5.5"): ("SC-7",),  # no unrestricted 0.0.0.0/0 ingress to all ports
-    ("aws", "5.6"): ("AU-2",),  # VPC flow logging
 }
 
 
@@ -545,7 +642,7 @@ def _build_framework_control_catalog() -> None:
     # official copyrighted titles). Imported locally to keep this resolution
     # layer's public import surface minimal.
     from agent_bom.cis_controls import CIS_CONTROLS
-    from agent_bom.iso_27001 import ISO_27001
+    from agent_bom.iso_27001 import ISO_27001, ISO_27001_DIRECT
     from agent_bom.soc2 import SOC2_TSC
 
     global NIST_800_53_EVIDENCED_CONTROLS
@@ -570,7 +667,7 @@ def _build_framework_control_catalog() -> None:
     crosswalk = framework_catalog.nist_to_iso_crosswalk()
     iso_ids = {iso for ids in crosswalk.values() for iso in ids} | set(ISO_27001)
     FRAMEWORK_CONTROL_CATALOG[FRAMEWORK_ISO_27001] = {
-        control_id: ControlSpec(control_id, ISO_27001.get(control_id), reference_only=True) for control_id in sorted(iso_ids)
+        control_id: ControlSpec(control_id, ISO_27001_DIRECT.get(control_id), reference_only=True) for control_id in sorted(iso_ids)
     }
 
     FRAMEWORK_CONTROL_CATALOG[FRAMEWORK_SOC2] = {

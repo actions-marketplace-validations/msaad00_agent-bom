@@ -2,6 +2,27 @@
 -- from API process startup. This file is safe to replay. Keep readiness marker
 -- rows last: their presence means every preceding DDL statement committed.
 
+-- Incident-edge keyset indexes match the migration-owned graph paging path.
+DO $$
+DECLARE previous_graph_bypass TEXT := current_setting('app.bypass_rls', true);
+BEGIN
+  IF to_regclass('public.graph_snapshots') IS NOT NULL THEN
+    ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS snapshot_generation TEXT NOT NULL DEFAULT '';
+    ALTER TABLE graph_snapshots ADD COLUMN IF NOT EXISTS read_revision TEXT NOT NULL DEFAULT '';
+    PERFORM set_config('app.bypass_rls', '1', true);
+    UPDATE graph_snapshots SET snapshot_generation=replace(gen_random_uuid()::text, '-', '') WHERE snapshot_generation='';
+    UPDATE graph_snapshots SET read_revision=replace(gen_random_uuid()::text, '-', '') WHERE read_revision='';
+    PERFORM set_config('app.bypass_rls', COALESCE(previous_graph_bypass, '0'), true);
+  END IF;
+  IF to_regclass('public.graph_edges') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_pg_adjacency_out ON graph_edges
+      (tenant_id, scan_id, source_id COLLATE "C", target_id COLLATE "C", relationship COLLATE "C");
+    CREATE INDEX IF NOT EXISTS idx_pg_adjacency_in ON graph_edges
+      (tenant_id, scan_id, target_id COLLATE "C", source_id COLLATE "C", relationship COLLATE "C");
+  END IF;
+END
+$$;
+
 CREATE TABLE IF NOT EXISTS control_plane_schema_versions (
   component TEXT PRIMARY KEY, version INTEGER NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -55,11 +76,14 @@ CREATE TABLE IF NOT EXISTS access_review_items (item_id TEXT NOT NULL, campaign_
 CREATE INDEX IF NOT EXISTS idx_access_review_campaigns_tenant ON access_review_campaigns(tenant_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_access_review_items_campaign ON access_review_items(tenant_id,campaign_id);
 
-CREATE TABLE IF NOT EXISTS agent_identities (identity_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, status TEXT NOT NULL, issued_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_identities (identity_id TEXT NOT NULL, tenant_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, status TEXT NOT NULL, issued_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(tenant_id,identity_id));
+ALTER TABLE agent_identities ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT '';
+UPDATE agent_identities SET agent_id = TRIM(data::jsonb ->> 'agent_id') WHERE agent_id = '' AND data::jsonb ->> 'agent_id' IS NOT NULL;
 CREATE TABLE IF NOT EXISTS agent_identity_jit_grants (grant_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, identity_id TEXT NOT NULL, tool_name TEXT NOT NULL, status TEXT NOT NULL, requested_at TEXT NOT NULL, expires_at TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_conditional_access_policies (policy_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_agent_identities_tenant ON agent_identities(tenant_id,status);
 CREATE INDEX IF NOT EXISTS idx_agent_identities_hash ON agent_identities(token_hash);
+CREATE INDEX IF NOT EXISTS idx_agent_identities_agent ON agent_identities(tenant_id,agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_identity_jit_lookup ON agent_identity_jit_grants(tenant_id,identity_id,tool_name,status,expires_at);
 CREATE INDEX IF NOT EXISTS idx_agent_conditional_access_tenant ON agent_conditional_access_policies(tenant_id,status,priority);
 
@@ -117,6 +141,7 @@ CREATE TABLE IF NOT EXISTS gateway_activity_sequences (tenant_id TEXT PRIMARY KE
 CREATE TABLE IF NOT EXISTS gateway_activity_tombstones (tenant_id TEXT NOT NULL,event_id TEXT NOT NULL,event_digest TEXT NOT NULL,pruned_ordinal BIGINT NOT NULL,PRIMARY KEY(tenant_id,event_id));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_activity_events_tenant_ordinal ON gateway_activity_events(tenant_id,ingest_ordinal);
 CREATE INDEX IF NOT EXISTS idx_gateway_activity_events_tenant_event_time ON gateway_activity_events(tenant_id,event_timestamp,((data::jsonb)->>'event_type'),((data::jsonb)->>'reason_code'));
+CREATE INDEX IF NOT EXISTS idx_gateway_activity_window ON gateway_activity_events(tenant_id,event_timestamp,event_id);
 CREATE INDEX IF NOT EXISTS idx_gateway_activity_tombstones_tenant_ordinal ON gateway_activity_tombstones(tenant_id,pruned_ordinal);
 CREATE TABLE IF NOT EXISTS runtime_workload_evidence (
   tenant_id TEXT NOT NULL,
@@ -142,7 +167,7 @@ CREATE TABLE IF NOT EXISTS scim_groups (tenant_id TEXT NOT NULL,group_id TEXT NO
 CREATE INDEX IF NOT EXISTS idx_scim_users_lookup ON scim_users(tenant_id,user_name,external_id);
 CREATE INDEX IF NOT EXISTS idx_scim_groups_lookup ON scim_groups(tenant_id,display_name,external_id);
 
-CREATE TABLE IF NOT EXISTS idempotency_keys (endpoint TEXT NOT NULL,tenant_id TEXT NOT NULL,source_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,request_hash TEXT NOT NULL DEFAULT '',response_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(endpoint,tenant_id,source_id,idempotency_key));
+CREATE TABLE IF NOT EXISTS idempotency_keys (endpoint TEXT NOT NULL,tenant_id TEXT NOT NULL,source_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,request_hash TEXT NOT NULL DEFAULT '',response_json TEXT NOT NULL,created_at TEXT NOT NULL,reservation_owner TEXT NOT NULL DEFAULT '',lease_expires_at TEXT NOT NULL DEFAULT '',PRIMARY KEY(endpoint,tenant_id,source_id,idempotency_key));
 CREATE INDEX IF NOT EXISTS idx_idempotency_created_at ON idempotency_keys(created_at);
 CREATE TABLE IF NOT EXISTS proxy_replay_log (row_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,captured_at TIMESTAMPTZ NOT NULL DEFAULT now(),not_after TIMESTAMPTZ NOT NULL,record JSONB NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_replay_not_after ON proxy_replay_log(not_after);
@@ -151,6 +176,9 @@ CREATE INDEX IF NOT EXISTS idx_replay_tenant ON proxy_replay_log(tenant_id);
 CREATE TABLE IF NOT EXISTS tenant_quota_overrides (tenant_id TEXT PRIMARY KEY,updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),data JSONB NOT NULL);
 CREATE TABLE IF NOT EXISTS tenant_graph_retention_overrides (tenant_id TEXT PRIMARY KEY,updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),retention_days INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tenant_score_config_overrides (tenant_id TEXT PRIMARY KEY,updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operator_advisories (tenant_id TEXT NOT NULL,advisory_id TEXT NOT NULL,updated_at TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY (tenant_id,advisory_id));
+CREATE INDEX IF NOT EXISTS idx_operator_advisories_updated ON operator_advisories(tenant_id,updated_at);
+CREATE TABLE IF NOT EXISTS operator_advisory_rematch_state (tenant_id TEXT PRIMARY KEY,updated_at TEXT NOT NULL,data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS graph_scenarios (id TEXT NOT NULL,tenant_id TEXT NOT NULL,base_scan_id TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision >= 1),name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',operations JSONB NOT NULL,assumptions JSONB NOT NULL DEFAULT '[]'::jsonb,created_by TEXT NOT NULL DEFAULT '',provenance JSONB NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(id,tenant_id));
 CREATE INDEX IF NOT EXISTS idx_graph_scenarios_tenant_updated ON graph_scenarios(tenant_id,updated_at DESC,id DESC);
 
@@ -192,7 +220,7 @@ BEGIN
 END $queue_rls$;
 
 -- Current application schemas for connection/source/credential records.
-CREATE TABLE IF NOT EXISTS cloud_connections (id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,provider TEXT NOT NULL,display_name TEXT NOT NULL,role_ref TEXT NOT NULL,external_id_encrypted TEXT NOT NULL DEFAULT '',regions TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'pending',status_detail TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,last_scan_at TEXT,last_scan_id TEXT,scan_interval_minutes INTEGER,auth_params TEXT NOT NULL DEFAULT '{}',last_event_at TEXT,inventory_scope TEXT NOT NULL DEFAULT 'account',scan_mode TEXT NOT NULL DEFAULT 'full',auto_scan_on_create BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS cloud_connections (id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,provider TEXT NOT NULL,display_name TEXT NOT NULL,role_ref TEXT NOT NULL,external_id_encrypted TEXT NOT NULL DEFAULT '',regions TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'pending',status_detail TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,last_scan_at TEXT,last_scan_id TEXT,scan_interval_minutes INTEGER,auth_params TEXT NOT NULL DEFAULT '{}',last_event_at TEXT,inventory_scope TEXT NOT NULL DEFAULT 'account',scan_mode TEXT NOT NULL DEFAULT 'full',auto_scan_on_create BOOLEAN NOT NULL DEFAULT TRUE,capability_probe_status TEXT NOT NULL DEFAULT 'not_run',verified_capabilities TEXT NOT NULL DEFAULT '[]');
 CREATE INDEX IF NOT EXISTS idx_cloud_connections_tenant ON cloud_connections(tenant_id,created_at);
 CREATE INDEX IF NOT EXISTS idx_cloud_connections_schedulable ON cloud_connections(scan_interval_minutes,last_scan_at);
 CREATE TABLE IF NOT EXISTS ticketing_connections (id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,provider TEXT NOT NULL,transport TEXT NOT NULL,auth_method TEXT NOT NULL,display_name TEXT NOT NULL,endpoint TEXT NOT NULL DEFAULT '',secret_encrypted TEXT NOT NULL DEFAULT '',auth_params TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'pending',status_detail TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -208,6 +236,7 @@ CREATE INDEX IF NOT EXISTS idx_credential_refs_tenant_updated ON credential_refs
 CREATE TABLE IF NOT EXISTS audit_chain_checkpoint (tenant_id TEXT PRIMARY KEY,entry_count BIGINT NOT NULL DEFAULT 0,head_signature TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT '');
 
 CREATE TABLE IF NOT EXISTS compliance_hub_findings (tenant_id TEXT NOT NULL,finding_id TEXT NOT NULL,ingested_at TEXT NOT NULL,source TEXT NOT NULL,applicable_frameworks_csv TEXT NOT NULL DEFAULT '',payload JSONB NOT NULL,ordinal BIGSERIAL NOT NULL,effective_reach_score DOUBLE PRECISION NOT NULL DEFAULT 0,origin TEXT NOT NULL DEFAULT '',severity TEXT NOT NULL DEFAULT '',severity_rank INTEGER NOT NULL DEFAULT 0,cvss_score DOUBLE PRECISION NOT NULL DEFAULT 0,scan_id TEXT NOT NULL DEFAULT '',PRIMARY KEY(tenant_id,finding_id));
+CREATE TABLE IF NOT EXISTS hub_overview_revisions (tenant_id TEXT PRIMARY KEY,revision BIGINT NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_hub_findings_tenant_order ON compliance_hub_findings(tenant_id,ordinal);
 CREATE INDEX IF NOT EXISTS idx_hub_findings_tenant_origin_reach ON compliance_hub_findings(tenant_id,origin,effective_reach_score DESC,ordinal);
 CREATE INDEX IF NOT EXISTS idx_hub_findings_tenant_origin ON compliance_hub_findings(tenant_id,origin);
@@ -232,9 +261,34 @@ CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_cvss ON hub_
 CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_open_reach ON hub_findings_current(tenant_id,effective_reach_score DESC,last_seen DESC,canonical_id) WHERE status IN ('open','reopened');
 CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_scan ON hub_findings_current(tenant_id,scan_id) WHERE scan_id <> '';
 CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_ci ON hub_findings_current(tenant_id,LOWER(severity)) WHERE severity <> '';
+-- Findings pages order text tie-breakers by code point (COLLATE "C"); only these twins serve that ORDER BY.
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_reach_c ON hub_findings_current(tenant_id,effective_reach_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC);
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_cvss_c ON hub_findings_current(tenant_id,cvss_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC);
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_c ON hub_findings_current(tenant_id,severity_rank DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC);
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_origin_cvss_c ON hub_findings_current(tenant_id,origin,cvss_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC);
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_ordinal_c ON hub_findings_current(tenant_id,ledger_ordinal ASC,first_seen COLLATE "C" ASC,canonical_id COLLATE "C" ASC);
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_reach_c ON hub_findings_current(tenant_id,LOWER(severity),effective_reach_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC) WHERE severity <> '';
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_severity_cvss_c ON hub_findings_current(tenant_id,LOWER(severity),cvss_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC) WHERE severity <> '';
+CREATE INDEX IF NOT EXISTS idx_hub_findings_current_tenant_open_reach_c ON hub_findings_current(tenant_id,effective_reach_score DESC,last_seen COLLATE "C" DESC,canonical_id COLLATE "C" ASC) WHERE status IN ('open','reopened');
 CREATE TABLE IF NOT EXISTS hub_cve_intel (tenant_id TEXT NOT NULL,cve_id TEXT NOT NULL,payload JSONB NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(tenant_id,cve_id));
 CREATE TABLE IF NOT EXISTS hub_framework_refs (tenant_id TEXT NOT NULL,framework_ref TEXT NOT NULL,payload JSONB NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(tenant_id,framework_ref));
 CREATE TABLE IF NOT EXISTS agent_bom_hub_backfills (name TEXT PRIMARY KEY,completed_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS export_schedules (
+ schedule_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+ enabled BOOLEAN NOT NULL DEFAULT TRUE, next_run TEXT, data JSONB NOT NULL,
+ PRIMARY KEY (tenant_id, schedule_id)
+);
+CREATE INDEX IF NOT EXISTS idx_export_sched_due ON export_schedules(enabled, next_run, schedule_id);
+
+CREATE TABLE IF NOT EXISTS export_destinations (
+ id TEXT NOT NULL, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
+ display_name TEXT NOT NULL, config JSONB NOT NULL DEFAULT '{}'::jsonb,
+ secret_encrypted TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+ status_detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+ last_run_at TEXT, last_run_status TEXT, PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_export_dest_tenant ON export_destinations(tenant_id, created_at);
 
 -- Apply identical FORCE RLS policy semantics to all tenant-owned additions.
 DO $rls$
@@ -244,9 +298,9 @@ BEGIN
     'access_review_campaigns','access_review_items','agent_identities','agent_identity_jit_grants','agent_conditional_access_policies',
     'ai_system_blueprints','ai_system_blueprint_versions','runtime_observations','runtime_sessions','gateway_activity_events','gateway_activity_sequences',
     'gateway_activity_tombstones','runtime_workload_evidence','scim_users','scim_groups',
-    'idempotency_keys','proxy_replay_log','tenant_quota_overrides','tenant_graph_retention_overrides','tenant_score_config_overrides','graph_scenarios',
+    'export_schedules','export_destinations','idempotency_keys','proxy_replay_log','tenant_quota_overrides','tenant_graph_retention_overrides','tenant_score_config_overrides','operator_advisories','operator_advisory_rematch_state','graph_scenarios',
     'mcp_client_configs','model_provider_keys','model_virtual_keys','risk_campaign_workflows','governance_audit_log','cloud_connections','ticketing_connections','ticket_links',
-    'control_plane_sources','credential_refs','audit_chain_checkpoint','managed_trial_invitations','managed_trial_tenants','compliance_hub_findings','hub_findings_current',
+    'control_plane_sources','credential_refs','audit_chain_checkpoint','managed_trial_invitations','managed_trial_tenants','compliance_hub_findings','hub_overview_revisions','hub_findings_current',
     'hub_findings_current_observations','hub_cve_intel','hub_framework_refs','fleet_endpoints'
   ] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',t);
@@ -271,6 +325,22 @@ BEGIN
    GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO agent_bom_rls_maintenance;
  END IF;
 END $grant$;
+
+-- Only the migration identity moves the Alembic ledger. Broad DML grants and
+-- default privileges reach alembic_version too, so runtime roles keep read
+-- access (schema probes) and lose every write. Migration 20261023_02
+-- revokes them for databases bootstrapped before this rule.
+DO $ledger$
+BEGIN
+    IF to_regclass('public.alembic_version') IS NOT NULL THEN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.alembic_version FROM agent_bom_app;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.alembic_version FROM agent_bom_rls_maintenance;
+        END IF;
+    END IF;
+END $ledger$;
 
 -- Database-owned authority for short-lived tenant-binding claims. Runtime
 -- roles receive no table privileges; the app may call only the locked-down
@@ -358,11 +428,14 @@ $tenant_binding_roles$;
 INSERT INTO control_plane_schema_versions(component,version,updated_at)
 SELECT component,1,now() FROM unnest(ARRAY[
  'scan_jobs','api_keys','exceptions','audit_log','trend_history','gateway_policies','schedules','sources','credential_refs','llm_costs',
- 'cloud_connections','compliance_hub','access_review_campaigns','risk_campaign_workflows','fleet','graph','scan_cache','identity_scim',
- 'agent_identities','tenant_quotas','tenant_graph_retention','idempotency','proxy_replay_log','rate_limits',
- 'shared_auth_state','managed_trial_invitations','managed_trial_tenants','governance_audit_log','ai_system_blueprints','model_provider_keys','tenant_score_config',
- 'ticketing_connections','graph_scenarios'
+ 'cloud_connections','compliance_hub','access_review_campaigns','risk_campaign_workflows','fleet','scan_cache','identity_scim',
+ 'tenant_quotas','tenant_graph_retention','idempotency','proxy_replay_log','rate_limits',
+ 'shared_auth_state','managed_trial_invitations','managed_trial_tenants','governance_audit_log','ai_system_blueprints','model_provider_keys','tenant_score_config','operator_advisories',
+ 'ticketing_connections','graph_scenarios','export_schedules','export_destinations'
 ]) component
+ON CONFLICT(component) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+VALUES ('compliance_hub',2,now())
 ON CONFLICT(component) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at;
 INSERT INTO control_plane_schema_versions(component,version,updated_at)
 VALUES ('runtime_workload_evidence',2,now())
@@ -373,3 +446,651 @@ ON CONFLICT(component) DO UPDATE SET version=excluded.version,updated_at=exclude
 INSERT INTO control_plane_schema_versions(component,version,updated_at)
 VALUES ('mcp_client_configs',2,now())
 ON CONFLICT(component) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+VALUES ('agent_identities',2,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,excluded.version),updated_at=excluded.updated_at;
+
+-- Preserve older readiness until the full graph v4 migration exists; never
+-- downgrade its marker on replay. Ownership and committed read tokens require v6.
+UPDATE control_plane_schema_versions SET version=6,updated_at=now()
+WHERE component='graph' AND version>=4 AND version<6
+  AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public'
+              AND table_name='graph_snapshots' AND column_name='snapshot_generation')
+  AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public'
+              AND table_name='graph_snapshots' AND column_name='read_revision');
+
+-- Immutable BOM history and operator-recorded lifecycle.
+CREATE TABLE IF NOT EXISTS agent_lifecycle_records (
+    tenant_id TEXT NOT NULL, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL, recorded_at TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, kind, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_lifecycle_history
+    ON agent_lifecycle_records (tenant_id, kind, agent_id, recorded_at, record_id);
+CREATE TABLE IF NOT EXISTS agent_bom_snapshots (
+    tenant_id TEXT NOT NULL, snapshot_id TEXT NOT NULL, document TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, snapshot_id)
+);
+ALTER TABLE agent_lifecycle_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent_lifecycle_records FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public'
+                   AND tablename='agent_lifecycle_records' AND policyname='agent_lifecycle_records_tenant_isolation') THEN
+        CREATE POLICY agent_lifecycle_records_tenant_isolation ON agent_lifecycle_records
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END $$;
+ALTER TABLE agent_bom_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent_bom_snapshots FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public'
+                   AND tablename='agent_bom_snapshots' AND policyname='agent_bom_snapshots_tenant_isolation') THEN
+        CREATE POLICY agent_bom_snapshots_tenant_isolation ON agent_bom_snapshots
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END $$;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE ON agent_lifecycle_records TO agent_bom_app;
+        GRANT SELECT, INSERT ON agent_bom_snapshots TO agent_bom_app;
+        REVOKE DELETE ON agent_lifecycle_records FROM agent_bom_app;
+        REVOKE UPDATE, DELETE ON agent_bom_snapshots FROM agent_bom_app;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+VALUES ('agent_lifecycle',1,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,excluded.version),updated_at=excluded.updated_at;
+
+-- Durable MCP result paging across workers and replicas.
+CREATE TABLE IF NOT EXISTS mcp_scan_results (
+    tenant_id TEXT NOT NULL, result_id TEXT NOT NULL, owner_digest TEXT NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+    data TEXT NOT NULL, PRIMARY KEY (tenant_id, result_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_result_expiry
+    ON mcp_scan_results (tenant_id, expires_at, result_id);
+CREATE INDEX IF NOT EXISTS idx_mcp_result_order
+    ON mcp_scan_results (tenant_id, created_at DESC, result_id DESC);
+ALTER TABLE mcp_scan_results ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_scan_results FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public'
+                   AND tablename='mcp_scan_results' AND policyname='mcp_scan_results_tenant_isolation') THEN
+        CREATE POLICY mcp_scan_results_tenant_isolation ON mcp_scan_results
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+END $$;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_app') THEN
+        GRANT SELECT, INSERT, DELETE ON mcp_scan_results TO agent_bom_app;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+VALUES ('mcp_scan_results',1,now())
+ON CONFLICT(component) DO UPDATE SET
+    version=GREATEST(control_plane_schema_versions.version,excluded.version),
+    updated_at=excluded.updated_at;
+
+-- Durable provider-neutral side-scan lifecycle state.
+CREATE TABLE IF NOT EXISTS side_scan_execution_state (
+    execution_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, provider TEXT NOT NULL,
+    account_id TEXT NOT NULL, target_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+    state_version INTEGER NOT NULL, cleanup_status TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL, payload_json TEXT NOT NULL,
+    UNIQUE (tenant_id, provider, account_id, target_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_side_scan_cleanup ON side_scan_execution_state (tenant_id, cleanup_status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_side_scan_recent ON side_scan_execution_state (tenant_id, updated_at DESC, execution_id DESC);
+ALTER TABLE side_scan_execution_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE side_scan_execution_state FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public'
+                   AND tablename='side_scan_execution_state' AND policyname='side_scan_execution_state_tenant_isolation') THEN
+        CREATE POLICY side_scan_execution_state_tenant_isolation ON side_scan_execution_state
+            USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+            WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE ON side_scan_execution_state TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON side_scan_execution_state TO agent_bom_rls_maintenance;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_readonly') THEN
+        GRANT SELECT ON side_scan_execution_state TO agent_bom_readonly;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+VALUES ('side_scan_lifecycle',1,now())
+ON CONFLICT(component) DO UPDATE SET
+    version=GREATEST(control_plane_schema_versions.version,excluded.version), updated_at=excluded.updated_at;
+
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS approval_version INTEGER NOT NULL DEFAULT 0;
+UPDATE control_plane_schema_versions SET version=2,updated_at=now() WHERE component='exceptions' AND version < 2;
+-- Suppression decision author for four-eyes approval (migration 20261007_03).
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
+UPDATE control_plane_schema_versions SET version=3,updated_at=now() WHERE component='exceptions' AND version < 3;
+-- IaC exception scope: rule id, path glob, resource selector (migration 20261102_01).
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_rule_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE exceptions ADD COLUMN IF NOT EXISTS iac_resource TEXT NOT NULL DEFAULT '';
+UPDATE control_plane_schema_versions SET version=4,updated_at=now() WHERE component='exceptions' AND version < 4;
+
+-- Committed job evidence revisions (migration 20261006_01).
+
+DO $job_revision_schema$
+BEGIN
+LOCK TABLE public.scan_jobs IN SHARE ROW EXCLUSIVE MODE;
+CREATE TABLE IF NOT EXISTS public.job_overview_revisions (
+    tenant_id TEXT PRIMARY KEY CHECK (length(btrim(tenant_id)) > 0),
+    generation TEXT NOT NULL DEFAULT gen_random_uuid()::text,
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+ALTER TABLE public.job_overview_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.job_overview_revisions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS job_overview_revisions_tenant_isolation ON public.job_overview_revisions;
+CREATE POLICY job_overview_revisions_tenant_isolation ON public.job_overview_revisions
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+
+CREATE OR REPLACE FUNCTION public.abom_bump_job_revision() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF TG_OP <> 'DELETE' THEN
+        INSERT INTO public.job_overview_revisions (tenant_id, revision) VALUES (NEW.team_id, 1)
+        ON CONFLICT (tenant_id) DO UPDATE SET revision = job_overview_revisions.revision + 1;
+    END IF;
+    IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.team_id IS DISTINCT FROM NEW.team_id) THEN
+        INSERT INTO public.job_overview_revisions (tenant_id, revision) VALUES (OLD.team_id, 1)
+        ON CONFLICT (tenant_id) DO UPDATE SET revision = job_overview_revisions.revision + 1;
+    END IF;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS scan_jobs_evidence_revision ON public.scan_jobs;
+CREATE TRIGGER scan_jobs_evidence_revision AFTER INSERT OR UPDATE OR DELETE ON public.scan_jobs
+    FOR EACH ROW EXECUTE FUNCTION public.abom_bump_job_revision();
+
+DO $$
+DECLARE previous_bypass TEXT := current_setting('app.bypass_rls', true);
+BEGIN
+    PERFORM set_config('app.bypass_rls', '1', true);
+    INSERT INTO public.job_overview_revisions (tenant_id, revision)
+        SELECT DISTINCT team_id, 1 FROM public.scan_jobs ON CONFLICT (tenant_id) DO NOTHING;
+    PERFORM set_config('app.bypass_rls', COALESCE(previous_bypass, '0'), true);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.job_overview_revisions TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.job_overview_revisions TO agent_bom_rls_maintenance;
+    END IF;
+END $$;
+END $job_revision_schema$;
+
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_jobs',3,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,excluded.version),updated_at=excluded.updated_at;
+
+-- Shared evidence registries (20261007_01).
+CREATE TABLE IF NOT EXISTS public.kspm_cluster_posture (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, run_id TEXT NOT NULL, cluster_ref TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(tenant_id,run_id));
+CREATE INDEX IF NOT EXISTS idx_kspm_cluster_posture_tenant ON public.kspm_cluster_posture (tenant_id);
+ALTER TABLE public.kspm_cluster_posture ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.kspm_cluster_posture FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS kspm_cluster_posture_tenant_isolation ON public.kspm_cluster_posture;
+CREATE POLICY kspm_cluster_posture_tenant_isolation ON public.kspm_cluster_posture USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.kspm_cluster_posture TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('kspm_cluster_posture',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.mcp_observations (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, observation_id TEXT NOT NULL, server_canonical_id TEXT NOT NULL, server_name TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (tenant_id, observation_id));
+CREATE INDEX IF NOT EXISTS idx_mcp_observations_tenant ON public.mcp_observations (tenant_id);
+ALTER TABLE public.mcp_observations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mcp_observations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mcp_observations_tenant_isolation ON public.mcp_observations;
+CREATE POLICY mcp_observations_tenant_isolation ON public.mcp_observations USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mcp_observations TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('mcp_observations',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.skills_scan_run (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, run_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (tenant_id, run_id));
+CREATE INDEX IF NOT EXISTS idx_skills_scan_run_tenant ON public.skills_scan_run (tenant_id);
+ALTER TABLE public.skills_scan_run ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.skills_scan_run FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS skills_scan_run_tenant_isolation ON public.skills_scan_run;
+CREATE POLICY skills_scan_run_tenant_isolation ON public.skills_scan_run USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.skills_scan_run TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('skills_scan_run',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.issue_mappings (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, mapping_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, provider TEXT NOT NULL, PRIMARY KEY (tenant_id, mapping_id), UNIQUE(tenant_id,target_kind,target_id,provider));
+CREATE INDEX IF NOT EXISTS idx_issue_mappings_tenant ON public.issue_mappings (tenant_id);
+ALTER TABLE public.issue_mappings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.issue_mappings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS issue_mappings_tenant_isolation ON public.issue_mappings;
+CREATE POLICY issue_mappings_tenant_isolation ON public.issue_mappings USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.issue_mappings TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('issue_mappings',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.dataset_versions (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, dataset_id TEXT NOT NULL, version_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (tenant_id, dataset_id, version_id));
+CREATE INDEX IF NOT EXISTS idx_dataset_versions_tenant ON public.dataset_versions (tenant_id);
+ALTER TABLE public.dataset_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.dataset_versions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS dataset_versions_tenant_isolation ON public.dataset_versions;
+CREATE POLICY dataset_versions_tenant_isolation ON public.dataset_versions USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.dataset_versions TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('dataset_versions',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.evaluation_runs (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, evaluation_id TEXT NOT NULL, dataset_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (tenant_id, evaluation_id));
+CREATE INDEX IF NOT EXISTS idx_evaluation_runs_tenant ON public.evaluation_runs (tenant_id);
+ALTER TABLE public.evaluation_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.evaluation_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS evaluation_runs_tenant_isolation ON public.evaluation_runs;
+CREATE POLICY evaluation_runs_tenant_isolation ON public.evaluation_runs USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.evaluation_runs TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('evaluation_runs',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.webhook_subscriptions (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, subscription_id TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (tenant_id, subscription_id));
+CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_tenant ON public.webhook_subscriptions (tenant_id);
+ALTER TABLE public.webhook_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.webhook_subscriptions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS webhook_subscriptions_tenant_isolation ON public.webhook_subscriptions;
+CREATE POLICY webhook_subscriptions_tenant_isolation ON public.webhook_subscriptions USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.webhook_subscriptions TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('webhook_subscriptions',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+CREATE TABLE IF NOT EXISTS public.drift_incidents (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), data JSONB NOT NULL, incident_id TEXT NOT NULL, resolved BOOLEAN NOT NULL, last_detected_at TEXT NOT NULL, PRIMARY KEY (tenant_id, incident_id));
+CREATE INDEX IF NOT EXISTS idx_drift_incidents_tenant ON public.drift_incidents (tenant_id);
+ALTER TABLE public.drift_incidents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.drift_incidents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS drift_incidents_tenant_isolation ON public.drift_incidents;
+CREATE POLICY drift_incidents_tenant_isolation ON public.drift_incidents USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.drift_incidents TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('drift_incidents',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+-- Stored normalization permits the restricted RLS role to seek the blueprint.
+ALTER TABLE public.drift_incidents ADD COLUMN IF NOT EXISTS blueprint_key TEXT
+ GENERATED ALWAYS AS (lower(replace(btrim(data->>'blueprint_id', E' \t\n\x0b\f\r'), '-', '_'))) STORED;
+CREATE INDEX IF NOT EXISTS idx_drift_incidents_tenant_blueprint_key_open ON public.drift_incidents
+ (tenant_id, blueprint_key, last_detected_at DESC, incident_id DESC) WHERE NOT resolved;
+DROP INDEX IF EXISTS public.idx_drift_incidents_tenant_blueprint_open;
+ANALYZE public.drift_incidents;
+UPDATE control_plane_schema_versions SET version=GREATEST(version,2),updated_at=now() WHERE component='drift_incidents';
+
+
+CREATE TABLE IF NOT EXISTS public.campaign_evidence_state (
+    tenant_id TEXT PRIMARY KEY CHECK (length(btrim(tenant_id)) > 0),
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    reconciled_revision BIGINT NOT NULL DEFAULT 0 CHECK (reconciled_revision >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_evidence_pending ON public.campaign_evidence_state(tenant_id)
+    WHERE revision != reconciled_revision;
+ALTER TABLE public.campaign_evidence_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.campaign_evidence_state FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS campaign_evidence_state_tenant_isolation ON public.campaign_evidence_state;
+CREATE POLICY campaign_evidence_state_tenant_isolation ON public.campaign_evidence_state
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.campaign_evidence_state TO agent_bom_app, agent_bom_rls_maintenance;
+CREATE OR REPLACE FUNCTION public.abom_queue_campaign_evidence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        INSERT INTO public.campaign_evidence_state(tenant_id,revision) VALUES (OLD.tenant_id,1)
+        ON CONFLICT(tenant_id) DO UPDATE SET revision=campaign_evidence_state.revision+1;
+    ELSE
+        INSERT INTO public.campaign_evidence_state(tenant_id,revision) VALUES (NEW.tenant_id,1)
+        ON CONFLICT(tenant_id) DO UPDATE SET revision=campaign_evidence_state.revision+1;
+    END IF;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS job_campaign_evidence ON public.job_overview_revisions;
+CREATE TRIGGER job_campaign_evidence AFTER INSERT OR UPDATE OR DELETE ON public.job_overview_revisions
+    FOR EACH ROW EXECUTE FUNCTION public.abom_queue_campaign_evidence();
+DROP TRIGGER IF EXISTS hub_campaign_evidence ON public.hub_overview_revisions;
+CREATE TRIGGER hub_campaign_evidence AFTER INSERT OR UPDATE OR DELETE ON public.hub_overview_revisions
+    FOR EACH ROW EXECUTE FUNCTION public.abom_queue_campaign_evidence();
+DO $$
+DECLARE previous_bypass TEXT := current_setting('app.bypass_rls', true);
+BEGIN
+    PERFORM set_config('app.bypass_rls','1',true);
+    INSERT INTO public.campaign_evidence_state(tenant_id,revision)
+        SELECT tenant_id,1 FROM public.job_overview_revisions
+        UNION SELECT tenant_id,1 FROM public.hub_overview_revisions ON CONFLICT DO NOTHING;
+    PERFORM set_config('app.bypass_rls',COALESCE(previous_bypass,'0'),true);
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at)
+    VALUES ('campaign_evidence_state',1,now()) ON CONFLICT(component) DO NOTHING;
+
+-- Materialized scan finding snapshots (ADR-015, migration 20261010_01).
+CREATE TABLE IF NOT EXISTS scan_snapshot_jobs (
+    tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0),
+    job_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    authority_evidence_at TEXT NOT NULL,
+    authority_completed_at TEXT NOT NULL,
+    authoritative BOOLEAN NOT NULL,
+    incomplete_reasons TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    row_schema_version INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    materialized_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_snapshot_jobs_completed ON scan_snapshot_jobs (completed_at);
+CREATE TABLE IF NOT EXISTS scan_snapshot_rows (
+    tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0),
+    job_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    finding_identity TEXT NOT NULL,
+    canonical_id TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, job_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_snapshot_rows_job ON scan_snapshot_rows (tenant_id, job_id);
+CREATE INDEX IF NOT EXISTS idx_scan_snapshot_rows_canonical ON scan_snapshot_rows (tenant_id, canonical_id) WHERE canonical_id <> '';
+ALTER TABLE scan_snapshot_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scan_snapshot_jobs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scan_snapshot_jobs_tenant_isolation ON scan_snapshot_jobs;
+CREATE POLICY scan_snapshot_jobs_tenant_isolation ON scan_snapshot_jobs USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON scan_snapshot_jobs TO agent_bom_app, agent_bom_rls_maintenance;
+ALTER TABLE scan_snapshot_rows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scan_snapshot_rows FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scan_snapshot_rows_tenant_isolation ON scan_snapshot_rows;
+CREATE POLICY scan_snapshot_rows_tenant_isolation ON scan_snapshot_rows USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON scan_snapshot_rows TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_snapshots',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+
+-- Retained finding history (migration 20261010_02).
+CREATE TABLE IF NOT EXISTS finding_history_jobs (
+        tenant_id TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL,
+        metadata TEXT NOT NULL, PRIMARY KEY (tenant_id, job_id));
+CREATE TABLE IF NOT EXISTS finding_history_rows (
+        tenant_id TEXT NOT NULL, job_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+        history_key TEXT NOT NULL, evidence_at TEXT NOT NULL, completed_at TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, job_id, ordinal));
+CREATE INDEX IF NOT EXISTS idx_finding_history_identity
+        ON finding_history_rows (tenant_id, history_key, job_id, ordinal);
+
+ALTER TABLE finding_history_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_history_jobs FORCE ROW LEVEL SECURITY;
+ALTER TABLE finding_history_rows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_history_rows FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS finding_history_jobs_tenant_isolation ON finding_history_jobs;
+CREATE POLICY finding_history_jobs_tenant_isolation ON finding_history_jobs
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+DROP POLICY IF EXISTS finding_history_rows_tenant_isolation ON finding_history_rows;
+CREATE POLICY finding_history_rows_tenant_isolation ON finding_history_rows
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+CREATE OR REPLACE FUNCTION public.abom_invalidate_finding_history() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        DELETE FROM public.finding_history_rows WHERE tenant_id=OLD.team_id AND job_id=OLD.job_id;
+        DELETE FROM public.finding_history_jobs WHERE tenant_id=OLD.team_id AND job_id=OLD.job_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        DELETE FROM public.finding_history_rows WHERE tenant_id=NEW.team_id AND job_id=NEW.job_id;
+        DELETE FROM public.finding_history_jobs WHERE tenant_id=NEW.team_id AND job_id=NEW.job_id;
+    END IF;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS scan_jobs_finding_history ON public.scan_jobs;
+CREATE TRIGGER scan_jobs_finding_history AFTER INSERT OR UPDATE OR DELETE ON public.scan_jobs
+    FOR EACH ROW EXECUTE FUNCTION public.abom_invalidate_finding_history();
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON finding_history_jobs, finding_history_rows TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON finding_history_jobs, finding_history_rows TO agent_bom_rls_maintenance;
+    END IF;
+END $$;
+
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_jobs',4,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,4);
+
+-- Bounded redelivery of dispatched jobs v5
+ALTER TABLE scan_dispatch_queue ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_jobs',5,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,5);
+
+-- Resumable provider collection v1
+CREATE TABLE IF NOT EXISTS trace_collection_checkpoints (
+    tenant_id TEXT NOT NULL, connection_id TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, connection_id));
+CREATE TABLE IF NOT EXISTS trace_collection_receipts (
+    tenant_id TEXT NOT NULL, connection_id TEXT NOT NULL, observation_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, connection_id, observation_id));
+CREATE INDEX IF NOT EXISTS idx_trace_collection_receipts_window
+    ON trace_collection_receipts(tenant_id, connection_id, observed_at);
+
+ALTER TABLE trace_collection_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trace_collection_checkpoints FORCE ROW LEVEL SECURITY;
+ALTER TABLE trace_collection_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trace_collection_receipts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS trace_collection_checkpoints_tenant_isolation ON trace_collection_checkpoints;
+CREATE POLICY trace_collection_checkpoints_tenant_isolation ON trace_collection_checkpoints
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+DROP POLICY IF EXISTS trace_collection_receipts_tenant_isolation ON trace_collection_receipts;
+CREATE POLICY trace_collection_receipts_tenant_isolation ON trace_collection_receipts
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON trace_collection_checkpoints, trace_collection_receipts TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON trace_collection_checkpoints, trace_collection_receipts TO agent_bom_rls_maintenance;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('trace_collection',1,now())
+ON CONFLICT(component) DO NOTHING;
+
+-- Shared gateway delivery lease storage.
+
+CREATE TABLE IF NOT EXISTS gateway_audit_outbox (
+    tenant_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    lease_token TEXT,
+    lease_until TIMESTAMPTZ,
+    PRIMARY KEY (tenant_id, stream_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_audit_outbox_claim
+    ON gateway_audit_outbox(tenant_id, stream_id, created_at, event_id);
+
+ALTER TABLE gateway_audit_outbox ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gateway_audit_outbox FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS gateway_audit_outbox_tenant_isolation ON gateway_audit_outbox;
+CREATE POLICY gateway_audit_outbox_tenant_isolation ON gateway_audit_outbox
+ USING (public.abom_rls_bypass() OR tenant_id=public.abom_current_tenant())
+ WITH CHECK (public.abom_rls_bypass() OR tenant_id=public.abom_current_tenant());
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_app') THEN
+  GRANT SELECT,INSERT,UPDATE,DELETE ON gateway_audit_outbox TO agent_bom_app;
+ END IF;
+ -- Evidence reviewers read the queue; init.sql's default privileges belong to
+ -- the bootstrap owner and do not reach tables a different migration role
+ -- creates. The cross-tenant RLS maintenance role has no consumer here, so it
+ -- gets no DML on queued audit evidence.
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_bom_readonly') THEN
+  GRANT SELECT ON gateway_audit_outbox TO agent_bom_readonly;
+ END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('gateway_audit_outbox',1,now())
+ON CONFLICT(component) DO NOTHING;
+
+-- Durable finding lifecycle (migration 20261105_03).
+CREATE TABLE IF NOT EXISTS finding_lifecycle (
+        tenant_id TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        finding_key TEXT NOT NULL,
+        canonical_id TEXT NOT NULL,
+        report_canonical_id TEXT,
+        environment TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        first_seen TEXT COLLATE "C" NOT NULL,
+        last_seen TEXT COLLATE "C" NOT NULL,
+        resolved_at TEXT COLLATE "C",
+        resolution_reason TEXT,
+        reopened_at TEXT COLLATE "C",
+        scan_count INTEGER NOT NULL,
+        last_job_id TEXT NOT NULL,
+        unconfirmed_job_id TEXT,
+        unconfirmed_at TEXT COLLATE "C",
+        asset_key TEXT,
+        coverage_key TEXT,
+        payload_hash TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, scope_hash, finding_key));
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_scope_status
+        ON finding_lifecycle (tenant_id, scope_hash, status, finding_key);
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_live
+        ON finding_lifecycle (tenant_id, last_seen, canonical_id) WHERE status <> 'resolved';
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_resolved
+        ON finding_lifecycle (tenant_id, resolved_at DESC, canonical_id) WHERE status = 'resolved';
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_last_job
+        ON finding_lifecycle (tenant_id, last_job_id);
+CREATE TABLE IF NOT EXISTS finding_lifecycle_scans (
+        tenant_id TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        evidence_at TEXT COLLATE "C" NOT NULL,
+        complete INTEGER NOT NULL,
+        PRIMARY KEY (tenant_id, scope_hash, job_id));
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_scans_time
+        ON finding_lifecycle_scans (tenant_id, scope_hash, evidence_at);
+CREATE INDEX IF NOT EXISTS idx_finding_lifecycle_scans_job
+        ON finding_lifecycle_scans (tenant_id, job_id);
+CREATE TABLE IF NOT EXISTS finding_lifecycle_backfill (
+        tenant_id TEXT NOT NULL PRIMARY KEY,
+        version INTEGER NOT NULL);
+
+ALTER TABLE finding_lifecycle ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_lifecycle FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS finding_lifecycle_tenant_isolation ON finding_lifecycle;
+CREATE POLICY finding_lifecycle_tenant_isolation ON finding_lifecycle
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+
+ALTER TABLE finding_lifecycle_scans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_lifecycle_scans FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS finding_lifecycle_scans_tenant_isolation ON finding_lifecycle_scans;
+CREATE POLICY finding_lifecycle_scans_tenant_isolation ON finding_lifecycle_scans
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+
+ALTER TABLE finding_lifecycle_backfill ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_lifecycle_backfill FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS finding_lifecycle_backfill_tenant_isolation ON finding_lifecycle_backfill;
+CREATE POLICY finding_lifecycle_backfill_tenant_isolation ON finding_lifecycle_backfill
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON finding_lifecycle, finding_lifecycle_scans, finding_lifecycle_backfill TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON finding_lifecycle, finding_lifecycle_scans, finding_lifecycle_backfill
+            TO agent_bom_rls_maintenance;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_jobs',5,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,5);
+
+CREATE TABLE IF NOT EXISTS ai_finding_assessments (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), scan_id TEXT NOT NULL, finding_id TEXT NOT NULL, created_at TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (tenant_id, scan_id, finding_id));
+CREATE INDEX IF NOT EXISTS idx_ai_finding_assessments_latest ON public.ai_finding_assessments (tenant_id, finding_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_finding_assessments_created ON public.ai_finding_assessments (created_at);
+ALTER TABLE public.ai_finding_assessments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_finding_assessments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS ai_finding_assessments_tenant_isolation ON public.ai_finding_assessments;
+CREATE POLICY ai_finding_assessments_tenant_isolation ON public.ai_finding_assessments USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.ai_finding_assessments TO agent_bom_app, agent_bom_rls_maintenance;
+CREATE TABLE IF NOT EXISTS ai_triage_runs (tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0), scan_id TEXT NOT NULL, created_at TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (tenant_id, scan_id));
+CREATE INDEX IF NOT EXISTS idx_ai_triage_runs_latest ON public.ai_triage_runs (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_triage_runs_created ON public.ai_triage_runs (created_at);
+ALTER TABLE public.ai_triage_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_triage_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS ai_triage_runs_tenant_isolation ON public.ai_triage_runs;
+CREATE POLICY ai_triage_runs_tenant_isolation ON public.ai_triage_runs USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant()) WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.ai_triage_runs TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('ai_triage',1,now()) ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+
+-- Authentication backoff is keyed by validated source, never a claimed tenant.
+CREATE TABLE IF NOT EXISTS public.api_auth_failure_limits (
+  source TEXT PRIMARY KEY, failures INTEGER NOT NULL, strikes INTEGER NOT NULL,
+  window_start DOUBLE PRECISION NOT NULL, blocked_until DOUBLE PRECISION NOT NULL,
+  updated_at DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_failure_updated ON public.api_auth_failure_limits(updated_at);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.api_auth_failure_limits TO agent_bom_app, agent_bom_rls_maintenance;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('auth_failure_limits',1,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);
+
+-- Stored findings digests: derived from scan_jobs rows and deleted with them.
+CREATE TABLE IF NOT EXISTS scan_finding_digests (
+        tenant_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        job_version TEXT NOT NULL,
+        row_schema TEXT NOT NULL,
+        inputs TEXT NOT NULL,
+        horizon DOUBLE PRECISION,
+        row_count INTEGER NOT NULL,
+        history_rows INTEGER NOT NULL,
+        slim_job TEXT NOT NULL,
+        packed_rows BYTEA NOT NULL,
+        PRIMARY KEY (tenant_id, job_id));
+ALTER TABLE scan_finding_digests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scan_finding_digests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS scan_finding_digests_tenant_isolation ON scan_finding_digests;
+CREATE POLICY scan_finding_digests_tenant_isolation ON scan_finding_digests
+    USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+    WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+CREATE OR REPLACE FUNCTION public.abom_forget_finding_digest() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        DELETE FROM public.scan_finding_digests WHERE tenant_id=OLD.team_id AND job_id=OLD.job_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        DELETE FROM public.scan_finding_digests WHERE tenant_id=NEW.team_id AND job_id=NEW.job_id;
+    END IF;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS scan_jobs_finding_digest ON public.scan_jobs;
+CREATE TRIGGER scan_jobs_finding_digest AFTER INSERT OR UPDATE OR DELETE ON public.scan_jobs
+    FOR EACH ROW EXECUTE FUNCTION public.abom_forget_finding_digest();
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON scan_finding_digests TO agent_bom_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON scan_finding_digests TO agent_bom_rls_maintenance;
+    END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component,version,updated_at) VALUES ('scan_jobs',6,now())
+ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,6);
+
+CREATE TABLE IF NOT EXISTS runtime_behaviour_profiles (
+    tenant_id TEXT NOT NULL, identity_id TEXT NOT NULL, issuer TEXT NOT NULL,
+    data TEXT NOT NULL, PRIMARY KEY (tenant_id, identity_id, issuer));
+ALTER TABLE runtime_behaviour_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE runtime_behaviour_profiles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS runtime_behaviour_profiles_tenant_isolation ON runtime_behaviour_profiles;
+CREATE POLICY runtime_behaviour_profiles_tenant_isolation ON runtime_behaviour_profiles
+ USING (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant())
+ WITH CHECK (public.abom_rls_bypass() OR tenant_id = public.abom_current_tenant());
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_app') THEN
+  GRANT SELECT, INSERT, UPDATE, DELETE ON runtime_behaviour_profiles TO agent_bom_app;
+ END IF;
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_rls_maintenance') THEN
+  GRANT SELECT, INSERT, UPDATE, DELETE ON runtime_behaviour_profiles TO agent_bom_rls_maintenance;
+ END IF;
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_bom_readonly') THEN
+  GRANT SELECT ON runtime_behaviour_profiles TO agent_bom_readonly;
+ END IF;
+END $$;
+INSERT INTO control_plane_schema_versions(component, version, updated_at)
+ VALUES ('runtime_behaviour_profiles', 1, now())
+ ON CONFLICT(component) DO UPDATE SET version=GREATEST(control_plane_schema_versions.version,1);

@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-import agent_bom.gateway_server as gateway_server
+from agent_bom import gateway_server as gateway_server
 from agent_bom.api.auth import Role
 from agent_bom.api.gateway_activity_store import InMemoryGatewayActivityStore, SQLiteGatewayActivityStore
 from agent_bom.api.routes.proxy import _gateway_activity_record_from_alert
@@ -76,6 +76,17 @@ def test_healthz_lists_configured_upstreams() -> None:
         "status": "ok",
         "upstreams": ["filesystem", "jira"],
         "auth": {"incoming_token_required": False},
+        "audit_delivery": {
+            "configured": True,
+            "mode": "local_hmac_sqlite",
+            "status": "healthy",
+            "durable": True,
+            "accepting_events": True,
+            "backlog_observable": True,
+            "retry_worker_running": False,
+            "backlog_bytes": 0,
+            "dropped_events": 0,
+        },
         "upstream_runtime": {
             "pooled_http_client": True,
             "circuit_breaker_enabled": True,
@@ -157,6 +168,7 @@ def test_healthz_publishes_fail_mode_matrix_default_closed() -> None:
     assert subsystems["caller_identity"]["posture"] == "fail_closed"
     assert subsystems["drift_enforcement"]["posture"] == "fail_open"
     assert subsystems["audit_export"]["posture"] == "fail_open"
+    assert subsystems["audit_admission"]["posture"] == "fail_closed"
 
 
 def test_healthz_fail_mode_matrix_reflects_explicit_open_mode() -> None:
@@ -214,7 +226,7 @@ def test_gateway_app_refuses_non_loopback_without_auth(monkeypatch) -> None:
         def has_keys(self) -> bool:
             return False
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _NoKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _NoKeyStore())
 
     settings = GatewaySettings(
         registry=_simple_registry(),
@@ -235,7 +247,7 @@ def test_gateway_app_allows_explicit_insecure_non_loopback_override(monkeypatch)
         def has_keys(self) -> bool:
             return False
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _NoKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _NoKeyStore())
 
     settings = GatewaySettings(
         registry=_simple_registry(),
@@ -462,6 +474,7 @@ def test_relay_requires_gateway_token_when_configured() -> None:
         policy={},
         upstream_caller=fake_caller,
         bearer_token="gw-secret",
+        bearer_token_expires_at=(datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat(),
     )
     client = TestClient(create_gateway_app(settings))
     denied = client.post(
@@ -498,7 +511,7 @@ def test_relay_accepts_control_plane_api_key_and_applies_tenant(monkeypatch) -> 
                 return _gateway_api_key("tenant-alpha")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     settings = GatewaySettings(
         registry=_simple_registry(),
@@ -538,7 +551,7 @@ def test_relay_fails_closed_when_api_key_store_verification_errors(monkeypatch) 
         def verify(self, raw_key: str):
             raise RuntimeError("key store unavailable")
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     settings = GatewaySettings(registry=_simple_registry(), policy={}, upstream_caller=fake_caller)
     client = TestClient(create_gateway_app(settings))
@@ -569,7 +582,7 @@ def test_relay_rejects_viewer_api_key_before_forwarding(monkeypatch) -> None:
                 return _gateway_api_key("tenant-alpha", role=Role.VIEWER)
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     settings = GatewaySettings(registry=_simple_registry(), policy={}, upstream_caller=fake_caller)
     client = TestClient(create_gateway_app(settings))
@@ -604,7 +617,7 @@ def test_relay_rejects_api_key_without_gateway_scope(monkeypatch) -> None:
                 )
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     settings = GatewaySettings(registry=_simple_registry(), policy={}, upstream_caller=fake_caller)
     client = TestClient(create_gateway_app(settings))
@@ -636,7 +649,7 @@ def test_relay_routes_same_upstream_name_by_authenticated_tenant(monkeypatch) ->
                 return _gateway_api_key("tenant-beta")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
     registry = UpstreamRegistry(
         [
             UpstreamConfig(name="jira", tenant_id="tenant-alpha", url="https://alpha.example.com/mcp"),
@@ -678,7 +691,7 @@ def test_relay_fails_closed_when_tenant_has_no_matching_upstream(monkeypatch) ->
                 return _gateway_api_key("tenant-beta")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
     registry = UpstreamRegistry(
         [
             UpstreamConfig(name="jira", tenant_id="tenant-alpha", url="https://alpha.example.com/mcp"),
@@ -709,7 +722,7 @@ def test_gateway_rate_limit_is_tenant_scoped(monkeypatch) -> None:
                 return _gateway_api_key("tenant-beta")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     async def fake_caller(upstream, message, extra_headers):
         return {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
@@ -779,7 +792,7 @@ def test_gateway_rate_limit_shared_store_holds_under_concurrency(monkeypatch) ->
             with self._lock:
                 return dict(self._counts)
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
     shared_store = _ConcurrentSharedStore()
     monkeypatch.setattr("agent_bom.gateway_server._build_gateway_rate_limit_store", lambda _settings: shared_store)
 
@@ -819,7 +832,7 @@ def test_gateway_rate_limit_is_source_agent_scoped_within_tenant(monkeypatch) ->
                 return _gateway_api_key("tenant-alpha")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     async def fake_caller(upstream, message, extra_headers):
         return {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
@@ -865,7 +878,7 @@ def test_gateway_rate_limit_identity_required_blocks_before_relay(monkeypatch) -
                 return _gateway_api_key("tenant-alpha")
             return None
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _FakeKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _FakeKeyStore())
 
     async def fake_caller(upstream, message, extra_headers):
         raise AssertionError("identity-blocked calls must not relay upstream")
@@ -978,7 +991,7 @@ def test_relay_policy_block_response_does_not_expose_internal_reason(monkeypatch
         audit_events.append(event)
 
     internal_reason = "Traceback: File '/Users/alice/prod/.env', line 7, in policy_loader"
-    monkeypatch.setattr("agent_bom.gateway_server.check_policy", lambda policy, tool, arguments: (False, internal_reason))
+    monkeypatch.setattr("agent_bom.api.gateway_relay_tool_policy.check_policy", lambda policy, tool, arguments: (False, internal_reason))
 
     settings = GatewaySettings(
         registry=_simple_registry(),
@@ -1129,7 +1142,9 @@ def test_relay_upstream_error_surfaces_as_502_and_is_audited() -> None:
     )
     assert resp.status_code == 502
     assert resp.json()["detail"] == "upstream error: An internal error occurred. Please contact support."
-    assert audit_events == [
+    assert audit_events[0]["event_type"] == "gateway.tool_call.allowed"
+    assert audit_events[0]["tool"] == "read_file"
+    assert audit_events[1:] == [
         {
             "action": "gateway.upstream_error",
             "upstream": "filesystem",
@@ -1163,7 +1178,9 @@ def test_relay_upstream_timeout_surfaces_as_502_and_is_audited() -> None:
     )
     assert resp.status_code == 502
     assert resp.json()["detail"] == "upstream error: timeout"
-    assert audit_events == [
+    assert audit_events[0]["event_type"] == "gateway.tool_call.allowed"
+    assert audit_events[0]["tool"] == "read_file"
+    assert audit_events[1:] == [
         {
             "action": "gateway.upstream_error",
             "upstream": "filesystem",
@@ -1172,6 +1189,59 @@ def test_relay_upstream_timeout_surfaces_as_502_and_is_audited() -> None:
             "reason": "timeout",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status", "expected_detail", "expected_retry_after"),
+    [
+        ("timeout", 502, "upstream error: timeout", None),
+        ("circuit", 503, "upstream circuit open", "12"),
+        ("general", 502, "upstream error: An internal error occurred. Please contact support.", None),
+    ],
+)
+def test_post_forward_error_audit_failure_never_masks_upstream_error(
+    failure: str,
+    expected_status: int,
+    expected_detail: str,
+    expected_retry_after: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audit_calls = 0
+
+    async def failing_caller(upstream, message, extra_headers):
+        if failure == "timeout":
+            raise asyncio.TimeoutError()
+        if failure == "circuit":
+            from agent_bom.gateway_server import GatewayCircuitOpenError
+
+            raise GatewayCircuitOpenError(upstream.name, 12)
+        raise RuntimeError("upstream-secret-token")
+
+    async def failing_after_admission_audit(event):
+        nonlocal audit_calls
+        audit_calls += 1
+        if audit_calls > 1:
+            raise RuntimeError("audit-secret-token")
+
+    settings = GatewaySettings(
+        registry=_simple_registry(),
+        policy={},
+        upstream_caller=failing_caller,
+        audit_sink=failing_after_admission_audit,
+    )
+    with TestClient(create_gateway_app(settings), raise_server_exceptions=False) as client:
+        response = client.post(
+            "/mcp/filesystem",
+            json=_json_rpc("tools/call", name="read_file", arguments={"path": "/tmp/x"}),
+        )
+
+    assert response.status_code == expected_status
+    assert response.json()["detail"] == expected_detail
+    assert response.headers.get("Retry-After") == expected_retry_after
+    assert response.headers["X-Agent-Bom-Audit-Delivery"] == "degraded"
+    assert audit_calls == 2
+    assert "audit-secret-token" not in caplog.text
+    assert "upstream-secret-token" not in caplog.text
 
 
 def test_managed_upstream_relay_opens_circuit_after_repeated_failures() -> None:
@@ -1219,7 +1289,7 @@ def test_managed_upstream_relay_opens_circuit_after_repeated_failures() -> None:
             try:
                 await relay(upstream, message, {})
             except RuntimeError:
-                pass
+                pass  # the raised error is the expected outcome; assertions below check the effects
         try:
             await relay(upstream, message, {})
         except Exception as exc:  # noqa: BLE001
@@ -1230,6 +1300,8 @@ def test_managed_upstream_relay_opens_circuit_after_repeated_failures() -> None:
 
 
 class _StreamingResponse:
+    status_code = 200
+
     def __init__(self, chunks: list[bytes], *, content_length: int | None = None) -> None:
         self.headers = {"content-type": "application/json"}
         if content_length is not None:
@@ -1275,7 +1347,7 @@ def test_upstream_relay_rejects_declared_oversize_before_reading_body() -> None:
     client = _StreamingClient(response)
     upstream = UpstreamConfig(name="remote", url="https://mcp.example.test/mcp")
 
-    with pytest.raises(ValueError, match="upstream response exceeded"):
+    with pytest.raises(ValueError, match="upstream response exceeds size limit"):
         asyncio.run(gateway_server._post_upstream_jsonrpc(upstream, _json_rpc("tools/list"), {}, client=client))
 
     assert client.stream_calls == 1
@@ -1288,7 +1360,7 @@ def test_upstream_relay_stops_streaming_undeclared_oversize_body() -> None:
     client = _StreamingClient(response)
     upstream = UpstreamConfig(name="remote", url="https://mcp.example.test/mcp")
 
-    with pytest.raises(ValueError, match="upstream response exceeded"):
+    with pytest.raises(ValueError, match="upstream response exceeds size limit"):
         asyncio.run(gateway_server._post_upstream_jsonrpc(upstream, _json_rpc("tools/list"), {}, client=client))
 
     assert client.stream_calls == 1
@@ -1335,7 +1407,9 @@ def test_relay_returns_503_when_managed_circuit_is_open() -> None:
     assert resp.status_code == 503
     assert resp.headers["retry-after"] == "12"
     assert resp.json()["detail"] == "upstream circuit open"
-    assert audit_events == [
+    assert audit_events[0]["event_type"] == "gateway.tool_call.allowed"
+    assert audit_events[0]["tool"] == "read_file"
+    assert audit_events[1:] == [
         {
             "action": "gateway.upstream_circuit_open",
             "upstream": "filesystem",
@@ -1414,7 +1488,7 @@ def test_relay_rejects_oversized_jsonrpc_request() -> None:
 
 
 def test_visual_detector_singleton_init_is_locked(monkeypatch) -> None:
-    import agent_bom.gateway_server as gw
+    from agent_bom import gateway_server as gw
 
     created: list[object] = []
     create_lock = threading.Lock()
@@ -1465,7 +1539,7 @@ class _StubVisualDetector:
 
 def test_visual_leak_detection_off_by_default_no_scan() -> None:
     """Feature flag is opt-in — default deploys must not invoke the detector."""
-    import agent_bom.gateway_server as gw
+    from agent_bom import gateway_server as gw
 
     detector = _StubVisualDetector(alert=None)
     # If the gateway calls _get_visual_leak_detector when the flag is off,
@@ -1495,7 +1569,7 @@ def test_visual_leak_detection_off_by_default_no_scan() -> None:
 
 def test_visual_leak_detection_scans_and_redacts_image_content() -> None:
     """With the flag on and alerts found, the response must be redacted + audited."""
-    import agent_bom.gateway_server as gw
+    from agent_bom import gateway_server as gw
     from agent_bom.runtime.detectors import Alert, AlertSeverity
 
     alert = Alert(
@@ -1556,7 +1630,7 @@ def test_visual_leak_detection_scans_and_redacts_image_content() -> None:
 
 def test_visual_leak_detection_clean_response_passes_through() -> None:
     """Clean scans must not redact the response or emit a leak audit event."""
-    import agent_bom.gateway_server as gw
+    from agent_bom import gateway_server as gw
 
     detector = _StubVisualDetector(alert=None)
     gw._visual_detector_singleton = detector
@@ -1597,14 +1671,14 @@ def test_visual_leak_detection_clean_response_passes_through() -> None:
         gw._visual_detector_singleton = None
 
 
-def test_visual_leak_detection_timeout_fails_open_without_blocking_response(monkeypatch) -> None:
-    import agent_bom.gateway_server as gw
+def test_visual_leak_detection_real_timeout_withholds_completed_result(monkeypatch) -> None:
+    from agent_bom import gateway_server as gw
 
     class _SlowDetector:
         enabled = True
 
         def check(self, tool_name, content_blocks):
-            time.sleep(0.05)
+            time.sleep(0.2)
             return []
 
         def redact(self, content_blocks):
@@ -1612,7 +1686,7 @@ def test_visual_leak_detection_timeout_fails_open_without_blocking_response(monk
 
     detector = _SlowDetector()
     gw._visual_detector_singleton = detector
-    monkeypatch.setenv("AGENT_BOM_VISUAL_LEAK_TIMEOUT_SECONDS", "0.001")
+    monkeypatch.setenv("AGENT_BOM_VISUAL_LEAK_TIMEOUT_SECONDS", "0.1")
 
     async def fake_caller(upstream, message, extra_headers):
         return {
@@ -1634,7 +1708,9 @@ def test_visual_leak_detection_timeout_fails_open_without_blocking_response(monk
             json=_json_rpc("tools/call", name="take_screenshot", arguments={}),
         )
         assert resp.status_code == 200
-        assert resp.json()["result"]["content"][0]["data"] == "CLEAN"
+        assert resp.json()["error"]["data"]["scan_status"] == "incomplete"
+        assert resp.json()["error"]["data"]["execution_status"] == "upstream_completed"
+        assert "CLEAN" not in resp.text
     finally:
         gw._visual_detector_singleton = None
 
@@ -1647,7 +1723,7 @@ def _no_key_store(monkeypatch) -> None:
         def has_keys(self) -> bool:
             return False
 
-    monkeypatch.setattr("agent_bom.gateway_server.get_key_store", lambda: _NoKeyStore())
+    monkeypatch.setattr("agent_bom.api.gateway_auth.get_key_store", lambda: _NoKeyStore())
 
 
 def _assert_identity_blocked(resp) -> None:
@@ -1829,3 +1905,36 @@ def test_relay_require_agent_identity_still_blocks_missing_on_loopback() -> None
     client = TestClient(create_gateway_app(settings))
     resp = client.post("/mcp/filesystem", json=_json_rpc("tools/call", name="read_file", arguments={}))
     _assert_identity_blocked(resp)
+
+
+@pytest.mark.parametrize(
+    "pattern,value",
+    [
+        ("private-pattern[", "sensitive-value"),
+        ("^(a+)+$", "a" * 100 + "!"),
+        ("a+a+$", "a" * 9999 + "!"),
+        ("secret", "x" * 10001 + "secret"),
+    ],
+    ids=["malformed", "nested", "timeout", "oversize"],
+)
+def test_relay_invalid_file_policy_blocks_jsonrpc_without_forwarding(tmp_path, pattern, value):
+    calls = []
+    events = []
+
+    async def caller(upstream, message, headers):
+        calls.append(message)
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    async def audit(event):
+        events.append(event)
+
+    policy = {"rules": [{"id": "invalid", "action": "block", "arg_pattern": {"private-field": pattern}}]}
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(policy))
+    settings = GatewaySettings(registry=_simple_registry(), policy=policy, policy_path=path, upstream_caller=caller, audit_sink=audit)
+    with TestClient(create_gateway_app(settings)) as client:
+        response = client.post("/mcp/filesystem", json=_json_rpc("tools/call", name="read", arguments={"private-field": value}))
+    assert response.status_code == 200 and response.json()["error"]["code"] == -32001
+    assert calls == []
+    assert events and events[0]["action"] == "gateway.policy_blocked"
+    assert "private-pattern" not in response.text and "sensitive-value" not in response.text

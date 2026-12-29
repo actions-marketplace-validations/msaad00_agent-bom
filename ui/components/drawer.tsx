@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { ChevronLeft, X } from "lucide-react";
+import { ChevronLeft, Maximize2, Minimize2, X } from "lucide-react";
 
 const FOCUSABLE_SELECTOR =
   'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
@@ -53,6 +53,14 @@ export interface DrawerProps {
   panelLeading?: ReactNode;
   /** Allow operators to widen or narrow the panel. Enabled by default. */
   resizable?: boolean;
+  /** Visible width toggle alongside the existing drag and keyboard handle. */
+  expandable?: boolean;
+  /** Navigation stays visible while the selected view scrolls. */
+  navigation?: ReactNode;
+  /** Decorative mark shown left of the title block. */
+  titleIcon?: ReactNode;
+  /** Backdrop tint; defaults to a dimmed, blurred page. */
+  overlayClassName?: string;
   children: ReactNode;
 }
 
@@ -78,12 +86,21 @@ export function Drawer({
   bodyClassName,
   panelLeading,
   resizable = true,
+  expandable = false,
+  navigation,
+  titleIcon,
+  overlayClassName = "bg-black/45 backdrop-blur-sm",
   children,
 }: DrawerProps) {
   const [entered, setEntered] = useState(false);
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const clampPanelWidth = useCallback((width: number): number => {
     const viewport = typeof window === "undefined" ? 1440 : window.innerWidth;
@@ -141,7 +158,7 @@ export function Drawer({
 
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -174,14 +191,19 @@ export function Drawer({
       cancelAnimationFrame(focusRaf);
       document.removeEventListener("keydown", onKey);
       previouslyFocused?.focus?.();
+      // The commit that closes the drawer can re-render the trigger's surroundings and drop focus to the body.
+      requestAnimationFrame(() => {
+        const active = document.activeElement;
+        if ((!active || active === document.body) && previouslyFocused?.isConnected) previouslyFocused.focus?.();
+      });
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
   return (
     <div
-      className={`fixed inset-0 z-[80] flex justify-end bg-black/45 backdrop-blur-sm transition-opacity duration-200 motion-reduce:transition-none ${
+      className={`fixed inset-0 z-[80] flex justify-end ${overlayClassName} transition-opacity duration-200 motion-reduce:transition-none ${
         entered ? "opacity-100" : "opacity-0"
       }`}
       role="dialog"
@@ -234,8 +256,8 @@ export function Drawer({
           </button>
         ) : null}
         {panelLeading}
-        <div className="flex items-start justify-between gap-4 border-b border-[color:var(--border-subtle)] p-5">
-          <div className="flex min-w-0 items-start gap-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 border-b border-[color:var(--border-subtle)] p-4 sm:p-5">
+          <div className="col-span-2 row-start-2 flex min-w-0 items-start gap-2 sm:col-span-1 sm:row-start-1">
             {onBack ? (
               <button
                 type="button"
@@ -246,13 +268,14 @@ export function Drawer({
                 <ChevronLeft className="h-4 w-4" />
               </button>
             ) : null}
-            <div className="min-w-0">
+            {titleIcon}
+            <div className="min-w-0 flex-1">
               {eyebrow ? (
                 <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[color:var(--text-tertiary)]">
                   {eyebrow}
                 </p>
               ) : null}
-              <h2 className="mt-1 truncate text-base font-semibold leading-snug text-[color:var(--foreground)]">
+              <h2 className="mt-1 break-words [overflow-wrap:anywhere] text-base font-semibold leading-snug text-[color:var(--foreground)]">
                 {title}
               </h2>
               {subtitle ? (
@@ -260,8 +283,15 @@ export function Drawer({
               ) : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="col-start-2 row-start-1 flex items-center justify-end gap-2">
             {headerAside}
+            {expandable ? <button type="button"
+              aria-label={panelWidth == null ? "Expand drawer" : "Reset drawer width"}
+              title={panelWidth == null ? "Expand drawer" : "Reset drawer width"}
+              onClick={() => setPanelWidth(panelWidth == null ? clampPanelWidth(window.innerWidth * 0.92) : null)}
+              className="hidden rounded-lg border border-outline bg-surface-muted p-2 text-ink-secondary hover:text-foreground sm:inline-flex">
+              {panelWidth == null ? <Maximize2 className="h-4 w-4" /> : <Minimize2 className="h-4 w-4" />}
+            </button> : null}
             <button
               type="button"
               onClick={onClose}
@@ -273,6 +303,7 @@ export function Drawer({
           </div>
         </div>
 
+        {navigation ? <div className="shrink-0 px-5 pt-3">{navigation}</div> : null}
         <div className={`min-h-0 flex-1 overflow-y-auto p-5 ${bodyClassName ?? ""}`}>{children}</div>
 
         {footer ? (

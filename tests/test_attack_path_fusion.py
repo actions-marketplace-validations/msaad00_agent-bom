@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_bom.graph.attack_path_fusion import (
     _MAX_DEPTH,
     _MAX_NODES,
@@ -14,6 +16,10 @@ from agent_bom.graph.container import UnifiedGraph
 from agent_bom.graph.edge import UnifiedEdge
 from agent_bom.graph.node import UnifiedNode
 from agent_bom.graph.types import EntityType, RelationshipType
+
+# Hand-built graphs here use placeholder relationship pairs to exercise graph
+# mechanics; producers are held to the contract in test_graph_relationship_contract.
+pytestmark = pytest.mark.graph_contract("warn")
 
 
 def _kill_chain_graph() -> UnifiedGraph:
@@ -228,8 +234,12 @@ def test_apply_materialises_and_is_idempotent():
     g = _kill_chain_graph()
     stats = apply_attack_path_fusion(g)
     assert stats["fused_attack_paths"] == 1
-    assert stats["max_fused_risk"] >= 60
+    # The structural candidate keeps its modeled score; missing edge-level
+    # provenance receipts are reported through reachability, not by capping
+    # the score.
+    assert stats["max_fused_risk"] == 86
     assert len(g.attack_paths) == 1
+    assert g.attack_paths[0].reachability == "unknown"
     # Re-running must not duplicate fusion paths.
     apply_attack_path_fusion(g)
     assert len([p for p in g.attack_paths if p.summary.startswith("Internet-exposed ")]) == 1
@@ -318,6 +328,15 @@ def test_node_boost_recognizes_admin_equivalent():
     plain = UnifiedNode(id="p", entity_type=EntityType.ROLE, label="r")
     admin = UnifiedNode(id="p2", entity_type=EntityType.ROLE, label="r2", attributes={"admin_equivalent": True})
     assert _node_boost(admin) > _node_boost(plain)
+
+
+def test_node_boost_ranks_conditional_admin_escalation_between_plain_and_confirmed():
+    def boost(**attrs):
+        return _node_boost(
+            UnifiedNode(id="u", entity_type=EntityType.USER, label="u", attributes={"can_escalate_privilege": True, **attrs})
+        )
+
+    assert boost() < boost(escalates_to_conditional_admin=True) < boost(escalates_to_admin=True)
 
 
 def test_node_boost_deprioritizes_mitigated_toxic_but_keeps_it():
